@@ -64,6 +64,7 @@ func (v *runtimeView) RuntimePortResource(port tun.Port) (adapter.RuntimeResourc
 	id, ok := v.ports[port]
 	return id, ok
 }
+
 func (v *runtimeView) RuntimeOutboundResource(outbound adapter.Outbound) (adapter.RuntimeResourceID, bool) {
 	id, ok := v.referenceResources[outbound]
 	return id, ok

@@ -174,8 +174,10 @@ func TestRuntimeRoutedUDPSurvivesLateBoundDNSRetirement(t *testing.T) {
 	defer dispatcher.Close()
 	packet := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize)
 	ip := header.IPv4(packet)
-	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.UDPProtocolNumber),
-		SrcAddr: source.Addr(), DstAddr: address.Addr()})
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.UDPProtocolNumber),
+		SrcAddr: source.Addr(), DstAddr: address.Addr(),
+	})
 	header.UDP(ip.Payload()).Encode(&header.UDPFields{SrcPort: source.Port(), DstPort: address.Port(), Length: header.UDPMinimumSize})
 	if dispatcher.NewStage(nil).Dispatch(packet) || verdict.Action != tun.ActionFlow || verdict.NewTracker == nil {
 		t.Fatal("unsupported port did not leave a fallback socket verdict")

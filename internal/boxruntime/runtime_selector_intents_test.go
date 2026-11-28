@@ -578,8 +578,10 @@ func TestRuntimePortFlowKeepsOnlyBoundResourceClosure(t *testing.T) {
 	defer dispatcher.Close()
 	packet := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize)
 	ip := header.IPv4(packet)
-	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.ICMPv4ProtocolNumber),
-		SrcAddr: netip.MustParseAddr("192.0.2.10"), DstAddr: netip.MustParseAddr("198.51.100.2")})
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr: netip.MustParseAddr("192.0.2.10"), DstAddr: netip.MustParseAddr("198.51.100.2"),
+	})
 	icmp := header.ICMPv4(ip.Payload())
 	icmp.SetType(header.ICMPv4Echo)
 	icmp.SetIdent(7)
