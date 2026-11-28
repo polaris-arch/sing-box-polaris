@@ -199,12 +199,18 @@ func newNaiveClientSlot(ctx context.Context, logger log.ContextLogger, options o
 	dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
 	var resolverForLogger func(log.ContextLogger) cronet.DNSResolverFunc
 	var probeResolver poolProbeResolver
+	var fixedFlowDNS bool
 	if dnsRouter != nil {
 		queryOptions := outboundDialer.(dialer.ResolveDialer).QueryOptions()
 		// Native queries outside the synthetic proxy address must use a
 		// resolver whose exact dial path can be verified after graph startup.
 		if !queryOptions.UseRules && queryOptions.Policy == "" {
 			probeResolver, _ = queryOptions.Transport.(poolProbeResolver)
+			// A per-outbound resolver on an IP peer has no named transport
+			// edge in the owner's closure. Default resolvers and the single
+			// implicit transport remain captured by the DNS router.
+			resolver := options.DomainResolver
+			fixedFlowDNS = queryOptions.Transport != nil && (options.ServerIsDomain() || resolver == nil || resolver.Server == "")
 		}
 		resolverForLogger = func(logger log.ContextLogger) cronet.DNSResolverFunc {
 			return newDNSResolver(dnsRouter, queryOptions, logger)
@@ -246,7 +252,7 @@ func newNaiveClientSlot(ctx context.Context, logger log.ContextLogger, options o
 	}
 	clients := &naiveClientSlot{
 		owner: runtime, options: clientOptions, resolverForLogger: resolverForLogger,
-		poolProbeResolver: probeResolver, keep: true,
+		poolProbeResolver: probeResolver, fixedFlowDNS: fixedFlowDNS, keep: true,
 	}
 	runtime.client = clients
 	clients.current, err = clients.newIncarnation()
@@ -327,6 +333,12 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	return outbound.DialRuntimeConn(ctx, h.runtime.source, func(ctx context.Context) (net.Conn, error) { return h.dialContextOwned(ctx, network, destination) })
+}
+
+func (h *Outbound) RuntimeFlowUsesResourceClosure() bool {
+	// Native dial and DNS callbacks use the physical client's registered
+	// fence. Only a fixed, captured DNS transport avoids late rule selection.
+	return h.clients.fixedFlowDNS && len(h.Dependencies()) == 0
 }
 
 // PoolProbeNaiveEligible checks the physical proxy path of a graph-owned Naive

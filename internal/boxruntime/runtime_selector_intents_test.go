@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,6 +26,8 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/group"
 	boxHTTP "github.com/sagernet/sing-box/protocol/http"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -475,18 +479,36 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(fmt.Sprintf(`"default":"a","interrupt_exist_connections":%t}`, testCase.interrupt)), 1)
 			f := newRuntimeTestFixture(t, content, nil)
 			f.start(t)
-			previous, _ := f.box.Outbound().Outbound("select")
-			conn, peer := net.Pipe()
-			defer peer.Close()
-			defer previous.(adapter.OutboundGroup).AttachConnection(conn)()
+			runtimeTestPublishBootstrapPlatformClosure(t, f)
+			lease, view := f.acquire(t)
+			previous, _ := view.OutboundManager().Outbound("select")
+			leaf := runtimeTestResource(t, f, view.componentIDs["outbound:a"])
+			dnsResource := runtimeTestResource(t, f, view.componentIDs["dns-transport:resolver"])
+			lease.Release()
 			remote, internalPeer := net.Pipe()
 			defer internalPeer.Close()
-			f.object(t, "a", 0).dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
+			oldLeaf, _ := view.OutboundManager().Outbound("a")
+			oldLeaf.(*runtimeTestSocks).dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
 			internal, err := previous.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer internal.Close()
+			verdict := adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, uint8(header.TCPProtocolNumber),
+				netip.MustParseAddrPort("192.0.2.10:1234"), netip.MustParseAddrPort("198.51.100.2:80"), nil)
+			defer verdict.Release()
+			if verdict.Action != tun.ActionAccept {
+				t.Fatalf("expected TUN route handoff, got %v", verdict.Action)
+			}
+			delivery, err := verdict.CloneForDelivery()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer delivery.Release()
+			peer, upstream, externalClosed := f.routeTCPPipe(t, delivery.BindContext(t.Context()), oldLeaf.(*runtimeTestSocks))
+			delivery.Release()
+			content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
+			content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
 			intent := RuntimeSelectorIntent{Group: "select", Selected: testCase.selected, ExpectedSelectionPath: []string{"select", "a"}}
 			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content, intent)
 			if err != nil || !plan.Applicable {
@@ -496,12 +518,83 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
 				t.Fatalf("intent not published: %+v, %v", operation, err)
 			}
-			if closed := conn.SetDeadline(time.Time{}) != nil; closed != testCase.closed {
-				t.Fatalf("retired external flow closed=%t; want %t", closed, testCase.closed)
+			if err = dnsResource.owner.WaitClosed(runtimeTestContext(t)); err != nil {
+				t.Fatalf("retired DNS transport was retained by a TUN verdict: %v", err)
+			}
+			if testCase.closed {
+				runtimeTestWait(t, externalClosed, "retired external flow interruption")
+			} else {
+				select {
+				case <-leaf.owner.Closed():
+					t.Fatal("retired live flow lost its selected leaf")
+				default:
+				}
+				deadline, _ := runtimeTestContext(t).Deadline()
+				_ = peer.SetDeadline(deadline)
+				_ = upstream.SetDeadline(deadline)
+				sent := make(chan error, 1)
+				go func() { _, err := peer.Write([]byte("x")); sent <- err }()
+				var payload [1]byte
+				if _, err = io.ReadFull(upstream, payload[:]); err != nil || payload[0] != 'x' {
+					t.Fatalf("old flow could not forward after DNS retirement: %q, %v", payload, err)
+				}
+				if err = <-sent; err != nil {
+					t.Fatal(err)
+				}
+				active, activeView := f.acquire(t)
+				current, _ := activeView.OutboundManager().Outbound(testCase.selected)
+				active.Release()
+				f.routeTCPPipe(t, verdict.BindContext(t.Context()), current.(*runtimeTestSocks))
+				_ = peer.Close()
+				_ = upstream.Close()
+				runtimeTestWait(t, externalClosed, "old flow completion")
 			}
 			if closed := remote.SetDeadline(time.Time{}) != nil; closed != (testCase.selected != "a") {
 				t.Fatalf("retired internal flow closed=%t; want %t", closed, testCase.selected != "a")
 			}
+			verdict.Release()
+			if err = leaf.owner.WaitClosed(runtimeTestContext(t)); err != nil {
+				t.Fatalf("retired leaf did not drain after the flow and verdict released: %v", err)
+			}
 		})
 	}
+}
+
+func TestRuntimePortFlowKeepsOnlyBoundResourceClosure(t *testing.T) {
+	content := bytes.Replace(runtimeTestConfig(1080, "example.com"), []byte(`"outbounds":[`), []byte(`"outbounds":[{"type":"direct","tag":"d"},`), 1)
+	content = bytes.Replace(content, []byte(`"final":"select"`), []byte(`"final":"d"`), 1)
+	f := newRuntimeTestFixture(t, content, nil)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	lease, view := f.acquire(t)
+	unrelated := runtimeTestResource(t, f, view.componentIDs["outbound:a"])
+	direct := runtimeTestResource(t, f, view.componentIDs["outbound:d"])
+	lease.Release()
+	verdict := adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, uint8(header.ICMPv4ProtocolNumber),
+		netip.MustParseAddrPort("192.0.2.10:0"), netip.MustParseAddrPort("198.51.100.2:0"), nil)
+	defer verdict.Release()
+	if verdict.Action != tun.ActionFlow || verdict.NewTracker == nil {
+		t.Fatalf("expected direct ICMP port handoff, got %v", verdict.Action)
+	}
+	port, err := verdict.Ownership.RetainPort(verdict.Port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer port.Release()
+	tracker := verdict.NewTracker()
+	tracker.AttachFlow(nil) // The direct leaf has no selector registration.
+	defer tracker.CloseFlow(tun.FlowCloseFinished)
+	content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
+	content = bytes.Replace(content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	_, request := f.plan(t, content)
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), request))
+	runtimeTestWait(t, unrelated.owner.Closed(), "unrelated outbound retirement while port is live")
+	retained, err := verdict.Ownership.RetainPort(verdict.Port)
+	if err != nil {
+		t.Fatalf("old verdict lost its exact port after prune: %v", err)
+	}
+	retained.Release()
+	verdict.Release()
+	port.Release()
+	runtimeTestWait(t, direct.owner.Closed(), "direct port retirement")
 }

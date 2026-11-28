@@ -102,6 +102,19 @@ func (t multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
 	}
 }
 
+type runtimePortFlowTracker struct {
+	tun.FlowTracker
+	ctx      context.Context
+	outbound adapter.Outbound
+}
+
+func (t *runtimePortFlowTracker) AttachFlow(handle tun.FlowHandle) {
+	t.FlowTracker.AttachFlow(handle)
+	// The dispatcher has pinned the exact port and registered every tracker.
+	// Later forwarding uses the bound port and literal addresses.
+	anchorRuntimeFlow(t.ctx, t.outbound)
+}
+
 type flowInterrupter struct {
 	groups   []adapter.OutboundGroup
 	removers []func()

@@ -570,6 +570,46 @@ func TestRuntimeApplyReusesResourcesBeyondHalfCatalogCapacity(t *testing.T) {
 	}
 }
 
+func TestRuntimePublishesTenGenerationsWithLiveRoutedFlows(t *testing.T) {
+	const rounds = 10
+	// Full old memberships would exhaust the actual catalog before round 10.
+	const bulkCount = runtimeResourceLimit / rounds
+	config := func(port int) []byte {
+		var bulk strings.Builder
+		for index := range bulkCount {
+			fmt.Fprintf(&bulk, `{"type":"socks","tag":"bulk-%d","server":"192.0.2.3","server_port":%d},`, index, port)
+		}
+		return bytes.Replace(runtimeTestConfig(port, "example.org"), []byte(`"outbounds":[`), []byte(`"outbounds":[`+bulk.String()), 1)
+	}
+	f := newRuntimeTestFixture(t, config(1080), nil)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	var flows []<-chan struct{}
+	for round := range rounds {
+		lease, view := f.acquire(t)
+		selected, _ := view.OutboundManager().Outbound("a")
+		_, _, closed := f.routeTCPPipe(t, t.Context(), selected.(*runtimeTestSocks))
+		flows = append(flows, closed)
+		unrelated := runtimeTestResource(t, f, view.componentIDs["outbound:bulk-0"])
+		lease.Release()
+		plan, request := f.plan(t, config(1081+round))
+		operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", request)
+		if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+			t.Fatalf("publication %d: %+v, %v", round+1, operation, err)
+		}
+		if err = unrelated.owner.WaitClosed(runtimeTestContext(t)); err != nil {
+			t.Fatalf("publication %d kept an unrelated outbound: %v", round+1, err)
+		}
+		for origin, flow := range flows {
+			select {
+			case <-flow:
+				t.Fatalf("publication %d interrupted flow from publication %d", round+1, origin+1)
+			default:
+			}
+		}
+	}
+}
+
 func TestRuntimePersistenceFailureCannotRollbackOrCancelPublishedGraph(t *testing.T) {
 	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "example.org"), nil)
 	barrier := newRuntimeTestBarrier()

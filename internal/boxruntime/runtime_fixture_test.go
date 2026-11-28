@@ -328,6 +328,27 @@ func (f *runtimeTestFixture) acquire(t *testing.T) (adapter.RuntimeLease, *runti
 	return lease, view
 }
 
+func (f *runtimeTestFixture) routeTCPPipe(t *testing.T, ctx context.Context, leaf *runtimeTestSocks) (net.Conn, net.Conn, <-chan struct{}) {
+	t.Helper()
+	client, clientPeer := net.Pipe()
+	remote, remotePeer := net.Pipe()
+	t.Cleanup(func() { _ = clientPeer.Close(); _ = remotePeer.Close() })
+	dialed := false
+	leaf.dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		dialed = true
+		return remote, nil
+	}
+	closed := make(chan struct{})
+	f.box.Router().RouteConnectionEx(ctx, client, adapter.InboundContext{
+		Source: M.ParseSocksaddr("192.0.2.10:1234"), Destination: M.ParseSocksaddr("198.51.100.2:80"),
+	}, func(error) { close(closed) })
+	if !dialed {
+		_ = remote.Close()
+		t.Fatal("route did not dial the expected leaf")
+	}
+	return clientPeer, remotePeer, closed
+}
+
 func runtimeTestResource(t *testing.T, f *runtimeTestFixture, id adapter.RuntimeResourceID) *runtimeResource {
 	t.Helper()
 	f.box.runtime.access.Lock()

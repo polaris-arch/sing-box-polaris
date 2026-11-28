@@ -18,6 +18,13 @@ func RuntimeFlowOwnership(lease RuntimeLease) tun.FlowOwnership {
 
 type runtimeFlowOwnership struct{ lease RuntimeLease }
 
+// IsRuntimeFlowLease verifies an original TUN verdict delivery. Substituting
+// another graph handle makes the context a regular continuation again.
+func IsRuntimeFlowLease(ctx context.Context) bool {
+	value, _ := ctx.Value(runtimeLeaseContextKey{}).(runtimeLeaseContextValue)
+	return value.fromFlow
+}
+
 func (o *runtimeFlowOwnership) Retain() (tun.FlowOwnership, error) {
 	lease, err := o.lease.Fork()
 	if err != nil {
@@ -27,7 +34,7 @@ func (o *runtimeFlowOwnership) Retain() (tun.FlowOwnership, error) {
 }
 
 func (o *runtimeFlowOwnership) BindContext(ctx context.Context) context.Context {
-	return ContextWithRuntimeLease(ctx, o.lease)
+	return context.WithValue(ctx, runtimeLeaseContextKey{}, runtimeLeaseContextValue{lease: o.lease, fromFlow: true})
 }
 
 func (o *runtimeFlowOwnership) RetainPort(port tun.Port) (tun.PortOwnership, error) {

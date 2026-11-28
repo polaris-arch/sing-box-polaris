@@ -12,11 +12,15 @@ func (l *resourceLease) RetainResource(id adapter.RuntimeResourceID) (adapter.Ru
 		return nil, err
 	}
 	defer reservation.release()
-	if id.Incarnation != reservation.ID().Incarnation || id.Sequence == 0 {
+	return reservation.retainResource(id)
+}
+
+func (l *resourceLease) retainResource(id adapter.RuntimeResourceID) (adapter.RuntimeResourceLease, error) {
+	if id.Incarnation != l.ID().Incarnation || id.Sequence == 0 {
 		return nil, ErrResourceNotMember
 	}
 	seen := make(map[adapter.RuntimeResourceID]*resourceOwner)
-	pending := []*resourceLease{reservation}
+	pending := []*resourceLease{l}
 	var found *resourceLease
 	for len(pending) != 0 {
 		current := pending[len(pending)-1]

@@ -2,7 +2,10 @@ package boxruntime
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -10,7 +13,11 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 
@@ -110,6 +117,104 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	if router([]byte(removed)).node.Fingerprint == current.node.Fingerprint {
 		t.Fatal("removing a late-bound set kept the DNS router fingerprint")
 	}
+}
+
+func TestRuntimeRoutedUDPSurvivesLateBoundDNSRetirement(t *testing.T) {
+	wire := newRuntimeDNSWireServer(t, nil)
+	var switched atomic.Bool
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "resolver.test"), func(outbound *runtimeTestSocks) error {
+		outbound.dialHook = func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+			if network != "tcp" {
+				t.Errorf("DNS did not use TCP: %s", network)
+			}
+			if switched.Load() {
+				return wire.dial(ctx, "127.0.0.2")
+			}
+			return wire.dial(ctx, destination.AddrString())
+		}
+		return nil
+	})
+	server := &option.RemoteDNSServerOptions{Server: "127.0.0.1", Detour: "select"}
+	options.DNS.Servers = []option.DNSServerOptions{
+		{Type: "tcp", Tag: "fixture", Options: server},
+		{Type: "udp", Tag: "bootstrap", Options: &option.RemoteDNSServerOptions{Server: "192.0.2.1"}},
+	}
+	options.DNS.Final = "fixture"
+	options.Route.Final = "d"
+	options.Outbounds = append(options.Outbounds, option.Outbound{Type: C.TypeDirect, Tag: "d", Options: &option.DirectOutboundOptions{
+		DialerOptions: option.DialerOptions{DomainResolver: &option.DomainResolveOptions{Mode: option.DomainResolverModeRules}},
+	}})
+	runtimeResourceNew(t, f, options)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	address := udp.LocalAddr().(*net.UDPAddr).AddrPort()
+	source := netip.MustParseAddrPort("192.0.2.10:1234")
+	verdict := adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, uint8(header.UDPProtocolNumber), source, address, nil)
+	defer verdict.Release()
+	if verdict.Action != tun.ActionAccept {
+		t.Fatalf("expected direct packet handoff, got %v", verdict.Action)
+	}
+	ctx := verdict.BindContext(t.Context())
+	lease, _ := adapter.RuntimeLeaseFromContext(ctx)
+	old := lease.View().(*runtimeView)
+	lateTransport := runtimeTestResource(t, f, old.componentIDs["dns-transport:fixture"])
+	destination := M.Socksaddr{Fqdn: "flow.fixture", Port: address.Port()}
+	left, peer := net.Pipe()
+	defer peer.Close()
+	closed := make(chan struct{})
+	f.box.Router().RoutePacketConnectionEx(ctx, bufio.NewUnbindPacketConnWithAddr(left, destination), adapter.InboundContext{
+		Source: M.SocksaddrFromNetIP(source), Destination: destination,
+	}, func(error) { close(closed) })
+	roundTrip := func(sent byte) {
+		t.Helper()
+		deadline, _ := runtimeTestContext(t).Deadline()
+		_ = udp.SetDeadline(deadline)
+		_ = peer.SetDeadline(deadline)
+		write := make(chan error, 1)
+		go func() { _, err := peer.Write([]byte{sent}); write <- err }()
+		var payload [1]byte
+		n, sender, err := udp.ReadFromUDP(payload[:])
+		if err != nil || n != 1 || payload[0] != sent {
+			t.Fatalf("direct UDP upload: %q, %v", payload, err)
+		}
+		if err = <-write; err != nil {
+			t.Fatal(err)
+		}
+		if _, err = udp.WriteToUDP([]byte{sent + 1}, sender); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.ReadFull(peer, payload[:]); err != nil || payload[0] != sent+1 {
+			t.Fatalf("direct UDP reply: %q, %v", payload, err)
+		}
+	}
+	roundTrip('a')
+	switched.Store(true)
+	options.Outbounds[0].Options.(*option.SOCKSOutboundOptions).ServerPort++
+	_, request := f.plan(t, runtimeResourceEncode(t, f, options.Options))
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), request))
+	runtimeTestWait(t, lateTransport.owner.Closed(), "late-bound DNS transport retirement")
+	roundTrip('b')
+	query := new(mdns.Msg)
+	query.SetQuestion("after.fixture.", mdns.TypeA)
+	if _, err = old.DNSRouter().Exchange(ctx, query, adapter.DNSQueryOptions{}); !errors.Is(err, runtimegraph.ErrResourceNotMember) {
+		t.Fatalf("pruned view attempted to reroute its old DNS request: %v", err)
+	}
+	active, view := f.acquire(t)
+	defer active.Release()
+	if old.DNSRouter() != view.DNSRouter() {
+		t.Fatal("changing a late-bound transport replaced its stable receiver")
+	}
+	reply, err := view.DNSRouter().Exchange(adapter.ContextWithRuntimeLease(runtimeTestContext(t), active), query, adapter.DNSQueryOptions{})
+	if err != nil || len(reply.Answer) != 1 || reply.Answer[0].(*mdns.A).A.String() != "127.0.0.2" {
+		t.Fatalf("current DNS query selected the wrong wire target: %v, %v", reply, err)
+	}
+	_ = peer.Close()
+	runtimeTestWait(t, closed, "direct UDP flow completion")
 }
 
 func runtimeTestDNSOptionsReplace(t *testing.T, detour string) {

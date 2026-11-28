@@ -729,12 +729,34 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 				flowTrackers = append(flowTrackers, flowTracker)
 			}
 		}
+		var flowTracker tun.FlowTracker = multiFlowTracker(flowTrackers)
 		if len(flowTrackers) == 1 {
-			return flowTrackers[0]
+			flowTracker = flowTrackers[0]
 		}
-		return multiFlowTracker(flowTrackers)
+		lease, _ := adapter.RuntimeLeaseFromContext(ctx)
+		if _, routed := lease.(*runtimeMappingLease); routed {
+			return &runtimePortFlowTracker{FlowTracker: flowTracker, ctx: ctx, outbound: outbound}
+		}
+		return flowTracker
 	}
 	return result
+}
+
+func anchorRuntimeFlow(ctx context.Context, outbound adapter.Outbound) {
+	lease, _ := adapter.RuntimeLeaseFromContext(ctx)
+	// Only the runtime router gives a routed flow its own lineage. A direct
+	// caller of the leaf may still be using its reservation for other work.
+	flow, ok := lease.(*runtimeMappingLease)
+	if !ok {
+		return
+	}
+	view, ok := flow.View().(adapter.RuntimeOutboundView)
+	if !ok {
+		return
+	}
+	if id, found := view.RuntimeOutboundResource(outbound); found {
+		flow.AnchorResource(id)
+	}
 }
 
 func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.InboundContext) error {

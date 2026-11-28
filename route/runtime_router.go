@@ -45,13 +45,27 @@ func (r *RuntimeRouter) BindInitialStructure(structure RuntimeRouterStructure) {
 
 func (*RuntimeRouter) Start(adapter.StartStage, *adapter.Scope) error { return nil }
 
-func (r *RuntimeRouter) admit(ctx context.Context) (adapter.RuntimeLease, error) {
+func (r *RuntimeRouter) admit(ctx context.Context, routeFlow bool) (adapter.RuntimeLease, error) {
 	if previous, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
-		lease, err := previous.Fork()
-		if err != nil {
-			return nil, err
+		if verdict, ok := previous.(*runtimeMappingLease); routeFlow && ok && adapter.IsRuntimeFlowLease(ctx) {
+			lease, err := verdict.Fork()
+			if err != nil {
+				return nil, err
+			}
+			// Only the first socket can narrow the dispatcher's verdict.
+			// A later socket is a new flow, even if the dispatcher still
+			// has an accept verdict for its tuple.
+			if verdict.claimRoute() {
+				return lease, nil
+			}
+			lease.Release()
+		} else {
+			lease, err := adapter.ForkRuntimeView(previous)
+			if err != nil {
+				return nil, err
+			}
+			return withRuntimeMappings(lease), nil
 		}
-		return withRuntimeMappings(lease), nil
 	}
 	lease, err := r.admission.Acquire()
 	if err != nil {
@@ -61,7 +75,7 @@ func (r *RuntimeRouter) admit(ctx context.Context) (adapter.RuntimeLease, error)
 }
 
 func (r *RuntimeRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	lease, err := r.admit(ctx)
+	lease, err := r.admit(ctx, true)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -92,7 +106,7 @@ func (r *RuntimeRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, me
 }
 
 func (r *RuntimeRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	lease, err := r.admit(ctx)
+	lease, err := r.admit(ctx, true)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -122,7 +136,7 @@ func (r *RuntimeRouter) RoutePacketConnectionEx(ctx context.Context, conn N.Pack
 }
 
 func (r *RuntimeRouter) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	lease, err := r.admit(ctx)
+	lease, err := r.admit(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -131,7 +145,7 @@ func (r *RuntimeRouter) RouteConnection(ctx context.Context, conn net.Conn, meta
 }
 
 func (r *RuntimeRouter) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
-	lease, err := r.admit(ctx)
+	lease, err := r.admit(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -160,7 +174,7 @@ func (r *RuntimeRouter) PreMatch(metadata adapter.InboundContext, firstPacket []
 }
 
 func (r *RuntimeRouter) HijackDNSPacket(ctx context.Context, payload []byte, writer N.PacketWriter, metadata adapter.InboundContext) {
-	lease, err := r.admit(ctx)
+	lease, err := r.admit(ctx, false)
 	if err != nil {
 		return
 	}

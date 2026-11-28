@@ -1590,7 +1590,18 @@ func (r *Router) ruleSetRouter(ctx context.Context) adapter.Router {
 // acquireRuntimeOperation first admits current for a caller without a graph,
 // so late-bound transports resolve in the generation this router serves.
 func (r *Router) acquireRuntimeOperation(ctx context.Context) (context.Context, func(), error) {
-	if _, loaded := adapter.RuntimeLeaseFromContext(ctx); !loaded && r.admission != nil {
+	if previous, loaded := adapter.RuntimeLeaseFromContext(ctx); loaded {
+		if previous.View().DNSRouter() == adapter.DNSRouter(r) {
+			// Transport and rule-set selection can reach beyond this router's
+			// captured resources. Pin the admitted view for the whole query.
+			full, err := adapter.ForkRuntimeView(previous)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer full.Release()
+			ctx = adapter.ContextWithRuntimeLease(ctx, full)
+		}
+	} else if r.admission != nil {
 		if current, err := r.admission.Acquire(); err == nil {
 			// The operation forks its own continuation before this one is released.
 			defer current.Release()

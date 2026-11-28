@@ -187,6 +187,12 @@ func (h *Outbound) MultiplexEnabled() bool {
 	return isMultiplexTransport && multiplexTransport.MultiplexEnabled()
 }
 
+func (h *Outbound) RuntimeFlowUsesResourceClosure() bool {
+	// The raw carrier is dialed before VLESS wraps it. V2Ray transports may
+	// still dial on first I/O. An arbitrary detour can have its own callbacks.
+	return h.transport == nil && len(h.Dependencies()) == 0
+}
+
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	_, release, err := adapter.AcquireRuntimeOperation(ctx, h.runtimeSource)
 	if err != nil {

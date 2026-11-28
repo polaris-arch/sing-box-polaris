@@ -32,6 +32,9 @@ type generation struct {
 	identity adapter.RuntimeRevision
 	view     adapter.RuntimeView
 	members  map[adapter.RuntimeResourceID]*resourceLease
+	full     uint64
+	pruning  bool // membership release has been claimed and no new reader may use members
+	pruned   bool // membership release has finished outside mu
 	drained  chan struct{}
 }
 
@@ -57,9 +60,9 @@ func (g *generation) discard() error {
 		return errInvalidGeneration
 	}
 	g.retired = true
-	zero := g.dropLocked()
+	prune := g.dropLocked()
 	g.mu.Unlock()
-	if zero {
+	if prune {
 		g.releaseMembers()
 	}
 	return nil
@@ -72,16 +75,26 @@ func (g *generation) dropLocked() bool {
 	g.refs--
 	if g.refs == 0 {
 		close(g.zero)
-		return true
+		if g.pruned {
+			close(g.drained)
+		}
 	}
-	return false
+	return g.beginPruneLocked()
+}
+
+func (g *generation) beginPruneLocked() bool {
+	if !g.retired || g.full != 0 || g.pruning {
+		return false
+	}
+	g.pruning = true
+	return true
 }
 
 func (g *generation) drop() {
 	g.mu.Lock()
-	zero := g.dropLocked()
+	prune := g.dropLocked()
 	g.mu.Unlock()
-	if zero {
+	if prune {
 		g.releaseMembers()
 	}
 }
@@ -110,7 +123,22 @@ func newAdmission(initial *generation) (*admission, error) {
 
 type generationLease struct {
 	generation *generation
+	lineage    *leaseLineage
 	released   bool // protected by generation.mu, together with refs
+}
+
+// Every ordinary Fork shares the capability established by its flow. Only a
+// separate full-view reservation may continue using unrelated members.
+type leaseLineage struct {
+	refs   uint64
+	anchor *resourceLease
+	mixed  bool
+}
+
+func (g *generation) acquireLineageLocked() *generationLease {
+	g.refs++
+	g.full++
+	return &generationLease{generation: g, lineage: &leaseLineage{refs: 1}}
 }
 
 func (a *admission) acquire() (*generationLease, error) {
@@ -135,8 +163,7 @@ func (a *admission) acquireLocked() (*generationLease, error) {
 	if g.retired || g.refs == 0 || g.refs == ^uint64(0) {
 		return nil, errInvalidGeneration
 	}
-	g.refs++
-	return &generationLease{generation: g}, nil
+	return g.acquireLineageLocked(), nil
 }
 
 func (l *generationLease) release() {
@@ -147,9 +174,18 @@ func (l *generationLease) release() {
 		return
 	}
 	l.released = true
-	zero := g.dropLocked()
+	l.lineage.refs--
+	if l.lineage.refs == 0 {
+		if anchor := l.lineage.anchor; anchor != nil {
+			anchor.release()
+			l.lineage.anchor = nil
+		} else {
+			g.full--
+		}
+	}
+	prune := g.dropLocked()
 	g.mu.Unlock()
-	if zero {
+	if prune {
 		g.releaseMembers()
 	}
 }

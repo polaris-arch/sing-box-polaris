@@ -86,6 +86,116 @@ func testOwner(t *testing.T, sequence uint64, deps []adapter.RuntimeResourceLeas
 	return owner, lease
 }
 
+func TestRetiredFlowKeepsOnlyItsCapturedClosure(t *testing.T) {
+	store := testStore(t)
+	dependency, b := testOwner(t, 2, nil, nil)
+	leaf, a := testOwner(t, 1, []adapter.RuntimeResourceLease{b}, nil)
+	unrelated, c := testOwner(t, 3, nil, nil)
+	old := testGraph(t, 1, a, b, c)
+	publishTestGraph(t, store, 0, old)
+	lease, err := store.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+	fork, err := lease.Fork()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fork.Release)
+	full, err := adapter.ForkRuntimeView(fork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(full.Release)
+	anchor := lease.(adapter.RuntimeGenerationLease)
+	if !anchor.AnchorResource(leaf.ID()) {
+		t.Fatal("could not anchor the admitted leaf")
+	}
+	publishTestGraph(t, store, 1, testGraph(t, 2))
+	for _, owner := range []*ResourceOwner{leaf, dependency, unrelated} {
+		owner.Seal()
+	}
+	for _, input := range []adapter.RuntimeResourceLease{a, b, c} {
+		input.Release()
+	}
+	member, err := full.RetainResource(unrelated.ID())
+	if err != nil {
+		t.Fatalf("full operation lost unrelated resource: %v", err)
+	}
+	member.Release()
+	full.Release()
+	await(t, unrelated.Closed())
+	select {
+	case <-old.Drained():
+		t.Fatal("membership pruning signaled graph exhaustion")
+	default:
+	}
+	for _, id := range []adapter.RuntimeResourceID{leaf.ID(), dependency.ID()} {
+		member, err = fork.RetainResource(id)
+		if err != nil {
+			t.Fatalf("captured member %v could not continue after prune: %v", id, err)
+		}
+		member.Release()
+	}
+	if _, err = fork.RetainResource(unrelated.ID()); !errors.Is(err, ErrResourceNotMember) {
+		t.Fatalf("unrelated member continuation: %v", err)
+	}
+	if _, err = unrelated.Acquire(); !errors.Is(err, ErrResourceSealed) {
+		t.Fatalf("unrelated member root: %v", err)
+	}
+	if anchor.AnchorResource(unrelated.ID()) || !anchor.AnchorResource(leaf.ID()) {
+		t.Fatal("conflicting anchor changed a pruned lineage")
+	}
+	if full, err = adapter.ForkRuntimeView(lease); !errors.Is(err, ErrResourceNotMember) {
+		if full != nil {
+			full.Release()
+		}
+		t.Fatalf("pruned view readmission: %v", err)
+	}
+	lease.Release()
+	continued, err := fork.Fork()
+	if err != nil || continued.View().Identity() != old.Identity() {
+		t.Fatalf("pruned continuation lost old graph identity: %v", err)
+	}
+	fork.Release()
+	continued.Release()
+	await(t, old.Drained())
+	await(t, leaf.Closed())
+	await(t, dependency.Closed())
+}
+
+func TestConflictingFlowAnchorsKeepFullMembership(t *testing.T) {
+	store := testStore(t)
+	first, a := testOwner(t, 1, nil, nil)
+	second, b := testOwner(t, 2, nil, nil)
+	old := testGraph(t, 1, a, b)
+	publishTestGraph(t, store, 0, old)
+	lease, err := store.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+	anchor := lease.(adapter.RuntimeGenerationLease)
+	if !anchor.AnchorResource(first.ID()) || anchor.AnchorResource(second.ID()) || anchor.AnchorResource(first.ID()) {
+		t.Fatal("conflicting anchors did not commit to full membership")
+	}
+	publishTestGraph(t, store, 1, testGraph(t, 2))
+	first.Seal()
+	second.Seal()
+	a.Release()
+	b.Release()
+	member, err := lease.RetainResource(second.ID())
+	if err != nil {
+		t.Fatalf("mixed lineage lost full membership: %v", err)
+	}
+	member.Release()
+	lease.Release()
+	await(t, old.Drained())
+	await(t, first.Closed())
+	await(t, second.Closed())
+}
+
 func TestTypedGraphPublishOldOrNew(t *testing.T) {
 	store := testStore(t)
 	if _, err := store.Acquire(); !errors.Is(err, ErrAdmissionNotReady) {

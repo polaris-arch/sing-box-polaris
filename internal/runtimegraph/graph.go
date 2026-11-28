@@ -79,7 +79,13 @@ func (g *generation) releaseMembers() {
 	for _, member := range g.members {
 		member.release()
 	}
-	close(g.drained)
+	g.mu.Lock()
+	g.members = nil
+	g.pruned = true
+	if g.refs == 0 {
+		close(g.drained)
+	}
+	g.mu.Unlock()
 }
 
 func (l *generationLease) View() adapter.RuntimeView { return l.generation.view }
@@ -96,26 +102,102 @@ func (l *generationLease) Fork() (adapter.RuntimeLease, error) {
 		return nil, errInvalidGeneration
 	}
 	g.refs++
-	return &generationLease{generation: g}, nil
+	l.lineage.refs++
+	return &generationLease{generation: g, lineage: l.lineage}, nil
+}
+
+func (l *generationLease) ForkFull() (adapter.RuntimeLease, error) {
+	g := l.generation
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if l.released {
+		return nil, errLeaseReleased
+	}
+	if g.pruning {
+		return nil, ErrResourceNotMember
+	}
+	if g.refs == ^uint64(0) {
+		return nil, errInvalidGeneration
+	}
+	return g.acquireLineageLocked(), nil
+}
+
+func (l *generationLease) AnchorResource(id adapter.RuntimeResourceID) bool {
+	g := l.generation
+	g.mu.Lock()
+	lineage := l.lineage
+	if l.released || lineage.mixed {
+		g.mu.Unlock()
+		return false
+	}
+	if anchor := lineage.anchor; anchor != nil {
+		if anchor.ID() == id {
+			g.mu.Unlock()
+			return true
+		}
+		if !g.pruning && g.members[id] != nil {
+			// Conflicting consumers must keep full membership, permanently.
+			lineage.anchor = nil
+			lineage.mixed = true
+			g.full++
+			anchor.release()
+		}
+		g.mu.Unlock()
+		return false
+	}
+	member := g.members[id]
+	if g.pruning || member == nil {
+		g.mu.Unlock()
+		return false
+	}
+	anchor, err := member.fork()
+	if err != nil {
+		g.mu.Unlock()
+		return false
+	}
+	lineage.anchor = anchor
+	g.full--
+	prune := g.beginPruneLocked()
+	g.mu.Unlock()
+	if prune {
+		g.releaseMembers()
+	}
+	return true
 }
 
 func (l *generationLease) RetainResource(id adapter.RuntimeResourceID) (adapter.RuntimeResourceLease, error) {
-	// Keep the graph alive while retaining a member, without nesting owner
-	// mutexes. Source validity and the graph increment are one transition.
-	continuation, err := l.Fork()
+	g := l.generation
+	g.mu.Lock()
+	if l.released {
+		g.mu.Unlock()
+		return nil, errLeaseReleased
+	}
+	if !g.pruning {
+		member := g.members[id]
+		if member == nil {
+			g.mu.Unlock()
+			return nil, ErrResourceNotMember
+		}
+		retained, err := member.fork()
+		g.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return retained, nil
+	}
+	// Full membership has been detached. Pin the anchor while walking its
+	// immutable closure, even if the last flow handle releases concurrently.
+	anchor := l.lineage.anchor
+	reservation, err := anchor.fork()
+	g.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	defer continuation.Release()
-	member := l.generation.members[id]
-	if member == nil {
-		return nil, ErrResourceNotMember
+	if id == reservation.ID() {
+		return reservation, nil
 	}
-	retained, err := member.fork()
-	if err != nil {
-		return nil, err
-	}
-	return retained, nil
+	defer reservation.release()
+	return reservation.retainResource(id)
 }
 
 // Store reuses admission's RLock/read/retain critical section. Only Box owns

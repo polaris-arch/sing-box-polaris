@@ -27,6 +27,7 @@ type naiveClientSlot struct {
 	options           cronet.NaiveClientOptions
 	resolverForLogger func(log.ContextLogger) cronet.DNSResolverFunc
 	poolProbeResolver poolProbeResolver
+	fixedFlowDNS      bool
 	startOnce         sync.Once
 	startErr          error
 	current           *naiveClientIncarnation

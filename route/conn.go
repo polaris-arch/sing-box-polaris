@@ -248,6 +248,7 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 			return
 		}
 		if spliced {
+			anchorManagedFlow(ctx, this)
 			return
 		}
 	}
@@ -269,6 +270,7 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, taskErr)
 		return
 	}
+	anchorManagedFlow(ctx, this)
 }
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -380,6 +382,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	}
 	conn, spliced = m.splicePacketConnection(ctx, conn, spliceRemote, &metadata, destinationAddress, udpTimeout, onClose)
 	if spliced {
+		anchorManagedFlow(ctx, this)
 		return
 	}
 	if destinationAddress.IsValid() {
@@ -428,6 +431,29 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, taskErr)
 		return
 	}
+	anchorManagedFlow(ctx, this)
+}
+
+func anchorManagedFlow(ctx context.Context, dialer N.Dialer) {
+	outbound, ok := dialer.(adapter.Outbound)
+	if !ok {
+		return
+	}
+	switch outbound.Type() {
+	case C.TypeDirect:
+		// These carriers finish local DNS/routing before returning the
+		// socket. Their continued I/O cannot choose a late-bound DNS server.
+	case C.TypeSOCKS, C.TypeHTTP:
+		if len(outbound.Dependencies()) != 0 {
+			return
+		}
+	default:
+		flow, ok := outbound.(interface{ RuntimeFlowUsesResourceClosure() bool })
+		if !ok || !flow.RuntimeFlowUsesResourceClosure() {
+			return
+		}
+	}
+	anchorRuntimeFlow(ctx, outbound)
 }
 
 func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {

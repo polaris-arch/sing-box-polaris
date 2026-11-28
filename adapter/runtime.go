@@ -56,6 +56,11 @@ type RuntimePortView interface {
 	RuntimePortResource(tun.Port) (RuntimeResourceID, bool)
 }
 
+// RuntimeOutboundView resolves the selected leaf by object identity.
+type RuntimeOutboundView interface {
+	RuntimeOutboundResource(Outbound) (RuntimeResourceID, bool)
+}
+
 // RuntimeLease is an admitted graph reservation. Fork is continuation admission,
 // including after retirement, and fails after this source handle is released.
 type RuntimeLease interface {
@@ -63,6 +68,22 @@ type RuntimeLease interface {
 	Fork() (RuntimeLease, error)
 	RetainResource(RuntimeResourceID) (RuntimeResourceLease, error)
 	Release()
+}
+
+// RuntimeGenerationLease can narrow a flow and all its continuations to one
+// captured resource closure. Operations that need the whole view must ForkFull
+// before using it. That reservation cannot be recovered once membership prunes.
+type RuntimeGenerationLease interface {
+	RuntimeLease
+	AnchorResource(RuntimeResourceID) bool
+	ForkFull() (RuntimeLease, error)
+}
+
+func ForkRuntimeView(lease RuntimeLease) (RuntimeLease, error) {
+	if generation, ok := lease.(RuntimeGenerationLease); ok {
+		return generation.ForkFull()
+	}
+	return lease.Fork()
 }
 
 type RuntimeResourceLease interface {
@@ -78,7 +99,10 @@ type RuntimeAdmission interface {
 
 type (
 	runtimeLeaseContextKey   struct{}
-	runtimeLeaseContextValue struct{ lease RuntimeLease }
+	runtimeLeaseContextValue struct {
+		lease    RuntimeLease
+		fromFlow bool
+	}
 )
 
 // ContextWithRuntimeLease borrows lease. Copying the context does not retain it;

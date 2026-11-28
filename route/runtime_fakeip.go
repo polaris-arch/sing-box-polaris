@@ -16,6 +16,7 @@ type runtimeMappingSet struct {
 	access     sync.Mutex
 	references uint64
 	mappings   []adapter.FakeIPMappingLease
+	routed     bool
 }
 type runtimeMappingLease struct {
 	access   sync.Mutex
@@ -32,12 +33,26 @@ func withRuntimeMappings(graph adapter.RuntimeLease) adapter.RuntimeLease {
 }
 func (l *runtimeMappingLease) View() adapter.RuntimeView { return l.graph.View() }
 func (l *runtimeMappingLease) Fork() (adapter.RuntimeLease, error) {
+	return l.fork(false)
+}
+
+func (l *runtimeMappingLease) ForkFull() (adapter.RuntimeLease, error) {
+	return l.fork(true)
+}
+
+func (l *runtimeMappingLease) fork(full bool) (adapter.RuntimeLease, error) {
 	l.access.Lock()
 	defer l.access.Unlock()
 	if l.released {
 		return nil, errors.New("mapping admission already released")
 	}
-	fork, err := l.graph.Fork()
+	var fork adapter.RuntimeLease
+	var err error
+	if full {
+		fork, err = adapter.ForkRuntimeView(l.graph)
+	} else {
+		fork, err = l.graph.Fork()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -45,6 +60,23 @@ func (l *runtimeMappingLease) Fork() (adapter.RuntimeLease, error) {
 	l.mappings.references++
 	l.mappings.access.Unlock()
 	return &runtimeMappingLease{graph: fork, mappings: l.mappings}, nil
+}
+
+func (l *runtimeMappingLease) claimRoute() bool {
+	l.mappings.access.Lock()
+	defer l.mappings.access.Unlock()
+	if l.mappings.routed {
+		return false
+	}
+	l.mappings.routed = true
+	return true
+}
+
+func (l *runtimeMappingLease) AnchorResource(id adapter.RuntimeResourceID) bool {
+	l.access.Lock()
+	defer l.access.Unlock()
+	graph, ok := l.graph.(adapter.RuntimeGenerationLease)
+	return !l.released && ok && graph.AnchorResource(id)
 }
 
 func (l *runtimeMappingLease) RetainResource(id adapter.RuntimeResourceID) (adapter.RuntimeResourceLease, error) {
@@ -120,4 +152,4 @@ func recognizeRuntimeFakeIP(ctx context.Context, protection adapter.FakeIPProtec
 	return mapping.Domain(), true, nil
 }
 
-var _ adapter.RuntimeLease = (*runtimeMappingLease)(nil)
+var _ adapter.RuntimeGenerationLease = (*runtimeMappingLease)(nil)
