@@ -458,6 +458,9 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		} else if persistErr == nil && coordinator.persistenceMode != "app_authoritative_regeneration" {
 			record.operation.State = "COMMITTED"
 			record.operation.Durable = true
+			if coordinator.persistenceMode == "exact_configuration_file" {
+				record.canonical = nil // durable replays use the receipt; the coordinator owns the live bytes
+			}
 			coordinator.durableDigest = next.EffectiveDigest
 			coordinator.durableIdentity = next
 			coordinator.durableDesiredDigest = ""

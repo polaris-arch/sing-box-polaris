@@ -106,6 +106,9 @@ func (s *Box) retryRuntimePersistence(ctx context.Context, actor string, request
 	} else if err == nil && request.PersistenceMode != "app_authoritative_regeneration" {
 		r.operation.State = "COMMITTED"
 		r.operation.Durable = true
+		if request.PersistenceMode == "exact_configuration_file" {
+			r.canonical = nil
+		}
 		c.durableDigest = request.Active.EffectiveDigest
 		c.durableIdentity = request.Active
 		c.durableDesiredDigest = ""

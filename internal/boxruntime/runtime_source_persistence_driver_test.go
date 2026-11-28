@@ -60,7 +60,7 @@ func r4ExactDurable(t *testing.T, f *runtimeTestFixture, record *runtimePlanReco
 	defer c.access.Unlock()
 	if c.active != active || record.operation.Active != active || record.operation.State != "COMMITTED" ||
 		record.operation.PersistenceMode != "exact_configuration_file" ||
-		!bytes.Equal(record.canonical, canonical) || c.pendingPersistence != nil ||
+		record.canonical != nil || !bytes.Equal(c.canonical, canonical) || c.pendingPersistence != nil ||
 		c.plans[record.plan.TransactionID] != record || len(c.plans) != plans {
 		t.Fatal("driver hid original-tail recovery behind another publication/record/binding")
 	}

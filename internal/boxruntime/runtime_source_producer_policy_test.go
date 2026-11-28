@@ -671,7 +671,7 @@ func TestRuntimeSourceProducerRootWatchRefreshesNonPhysicalClosure(t *testing.T)
 		record.operation.Before == before && record.operation.Active == id &&
 		record.operation.State == "COMMITTED" && record.operation.Durable && record.operation.PersistenceMode == "exact_configuration_file" &&
 		!record.operation.OwnerReloadAcknowledged && record.operation.DesiredStateDigest == "" && record.operation.DesiredStateRevision == "" &&
-		bytes.Equal(record.canonical, canonical) && bytes.Equal(c.canonical, canonical) &&
+		record.canonical == nil && bytes.Equal(c.canonical, canonical) &&
 		c.pendingPersistence == nil && c.configurationOwner == nil
 	transaction := ""
 	if record != nil {

@@ -66,6 +66,13 @@ func TestRuntimePersistenceRetryOriginalTailOnly(t *testing.T) {
 	if err != nil || !op.Durable || op.Active != request.Active || calls != 2 {
 		t.Fatal("original retry failed", op, err)
 	}
+	c := f.box.runtime
+	c.access.Lock()
+	released := c.plans[request.TransactionID].canonical == nil
+	c.access.Unlock()
+	if !released {
+		t.Fatal("successful retry did not release only the duplicate bytes")
+	}
 	if _, err = f.box.retryRuntimePersistence(context.Background(), "actor-a", request); err != nil || calls != 2 {
 		t.Fatal("durable retry replayed callback", err)
 	}
