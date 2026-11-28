@@ -66,6 +66,8 @@ func (f *icmpFlow) CloseFlow() {
 	f.close(FlowCloseReset)
 }
 
+func (f *icmpFlow) portAttachment() *attachmentUse { return f.attachment }
+
 func NewICMPForwarder(stack *stack.Stack, handler Handler, logger logger.Logger) *ICMPForwarder {
 	forwarder := &ICMPForwarder{
 		stack:         stack,

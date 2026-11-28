@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"sync"
@@ -39,6 +40,15 @@ import (
 // or packet exchange is issued. On Windows, the real NetworkManager starts
 // and closes the native power listener; failures remain test failures.
 type runtimeTestPlatform struct{ adapter.PlatformInterface }
+
+type runtimeTestPortHandler struct {
+	tun.Handler
+	judge func(uint8, netip.AddrPort, netip.AddrPort, []byte) tun.FlowVerdict
+}
+
+func (h runtimeTestPortHandler) JudgeFlow(network uint8, source, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	return h.judge(network, source, destination, firstPacket)
+}
 
 func (*runtimeTestPlatform) UsePlatformAutoRedirect() bool { return false }
 

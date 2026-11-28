@@ -38,6 +38,17 @@ type FlowHandle interface {
 	CloseFlow()
 }
 
+// FlowHasRetainedPort reports whether a tracker is attaching to the
+// dispatcher's forwarding flow with ownership of this exact port.
+func FlowHasRetainedPort(handle FlowHandle, port Port) bool {
+	flow, ok := handle.(interface{ portAttachment() *attachmentUse })
+	if !ok {
+		return false
+	}
+	attachment := flow.portAttachment()
+	return attachment != nil && attachment.owner != nil && attachment.returnPath.port == port
+}
+
 type FlowCloseReason uint8
 
 const (

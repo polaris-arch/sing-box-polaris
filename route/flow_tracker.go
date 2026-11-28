@@ -110,9 +110,10 @@ type runtimePortFlowTracker struct {
 
 func (t *runtimePortFlowTracker) AttachFlow(handle tun.FlowHandle) {
 	t.FlowTracker.AttachFlow(handle)
-	// The dispatcher has pinned the exact port and registered every tracker.
-	// Later forwarding uses the bound port and literal addresses.
-	anchorRuntimeFlow(t.ctx, t.outbound)
+	// The same tracker can attach to a fallback socket before it is routed.
+	if port, ok := t.outbound.(tun.Port); ok && tun.FlowHasRetainedPort(handle, port) {
+		anchorRuntimeFlow(t.ctx, t.outbound)
+	}
 }
 
 type flowInterrupter struct {

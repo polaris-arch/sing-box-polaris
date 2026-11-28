@@ -19,6 +19,7 @@ import (
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 
 	mdns "github.com/miekg/dns"
@@ -123,14 +124,15 @@ func TestRuntimeRoutedUDPSurvivesLateBoundDNSRetirement(t *testing.T) {
 	wire := newRuntimeDNSWireServer(t, nil)
 	var switched atomic.Bool
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "resolver.test"), func(outbound *runtimeTestSocks) error {
+		answer := "127.0.0.1"
+		if switched.Load() {
+			answer = "127.0.0.2"
+		}
 		outbound.dialHook = func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 			if network != "tcp" {
 				t.Errorf("DNS did not use TCP: %s", network)
 			}
-			if switched.Load() {
-				return wire.dial(ctx, "127.0.0.2")
-			}
-			return wire.dial(ctx, destination.AddrString())
+			return wire.dial(ctx, answer)
 		}
 		return nil
 	})
@@ -152,17 +154,50 @@ func TestRuntimeRoutedUDPSurvivesLateBoundDNSRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer udp.Close()
-	address := udp.LocalAddr().(*net.UDPAddr).AddrPort()
+	address := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), udp.LocalAddr().(*net.UDPAddr).AddrPort().Port())
 	source := netip.MustParseAddrPort("192.0.2.10:1234")
-	verdict := adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, uint8(header.UDPProtocolNumber), source, address, nil)
+	var verdict tun.FlowVerdict
 	defer verdict.Release()
-	if verdict.Action != tun.ActionAccept {
-		t.Fatalf("expected direct packet handoff, got %v", verdict.Action)
+	handler := runtimeTestPortHandler{judge: func(_ uint8, source, destination netip.AddrPort, _ []byte) tun.FlowVerdict {
+		candidate := adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, uint8(header.ICMPv4ProtocolNumber), source, destination, nil)
+		// Use the direct port tracker with an unsupported address-family
+		// rewrite to exercise the dispatcher's UDP port-to-socket fallback.
+		candidate.Destination = netip.AddrPortFrom(netip.IPv6Loopback(), destination.Port())
+		var cloneErr error
+		verdict, cloneErr = candidate.CloneForDelivery()
+		if cloneErr != nil {
+			t.Error(cloneErr)
+		}
+		return candidate
+	}}
+	dispatcher := tun.NewForwardDispatcher(handler, nil, logger.NOP(), tun.UDPNatOptions{}, 0)
+	defer dispatcher.Close()
+	packet := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize)
+	ip := header.IPv4(packet)
+	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.UDPProtocolNumber),
+		SrcAddr: source.Addr(), DstAddr: address.Addr()})
+	header.UDP(ip.Payload()).Encode(&header.UDPFields{SrcPort: source.Port(), DstPort: address.Port(), Length: header.UDPMinimumSize})
+	if dispatcher.NewStage(nil).Dispatch(packet) || verdict.Action != tun.ActionFlow || verdict.NewTracker == nil {
+		t.Fatal("unsupported port did not leave a fallback socket verdict")
 	}
+	// The Go UDP stack attaches that tracker to its socket before routing.
+	tracker := verdict.NewTracker()
+	tracker.AttachFlow(new(tun.GoPacketConn))
+	defer tracker.CloseFlow(tun.FlowCloseFinished)
 	ctx := verdict.BindContext(t.Context())
 	lease, _ := adapter.RuntimeLeaseFromContext(ctx)
 	old := lease.View().(*runtimeView)
 	lateTransport := runtimeTestResource(t, f, old.componentIDs["dns-transport:fixture"])
+	switched.Store(true)
+	options.Outbounds[0].Options.(*option.SOCKSOutboundOptions).ServerPort++
+	_, request := f.plan(t, runtimeResourceEncode(t, f, options.Options))
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), request))
+	query := new(mdns.Msg)
+	query.SetQuestion("fallback.fixture.", mdns.TypeA)
+	reply, err := old.DNSRouter().Exchange(ctx, query, adapter.DNSQueryOptions{})
+	if err != nil || len(reply.Answer) != 1 || reply.Answer[0].(*mdns.A).A.String() != "127.0.0.1" {
+		t.Fatalf("fallback socket lost its admitted DNS view before routing: %v, %v", reply, err)
+	}
 	destination := M.Socksaddr{Fqdn: "flow.fixture", Port: address.Port()}
 	left, peer := net.Pipe()
 	defer peer.Close()
@@ -192,14 +227,9 @@ func TestRuntimeRoutedUDPSurvivesLateBoundDNSRetirement(t *testing.T) {
 			t.Fatalf("direct UDP reply: %q, %v", payload, err)
 		}
 	}
-	roundTrip('a')
-	switched.Store(true)
-	options.Outbounds[0].Options.(*option.SOCKSOutboundOptions).ServerPort++
-	_, request := f.plan(t, runtimeResourceEncode(t, f, options.Options))
-	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), request))
 	runtimeTestWait(t, lateTransport.owner.Closed(), "late-bound DNS transport retirement")
 	roundTrip('b')
-	query := new(mdns.Msg)
+	query = new(mdns.Msg)
 	query.SetQuestion("after.fixture.", mdns.TypeA)
 	if _, err = old.DNSRouter().Exchange(ctx, query, adapter.DNSQueryOptions{}); !errors.Is(err, runtimegraph.ErrResourceNotMember) {
 		t.Fatalf("pruned view attempted to reroute its old DNS request: %v", err)
@@ -209,7 +239,7 @@ func TestRuntimeRoutedUDPSurvivesLateBoundDNSRetirement(t *testing.T) {
 	if old.DNSRouter() != view.DNSRouter() {
 		t.Fatal("changing a late-bound transport replaced its stable receiver")
 	}
-	reply, err := view.DNSRouter().Exchange(adapter.ContextWithRuntimeLease(runtimeTestContext(t), active), query, adapter.DNSQueryOptions{})
+	reply, err = view.DNSRouter().Exchange(adapter.ContextWithRuntimeLease(runtimeTestContext(t), active), query, adapter.DNSQueryOptions{})
 	if err != nil || len(reply.Answer) != 1 || reply.Answer[0].(*mdns.A).A.String() != "127.0.0.2" {
 		t.Fatalf("current DNS query selected the wrong wire target: %v, %v", reply, err)
 	}

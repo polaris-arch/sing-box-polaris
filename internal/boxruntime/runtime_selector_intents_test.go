@@ -29,6 +29,7 @@ import (
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -570,31 +571,35 @@ func TestRuntimePortFlowKeepsOnlyBoundResourceClosure(t *testing.T) {
 	unrelated := runtimeTestResource(t, f, view.componentIDs["outbound:a"])
 	direct := runtimeTestResource(t, f, view.componentIDs["outbound:d"])
 	lease.Release()
-	verdict := adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, uint8(header.ICMPv4ProtocolNumber),
-		netip.MustParseAddrPort("192.0.2.10:0"), netip.MustParseAddrPort("198.51.100.2:0"), nil)
-	defer verdict.Release()
-	if verdict.Action != tun.ActionFlow || verdict.NewTracker == nil {
-		t.Fatalf("expected direct ICMP port handoff, got %v", verdict.Action)
+	handler := runtimeTestPortHandler{judge: func(network uint8, source, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+		return adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, network, source, destination, firstPacket)
+	}}
+	dispatcher := tun.NewForwardDispatcher(handler, nil, logger.NOP(), tun.UDPNatOptions{}, 0)
+	defer dispatcher.Close()
+	packet := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize)
+	ip := header.IPv4(packet)
+	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr: netip.MustParseAddr("192.0.2.10"), DstAddr: netip.MustParseAddr("198.51.100.2")})
+	icmp := header.ICMPv4(ip.Payload())
+	icmp.SetType(header.ICMPv4Echo)
+	icmp.SetIdent(7)
+	// Dispatch stages the actual port flow without sending the raw packet.
+	if !dispatcher.NewStage(nil).Dispatch(packet) {
+		t.Fatal("dispatcher did not establish the direct ICMP port flow")
 	}
-	port, err := verdict.Ownership.RetainPort(verdict.Port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer port.Release()
-	tracker := verdict.NewTracker()
-	tracker.AttachFlow(nil) // The direct leaf has no selector registration.
-	defer tracker.CloseFlow(tun.FlowCloseFinished)
 	content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
 	content = bytes.Replace(content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
 	_, request := f.plan(t, content)
 	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), request))
 	runtimeTestWait(t, unrelated.owner.Closed(), "unrelated outbound retirement while port is live")
-	retained, err := verdict.Ownership.RetainPort(verdict.Port)
-	if err != nil {
-		t.Fatalf("old verdict lost its exact port after prune: %v", err)
+	select {
+	case <-direct.owner.Closed():
+		t.Fatal("dispatcher lost the retired port while it was in use")
+	default:
 	}
-	retained.Release()
-	verdict.Release()
-	port.Release()
+	dispatcher.Close()
+	if err := dispatcher.WaitDetached(runtimeTestContext(t)); err != nil {
+		t.Fatal(err)
+	}
 	runtimeTestWait(t, direct.owner.Closed(), "direct port retirement")
 }

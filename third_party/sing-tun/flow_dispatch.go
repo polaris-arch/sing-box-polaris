@@ -112,6 +112,8 @@ func (f *forwardFlow) report(reason FlowCloseReason) {
 	}
 }
 
+func (f *forwardFlow) portAttachment() *attachmentUse { return f.attachment }
+
 func (f *forwardFlow) close(reason FlowCloseReason) {
 	if !f.closed.CompareAndSwap(false, true) {
 		return
