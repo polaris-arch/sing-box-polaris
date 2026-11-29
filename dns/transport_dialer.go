@@ -17,10 +17,14 @@ func NewLocalDialer(ctx context.Context, options option.LocalDNSServerOptions) (
 }
 
 func NewRemoteDialer(ctx context.Context, options option.RemoteDNSServerOptions) (N.Dialer, error) {
-	return dialer.NewWithOptions(dialer.Options{
+	return dialer.NewWithOptions(RemoteDialerOptions(ctx, options))
+}
+
+func RemoteDialerOptions(ctx context.Context, options option.RemoteDNSServerOptions) dialer.Options {
+	return dialer.Options{
 		Context:        ctx,
 		Options:        options.DialerOptions,
 		RemoteIsDomain: options.ServerIsDomain(),
 		DirectResolver: true,
-	})
+	}
 }

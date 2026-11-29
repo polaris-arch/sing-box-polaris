@@ -246,7 +246,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		spoofMethod:           spoofMethod,
 	}
 	config.SetServerName(serverName)
-	if options.ECH != nil && options.ECH.Enabled {
+	if HasECH(options) {
 		var err error
 		config, err = parseECHClientConfig(ctx, config.(ECHCapableConfig), options)
 		if err != nil {

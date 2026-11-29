@@ -77,6 +77,21 @@ type ClientOptions struct {
 	KTLSCompatible       bool
 }
 
+func HasECH(options option.OutboundTLSOptions) bool {
+	return options.ECH != nil && options.ECH.Enabled
+}
+
+func standardGoClient(options option.OutboundTLSOptions) bool {
+	return (options.Engine == "" || options.Engine == C.TLSEngineGo) &&
+		(options.Reality == nil || !options.Reality.Enabled) && (options.UTLS == nil || !options.UTLS.Enabled)
+}
+
+// ClientBootstrapStatic only proves the standard Go path without an ECH
+// callback. In particular an ECH config path is not a bootstrap guarantee.
+func ClientBootstrapStatic(options *option.OutboundTLSOptions) bool {
+	return options == nil || (standardGoClient(*options) && !HasECH(*options))
+}
+
 func NewClientWithOptions(options ClientOptions) (Config, error) {
 	if !options.Options.Enabled {
 		return nil, nil
@@ -98,12 +113,13 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
 	default:
 		return nil, E.New("unknown tls engine: ", options.Options.Engine)
 	}
+	if standardGoClient(options.Options) {
+		return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+	}
 	if options.Options.Reality != nil && options.Options.Reality.Enabled {
 		return newRealityClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
-	} else if options.Options.UTLS != nil && options.Options.UTLS.Enabled {
-		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
 	}
-	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+	return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
 }
 
 func ClientHandshake(ctx context.Context, conn net.Conn, config Config) (Conn, error) {

@@ -87,14 +87,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return nil, E.New("unknown obfs type: ", options.Obfs.Type)
 		}
 	}
-	realmSTUNServersIsDomain := options.Realm != nil && options.Realm.STUNServersIsDomain()
-	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:          ctx,
-		Options:          options.DialerOptions,
-		RemoteIsDomain:   options.ServerIsDomain() || realmSTUNServersIsDomain,
-		ResolverOnDetour: realmSTUNServersIsDomain,
-		NewDialer:        realmSTUNServersIsDomain,
-	})
+	dialerOptions := dialer.Hysteria2OutboundOptions(ctx, options)
+	realmSTUNServersIsDomain := dialerOptions.ResolverOnDetour
+	outboundDialer, err := dialer.NewWithOptions(dialerOptions)
 	if err != nil {
 		return nil, err
 	}

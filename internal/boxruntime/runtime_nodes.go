@@ -11,8 +11,12 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/ipset"
+	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/internal/runtimeconfig"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
@@ -455,9 +459,11 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	// detour/resolver closure. The manager is a graph-owned component even when
 	// there are no named definitions: its implicit default captures Final.
 	var httpDeps []string
+	var implicitHTTPDefault string
 	if len(options.HTTPClients) == 0 && routeOptions.DefaultHTTPClient == "" {
 		if routeOptions.Final != "" {
-			httpDeps = append(httpDeps, "outbound:"+routeOptions.Final)
+			implicitHTTPDefault = "outbound:" + routeOptions.Final
+			httpDeps = append(httpDeps, implicitHTTPDefault)
 		}
 	}
 	var allHTTP []option.HTTPClientOptions
@@ -630,10 +636,18 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	if err := runtimeconfig.ResolveEndpointReferences(nodes); err != nil {
 		return nil, nil, err
 	}
+	platformBootstrap := false
+	if len(realmNodes) > 0 && implicitHTTPDefault != "" {
+		platform := service.FromContext[adapter.PlatformInterface](ctx)
+		platformBootstrap = platform != nil && (C.IsAndroid || (routeOptions.AutoDetectInterface &&
+			(platform.UsePlatformNetworkInterfaces() || platform.UsePlatformAutoDetectInterfaceControl())))
+	}
 	for _, name := range realmNodes {
 		// Ordinary ownership SCCs (e.g. DNS/direct) remain valid. A Realm
 		// consumer cannot bootstrap through its own HTTP/STUN/detour closure,
 		// directly or through another consumer/default/endpoint.
+		ignoreDefault := implicitHTTPDefault != "" && !platformBootstrap && runtimeRealmDirectBootstrap(ctx, defaults, configs,
+			configs[name].outbound.Options.(*option.Hysteria2OutboundOptions))
 		seen := make(map[string]bool)
 		var visit func(string) error
 		visit = func(dependency string) error {
@@ -648,7 +662,14 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 				return fmt.Errorf("missing runtime Realm dependency: %s", dependency)
 			}
 			seen[dependency] = true
+			// The manager creates a general fallback that Realm's ResolveTransport
+			// does not use. Ignore that single ownership edge only in this walk.
+			skipDefault := ignoreDefault && dependency == "http-manager"
 			for _, next := range config.node.Dependencies {
+				if skipDefault && next == implicitHTTPDefault {
+					skipDefault = false // An explicit capture of the same edge still counts.
+					continue
+				}
 				if err := visit(next); err != nil {
 					return err
 				}
@@ -669,6 +690,81 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
 	return nodes, configs, nil
+}
+
+func runtimeRealmDirectBootstrap(ctx context.Context, defaults adapter.NetworkOptions, configs map[string]runtimeNodeOptions, outbound *option.Hysteria2OutboundOptions) bool {
+	realm := outbound.Realm
+	if (realm.PortMapping != nil && realm.PortMapping.Enabled) ||
+		!tls.ClientBootstrapStatic(outbound.TLS) {
+		return false
+	}
+	control := common.PtrValueOrDefault(realm.HTTPClient)
+	// A named reference makes the graph ineligible for the implicit-default
+	// shortcut. All named ownership and existing cycle checks remain intact.
+	if control.Tag != "" || (control.Engine != "" && control.Engine != C.TLSEngineGo) ||
+		control.Version < 0 || control.Version > 2 ||
+		!tls.ClientBootstrapStatic(control.TLS) {
+		return false
+	}
+	nextResolver := func(options dialer.Options) (string, bool) {
+		if options.DefaultOutbound {
+			return "", false
+		}
+		physical := options
+		if tag := options.Options.Detour; tag != "" {
+			next := configs["outbound:"+tag].outbound
+			if next == nil || next.Type != C.TypeDirect {
+				return "", false
+			}
+			directOptions, ok := next.Options.(*option.DirectOutboundOptions)
+			if !ok || directOptions == nil || directOptions.Detour != "" {
+				return "", false
+			}
+			physical = dialer.DirectOutboundOptions(ctx, directOptions.DialerOptions)
+			if options.RemoteIsDomain && !options.ResolvesAddress() {
+				options = physical
+			}
+		}
+		if physical.Options.ProtectPath != "" || physical.Options.NetNs != "" {
+			return "", false
+		}
+		if !options.RemoteIsDomain {
+			return "", true
+		}
+		tag := options.FixedResolver(defaults)
+		return tag, tag != ""
+	}
+	prove := func(options dialer.Options) bool {
+		seen := make(map[string]bool)
+		for {
+			tag, known := nextResolver(options)
+			if !known || tag == "" {
+				return known
+			}
+			transport := configs["dns-transport:"+tag].transport
+			if transport == nil || seen[tag] {
+				return false
+			}
+			seen[tag] = true
+			switch value := transport.Options.(type) {
+			case *option.RemoteDNSServerOptions:
+				if transport.Type != C.DNSTypeUDP {
+					return false
+				}
+				options = dns.RemoteDialerOptions(ctx, *value)
+			case *option.RemoteHTTPSDNSServerOptions:
+				if transport.Type != C.DNSTypeHTTPS || !tls.ClientBootstrapStatic(value.TLS) {
+					return false
+				}
+				options = dns.RemoteDialerOptions(ctx, value.RemoteDNSServerOptions)
+			default:
+				return false
+			}
+		}
+	}
+	// The actual HTTP dialer can receive any redirect hostname even when the
+	// original URL is an IP literal. Prove its resolver in both cases.
+	return prove(httpclient.TransportDialerOptions(ctx, control)) && prove(dialer.Hysteria2OutboundOptions(ctx, *outbound))
 }
 
 func runtimeShareNaiveClients(ctx context.Context, nodes []runtimegraph.DependencyNode, configs map[string]runtimeNodeOptions, defaults []byte) ([]runtimegraph.DependencyNode, error) {

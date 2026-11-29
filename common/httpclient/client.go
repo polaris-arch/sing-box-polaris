@@ -34,16 +34,7 @@ func newManagedTransport(ctx context.Context, logger logger.ContextLogger, tag s
 	if cloneErr != nil {
 		return nil, cloneErr
 	}
-	rawDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:                 ctx,
-		Options:                 options.DialerOptions,
-		RemoteIsDomain:          true,
-		DirectResolver:          options.DirectResolver,
-		ResolverOnDetour:        options.ResolveOnDetour,
-		NewDialer:               options.ResolveOnDetour,
-		DisableEmptyDirectCheck: options.DisableEmptyDirectCheck,
-		DefaultOutbound:         options.DefaultOutbound,
-	})
+	rawDialer, err := dialer.NewWithOptions(TransportDialerOptions(ctx, options))
 	if err != nil {
 		return nil, err
 	}
@@ -120,6 +111,19 @@ func newManagedTransport(ctx context.Context, logger logger.ContextLogger, tag s
 		return nil, err
 	}
 	return managedTransport, nil
+}
+
+func TransportDialerOptions(ctx context.Context, options option.HTTPClientOptions) dialer.Options {
+	return dialer.Options{
+		Context:                 ctx,
+		Options:                 options.DialerOptions,
+		RemoteIsDomain:          true,
+		DirectResolver:          options.DirectResolver,
+		ResolverOnDetour:        options.ResolveOnDetour,
+		NewDialer:               options.ResolveOnDetour,
+		DisableEmptyDirectCheck: options.DisableEmptyDirectCheck,
+		DefaultOutbound:         options.DefaultOutbound,
+	}
 }
 
 func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.HTTPClientOptions) (innerTransport, error) {

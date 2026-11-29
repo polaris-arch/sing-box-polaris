@@ -21,7 +21,7 @@ func TestRuntimeRealmActualConstructorPlanApplyRetainsExactOldClosure(t *testing
 	if !C.WithQUIC {
 		t.Skip("actual Realm adapter requires the with_quic build; typed rejection is tested separately")
 	}
-	for _, change := range []string{"named-http", "named-http-route-final", "default-http", "inline-http", "STUN-resolver", "mapping-resolver", "route-final"} {
+	for _, change := range []string{"named-http", "named-http-route-final", "default-http", "inline-http", "STUN-resolver", "mapping-resolver", "route-final", "smart-direct"} {
 		t.Run(change, func(t *testing.T) {
 			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "inert.test"), nil)
 			candidate := runtimeRealmDependencyOptions()
@@ -41,11 +41,19 @@ func TestRuntimeRealmActualConstructorPlanApplyRetainsExactOldClosure(t *testing
 				realm.Realm.HTTPClient = &option.HTTPClientOptions{Tag: "one"}
 			case "inline-http":
 				realm.Realm.HTTPClient = &option.HTTPClientOptions{Version: 1, Detour: "carrier-a"}
-			case "route-final":
+			case "route-final", "smart-direct":
 				// Only the implicit manager default captures Final. Named clients
 				// above have explicit detours and must not invent this dependency.
 				candidate.HTTPClients = nil
 				candidate.Route.DefaultHTTPClient = ""
+			}
+			if change == "smart-direct" {
+				candidate.Route.Final = "smart"
+				candidate.Route.DefaultDomainResolver = &option.DomainResolveOptions{Server: "bootstrap"}
+				candidate.Outbounds = append(candidate.Outbounds, option.Outbound{
+					Type: C.TypeSelector, Tag: "smart",
+					Options: &option.SelectorOutboundOptions{Default: "carrier-a", Outbounds: []string{"carrier-a", "realm"}},
+				})
 			}
 			options.Options = candidate
 			var captured []struct {
@@ -110,6 +118,32 @@ func TestRuntimeRealmActualConstructorPlanApplyRetainsExactOldClosure(t *testing
 				}
 				candidate.Route.Final = oldFinal
 			}
+			if change == "smart-direct" {
+				for _, invalid := range []string{"HTTP detour", "HTTP ECH", "rules resolver"} {
+					client := &option.HTTPClientOptions{}
+					switch invalid {
+					case "HTTP detour":
+						client.Detour = "smart"
+					case "HTTP ECH":
+						client.TLS = &option.OutboundTLSOptions{ECH: &option.OutboundECHOptions{
+							Enabled: true, ConfigPath: "unchecked.pem", QueryServerName: "ech.invalid",
+						}}
+					case "rules resolver":
+						client.DomainResolver = &option.DomainResolveOptions{Mode: option.DomainResolverModeRules}
+					}
+					realm.Realm.HTTPClient = client
+					before := f.identity()
+					plan, err := f.box.planRuntimeConfig(context.Background(), "actor-a", before, runtimeResourceEncode(t, f, candidate))
+					cycle := slices.ContainsFunc(plan.Errors, func(detail RuntimePlanError) bool {
+						return detail.Code == "INVALID_DEPENDENCY_GRAPH"
+					})
+					if err != nil || plan.Applicable || !cycle ||
+						f.identity() != before || len(captured) != baselineConstructors {
+						t.Fatal("unproven Realm path changed or constructed the active graph", invalid, plan, err)
+					}
+				}
+				realm.Realm.HTTPClient = nil
+			}
 			switch change {
 			case "named-http":
 				candidate.HTTPClients[0].Detour = "carrier-b"
@@ -119,7 +153,7 @@ func TestRuntimeRealmActualConstructorPlanApplyRetainsExactOldClosure(t *testing
 				realm.Realm.HTTPClient.Detour = "carrier-b"
 			case "STUN-resolver", "mapping-resolver":
 				realm.DomainResolver.Server = "replacement"
-			case "route-final":
+			case "route-final", "smart-direct":
 				candidate.Route.Final = "carrier-b"
 			case "named-http-route-final":
 				candidate.Route.Final = "realm"

@@ -29,6 +29,51 @@ type Options struct {
 	DefaultOutbound         bool
 }
 
+func DirectOutboundOptions(ctx context.Context, options option.DialerOptions) Options {
+	return Options{Context: ctx, Options: options, RemoteIsDomain: true, DirectOutbound: true}
+}
+
+func Hysteria2OutboundOptions(ctx context.Context, options option.Hysteria2OutboundOptions) Options {
+	stunIsDomain := options.Realm != nil && options.Realm.STUNServersIsDomain()
+	return Options{
+		Context:          ctx,
+		Options:          options.DialerOptions,
+		RemoteIsDomain:   options.ServerIsDomain() || stunIsDomain,
+		ResolverOnDetour: stunIsDomain,
+		NewDialer:        stunIsDomain,
+	}
+}
+
+func (o Options) hasDomainResolver() bool {
+	resolver := o.Options.DomainResolver
+	return resolver != nil && (resolver.Server != "" || resolver.Mode == option.DomainResolverModeRules)
+}
+
+func (o Options) ResolvesAddress() bool {
+	return o.RemoteIsDomain && ((o.Options.Detour == "" && !o.DefaultOutbound) || o.ResolverOnDetour || o.hasDomainResolver())
+}
+
+// FixedResolver is the named resolver for a locally resolved address, when
+// the constructor can pin it without choosing a DNS rule or manager default.
+func (o Options) FixedResolver(defaults adapter.NetworkOptions) string {
+	if !o.ResolvesAddress() {
+		return ""
+	}
+	resolver := o.Options.DomainResolver
+	if resolver != nil {
+		if resolver.Validate() != nil || resolver.Mode == option.DomainResolverModeRules {
+			return ""
+		}
+		if resolver.Server != "" {
+			return resolver.Server
+		}
+	}
+	if o.DirectResolver || defaults.DomainResolveOptions.UseRules {
+		return ""
+	}
+	return defaults.DomainResolver
+}
+
 // TODO: merge with NewWithOptions
 func New(ctx context.Context, options option.DialerOptions, remoteIsDomain bool) (N.Dialer, error) {
 	return NewWithOptions(Options{
@@ -50,12 +95,11 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			return nil, E.New("DNS server domain_resolver cannot use rules mode")
 		}
 	}
-	hasDomainResolver := dialOptions.DomainResolver != nil && (dialOptions.DomainResolver.Server != "" || dialOptions.DomainResolver.Mode == option.DomainResolverModeRules)
+	hasDomainResolver := options.hasDomainResolver()
 	var (
 		dialer N.Dialer
 		err    error
 	)
-	hasDetour := dialOptions.Detour != "" || options.DefaultOutbound
 	if dialOptions.Detour != "" {
 		outboundManager := service.FromContext[adapter.OutboundManager](options.Context)
 		if outboundManager == nil {
@@ -74,7 +118,7 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			return nil, err
 		}
 	}
-	if options.RemoteIsDomain && (!hasDetour || options.ResolverOnDetour || hasDomainResolver) {
+	if options.ResolvesAddress() {
 		var (
 			server          string
 			dnsQueryOptions adapter.DNSQueryOptions

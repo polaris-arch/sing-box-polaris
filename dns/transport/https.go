@@ -129,7 +129,7 @@ func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options
 		tlsConfig,
 	)
 	result.poolProbeResolver = serverAddr.IsIP() && options.DomainResolver == nil &&
-		(tlsOptions.ECH == nil || !tlsOptions.ECH.Enabled)
+		!tls.HasECH(tlsOptions)
 	if adapter.HasConstructionScope(ctx) {
 		result.constructionOwned = true
 		if err = adapter.DeferConstructionCleanup(ctx, result.RuntimeCloseAndWait); err != nil {
