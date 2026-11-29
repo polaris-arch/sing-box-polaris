@@ -161,7 +161,8 @@ func TestRuntimeTailscaleAndroidEmptyCandidateChecksOnlyActiveEndpointInventory(
 	box := &Box{runtime: &runtimeCoordinator{ctx: ctx, resources: []*runtimeResource{{
 		components: map[string]*runtimeComponent{"endpoint:existing": {endpoint: old}},
 	}}}}
-	err := box.preflightRuntimeTailscaleEndpoints(ctx, option.Options{}, nil, [32]byte{})
+	// Empty candidates check the active writer inventory before any graph lookup.
+	err := box.preflightRuntimeTailscaleEndpoints(option.Options{}, nil)
 	var restart *runtimeEndpointRestartRequiredError
 	if !errors.As(err, &restart) || restart.detail.Path != "endpoints.existing" {
 		t.Fatalf("removing the active native writer did not produce a typed restart: %v", err)

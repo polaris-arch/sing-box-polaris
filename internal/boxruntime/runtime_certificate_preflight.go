@@ -237,7 +237,7 @@ func runtimeCertificateClaimProblems(claims []runtimeCertificateClaim, replaced 
 	return problems
 }
 
-func (s *Box) preflightRuntimeCertificates(ctx context.Context, options option.Options, intents []RuntimeSelectorIntent, root [32]byte) ([]RuntimePlanError, error) {
+func (s *Box) preflightRuntimeCertificates(ctx context.Context, options option.Options, replacementNames runtimeReplacementLookup) ([]RuntimePlanError, error) {
 	claims, err := runtimeCertificateClaims(ctx, options)
 	if err != nil {
 		return nil, err
@@ -251,7 +251,7 @@ func (s *Box) preflightRuntimeCertificates(ctx context.Context, options option.O
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
 	live := s.runtime.runtimeCertificateLiveLocked()
 	s.runtime.access.Unlock()
-	replaced, err := runtimeReplacementNames(ctx, options, intents, root, current)
+	replaced, err := replacementNames(current)
 	if err != nil {
 		return nil, err
 	}

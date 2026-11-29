@@ -8,27 +8,57 @@ import (
 
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 )
+
+type runtimeReplacementLookup func(current []*runtimeResource) (map[string]bool, error)
+
+func runtimePlanReplacementLookup(ctx context.Context, options option.Options, intents []RuntimeSelectorIntent, rootDigest [32]byte) runtimeReplacementLookup {
+	var cohorts []runtimegraph.Cohort
+	return func(current []*runtimeResource) (map[string]bool, error) {
+		// A service registry can supply live platform and network inputs. Keep
+		// sampling them at every preflight when the caller provides one.
+		if service.RegistryFromContext(ctx) != nil {
+			return runtimeReplacementNames(ctx, options, intents, rootDigest, current)
+		}
+		if cohorts == nil {
+			var err error
+			cohorts, err = runtimeReplacementCohorts(ctx, options, intents, rootDigest)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return runtimeReplacementNamesForCohorts(cohorts, intents, current), nil
+	}
+}
 
 // The same immutable cohort fingerprints and dependency resource identities used
 // by construction decide whether a physical node is actually replaced. Merely
 // being present in a candidate is not a replacement.
 func runtimeReplacementNames(ctx context.Context, options option.Options, intents []RuntimeSelectorIntent, rootDigest [32]byte, current []*runtimeResource) (map[string]bool, error) {
+	cohorts, err := runtimeReplacementCohorts(ctx, options, intents, rootDigest)
+	if err != nil {
+		return nil, err
+	}
+	return runtimeReplacementNamesForCohorts(cohorts, intents, current), nil
+}
+
+func runtimeReplacementCohorts(ctx context.Context, options option.Options, intents []RuntimeSelectorIntent, rootDigest [32]byte) ([]runtimegraph.Cohort, error) {
 	nodes, configs, err := runtimeConfigNodes(ctx, runtimeResolveGraphDefaults(options))
 	if err != nil {
 		return nil, err
 	}
 	runtimeBindRootFingerprints(nodes, configs, rootDigest)
 	runtimeBindSelectorIntentFingerprints(nodes, intents)
+	return runtimegraph.DependencyCohorts(nodes)
+}
+
+func runtimeReplacementNamesForCohorts(cohorts []runtimegraph.Cohort, intents []RuntimeSelectorIntent, current []*runtimeResource) map[string]bool {
 	// Explicit selector intents always create a fresh selection generation. Do
 	// not claim its downstream closure can reuse an existing physical resource.
 	selected := make(map[string]bool)
 	for _, intent := range intents {
 		selected["outbound:"+intent.Group] = true
-	}
-	cohorts, err := runtimegraph.DependencyCohorts(nodes)
-	if err != nil {
-		return nil, err
 	}
 	byFingerprint := make(map[string]*runtimeResource)
 	for _, resource := range current {
@@ -61,5 +91,5 @@ func runtimeReplacementNames(ctx context.Context, options option.Options, intent
 			}
 		}
 	}
-	return replace, nil
+	return replace
 }

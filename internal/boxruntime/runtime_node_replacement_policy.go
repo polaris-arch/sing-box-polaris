@@ -1,7 +1,6 @@
 package boxruntime
 
 import (
-	"context"
 	"fmt"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -73,11 +72,11 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 	return problems
 }
 
-func (s *Box) preflightRuntimeNodeReplacements(ctx context.Context, options option.Options, intents []RuntimeSelectorIntent, rootDigest [32]byte) ([]RuntimePlanError, error) {
+func (s *Box) preflightRuntimeNodeReplacements(options option.Options, replacementNames runtimeReplacementLookup) ([]RuntimePlanError, error) {
 	s.runtime.access.Lock()
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
 	s.runtime.access.Unlock()
-	replaced, err := runtimeReplacementNames(ctx, options, intents, rootDigest, current)
+	replaced, err := replacementNames(current)
 	if err != nil {
 		return nil, err
 	}

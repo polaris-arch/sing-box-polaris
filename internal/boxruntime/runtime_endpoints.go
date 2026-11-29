@@ -196,8 +196,8 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 // preflightRuntimeEndpoints performs no native operations. A concurrent
 // construction has no immutable endpoint census yet, so only published owners
 // enter the census. Stage repeats all physical collision checks.
-func (s *Box) preflightRuntimeEndpoints(ctx context.Context, options option.Options, intents []RuntimeSelectorIntent, rootDigest [32]byte) error {
-	if err := s.preflightRuntimeTailscaleEndpoints(ctx, options, intents, rootDigest); err != nil {
+func (s *Box) preflightRuntimeEndpoints(options option.Options, replacementNames runtimeReplacementLookup) error {
+	if err := s.preflightRuntimeTailscaleEndpoints(options, replacementNames); err != nil {
 		return err
 	}
 	hasWireGuard, needsPortCensus := false, false
@@ -227,7 +227,7 @@ func (s *Box) preflightRuntimeEndpoints(ctx context.Context, options option.Opti
 		retained = append(retained, resource)
 	}
 	c.access.Unlock()
-	replace, err := runtimeReplacementNames(ctx, options, intents, rootDigest, current)
+	replace, err := replacementNames(current)
 	if err != nil {
 		return err
 	}

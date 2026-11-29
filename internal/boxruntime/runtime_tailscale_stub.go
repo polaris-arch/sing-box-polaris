@@ -16,6 +16,6 @@ func (s *Box) stageRuntimeTailscaleEndpoints(context.Context, *preparedRuntimeGr
 func (t *runtimeTailscaleEndpointTransaction) preparePublication() error        { return nil }
 func (t *runtimeTailscaleEndpointTransaction) publish()                         {}
 func (t *runtimeTailscaleEndpointTransaction) compensate(context.Context) error { return nil }
-func (s *Box) preflightRuntimeTailscaleEndpoints(context.Context, option.Options, []RuntimeSelectorIntent, [32]byte) error {
+func (s *Box) preflightRuntimeTailscaleEndpoints(option.Options, runtimeReplacementLookup) error {
 	return nil
 }
