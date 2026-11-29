@@ -78,6 +78,7 @@ func (s *Box) acknowledgeRuntimePersistence(ctx context.Context, actor string, r
 	record.receiptExpires = c.now().Add(runtimePlanLifetime).UnixMilli()
 	record.operation.State = "COMMITTED"
 	record.operation.Durable = true
+	record.canonical = nil // durable replays use the receipt; the coordinator owns the live bytes
 	record.operation.DesiredStateDigest = request.DesiredStateDigest
 	record.operation.DesiredStateRevision = request.DesiredStateRevision
 	filtered := record.operation.Errors[:0]

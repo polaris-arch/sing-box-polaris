@@ -24,6 +24,12 @@ func runtimeOwnerAckFixture(t *testing.T, callbackError error) (*runtimeTestFixt
 
 func TestRuntimeOwnerAcknowledgementIsBoundAndReplaySafe(t *testing.T) {
 	f, pending, ack := runtimeOwnerAckFixture(t, &RuntimeOwnerAcknowledgementRequiredError{Mode: "app_authoritative_regeneration"})
+	canonicalBytes := func() int {
+		c := f.box.runtime
+		c.access.Lock()
+		defer c.access.Unlock()
+		return len(c.plans[ack.TransactionID].canonical)
+	}
 	if pending.Durable || !pending.OwnerReloadAcknowledged {
 		t.Fatal("provider reload was confused with owner durability")
 	}
@@ -35,12 +41,18 @@ func TestRuntimeOwnerAcknowledgementIsBoundAndReplaySafe(t *testing.T) {
 	if _, err := f.box.acknowledgeRuntimePersistence(context.Background(), "actor-a", wrong); err == nil {
 		t.Fatal("wrong incarnation accepted")
 	}
+	if canonicalBytes() == 0 {
+		t.Fatal("unacknowledged transaction lost its canonical bytes")
+	}
 	committed, err := f.box.acknowledgeRuntimePersistence(context.Background(), "actor-a", ack)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !committed.Durable || committed.DesiredStateDigest != ack.DesiredStateDigest || committed.PersistenceMode != "app_authoritative_regeneration" {
 		t.Fatal("owner evidence not reflected")
+	}
+	if canonicalBytes() != 0 {
+		t.Fatal("durable receipt retained its canonical bytes")
 	}
 	replay, err := f.box.acknowledgeRuntimePersistence(context.Background(), "actor-a", ack)
 	if err != nil || !replay.Durable {
