@@ -326,11 +326,14 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: "route", UpdateClass: "RESTART_REQUIRED", Reason: "additional platform resource required", ReconnectRequired: true})
 		return cloneRuntimePlan(plan), nil
 	}
-	candidateTun, tunErr := runtimeTunDependencySignatures(parseContext, options)
-	if tunErr != nil {
+	// Both signatures describe the same candidate, including the host inputs
+	// captured when building its graph. Apply samples those inputs afresh.
+	cohorts, configs, graphErr := runtimeDependencyCohorts(parseContext, options)
+	if graphErr != nil {
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Path: "inbounds", Message: "candidate physical dependency graph could not be validated"}}
 		return plan, nil
 	}
+	candidateTun := runtimeTunSignaturesFromCohorts(cohorts, configs)
 	if sourcePlan != nil && runtimeTunDependencyChanges(tunDependencies, candidateTun) {
 		plan.Errors = []RuntimePlanError{runtimeSourceConfirmationProblem("inbounds", "source refresh cannot change captured TUN physical dependencies")}
 		return cloneRuntimePlan(plan), nil
@@ -346,11 +349,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 			return plan, nil
 		}
 	}
-	plan.DependencyDigest, err = runtimePlannedDependencyDigest(parseContext, options, sourceDigest)
-	if err != nil {
-		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Message: "candidate dependency graph is incomplete or ambiguous"}}
-		return cloneRuntimePlan(plan), nil
-	}
+	plan.DependencyDigest = runtimePlannedDependencyDigest(cohorts, sourceDigest)
 	plannedRootDigest, rootErr := coordinator.runtimeCaptureRootDigest(ctx, expected)
 	if rootErr != nil {
 		coordinator.access.Lock()

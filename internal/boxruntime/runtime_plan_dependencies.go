@@ -10,18 +10,21 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
-// Planning fingerprints the same dependency condensation used by construction.
-// This performs no constructor, transport or producer work. Frozen external
-// source content is bound separately so a same-path edit changes the receipt.
-func runtimePlannedDependencyDigest(ctx context.Context, options option.Options, sourceDigest string) (string, error) {
-	nodes, _, err := runtimeConfigNodes(ctx, runtimeResolveGraphDefaults(options))
+func runtimeDependencyCohorts(ctx context.Context, options option.Options) ([]runtimegraph.Cohort, map[string]runtimeNodeOptions, error) {
+	nodes, configs, err := runtimeConfigNodes(ctx, runtimeResolveGraphDefaults(options))
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	cohorts, err := runtimegraph.DependencyCohorts(nodes)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
+	return cohorts, configs, nil
+}
+
+// Frozen external source content is bound separately from the dependency
+// condensation so a same-path source edit changes the receipt.
+func runtimePlannedDependencyDigest(cohorts []runtimegraph.Cohort, sourceDigest string) string {
 	hash := sha256.New()
 	runtimegraph.HashField(hash, "runtime-dependencies-v1")
 	runtimegraph.HashField(hash, sourceDigest)
@@ -33,5 +36,5 @@ func runtimePlannedDependencyDigest(ctx context.Context, options option.Options,
 			runtimegraph.HashField(hash, strconv.Itoa(dependency))
 		}
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return hex.EncodeToString(hash.Sum(nil))
 }

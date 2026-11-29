@@ -38,14 +38,14 @@ func runtimeAutoRedirectMark(ctx context.Context, options option.Options) (uint3
 // Save constructor-time closure identities, including actual host inputs.
 // Recomputing both sides against today's host would conceal external drift.
 func runtimeTunDependencySignatures(ctx context.Context, options option.Options) (map[string]string, error) {
-	nodes, configs, err := runtimeConfigNodes(ctx, runtimeResolveGraphDefaults(options))
+	cohorts, configs, err := runtimeDependencyCohorts(ctx, options)
 	if err != nil {
 		return nil, err
 	}
-	cohorts, err := runtimegraph.DependencyCohorts(nodes)
-	if err != nil {
-		return nil, err
-	}
+	return runtimeTunSignaturesFromCohorts(cohorts, configs), nil
+}
+
+func runtimeTunSignaturesFromCohorts(cohorts []runtimegraph.Cohort, configs map[string]runtimeNodeOptions) map[string]string {
 	hashes := make([]string, len(cohorts))
 	result := make(map[string]string)
 	for index, cohort := range cohorts {
@@ -62,7 +62,7 @@ func runtimeTunDependencySignatures(ctx context.Context, options option.Options)
 			}
 		}
 	}
-	return result, nil
+	return result
 }
 
 func runtimeTunDependencyChanges(before, after map[string]string) bool {

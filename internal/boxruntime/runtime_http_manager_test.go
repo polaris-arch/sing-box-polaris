@@ -438,10 +438,11 @@ func TestRuntimeRealmInlineHTTPChangesInvalidateReceivingManager(t *testing.T) {
 			}
 			before := runtimeHTTPNode(t, options, "http-manager")
 			beforeRealm := runtimeHTTPNode(t, options, "outbound:realm")
-			digest, err := runtimePlannedDependencyDigest(context.Background(), options, "frozen")
+			cohorts, _, err := runtimeDependencyCohorts(context.Background(), options)
 			if err != nil {
 				t.Fatal(err)
 			}
+			digest := runtimePlannedDependencyDigest(cohorts, "frozen")
 			switch change {
 			case "detour":
 				client.Detour = "carrier-b"
@@ -471,9 +472,12 @@ func TestRuntimeRealmInlineHTTPChangesInvalidateReceivingManager(t *testing.T) {
 			if !slices.Contains(beforeRealm.Dependencies, "http-manager") || !slices.Contains(before.Dependencies, "outbound:carrier-a") || slices.Contains(before.Dependencies, "dns-transport:replacement") {
 				t.Fatal("new closure mutated or disconnected the retained old generation")
 			}
-			changed, err := runtimePlannedDependencyDigest(context.Background(), options, "frozen")
-			if err != nil || digest == changed {
-				t.Fatal("planning did not bind the same new closure", err)
+			cohorts, _, err = runtimeDependencyCohorts(context.Background(), options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if digest == runtimePlannedDependencyDigest(cohorts, "frozen") {
+				t.Fatal("planning did not bind the same new closure")
 			}
 		})
 	}

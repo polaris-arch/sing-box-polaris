@@ -29,20 +29,21 @@ func TestRuntimeDependencyDigestRejectsMissingDependencyAndBindsSources(t *testi
 	if err := json.UnmarshalContext(f.box.runtime.ctx, runtimeTestConfig(1080, "example.org"), &options); err != nil {
 		t.Fatal(err)
 	}
-	first, err := runtimePlannedDependencyDigest(f.box.runtime.ctx, options, "source-one")
+	cohorts, _, err := runtimeDependencyCohorts(f.box.runtime.ctx, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := runtimePlannedDependencyDigest(f.box.runtime.ctx, options, "source-two")
-	if err != nil || first == second {
-		t.Fatalf("source binding missing: %v", err)
+	first := runtimePlannedDependencyDigest(cohorts, "source-one")
+	second := runtimePlannedDependencyDigest(cohorts, "source-two")
+	if first == second {
+		t.Fatal("source binding missing")
 	}
 	for i := range options.Outbounds {
 		if selector, ok := options.Outbounds[i].Options.(*option.SelectorOutboundOptions); ok {
 			selector.Outbounds = []string{"missing"}
 		}
 	}
-	if _, err := runtimePlannedDependencyDigest(f.box.runtime.ctx, options, "source-one"); err == nil {
+	if _, _, err := runtimeDependencyCohorts(f.box.runtime.ctx, options); err == nil {
 		t.Fatal("missing captured dependency admitted")
 	}
 }
@@ -56,7 +57,8 @@ func TestRuntimePlanRejectsMissingDefaultBeforeConstruction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "INVALID_DEPENDENCY_GRAPH" {
+		if plan.Applicable || plan.DependencyDigest != "" || len(plan.Errors) != 1 ||
+			plan.Errors[0].Code != "INVALID_DEPENDENCY_GRAPH" || plan.Errors[0].Path != "inbounds" {
 			t.Fatalf("missing default admitted: %+v", plan)
 		}
 	}
