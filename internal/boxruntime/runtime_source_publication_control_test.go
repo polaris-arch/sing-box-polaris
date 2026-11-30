@@ -1,7 +1,7 @@
 package boxruntime
 
 import (
-	stdjson "encoding/json"
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"sync/atomic"
@@ -17,27 +17,13 @@ import (
 func r5PublicationControlFixture(t *testing.T, path string, calls *atomic.Int32, mode bool) *runtimeTestFixture {
 	t.Helper()
 	config := runtimeTestLocalConfig(path)
+	dnsRules := `{"rule_set":"sites","action":"route","server":"resolver"}`
 	if mode {
-		var root, dns map[string]stdjson.RawMessage
-		if err := stdjson.Unmarshal(config, &root); err != nil {
-			t.Fatal(err)
-		}
-		if err := stdjson.Unmarshal(root["dns"], &dns); err != nil {
-			t.Fatal(err)
-		}
 		// Actual emitted rules supply Rule/Global availability through the
 		// production CalculateModeList, rather than assigning a private list.
-		dns["rules"] = []byte("[{\"clash_mode\":\"Rule\",\"action\":\"route\",\"server\":\"resolver\"},{\"clash_mode\":\"Global\",\"action\":\"route\",\"server\":\"resolver\"}]")
-		var err error
-		root["dns"], err = stdjson.Marshal(dns)
-		if err != nil {
-			t.Fatal(err)
-		}
-		config, err = stdjson.Marshal(root)
-		if err != nil {
-			t.Fatal(err)
-		}
+		dnsRules += `,{"clash_mode":"Rule","action":"route","server":"resolver"},{"clash_mode":"Global","action":"route","server":"resolver"}`
 	}
+	config = bytes.Replace(config, []byte(`"final":"resolver"}`), []byte(`"final":"resolver","rules":[`+dnsRules+`]}`), 1)
 	config = r3SourceCanaryConfig(t, config)
 	return r3SourceFixture(t, config, nil, nil, false, func(f *runtimeTestFixture) {
 		if err := f.box.BindRuntimePersistenceOptions(func(RuntimeIdentity, []byte) error {
@@ -60,13 +46,9 @@ func r5PublicationRequireUnknown(t *testing.T, f *runtimeTestFixture, calls *ato
 	}
 }
 
-// The DNS router actually depends on the captured rule-set source: its IP
-// predicate keeps it a router dependency (pure-domain sets are late-bound by
-// tag and leave the router in place). A changed source replaces that resource, whose existing StopRuntimeProducers callback
-// runs in Apply's postpublication retirement loop. Wrap that real callback
-// during quiescent fixture setup: preserve its complete behavior first, then
-// hold the outer Apply tail. No production hook, identity, lineage or receipt
-// is injected, and no synthetic resource is added to force a retirement.
+// The fixture's DNS rule references the IP set, so changing its source
+// retires the DNS router. Hold Apply after the real StopRuntimeProducers
+// callback runs to exercise management control during postpublication retirement.
 func TestRuntimeSourcePublicationSettlesBeforeConcurrentManagementControl(t *testing.T) {
 	for _, warm := range []bool{false, true} {
 		for _, control := range []string{"selector", "mode"} {
