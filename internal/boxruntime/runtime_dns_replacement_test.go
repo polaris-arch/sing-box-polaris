@@ -42,7 +42,7 @@ func TestRuntimeDNSOptionsReplaceActualTargetAndRetainOldLease(t *testing.T) {
 func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	config := func(port int, domain string, ruleSet string) []byte {
 		content := strings.Replace(string(runtimeTestConfig(port, domain)), `"final":"resolver"}`,
-			`"final":"resolver","rules":[{"rule_set":"sites","action":"predefined","answer":["hit. IN A 198.51.100.1"]},{"action":"predefined","answer":["miss. IN A 198.51.100.2"]}]}`, 1)
+			`"final":"resolver","rules":[{"type":"logical","mode":"or","rules":[{"rule_set":"sites"}],"action":"predefined","answer":["hit. IN A 198.51.100.1"]},{"action":"predefined","answer":["miss. IN A 198.51.100.2"]}]}`, 1)
 		return []byte(strings.Replace(content, `{"domain_suffix":["`+domain+`"]}`, ruleSet, 1))
 	}
 	sites := func(domain string) string { return `{"domain_suffix":["` + domain + `"]}` }
@@ -94,7 +94,7 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	if err != nil || len(addresses) != 1 || addresses[0].String() != "198.51.100.1" {
 		t.Fatal("lookup did not match the admitted view's rule set", addresses, err)
 	}
-	// Adding or removing a set, or an IP predicate, still binds the router.
+	// Adding or removing a set, or an IP predicate used by DNS, still binds the router.
 	router := func(content []byte) runtimeNodeOptions {
 		t.Helper()
 		options, err := json.UnmarshalExtendedContext[option.Options](f.ctx, content)
@@ -111,8 +111,13 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	if slices.Contains(current.node.Dependencies, "rule-set:sites") {
 		t.Fatal("pure-domain set remained a DNS router dependency")
 	}
-	if withIP := router(config(1081, "old.test", sites("new.test")+`,{"ip_cidr":["192.0.2.0/24"]}`)); !slices.Contains(withIP.node.Dependencies, "rule-set:sites") {
+	withIP := config(1081, "old.test", sites("new.test")+`,{"ip_cidr":["192.0.2.0/24"]}`)
+	if !slices.Contains(router(withIP).node.Dependencies, "rule-set:sites") {
 		t.Fatal("IP predicate did not bind the set to the DNS router")
+	}
+	routeOnly := strings.Replace(string(withIP), `{"rule_set":"sites"}`, `{"domain":"dns-only.test"}`, 1)
+	if slices.Contains(router([]byte(routeOnly)).node.Dependencies, "rule-set:sites") {
+		t.Fatal("route-only IP rule set bound the DNS router")
 	}
 	removed := strings.Replace(string(config(1081, "old.test", sites("new.test"))), `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["new.test"]}]}`, `{"type":"inline","tag":"other","rules":[{"domain_suffix":["new.test"]}]}`, 1)
 	if router([]byte(removed)).node.Fingerprint == current.node.Fingerprint {

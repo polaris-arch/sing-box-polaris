@@ -127,6 +127,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		}
 		configs[name] = runtimeNodeOptions{node: node, provider: &provider}
 	}
+	dnsRuleSets := route.RuntimeDNSRuleSetTags(dnsOptions.Rules)
 	for i := range routeOptions.RuleSet {
 		set := routeOptions.RuleSet[i]
 		if set.Type != "" && set.Type != C.RuleSetTypeInline {
@@ -148,10 +149,11 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		}
 		configs[name] = runtimeNodeOptions{node: node, ruleSet: &set}
 		sets = append(sets, name)
-		// The DNS router's build-time rule modes read only these predicates. A set
-		// without them is found by tag in each query's admitted view instead, so
-		// its content alone no longer replaces the router and its consumers.
-		if metadata := R.RuntimeRuleSetMetadata(set.InlineOptions.Rules); metadata.ContainsProcessRule || metadata.ContainsWIFIRule || metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule {
+		// Process and Wi-Fi requirements span all sets. DNS mode checks read
+		// IP and query-type predicates only from sets named by DNS rules.
+		metadata := R.RuntimeRuleSetMetadata(set.InlineOptions.Rules)
+		if metadata.ContainsProcessRule || metadata.ContainsWIFIRule ||
+			dnsRuleSets[set.Tag[0]] && (metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule) {
 			dnsDeps = append(dnsDeps, name)
 		}
 	}

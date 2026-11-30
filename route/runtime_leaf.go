@@ -31,6 +31,18 @@ type RuntimeRequirements struct {
 	DHCPLeaseFiles []string
 }
 
+// RuntimeDNSRuleSetTags includes references inside logical and mode-scoped rules.
+func RuntimeDNSRuleSetTags(rules []option.DNSRule) map[string]bool {
+	tags := make(map[string]bool)
+	hasDNSRule(rules, func(rule option.DefaultDNSRule) bool {
+		for _, tag := range rule.RuleSet {
+			tags[tag] = true
+		}
+		return false
+	})
+	return tags
+}
+
 func RuntimeRequirementsFor(options option.RouteOptions, dns option.DNSOptions) RuntimeRequirements {
 	result := RuntimeRequirements{
 		Process:        options.FindProcess || hasRule(options.Rules, isProcessRule) || hasDNSRule(dns.Rules, isProcessDNSRule),
