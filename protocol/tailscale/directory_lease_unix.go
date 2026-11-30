@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -106,14 +107,14 @@ func validDirectoryNonce(value string) bool {
 	return true
 }
 
-// openDirectoryPath traverses every absolute component relative to an already
-// opened directory. No symlink in the root path is followed.
+// openDirectoryPath opens an absolute path without following any symlink.
 func openDirectoryPath(path string) (int, error) {
 	return openDirectoryPathWithCreate(path, false)
 }
 
-// createDirectoryPath may create only the preconfigured parent chain. Target
-// creation remains behind admission EX and lifetime EX in acquireDirectoryLease.
+// createDirectoryPath may create the preconfigured state root. On iOS the
+// App Group base must already exist. Target creation remains behind admission
+// EX and lifetime EX in acquireDirectoryLease.
 func createDirectoryPath(path string) (int, error) {
 	return openDirectoryPathWithCreate(path, true)
 }
@@ -122,11 +123,31 @@ func openDirectoryPathWithCreate(path string, create bool) (int, error) {
 	if !filepath.IsAbs(path) {
 		return -1, fmt.Errorf("directory lease: root is not absolute")
 	}
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	clean := filepath.Clean(path)
+	base, components := "/", strings.TrimPrefix(clean, "/")
+	flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
+	if runtime.GOOS == "ios" {
+		if clean != path {
+			return -1, fmt.Errorf("directory lease: root is not canonical")
+		}
+		// Darwin's O_NOFOLLOW_ANY rejects symlinks throughout the lookup.
+		// iOS can traverse the system ancestors of its App Group without
+		// having permission to open each ancestor for reading.
+		const darwinNoFollowAny = 0x20000000
+		flags |= darwinNoFollowAny
+		fd, err := unix.Open(path, flags, 0)
+		if !create || !errors.Is(err, unix.ENOENT) {
+			return fd, err
+		}
+		// Only the state root may be created below the verified App Group
+		// base. A missing or unreadable base fails without creating parents.
+		base, components = filepath.Dir(path), filepath.Base(path)
+	}
+	fd, err := unix.Open(base, flags, 0)
 	if err != nil {
 		return -1, err
 	}
-	for component := range strings.SplitSeq(strings.TrimPrefix(filepath.Clean(path), "/"), "/") {
+	for component := range strings.SplitSeq(components, "/") {
 		if component == "" {
 			continue
 		}

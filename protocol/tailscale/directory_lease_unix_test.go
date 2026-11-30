@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -533,6 +534,20 @@ func TestDirectoryLeaseCreatesMissingParentChain(t *testing.T) {
 	base := leaseTestRoot(t)
 	root := filepath.Join(base, "first", "second", "state-root")
 	target := filepath.Join(root, "server")
+	if runtime.GOOS == "ios" {
+		if lease, err := acquireDirectoryLease(target); !errors.Is(err, unix.ENOENT) {
+			if lease != nil {
+				lease.Close()
+			}
+			t.Fatalf("missing App Group base must fail with ENOENT: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(base, "first")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing App Group ancestors were created: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(root), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	lease, err := acquireDirectoryLease(target)
 	if err != nil {
 		t.Fatal(err)
@@ -560,6 +575,38 @@ func TestDirectoryLeaseCreatesMissingParentChain(t *testing.T) {
 		t.Fatal("retained root identity does not match newly created parent")
 	}
 	if err = lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectoryLeaseTraversesSearchOnlyAncestor(t *testing.T) {
+	if runtime.GOOS != "ios" {
+		t.Skip("iOS App Group lookup")
+	}
+	ancestor := leaseTestRoot(t)
+	base := filepath.Join(ancestor, "polaris")
+	if err := os.Mkdir(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ancestor, 0o100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(ancestor, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	if fd, err := unix.Open(ancestor, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
+		unix.Close(fd)
+		t.Skip("test process can read the search-only ancestor")
+	} else if !errors.Is(err, unix.EACCES) {
+		t.Fatal(err)
+	}
+	lease, err := acquireDirectoryLease(filepath.Join(base, "tailscale", "server"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(lease.checkAnchors(), lease.Close()); err != nil {
 		t.Fatal(err)
 	}
 }
