@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -69,6 +71,108 @@ func TestStrictPrimaryReloadThenFinalCloseIsTerminal(t *testing.T) {
 	}
 	if after, err := os.ReadFile(configSnapshotPath()); err != nil || !bytes.Equal(after, marker) {
 		t.Fatalf("closed old host rewrote the newer primary snapshot: %v", err)
+	}
+}
+
+func TestCommandServerRuntimeRuleSetStatusReadsCurrentGraph(t *testing.T) {
+	transientTestSetup(t)
+	server, err := NewStrictCommandServer(nil, transientTestPlatform{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	defer func() {
+		if server.Instance() != nil {
+			_ = server.CloseService()
+		}
+	}()
+
+	tags := make([]string, 257)
+	for index := range tags {
+		tags[index] = fmt.Sprintf("tag-%d", index)
+	}
+	overflow, err := json.Marshal(map[string][]string{"tags": tags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{`{`, `{"tags":[]}`, `{"tags":["peers","peers"]}`, string(overflow)} {
+		if document, err := server.RuntimeRuleSetStatus(invalid); document != "" || status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("invalid request returned a status: bytes=%d err=%v", len(document), err)
+		}
+	}
+	const request = `{"tags":["peers","sites"]}`
+	const initialSource = "{\"version\":1,\"rules\":[]}\n"
+	path := filepath.Join(sWorkingPath, "peers.json")
+	if err := os.WriteFile(path, []byte(initialSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`{"route":{"rule_set":[{"type":"local","tag":"peers","path":%q},{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.test"]}]}]}}`, path)
+	read := func(source, revision string) string {
+		t.Helper()
+		wantDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(source)))
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			document, err := server.RuntimeRuleSetStatus(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response struct {
+				Instance string `json:"instance_started_at_unix_nano"`
+				RuleSets []struct {
+					Tag      string  `json:"tag"`
+					Digest   string  `json:"active_digest"`
+					Revision string  `json:"revision"`
+					Watcher  string  `json:"watcher_state"`
+					Closed   *bool   `json:"closed"`
+					Error    *string `json:"last_error"`
+				} `json:"rule_sets"`
+			}
+			if err := json.Unmarshal([]byte(document), &response); err != nil || response.Instance == "" || len(response.RuleSets) != 2 {
+				t.Fatalf("unexpected status document %s: %v", document, err)
+			}
+			peers, sites := response.RuleSets[0], response.RuleSets[1]
+			if peers.Tag != "peers" || peers.Watcher != "managed-source" || peers.Closed != nil || peers.Error != nil ||
+				sites.Tag != "sites" || sites.Digest != "" || sites.Revision != "1" || sites.Watcher != "inline" {
+				t.Fatalf("unexpected rule-set provenance: %s", document)
+			}
+			if peers.Digest == wantDigest && peers.Revision == revision {
+				return response.Instance
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("digest and graph revision did not publish together: %s", document)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err := server.StartOrReloadService(config, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := read(initialSource, "1")
+	if document, err := server.RuntimeRuleSetStatus(`{"tags":["peers","missing"]}`); document != "" || status.Code(err) != codes.NotFound {
+		t.Fatalf("a missing tag returned a partial batch: %q %v", document, err)
+	}
+	const updatedSource = `{"version":1,"rules":[{"ip_cidr":["192.0.2.7/32"]}]}`
+	replacement := path + ".tmp"
+	if err := os.WriteFile(replacement, []byte(updatedSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if read(updatedSource, "2") != before {
+		t.Fatal("source publication replaced the running Core")
+	}
+	if err := server.StartOrReloadService(config, nil); err != nil {
+		t.Fatal(err)
+	}
+	if read(updatedSource, "1") == before {
+		t.Fatal("reload returned the previous Core instance identity")
+	}
+	if err := server.CloseService(); err != nil {
+		t.Fatal(err)
+	}
+	if document, err := server.RuntimeRuleSetStatus(request); document != "" || err == nil {
+		t.Fatalf("stopped owner returned status: %q %v", document, err)
 	}
 }
 
