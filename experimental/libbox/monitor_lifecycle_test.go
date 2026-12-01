@@ -3,6 +3,8 @@ package libbox
 import (
 	"errors"
 	"io"
+	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +21,7 @@ type monitorTestPlatform struct {
 	closeError     error
 	startError     error
 	onStart        func(InterfaceUpdateListener)
+	onRegister     func(string)
 	starts, closes atomic.Int32
 }
 
@@ -37,6 +40,12 @@ func (p *monitorTestPlatform) CloseDefaultInterfaceMonitor(InterfaceUpdateListen
 
 func (*monitorTestPlatform) GetInterfaces() (NetworkInterfaceIterator, error) {
 	return newIterator([]*NetworkInterface{{Name: "successor", Index: 12}}), nil
+}
+
+func (p *monitorTestPlatform) RegisterMyInterface(name string) {
+	if p.onRegister != nil {
+		p.onRegister(name)
+	}
 }
 
 type monitorTestManager struct {
@@ -89,6 +98,59 @@ func createBoundMonitor(t *testing.T, w *platformInterfaceWrapper, manager *moni
 		}
 	}
 	return m
+}
+
+func TestAndroidTunRegistrationUsesCurrentMonitorSlot(t *testing.T) {
+	var external []string
+	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{onRegister: func(name string) { external = append(external, name) }}}
+	monitor := createBoundMonitor(t, w, &monitorTestManager{}, true)
+	t.Cleanup(func() { monitor.Close() })
+	monitor.RegisterMyInterface("other")
+	address := netip.MustParsePrefix("198.18.0.1/30")
+	if err := w.registerAndroidTunInterface(monitor, "tun7", &tun.Options{Inet4Address: []netip.Prefix{address}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tun8", "tun9", "tun9"} {
+		if err := w.registerAndroidTunInterface(monitor, name, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if names := monitor.MyInterfaces(); !slices.Equal(names, []string{"other", "tun9"}) || w.myTunName != "tun9" {
+		t.Fatalf("interface projection = %v, wrapper = %q", names, w.myTunName)
+	}
+	if addresses := w.MyInterfaceAddress(); !slices.Equal(addresses, []netip.Addr{address.Addr()}) {
+		t.Fatalf("route-only change replaced interface addresses: %v", addresses)
+	}
+	// A separately registered interface must survive even if its name matches
+	// the name previously owned by the Android platform TUN.
+	monitor.RegisterMyInterface("tun9")
+	if names := monitor.MyInterfaces(); !slices.Equal(names, []string{"other", "tun9"}) {
+		t.Fatalf("same interface name projected twice: %v", names)
+	}
+	if err := w.registerAndroidTunInterface(monitor, "tun10", nil); err != nil {
+		t.Fatal(err)
+	}
+	if names := monitor.MyInterfaces(); !slices.Equal(names, []string{"other", "tun9", "tun10"}) {
+		t.Fatalf("changed unrelated interface ownership: %v", names)
+	}
+
+	successor := createBoundMonitor(t, w, &monitorTestManager{}, true)
+	t.Cleanup(func() { successor.Close() })
+	if err := w.registerAndroidTunInterface(successor, "tun11", &tun.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.registerAndroidTunInterface(monitor, "stale", nil); err == nil {
+		t.Fatal("previous monitor published a route handover after successor startup")
+	}
+	if err := w.registerAndroidTunInterface(monitor, "stale", &tun.Options{}); err == nil {
+		t.Fatal("previous monitor republished an initial TUN after successor startup")
+	}
+	if names := successor.MyInterfaces(); !slices.Equal(names, []string{"tun11"}) || w.myTunName != "tun11" {
+		t.Fatalf("successor interface projection = %v, wrapper = %q", names, w.myTunName)
+	}
+	if !slices.Equal(external, []string{"tun7", "tun8", "tun9", "tun10", "tun11"}) {
+		t.Fatalf("foreign interface registrations = %v", external)
+	}
 }
 
 func successorMonitor(t *testing.T, w *platformInterfaceWrapper) (*platformDefaultInterfaceMonitor, *monitorTestManager, *control.Interface) {

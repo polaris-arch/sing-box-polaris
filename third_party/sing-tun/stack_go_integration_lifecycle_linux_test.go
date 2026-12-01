@@ -9,16 +9,310 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"os"
 	"regexp"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 	N "github.com/sagernet/sing/common/network"
+	"golang.org/x/sys/unix"
 )
+
+func TestGoAndroidTunHandoverKeepsTCPFlow(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		failOpen   bool
+		failEpoll  bool
+		failAttach bool
+	}{
+		{name: "replacement"},
+		{name: "restore_after_epoll_add_failure", failEpoll: true},
+		{name: "restore_after_opener_error", failOpen: true},
+		{name: "restore_after_attachment_callback_error", failAttach: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			oldOwner, oldPeer := newTunHandoverSocketPair(t)
+			newOwner, newPeer := newTunHandoverSocketPair(t)
+			stack := newTunHandoverStack(t, oldOwner)
+			engine := stack.engines[0]
+			flow := flowKey{
+				protocol:    uint8(header.TCPProtocolNumber),
+				source:      netip.MustParseAddrPort("198.18.0.2:32000"),
+				destination: netip.MustParseAddrPort("198.18.0.1:443"),
+			}
+			listener, err := stack.ListenTCP(flow.destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { listener.Close() })
+			if err = listener.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			clientSeq := uint32(1000)
+			writeTunHandoverTCP(t, oldPeer, flow, clientSeq, 0, header.TCPFlagSyn, "")
+			synAck := readTunHandoverTCP(t, oldPeer, flow.reversed(), 0)
+			if synAck.Flags() != header.TCPFlagSyn|header.TCPFlagAck || synAck.AckNumber() != clientSeq+1 {
+				t.Fatalf("SYN-ACK flags=%s ack=%d", synAck.Flags(), synAck.AckNumber())
+			}
+			clientSeq++
+			serverSeq := synAck.SequenceNumber() + 1
+			writeTunHandoverTCP(t, oldPeer, flow, clientSeq, serverSeq, header.TCPFlagAck, "")
+			conn, err := listener.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { conn.Close() })
+			if err = conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			exchange := func(peer *os.File, upload, download string) {
+				t.Helper()
+				writeTunHandoverTCP(t, peer, flow, clientSeq, serverSeq, header.TCPFlagAck|header.TCPFlagPsh, upload)
+				read := make([]byte, len(upload))
+				if _, err := io.ReadFull(conn, read); err != nil || string(read) != upload {
+					t.Fatalf("read on established connection = %q, %v, want %q", read, err, upload)
+				}
+				clientSeq += uint32(len(upload))
+				if _, err := conn.Write([]byte(download)); err != nil {
+					t.Fatal(err)
+				}
+				segment := readTunHandoverTCP(t, peer, flow.reversed(), len(download))
+				if segment.SequenceNumber() != serverSeq || segment.AckNumber() != clientSeq || segment.Flags()&header.TCPFlagAck == 0 || string(segment.Payload()) != download {
+					t.Fatalf("reply seq=%d ack=%d flags=%s payload=%q, want seq=%d ack=%d payload=%q", segment.SequenceNumber(), segment.AckNumber(), segment.Flags(), segment.Payload(), serverSeq, clientSeq, download)
+				}
+				serverSeq += uint32(len(download))
+				writeTunHandoverTCP(t, peer, flow, clientSeq, serverSeq, header.TCPFlagAck, "")
+			}
+			exchange(oldPeer, "old request", "old reply")
+
+			var opens []bool
+			wantOpens := []bool{false}
+			wantRestore := testCase.failOpen || testCase.failEpoll || testCase.failAttach
+			if wantRestore {
+				wantOpens = append(wantOpens, true)
+			}
+			firstFD := int(newOwner.Fd())
+			if testCase.failEpoll {
+				// A regular file can be duplicated, but Linux refuses to register it with epoll.
+				file, err := os.CreateTemp(t.TempDir(), "unpollable-tun")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { file.Close() })
+				firstFD = int(file.Fd())
+			}
+			wantAttached := []int{int(newOwner.Fd())}
+			if testCase.failAttach {
+				candidate, _ := newTunHandoverSocketPair(t)
+				firstFD = int(candidate.Fd())
+				wantAttached = append([]int{firstFD}, wantAttached...)
+			}
+			var attached []uint64
+			changed, err := stack.HandoverAndroidTun(func(restore bool) (int, error) {
+				opens = append(opens, restore)
+				if restore {
+					return int(newOwner.Fd()), nil
+				}
+				if testCase.failOpen {
+					return -1, unix.EIO
+				}
+				return firstFD, nil
+			}, func(fd int) error {
+				var stat unix.Stat_t
+				if err := unix.Fstat(fd, &stat); err != nil {
+					return err
+				}
+				attached = append(attached, stat.Ino)
+				if testCase.failAttach && len(attached) == 1 {
+					return unix.EIO
+				}
+				return nil
+			})
+			if err != nil || changed == wantRestore || !slices.Equal(opens, wantOpens) {
+				t.Fatalf("handover changed=%v err=%v open(restore)=%v", changed, err, opens)
+			}
+			var wantInodes []uint64
+			for _, fd := range wantAttached {
+				var stat unix.Stat_t
+				if err = unix.Fstat(fd, &stat); err != nil {
+					t.Fatal(err)
+				}
+				wantInodes = append(wantInodes, stat.Ino)
+			}
+			if !slices.Equal(attached, wantInodes) {
+				t.Fatalf("attached descriptor inodes %v, want %v", attached, wantInodes)
+			}
+			if len(stack.engines) != 1 || stack.engines[0] != engine || conn.engine != engine {
+				t.Fatal("handover replaced the running TCP engine")
+			}
+
+			// A valid in-sequence segment on the retired path must never reach the same GoConn.
+			writeTunHandoverTCP(t, oldPeer, flow, clientSeq, serverSeq, header.TCPFlagAck|header.TCPFlagPsh, "stale data")
+			exchange(newPeer, "new request", "new reply")
+			if err = oldPeer.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			var buffer [1500]byte
+			if n, err := oldPeer.Read(buffer[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("retired FD produced %d bytes, err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestGoAndroidTunHandoverDuringClose(t *testing.T) {
+	oldOwner, _ := newTunHandoverSocketPair(t)
+	newOwner, _ := newTunHandoverSocketPair(t)
+	stack := newTunHandoverStack(t, oldOwner)
+	opening := make(chan struct{})
+	allowOpen := make(chan struct{})
+	releaseOpen := sync.OnceFunc(func() { close(allowOpen) })
+	t.Cleanup(releaseOpen)
+	type result struct {
+		changed bool
+		err     error
+	}
+	handoverDone := make(chan result, 1)
+	go func() {
+		changed, err := stack.HandoverAndroidTun(func(restore bool) (int, error) {
+			if restore {
+				return -1, errors.New("unexpected restore")
+			}
+			close(opening)
+			<-allowOpen
+			return int(newOwner.Fd()), nil
+		}, nil)
+		handoverDone <- result{changed, err}
+	}()
+	waitOwnership(t, opening)
+	closed := make(chan error, 1)
+	go func() { closed <- stack.Close() }()
+	deadline := time.Now().Add(3 * time.Second)
+	for !stack.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not mark the stack closed during the pending handover")
+		}
+		runtime.Gosched()
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("Close finished before the existing handover: %v", err)
+	default:
+	}
+	releaseOpen()
+	select {
+	case handover := <-handoverDone:
+		if !handover.changed || handover.err != nil {
+			t.Fatalf("in-flight handover changed=%v err=%v", handover.changed, handover.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handover did not finish")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not finish after handover")
+	}
+	opened := false
+	changed, err := stack.HandoverAndroidTun(func(bool) (int, error) {
+		opened = true
+		return int(oldOwner.Fd()), nil
+	}, nil)
+	if changed || err == nil || opened {
+		t.Fatalf("after Close: handover changed=%v err=%v called opener=%v", changed, err, opened)
+	}
+}
+
+func newTunHandoverStack(t *testing.T, owner *os.File) *Go {
+	t.Helper()
+	// The VPN owner retains its own reference while Go owns its copy.
+	fd, err := unix.FcntlInt(owner.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := Options{MTU: 1500, FileDescriptor: fd, EXP_ExternalConfiguration: true}
+	device, err := New(options)
+	if err != nil {
+		unix.Close(fd)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { device.Close() })
+	stack, err := NewGo(StackOptions{Context: context.Background(), Tun: device, TunOptions: options, Logger: logger.NOP()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stack.Close() })
+	return stack
+}
+
+func newTunHandoverSocketPair(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := os.NewFile(uintptr(fds[0]), "tun-owner")
+	peer := os.NewFile(uintptr(fds[1]), "tun-peer")
+	t.Cleanup(func() { owner.Close(); peer.Close() })
+	return owner, peer
+}
+
+func writeTunHandoverTCP(t *testing.T, peer *os.File, flow flowKey, seq, ack uint32, flags header.TCPFlags, payload string) {
+	t.Helper()
+	packet := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize+len(payload))
+	ip := header.IPv4(packet)
+	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), TTL: 64, Protocol: flow.protocol, SrcAddr: flow.source.Addr(), DstAddr: flow.destination.Addr()})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	tcp := header.TCP(ip.Payload())
+	tcp.Encode(&header.TCPFields{SrcPort: flow.source.Port(), DstPort: flow.destination.Port(), SeqNum: seq, AckNum: ack, Flags: flags, WindowSize: 65535, DataOffset: header.TCPMinimumSize})
+	copy(tcp.Payload(), payload)
+	pseudo := header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddressSlice(), ip.DestinationAddressSlice(), uint16(len(tcp)))
+	tcp.SetChecksum(^checksum.Checksum(tcp, pseudo))
+	if err := peer.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readTunHandoverTCP(t *testing.T, peer *os.File, flow flowKey, payloadSize int) header.TCP {
+	t.Helper()
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, 1500)
+	for {
+		n, err := peer.Read(buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, valid := parseForwardPacket(buffer[:n])
+		if !valid || parsed.flowKey() != flow {
+			t.Fatalf("unexpected packet on %s: %v", peer.Name(), parsed.flowKey())
+		}
+		segment := header.TCP(parsed.transport)
+		if len(segment.Payload()) == payloadSize {
+			return segment
+		}
+	}
+}
 
 func TestGoKernelHandshakeLoss(t *testing.T) {
 	for _, ipv6 := range []bool{false, true} {

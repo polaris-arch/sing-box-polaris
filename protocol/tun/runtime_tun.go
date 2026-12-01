@@ -83,6 +83,29 @@ func (t *Inbound) RuntimeValidate() error {
 	return nil
 }
 
+// UpdateAndroidTunRoutes borrows the published platform session. Stop and
+// physical replacement cannot release its descriptor during the handover.
+func (t *Inbound) UpdateAndroidTunRoutes(ownerID string, open func(bool) (int, error), attached func(int) error) (bool, error) {
+	r := t.runtime
+	if r == nil {
+		return false, errors.New("missing runtime TUN")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.physical
+	if r.closing || r.nativeFinalized || p == nil || !p.gate.Load() || p.inbound == nil ||
+		r.nativeReceipt == nil || !r.nativeReceipt.Published() || r.nativeReceipt.OwnerID() != ownerID {
+		return false, errors.New("Android TUN owner changed")
+	}
+	stack, ok := p.inbound.tunStack.(interface {
+		HandoverAndroidTun(func(bool) (int, error), func(int) error) (bool, error)
+	})
+	if !ok {
+		return false, errors.New("active stack does not support Android TUN route handover")
+	}
+	return stack.HandoverAndroidTun(open, attached)
+}
+
 func (t *Inbound) PrepareRuntime(adapter.StartStage, *adapter.Scope) error {
 	return t.RuntimeValidate()
 }

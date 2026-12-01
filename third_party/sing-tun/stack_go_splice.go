@@ -703,6 +703,8 @@ func (e *goEngine) packetSpliceClose(w *GoPacketConn, err error) {
 
 func (e *goEngine) releasePending(message *goMessage) {
 	switch message.kind {
+	case goMessageTunHandover:
+		e.finishTunHandover(false)
 	case goMessageConnSplice:
 		conn := message.conn
 		conn.access.Lock()

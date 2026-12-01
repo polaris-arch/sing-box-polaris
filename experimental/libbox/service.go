@@ -116,7 +116,16 @@ func (w *platformInterfaceWrapper) openTunFD(options *tun.Options, tunFd int32) 
 	if err != nil {
 		return nil, E.Cause(err, "query tun name")
 	}
-	options.InterfaceMonitor.RegisterMyInterface(options.Name)
+	var androidMonitor *platformDefaultInterfaceMonitor
+	if C.IsAndroid {
+		var ok bool
+		androidMonitor, ok = options.InterfaceMonitor.(*platformDefaultInterfaceMonitor)
+		if !ok || androidMonitor == nil || androidMonitor.platform != w {
+			return nil, errors.New("missing Android TUN interface monitor")
+		}
+	} else {
+		options.InterfaceMonitor.RegisterMyInterface(options.Name)
+	}
 	dupFd, err := dup(int(tunFd))
 	if err != nil {
 		return nil, E.Cause(err, "dup tun file descriptor")
@@ -125,16 +134,47 @@ func (w *platformInterfaceWrapper) openTunFD(options *tun.Options, tunFd int32) 
 		return nil, errors.Join(errors.New("duplicate TUN descriptor collides with allocation sentinel"), closeDup(dupFd))
 	}
 	options.FileDescriptor = dupFd
-	w.tunAccess.Lock()
-	w.myTunName = options.Name
-	w.myTunAddress = myTunAddress(options)
-	w.tunAccess.Unlock()
-	w.iif.RegisterMyInterface(options.Name)
+	if !C.IsAndroid {
+		w.tunAccess.Lock()
+		w.myTunName = options.Name
+		w.myTunAddress = myTunAddress(options)
+		w.tunAccess.Unlock()
+		w.iif.RegisterMyInterface(options.Name)
+	}
 	device, err := tun.New(*options)
 	if err != nil {
 		return nil, errors.Join(err, closeDup(dupFd))
 	}
+	if C.IsAndroid {
+		if err := w.registerAndroidTunInterface(androidMonitor, options.Name, options); err != nil {
+			return nil, errors.Join(err, device.Close())
+		}
+	}
 	return device, nil
+}
+
+func (w *platformInterfaceWrapper) registerAndroidTunInterface(monitor *platformDefaultInterfaceMonitor, name string, initialOptions *tun.Options) error {
+	w.monitorAccess.Lock()
+	monitor.defaultInterfaceAccess.Lock()
+	if w.activeMonitor != monitor || name == "" || (initialOptions == nil && monitor.androidTunName == "") {
+		monitor.defaultInterfaceAccess.Unlock()
+		w.monitorAccess.Unlock()
+		return errors.New("Android TUN interface registration is unavailable")
+	}
+	changed := monitor.androidTunName != name
+	monitor.androidTunName = name
+	w.tunAccess.Lock()
+	w.myTunName = name
+	if initialOptions != nil {
+		w.myTunAddress = myTunAddress(initialOptions)
+	}
+	w.tunAccess.Unlock()
+	monitor.defaultInterfaceAccess.Unlock()
+	w.monitorAccess.Unlock()
+	if changed {
+		w.iif.RegisterMyInterface(name)
+	}
+	return nil
 }
 
 func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {

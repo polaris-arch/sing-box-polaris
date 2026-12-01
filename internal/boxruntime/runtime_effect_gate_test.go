@@ -80,6 +80,12 @@ func TestRuntimeSelectorCancellationWhileWaitingForControlEffect(t *testing.T) {
 	if !selector.SelectOutboundContext(runtimeTestContext(t), "b") || selector.Selected("tcp").Tag() != "b" {
 		t.Fatal("live selector operation could not follow canceled request")
 	}
+	if _, err := f.box.UpdateAndroidTunRoutes("owner", before, func(bool) (int, error) {
+		t.Fatal("stale selector revision reached the VPN owner")
+		return -1, nil
+	}, nil); !errors.Is(err, adapter.ErrProbeGraphChanged) {
+		t.Fatalf("route update on previous selector revision: %v", err)
+	}
 }
 
 func TestRuntimeApplyWaitingForControlEffectCancelsWithoutPublication(t *testing.T) {

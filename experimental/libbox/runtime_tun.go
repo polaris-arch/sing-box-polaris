@@ -2,12 +2,47 @@ package libbox
 
 import (
 	"errors"
+	"fmt"
+	"runtime"
 	"sync"
 
+	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 )
+
+// AndroidTunRouteOpener keeps custody of the descriptors returned by Open.
+// Restore asks the same VPN owner to reestablish its previous route table.
+type AndroidTunRouteOpener interface {
+	Open(restore bool) (int32, error)
+}
+
+func (s *CommandServer) UpdateAndroidTunRoutes(ownerID, incarnation string, revision int64, digest string, controlRevision int64, opener AndroidTunRouteOpener) (bool, error) {
+	if runtime.GOOS != "android" || opener == nil || revision < 0 || controlRevision < 0 {
+		return false, errors.New("invalid Android TUN route update")
+	}
+	instance := s.StartedService.Instance()
+	if instance == nil || instance.Box() == nil {
+		return false, errors.New("missing Android VPN instance")
+	}
+	w := s.platformWrapper
+	monitor, ok := instance.Box().Network().InterfaceMonitor().(*platformDefaultInterfaceMonitor)
+	if !ok || monitor == nil || monitor.platform != w {
+		return false, errors.New("missing Android VPN interface monitor")
+	}
+	expected := box.RuntimeIdentity{Incarnation: incarnation, Revision: uint64(revision), EffectiveDigest: digest, ControlRevision: uint64(controlRevision)}
+	return instance.Box().UpdateAndroidTunRoutes(ownerID, expected, func(restore bool) (int, error) {
+		fd, err := opener.Open(restore)
+		return int(fd), err
+	}, func(fd int) error {
+		name, err := getTunnelName(int32(fd))
+		if err != nil {
+			return fmt.Errorf("query attached tun name: %w", err)
+		}
+		return w.registerAndroidTunInterface(monitor, name, nil)
+	})
+}
 
 // RuntimeTunPlatform is a separately registered optional binding. Existing
 // PlatformInterface implementations and old generated bindings stay unchanged.

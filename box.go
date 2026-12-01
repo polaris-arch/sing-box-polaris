@@ -225,6 +225,10 @@ func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
 	return (*boxruntime.Box)(s).RuntimeCapabilities()
 }
 
+func (s *Box) UpdateAndroidTunRoutes(ownerID string, expected RuntimeIdentity, open func(bool) (int, error), attached func(int) error) (bool, error) {
+	return (*boxruntime.Box)(s).UpdateAndroidTunRoutes(ownerID, expected, open, attached)
+}
+
 func (s *Box) RuntimeCleanupSnapshot() RuntimeCleanupDiagnostic {
 	return (*boxruntime.Box)(s).RuntimeCleanupSnapshot()
 }

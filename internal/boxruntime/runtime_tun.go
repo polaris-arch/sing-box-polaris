@@ -21,6 +21,30 @@ func runtimeTunParticipants(resources []*runtimeResource) []*protocolTun.Inbound
 	return result
 }
 
+// Route-only handover shares the active graph and control-effect serialization
+// with selector changes and graph publication. It creates no graph revision.
+func (s *Box) UpdateAndroidTunRoutes(ownerID string, expected RuntimeIdentity, open func(bool) (int, error), attached func(int) error) (bool, error) {
+	c := s.runtime
+	if c == nil || ownerID == "" || open == nil {
+		return false, errors.New("Android route update requires an active TUN")
+	}
+	if err := c.controlEffects.LockContext(c.ctx); err != nil {
+		return false, err
+	}
+	defer c.controlEffects.Unlock()
+	c.access.Lock()
+	if c.stopped || expected.Incarnation == "" || expected.EffectiveDigest == "" || c.active != expected {
+		c.access.Unlock()
+		return false, adapter.ErrProbeGraphChanged
+	}
+	inbounds := runtimeTunParticipants(c.resources)
+	c.access.Unlock()
+	if len(inbounds) != 1 {
+		return false, errors.New("Android route update requires a single published TUN")
+	}
+	return inbounds[0].UpdateAndroidTunRoutes(ownerID, open, attached)
+}
+
 func (s *Box) stageRuntimeTun(ctx context.Context, g *preparedRuntimeGraph, allowReconnect bool) error {
 	current := make(map[*runtimeResource]bool, len(g.resources))
 	for _, resource := range g.resources {

@@ -53,15 +53,25 @@ const (
 	goMessageListenOpen
 	goMessageListenClose
 	goMessageInject
+	goMessageTunHandover
 )
+
+// A route-only handover runs between packet batches. The flow table, sockets and
+// engine stay live, and normal packet reads need no additional synchronization.
+type goTunHandover struct {
+	apply   func() (bool, error)
+	done    chan struct{}
+	applied bool
+	err     error
+}
 
 const goInjectQueueLimit = 512
 
 type goInjectedFrame struct {
 	verdict FlowVerdict
-	next   *goInjectedFrame
-	buffer *buf.Buffer
-	meta   ForwardFrameMeta
+	next    *goInjectedFrame
+	buffer  *buf.Buffer
+	meta    ForwardFrameMeta
 }
 
 type goInjectStack struct {
@@ -130,6 +140,7 @@ type goEngine struct {
 	injectStack          goInjectStack
 	injectCount          atomic.Int32
 	injectMessage        goMessage
+	tunHandover          atomic.Pointer[goTunHandover]
 	droppedInjectFrames  goDropCounter
 	droppedHairpinFrames goDropCounter
 	engineState          atomic.Uint32
@@ -258,6 +269,12 @@ func (e *goEngine) run() {
 		tunReadable, eventCount, err := e.park()
 		e.parkedNanos += e.coarseTime.Load() - parkStart
 		e.updateLoad(e.coarseTime.Load())
+		if err != nil {
+			if !errors.Is(err, os.ErrClosed) {
+				e.stack.logger.Error(E.Cause(err, "go: engine wait"))
+			}
+			return
+		}
 		e.drainControlQueue()
 		if e.stack.closed.Load() {
 			return
@@ -268,12 +285,6 @@ func (e *goEngine) run() {
 		}
 		clear(e.transmitWritable)
 		e.transmitWritable = e.transmitWritable[:0]
-		if err != nil {
-			if !errors.Is(err, os.ErrClosed) {
-				e.stack.logger.Error(E.Cause(err, "go: engine wait"))
-			}
-			return
-		}
 		e.resetBurst = 0
 		e.inlineTransmitBudget = goEngineInlineBurst
 		e.platformIO.flush()
@@ -514,7 +525,20 @@ func (e *goEngine) handleMessage(message *goMessage) {
 		e.handleListenClose(message.listener)
 	case goMessageInject:
 		e.processInjected()
+	case goMessageTunHandover:
+		e.finishTunHandover(!e.stack.closed.Load())
 	}
+}
+
+func (e *goEngine) finishTunHandover(running bool) {
+	request := e.tunHandover.Load()
+	if running {
+		request.applied, request.err = request.apply()
+	} else {
+		request.err = os.ErrClosed
+	}
+	e.tunHandover.Store(nil)
+	close(request.done)
 }
 
 func (e *goEngine) inject(packet []byte, meta ForwardFrameMeta) {

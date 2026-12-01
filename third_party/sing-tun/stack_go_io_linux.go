@@ -34,15 +34,16 @@ type goLinuxDevice struct {
 }
 
 type goLinuxIO struct {
-	device       *goLinuxDevice
-	tun          *NativeTun
-	tunFd        int
-	ownsFd       bool
-	epollFd      int
-	eventFd      int
-	fdAccess     sync.RWMutex
-	receiveSlots goReadSlots
-	events       [goSocketEventBatch + 2]unix.EpollEvent
+	device        *goLinuxDevice
+	tun           *NativeTun
+	tunFd         int
+	ownsFd        bool
+	tunRegistered bool
+	epollFd       int
+	eventFd       int
+	fdAccess      sync.RWMutex
+	receiveSlots  goReadSlots
+	events        [goSocketEventBatch + 2]unix.EpollEvent
 }
 
 func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
@@ -122,6 +123,89 @@ func (o *goLinuxIO) startPoller() error {
 	}
 	o.epollFd = epollFd
 	o.eventFd = eventFd
+	o.tunRegistered = true
+	return nil
+}
+
+// HandoverAndroidTun rebinds the default Android single-queue stack to the fd
+// established by the VPN owner. The owner retains both original descriptors
+// until it receives the result. A false success means the old routes were restored.
+func (s *Go) HandoverAndroidTun(open func(restore bool) (int, error), attached func(int) error) (bool, error) {
+	s.access.Lock()
+	if s.closed.Load() || len(s.engines) != 1 {
+		s.access.Unlock()
+		return false, E.New("route handover requires a live single-queue TUN")
+	}
+	engine := s.engines[0]
+	queue, ok := engine.platformIO.(*goLinuxIO)
+	if !ok || queue.tun == nil || queue.tun.options.FileDescriptor == 0 || queue.device.vnetHeader || queue.ownsFd {
+		s.access.Unlock()
+		return false, E.New("route handover requires the original platform TUN")
+	}
+	request := &goTunHandover{apply: func() (bool, error) { return queue.handoverTun(open, attached) }, done: make(chan struct{})}
+	if !engine.tunHandover.CompareAndSwap(nil, request) {
+		s.access.Unlock()
+		return false, E.New("Android route update already in progress")
+	}
+	engine.postMessage(&goMessage{kind: goMessageTunHandover})
+	s.access.Unlock()
+	<-request.done
+	return request.applied, request.err
+}
+
+func (o *goLinuxIO) handoverTun(open func(bool) (int, error), attached func(int) error) (bool, error) {
+	// The engine is between reads. Also pause writers on other goroutines
+	// while Android switches the interface and until epoll tracks it.
+	o.fdAccess.Lock()
+	defer o.fdAccess.Unlock()
+	if o.device.closing.Load() {
+		return false, os.ErrClosed
+	}
+	fd, err := open(false)
+	if err == nil {
+		err = o.replaceTunFD(fd, attached)
+	}
+	if err == nil {
+		return true, nil
+	}
+	// Android can replace the previous interface before establish returns
+	// an error. The owner can prove it never called establish, or reopen the
+	// previous routes. In both cases reattach the fd it actually returns.
+	previous, restoreErr := open(true)
+	if restoreErr == nil {
+		restoreErr = o.replaceTunFD(previous, attached)
+	}
+	if restoreErr != nil {
+		return false, E.Errors(err, E.Cause(restoreErr, "restore Android TUN routes"))
+	}
+	return false, nil
+}
+
+func (o *goLinuxIO) replaceTunFD(fd int, attached func(int) error) error {
+	if fd < 0 || fd == o.tunFd {
+		return unix.EINVAL
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return err
+	}
+	// epoll registrations follow the open file description. Replace the
+	// registration as well as the fd behind the stack's existing owned file.
+	if o.tunRegistered {
+		if err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_DEL, o.tunFd, nil); err != nil {
+			return err
+		}
+		o.tunRegistered = false
+	}
+	if err := unix.Dup3(fd, o.tunFd, unix.O_CLOEXEC); err != nil {
+		return err
+	}
+	if err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_ADD, o.tunFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataTun}); err != nil {
+		return err
+	}
+	o.tunRegistered = true
+	if attached != nil {
+		return attached(o.tunFd)
+	}
 	return nil
 }
 

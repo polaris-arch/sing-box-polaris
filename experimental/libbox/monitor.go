@@ -64,6 +64,7 @@ type platformDefaultInterfaceMonitor struct {
 	closeError                  error
 	callbacks                   list.List[tun.DefaultInterfaceUpdateCallback]
 	myInterfaces                []string
+	androidTunName              string
 	defaultInterface            *control.Interface
 	isExpensive                 bool
 	isConstrained               bool
@@ -417,5 +418,9 @@ func (m *platformDefaultInterfaceMonitor) RegisterMyInterface(interfaceName stri
 func (m *platformDefaultInterfaceMonitor) MyInterfaces() []string {
 	m.defaultInterfaceAccess.Lock()
 	defer m.defaultInterfaceAccess.Unlock()
-	return append([]string(nil), m.myInterfaces...)
+	interfaces := slices.Clone(m.myInterfaces)
+	if m.androidTunName != "" && !slices.Contains(interfaces, m.androidTunName) {
+		interfaces = append(interfaces, m.androidTunName)
+	}
+	return interfaces
 }
