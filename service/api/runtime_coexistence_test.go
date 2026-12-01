@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -102,7 +103,21 @@ func TestRuntimeDesktopDefaultAPIUsesOwningGraphAndExistingRPCs(t *testing.T) {
 				t.Fatal(err)
 			}
 			dnsRules := `[{"domain":["lookup.test"],"action":"predefined","rcode":"NOERROR","answer":["lookup.test. IN A 8.8.8.8","lookup.test. IN AAAA 2606:4700::1111","lookup.test. IN A 10.0.0.1"]},{"domain":["empty.test"],"action":"predefined","rcode":"NOERROR"},{"domain":["overflow.test"],"action":"predefined","rcode":"NOERROR","answer":` + string(overflowAnswers) + `}]`
-			content := `{"log":{"disabled":true},"dns":{"servers":[{"type":"udp","tag":"resolver","server":"192.0.2.53"}],"final":"resolver","rules":` + dnsRules + `},"outbounds":[{"type":"socks","tag":"a","server":"192.0.2.1","server_port":1080,"version":"5"},{"type":"socks","tag":"b","server":"192.0.2.2","server_port":1080,"version":"5"},{"type":"selector","tag":"select","outbounds":["a","b"],"default":"a"}],"route":{"final":"select","rule_set":[{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.test"]}]}]},"services":[` + apiJSON + `]}`
+			ruleSets := `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.test"]}]}`
+			sourceDigests := make(map[string]string)
+			sourceDir := t.TempDir()
+			for _, source := range []struct{ tag, content string }{
+				{"empty", "{\"version\":1,\"rules\":[]}\n"},
+				{"peers", `{"version":1,"rules":[{"ip_cidr":["192.0.2.7/32"]}]}`},
+			} {
+				path := filepath.Join(sourceDir, source.tag+".json")
+				if err := os.WriteFile(path, []byte(source.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sourceDigests[source.tag] = fmt.Sprintf("%x", sha256.Sum256([]byte(source.content)))
+				ruleSets += fmt.Sprintf(`,{"type":"local","tag":%q,"path":%q}`, source.tag, path)
+			}
+			content := `{"log":{"disabled":true},"dns":{"servers":[{"type":"udp","tag":"resolver","server":"192.0.2.53"}],"final":"resolver","rules":` + dnsRules + `},"outbounds":[{"type":"socks","tag":"a","server":"192.0.2.1","server_port":1080,"version":"5"},{"type":"socks","tag":"b","server":"192.0.2.2","server_port":1080,"version":"5"},{"type":"selector","tag":"select","outbounds":["a","b"],"default":"a"}],"route":{"final":"select","rule_set":[` + ruleSets + `]},"services":[` + apiJSON + `]}`
 			var options option.Options
 			if err := json.UnmarshalContext(ctx, []byte(content), &options); err != nil {
 				t.Fatal(err)
@@ -245,14 +260,21 @@ func TestRuntimeDesktopDefaultAPIUsesOwningGraphAndExistingRPCs(t *testing.T) {
 				t.Fatalf("inline fixture status violates its source contract: %+v", expectedRuleStatus)
 			}
 			client := daemon.NewStartedServiceClient(connection)
-			rules, err := client.GetRuleSetStatus(request, &daemon.RuleSetStatusRequest{Tags: []string{"sites"}})
-			if err != nil || len(rules.GetRuleSets()) != 1 || rules.InstanceStartedAtUnixNano == 0 {
+			tags := []string{"sites", "empty", "peers"}
+			rules, err := client.GetRuleSetStatus(request, &daemon.RuleSetStatusRequest{Tags: tags})
+			if err != nil || len(rules.GetRuleSets()) != len(tags) || rules.InstanceStartedAtUnixNano == 0 {
 				t.Fatalf("attached rule-set status did not use the admitted graph: %+v %v", rules, err)
 			}
 			loaded := rules.RuleSets[0]
 			actualRuleStatus := adapter.RuleSetLoadStatus{ActiveDigest: loaded.ActiveDigest, Revision: loaded.Revision, WatcherState: loaded.WatcherState, LastError: loaded.LastError, Closed: loaded.Closed}
 			if loaded.Tag != "sites" || actualRuleStatus != expectedRuleStatus {
 				t.Fatalf("attached rule-set status differs from its owning graph: tag=%q actual=%+v expected=%+v", loaded.Tag, actualRuleStatus, expectedRuleStatus)
+			}
+			for i, tag := range tags[1:] {
+				source := rules.RuleSets[i+1]
+				if source.Tag != tag || source.ActiveDigest != sourceDigests[tag] || source.Revision != capabilities.Active.AppliedRevision || source.WatcherState != "managed-source" || source.Closed || source.LastError != "" {
+					t.Fatalf("exact source bytes and graph revision not acknowledged: %v", source)
+				}
 			}
 			stream, err := client.SubscribeOutbounds(request, &emptypb.Empty{})
 			if err != nil {

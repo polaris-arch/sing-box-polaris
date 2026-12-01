@@ -76,7 +76,8 @@ func runtimeTestRequireCleanSourceAbort(t *testing.T, f *runtimeTestFixture, ope
 
 func TestRuntimeLocalProducerPublishesNewImmutableClosure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sites.json")
-	if err := os.WriteFile(path, runtimeTestSourceBytes("example.org"), 0o600); err != nil {
+	previousContent := runtimeTestSourceBytes("example.org")
+	if err := os.WriteFile(path, previousContent, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f := newRuntimeTestFixture(t, runtimeTestLocalConfig(path), nil)
@@ -87,7 +88,8 @@ func TestRuntimeLocalProducerPublishesNewImmutableClosure(t *testing.T) {
 	f.start(t)
 	old, oldView := f.acquire(t)
 	producer := runtimeTestProducer(t, f)
-	if err := os.WriteFile(path, runtimeTestSourceBytes("new.example"), 0o600); err != nil {
+	newContent := runtimeTestSourceBytes("new.example")
+	if err := os.WriteFile(path, newContent, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Signal the production callback path explicitly; event delivery timing from
@@ -113,6 +115,21 @@ func TestRuntimeLocalProducerPublishesNewImmutableClosure(t *testing.T) {
 	}
 	if old.View().Identity().Revision != 1 {
 		t.Fatal("old reader changed generation")
+	}
+	for _, check := range []struct {
+		view    *runtimeView
+		content []byte
+	}{
+		{oldView, previousContent},
+		{next, newContent},
+	} {
+		loaded, present := check.view.RuntimeLocalRuleSetStatus("sites")
+		want := adapter.RuleSetLoadStatus{
+			ActiveDigest: runtimeDigest(check.content), Revision: check.view.Identity().Revision, WatcherState: "managed-source",
+		}
+		if !present || loaded != want {
+			t.Fatalf("source status crossed graph revisions: got %+v, want %+v", loaded, want)
+		}
 	}
 	old.Release()
 }
@@ -214,7 +231,8 @@ func TestRuntimeSameConfigLocalContentChangeIsNotNoOp(t *testing.T) {
 
 func TestRuntimeNoOpLocalSourceDriftDoesNotCommit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sites.json")
-	if err := os.WriteFile(path, runtimeTestSourceBytes("example.org"), 0o600); err != nil {
+	accepted := runtimeTestSourceBytes("example.org")
+	if err := os.WriteFile(path, accepted, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	config := runtimeTestLocalConfig(path)
@@ -235,6 +253,11 @@ func TestRuntimeNoOpLocalSourceDriftDoesNotCommit(t *testing.T) {
 	}
 	if f.identity() != before {
 		t.Fatal("failed no-op changed active identity")
+	}
+	_, view := f.acquire(t)
+	loaded, present := view.RuntimeLocalRuleSetStatus("sites")
+	if !present || loaded.ActiveDigest != runtimeDigest(accepted) || loaded.Revision != before.Revision {
+		t.Fatalf("rejected file bytes appeared in the active source status: %+v", loaded)
 	}
 }
 

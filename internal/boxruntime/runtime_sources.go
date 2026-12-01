@@ -27,6 +27,7 @@ var errRuntimeInitialSourcePreparation = errors.New("initial runtime source prep
 
 type runtimeSourceSnapshot struct {
 	identity                 string
+	localTag                 string
 	path                     string
 	digest                   string
 	content                  []byte
@@ -175,7 +176,10 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			frozen = append(frozen, inline)
 			digest := runtimeDigest(content)
 			snapshot := runtimeSourceSnapshot{identity: identity, path: path, digest: digest, content: append([]byte(nil), content...)}
-			if source.Type == C.RuleSetTypeRemote {
+			switch source.Type {
+			case C.RuleSetTypeLocal:
+				snapshot.localTag = tag
+			case C.RuleSetTypeRemote:
 				prepared := trusted[identity]
 				snapshot.path = prepared.path
 				snapshot.remoteURL = prepared.remoteURL

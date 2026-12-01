@@ -53,17 +53,20 @@ func (s *StartedService) readStartedRuleSetStatus(tags []string) (*RuleSetStatus
 	}
 	defer release()
 	router := service.FromContext[adapter.Router](snapshot.ctx)
+	var localSources adapter.RuntimeLocalRuleSetStatusView
 	if lease, ok := adapter.RuntimeLeaseFromContext(snapshot.ctx); ok {
 		// The stable router intentionally exposes no raw graph rule-set leaves.
-		router = lease.View().Router()
+		view := lease.View()
+		router = view.Router()
+		localSources, _ = view.(adapter.RuntimeLocalRuleSetStatusView)
 	}
 	if router == nil {
 		return nil, status.Error(codes.Unavailable, "router unavailable")
 	}
-	return collectRuleSetStatus(tags, s.startedAt.UnixNano(), router.RuleSet)
+	return collectRuleSetStatus(tags, s.startedAt.UnixNano(), router.RuleSet, localSources)
 }
 
-func collectRuleSetStatus(tags []string, instance int64, lookup func(string) (adapter.RuleSet, bool)) (*RuleSetStatusResponse, error) {
+func collectRuleSetStatus(tags []string, instance int64, lookup func(string) (adapter.RuleSet, bool), localSources adapter.RuntimeLocalRuleSetStatusView) (*RuleSetStatusResponse, error) {
 	result := &RuleSetStatusResponse{InstanceStartedAtUnixNano: instance}
 	for _, tag := range tags {
 		set, found := lookup(tag)
@@ -75,6 +78,11 @@ func collectRuleSetStatus(tags []string, instance int64, lookup func(string) (ad
 			return nil, status.Error(codes.Unimplemented, "rule-set status unavailable: "+tag)
 		}
 		loaded := provider.RuleSetStatus()
+		if localSources != nil && loaded.WatcherState == "inline" && !loaded.Closed {
+			if source, present := localSources.RuntimeLocalRuleSetStatus(tag); present {
+				loaded = source
+			}
+		}
 		result.RuleSets = append(result.RuleSets, &RuleSetLoadStatus{Tag: tag, ActiveDigest: loaded.ActiveDigest, Revision: loaded.Revision, WatcherState: loaded.WatcherState, LastError: loaded.LastError, Closed: loaded.Closed})
 	}
 	return result, nil

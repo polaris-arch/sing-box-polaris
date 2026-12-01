@@ -32,14 +32,14 @@ func TestRuleSetStatusRequestBounds(t *testing.T) {
 func TestRuleSetStatusPreservesLoadedStateAndInstance(t *testing.T) {
 	result, err := collectRuleSetStatus([]string{"a"}, 42, func(tag string) (adapter.RuleSet, bool) {
 		return ruleSetStatusFixture{value: adapter.RuleSetLoadStatus{ActiveDigest: "accepted", Revision: 7, WatcherState: "watching", LastError: "failed candidate"}}, true
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.InstanceStartedAtUnixNano != 42 || len(result.RuleSets) != 1 || result.RuleSets[0].ActiveDigest != "accepted" || result.RuleSets[0].Revision != 7 || result.RuleSets[0].LastError != "failed candidate" {
 		t.Fatal(result)
 	}
-	_, err = collectRuleSetStatus([]string{"missing"}, 42, func(string) (adapter.RuleSet, bool) { return nil, false })
+	_, err = collectRuleSetStatus([]string{"missing"}, 42, func(string) (adapter.RuleSet, bool) { return nil, false }, nil)
 	if status.Code(err) != codes.NotFound {
 		t.Fatal(err)
 	}

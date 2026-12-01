@@ -39,6 +39,7 @@ type runtimeView struct {
 	referenceResources map[any]adapter.RuntimeResourceID
 	apiIdentities      map[string]adapter.RuntimeAPIIdentity
 	identity           adapter.RuntimeRevision
+	localSourceDigests map[string]string
 	router             adapter.Router
 	dns                adapter.DNSRouter
 	inbounds           adapter.InboundManager
@@ -60,6 +61,17 @@ func (v *runtimeView) OutboundManager() adapter.OutboundManager         { return
 func (v *runtimeView) EndpointManager() adapter.EndpointManager         { return v.endpoints }
 func (v *runtimeView) DNSTransportManager() adapter.DNSTransportManager { return v.transports }
 func (v *runtimeView) NetworkManager() adapter.NetworkManager           { return v.network }
+
+func (v *runtimeView) RuntimeLocalRuleSetStatus(tag string) (adapter.RuleSetLoadStatus, bool) {
+	digest, present := v.localSourceDigests[tag]
+	if !present {
+		return adapter.RuleSetLoadStatus{}, false
+	}
+	return adapter.RuleSetLoadStatus{
+		ActiveDigest: digest, Revision: v.identity.Revision, WatcherState: "managed-source",
+	}, true
+}
+
 func (v *runtimeView) RuntimePortResource(port tun.Port) (adapter.RuntimeResourceID, bool) {
 	id, ok := v.ports[port]
 	return id, ok
