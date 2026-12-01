@@ -5,6 +5,7 @@ import (
 	stdjson "encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -289,7 +290,18 @@ func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T
 // first canary creation, rather than granting eligibility from the tag alone.
 func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.T) {
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "canary.test"), nil)
-	direct.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
+	registry := service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry)
+	direct.RegisterInbound(registry)
+	mixed.RegisterInbound(registry)
+	var mixedOptions option.HTTPMixedInboundOptions
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"listen":"127.0.0.1","listen_port":%d}`, runtimeClientFreePort(t))), &mixedOptions); err != nil {
+		t.Fatal(err)
+	}
+	options.Inbounds = []option.Inbound{{Type: C.TypeMixed, Tag: "mixed-in", Options: &mixedOptions}}
+	original, err := json.MarshalContext(f.ctx, options.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
 	instance, err := New(options)
 	if err != nil {
 		t.Fatal(err)
@@ -297,12 +309,26 @@ func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.
 	f.box = instance
 	t.Cleanup(func() { _ = instance.CloseWithResult() })
 	f.start(t)
-	port := runtimeClientFreePort(t)
-	var root map[string]stdjson.RawMessage
-	if err := stdjson.Unmarshal(runtimeTestConfig(1080, "canary.test"), &root); err != nil {
+	oldLease, oldView := f.acquire(t)
+	defer oldLease.Release()
+	occupied, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
 		t.Fatal(err)
 	}
-	root["inbounds"] = stdjson.RawMessage(fmt.Sprintf(`[{"type":"direct","tag":"np-probe-in","listen":"127.0.0.1","listen_port":%d,"network":"udp"}]`, port))
+	defer occupied.Close()
+	port := occupied.LocalAddr().(*net.UDPAddr).Port
+	var root map[string]stdjson.RawMessage
+	if err := stdjson.Unmarshal(original, &root); err != nil {
+		t.Fatal(err)
+	}
+	var inbounds []stdjson.RawMessage
+	if err := stdjson.Unmarshal(root["inbounds"], &inbounds); err != nil {
+		t.Fatal(err)
+	}
+	canary := func(port int) stdjson.RawMessage {
+		return stdjson.RawMessage(fmt.Sprintf(`{"type":"direct","tag":"np-probe-in","listen":"127.0.0.1","listen_port":%d,"network":"udp"}`, port))
+	}
+	root["inbounds"], _ = stdjson.Marshal(append(inbounds, canary(port)))
 	prepend := func(key string, prefix []stdjson.RawMessage) {
 		var object map[string]stdjson.RawMessage
 		if err := stdjson.Unmarshal(root[key], &object); err != nil {
@@ -326,14 +352,43 @@ func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.
 	if err != nil || legacy.Applicable {
 		t.Fatal("legacy gained a new canary", legacy, err)
 	}
-	plan, err := instance.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "actor-a", f.identity(), content, nil, RuntimeClientImpactPolicyExplicit)
-	if err != nil || !plan.Applicable || !plan.ImpactConfirmationRequired {
-		t.Fatal("first canary not planned with explicit ingress impact", plan, err)
+	planFor := func(content []byte, confirm bool) RuntimeConfigPlan {
+		t.Helper()
+		plan, err := instance.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "actor-a", f.identity(), content, nil, RuntimeClientImpactPolicyExplicit)
+		if err != nil || !plan.Applicable || plan.ImpactConfirmationRequired != confirm {
+			t.Fatal("unexpected canary plan or confirmation requirement", plan, err)
+		}
+		return plan
 	}
-	request := RuntimeConfigApply{ContractVersion: 1, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest}
-	operation, err := instance.ApplyRuntimeConfig(context.Background(), "actor-a", request)
-	if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
-		t.Fatal("canary not published", operation, err)
+	apply := func(plan RuntimeConfigPlan) RuntimeConfigOperation {
+		t.Helper()
+		request := RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest}
+		operation, err := instance.ApplyRuntimeConfig(context.Background(), "actor-a", request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return operation
+	}
+	blocked := planFor(content, false)
+	operation := apply(blocked)
+	if operation.Active != blocked.Expected || !strings.HasSuffix(operation.State, "UNAPPLIED") ||
+		!slices.ContainsFunc(operation.Errors, func(problem RuntimePlanError) bool { return problem.Code == "LISTENER_BIND_FAILED" }) {
+		t.Fatal("occupied UDP canary did not fail without publishing", operation)
+	}
+	if err := occupied.Close(); err != nil {
+		t.Fatal(err)
+	}
+	plan := planFor(content, false)
+	if runtimeAcceptedListenerReconnect(plan.Impacts) {
+		t.Fatal("first canary authorized replacing existing ingress", plan.Impacts)
+	}
+	if operation := apply(plan); operation.Active.Revision != plan.Expected.Revision+1 {
+		t.Fatal("canary not published", operation)
+	}
+	newLease, newView := f.acquire(t)
+	defer newLease.Release()
+	if oldID := oldView.componentIDs["inbound:mixed-in"]; oldID == (adapter.RuntimeResourceID{}) || newView.componentIDs["inbound:mixed-in"] != oldID {
+		t.Fatal("first canary replaced an unrelated listener")
 	}
 	client := &mdns.Client{Net: "udp", Timeout: time.Second}
 	for _, row := range []struct {
@@ -347,6 +402,13 @@ func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.
 			t.Fatal("published canary escaped closed DNS prefix", answer, err)
 		}
 	}
+	root["inbounds"], _ = stdjson.Marshal(append(inbounds, canary(port%65535+1)))
+	replacement, err := stdjson.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planFor(replacement, true)
+	planFor(original, true)
 }
 
 func TestRuntimeClientTunRejectsUnimplementedFieldsDespiteStableTag(t *testing.T) {

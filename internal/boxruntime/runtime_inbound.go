@@ -5,6 +5,7 @@ import (
 	"context"
 	stdjson "encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"runtime"
@@ -247,6 +248,24 @@ func runtimeClientCanaryShape(item map[string]stdjson.RawMessage) bool {
 		runtimeResourceString(item["tag"]) == "np-probe-in" &&
 		runtimeResourceString(item["network"]) == "udp" &&
 		runtimeResourceString(item["listen"]) == "127.0.0.1" && runtimeClientPort(item["listen_port"])
+}
+
+func runtimeOnlyAddsClientCanary(before, after stdjson.RawMessage) bool {
+	previous, previousOK := runtimeClientInboundInventory(before)
+	next, nextOK := runtimeClientInboundInventory(after)
+	if !previousOK || !nextOK || len(next) != len(previous)+1 || !runtimeClientCanaryShape(next[len(previous)]) {
+		return false
+	}
+	// The generator appends one canary. With unique tags, an identical prefix
+	// proves no existing listener (including a canary) was replaced or removed.
+	for index, existing := range previous {
+		if !maps.EqualFunc(existing, next[index], func(left, right stdjson.RawMessage) bool {
+			return bytes.Equal(left, right)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func runtimeClientCanaryInbound(item option.Inbound) bool {
