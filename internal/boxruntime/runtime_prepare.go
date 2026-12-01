@@ -200,14 +200,14 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			switch {
 			case c.stopped || c.resourceSequence == math.MaxUint64:
 				admissionErr = errors.New("runtime resource admission stopped")
-			case len(c.catalog) >= runtimeResourceLimit:
+			case c.runtimeCatalogFullLocked(prepared):
 				retiring := 0
 				for _, record := range c.plans {
 					if record.operation != nil && (record.operation.RetirementState == "PENDING" || record.operation.RetirementState == "DRAINING" || record.operation.RetirementState == "UNKNOWN") {
 						retiring++
 					}
 				}
-				admissionErr = fmt.Errorf("runtime resource capacity exhausted: catalog=%d current=%d created=%d reused=%d pending=%d retained=%d retiring=%d", len(c.catalog), len(c.resources), len(owned), len(prepared.resources)-len(owned), len(cohorts)-i, len(c.catalog)-len(c.resources)-len(prepared.created), retiring)
+				admissionErr = fmt.Errorf("runtime resource capacity exhausted: catalog=%d current=%d created=%d reused=%d pending=%d retained=%d retiring=%d %s", len(c.catalog), len(c.resources), len(owned), len(prepared.resources)-len(owned), len(cohorts)-i, len(c.catalog)-len(c.resources)-len(prepared.created), retiring, c.runtimeCatalogPressureLocked(prepared))
 			}
 			if admissionErr != nil {
 				c.access.Unlock()

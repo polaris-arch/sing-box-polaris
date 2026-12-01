@@ -240,15 +240,31 @@ func TestRuntimeCapacityDiagnosticCountsOnlyUnconfirmedRetirements(t *testing.T)
 	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "example.org"), nil)
 	f.start(t)
 	c := f.box.runtime
+	barrier := newRuntimeTestBarrier()
+	t.Cleanup(barrier.open)
+	closeFailure := errors.New("fixture cleanup failure")
+	closeCallbacks := []func() error{
+		func() error { barrier.block(); return nil },
+		func() error { return closeFailure },
+		nil,
+	}
+	var retained []*runtimegraph.ResourceOwner
 	c.access.Lock()
 	for seq := uint64(1); len(c.catalog) < runtimeResourceLimit; seq++ {
 		id := adapter.RuntimeResourceID{Incarnation: "capacity-diagnostic", Sequence: seq}
-		owner, err := runtimegraph.NewResourceOwner(context.Background(), id, nil, func() error { return nil })
+		var closeFn func() error
+		if seq <= uint64(len(closeCallbacks)) {
+			closeFn = closeCallbacks[seq-1]
+		}
+		owner, err := runtimegraph.NewResourceOwner(t.Context(), id, nil, closeFn)
 		if err != nil {
 			c.access.Unlock()
 			t.Fatal(err)
 		}
 		c.catalog[id] = &runtimeResource{id: id, owner: owner}
+		if seq <= uint64(len(closeCallbacks)) {
+			retained = append(retained, owner)
+		}
 	}
 	// Failed and rejected receipts carry no retirement state; only unconfirmed
 	// retirements of published generations are charged as retiring.
@@ -262,7 +278,26 @@ func TestRuntimeCapacityDiagnosticCountsOnlyUnconfirmedRetirements(t *testing.T)
 	} {
 		c.plans[fmt.Sprint("capacity-diagnostic-", index)] = &runtimePlanRecord{operation: &state}
 	}
+	unreferenced := len(c.catalog) - len(c.resources) - len(retained)
 	c.access.Unlock()
+	closing, failed, held := retained[0], retained[1], retained[2]
+	t.Cleanup(func() {
+		c.access.Lock()
+		delete(c.catalog, failed.ID())
+		c.access.Unlock()
+	})
+	lease, err := held.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+	held.Seal()
+	closing.Seal()
+	runtimeTestWait(t, barrier.entered, "retiring owner close")
+	failed.Seal()
+	if err := failed.WaitClosed(runtimeTestContext(t)); !errors.Is(err, closeFailure) {
+		t.Fatal(err)
+	}
 	var options option.Options
 	if err := json.UnmarshalContext(f.ctx, runtimeTestConfig(1081, "example.org"), &options); err != nil {
 		t.Fatal(err)
@@ -273,8 +308,35 @@ func TestRuntimeCapacityDiagnosticCountsOnlyUnconfirmedRetirements(t *testing.T)
 	if prepared != nil {
 		prepared.abort()
 	}
-	if err == nil || !strings.Contains(err.Error(), " retiring=3") {
+	want := fmt.Sprintf(" retiring=3 retained_referenced=1 retained_closing=1 retained_closed=0 retained_quarantined=1 retained_unreadable=0 retained_unreferenced=%d", unreferenced)
+	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("unexpected capacity diagnostic: %v", err)
+	}
+
+	// Order the next preparation's initial prune before the close completes.
+	next := &preparedRuntimeGraph{}
+	c.access.Lock()
+	c.pruneRuntimeCatalogLocked()
+	fullBeforeClose := len(c.catalog) == runtimeResourceLimit
+	c.access.Unlock()
+	if !fullBeforeClose {
+		t.Fatal("initial prune removed an owner that was still closing")
+	}
+	barrier.open()
+	if err := closing.WaitClosed(runtimeTestContext(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	c.access.Lock()
+	defer c.access.Unlock()
+	if !c.runtimeCatalogFullLocked(prepared) || !strings.Contains(c.runtimeCatalogPressureLocked(prepared), "retained_closed=1") {
+		t.Fatal("a second allocation attempt in the same preparation rescanned the catalog")
+	}
+	if c.runtimeCatalogFullLocked(next) || len(c.catalog) != runtimeResourceLimit-1 {
+		t.Fatal("capacity check did not reclaim the successfully closed owner")
+	}
+	if c.catalog[closing.ID()] != nil || c.catalog[held.ID()] == nil || c.catalog[failed.ID()] == nil {
+		t.Fatal("capacity recheck did not respect owner completion")
 	}
 }
 

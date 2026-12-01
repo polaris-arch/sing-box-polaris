@@ -343,7 +343,7 @@ func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []ru
 			break
 		}
 	}
-	if resource == nil && (c.stopped || len(c.catalog) >= runtimeResourceLimit || c.resourceSequence == math.MaxUint64) {
+	if resource == nil && (c.stopped || c.resourceSequence == math.MaxUint64 || c.runtimeCatalogFullLocked(g)) {
 		c.access.Unlock()
 		return errors.New("source producer resource capacity exhausted")
 	}

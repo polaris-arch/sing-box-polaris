@@ -3,6 +3,7 @@ package boxruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -160,6 +161,7 @@ type preparedRuntimeGraph struct {
 	view                     *runtimeView
 	resources                []*runtimeResource
 	created                  []*runtimeResource
+	catalogRechecked         bool
 	construction             []adapter.RuntimeResourceLease
 	activate                 []func()
 	abortOnce                sync.Once
@@ -269,4 +271,47 @@ func (c *runtimeCoordinator) pruneRuntimeCatalogLocked() {
 		default:
 		}
 	}
+}
+
+// Close workers may finish after preparation's initial prune. Recheck once
+// across all allocations in this preparation without joining any worker.
+func (c *runtimeCoordinator) runtimeCatalogFullLocked(g *preparedRuntimeGraph) bool {
+	if len(c.catalog) >= runtimeResourceLimit && !g.catalogRechecked {
+		g.catalogRechecked = true
+		c.pruneRuntimeCatalogLocked()
+	}
+	return len(c.catalog) >= runtimeResourceLimit
+}
+
+// Sample the excess beyond the current and candidate resources. The catalog
+// is fixed under access, but individual owners can still make progress.
+func (c *runtimeCoordinator) runtimeCatalogPressureLocked(g *preparedRuntimeGraph) string {
+	member := make(map[*runtimeResource]bool, len(c.resources)+len(g.created))
+	for _, resources := range [][]*runtimeResource{c.resources, g.created} {
+		for _, resource := range resources {
+			member[resource] = true
+		}
+	}
+	var referenced, closing, closed, quarantined, unreadable, unreferenced int
+	for _, resource := range c.catalog {
+		if member[resource] {
+			continue
+		}
+		snapshot := resource.owner.CleanupSnapshot()
+		switch {
+		case !snapshot.Available:
+			unreadable++
+		case snapshot.Failed:
+			quarantined++
+		case snapshot.Closing():
+			closing++
+		case snapshot.Closed():
+			closed++
+		case snapshot.References != 0:
+			referenced++
+		default:
+			unreferenced++
+		}
+	}
+	return fmt.Sprintf("retained_referenced=%d retained_closing=%d retained_closed=%d retained_quarantined=%d retained_unreadable=%d retained_unreferenced=%d", referenced, closing, closed, quarantined, unreadable, unreferenced)
 }

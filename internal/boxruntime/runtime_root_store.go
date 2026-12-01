@@ -32,7 +32,7 @@ func (s *Box) prepareRuntimeRootStore(ctx context.Context, g *preparedRuntimeGra
 			break
 		}
 	}
-	if resource == nil && (c.stopped || len(c.catalog) >= runtimeResourceLimit || c.resourceSequence == math.MaxUint64) {
+	if resource == nil && (c.stopped || c.resourceSequence == math.MaxUint64 || c.runtimeCatalogFullLocked(g)) {
 		c.access.Unlock()
 		return errors.New("certificate store resource capacity exhausted")
 	}

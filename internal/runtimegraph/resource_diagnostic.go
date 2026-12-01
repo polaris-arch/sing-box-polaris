@@ -10,6 +10,14 @@ type ResourceCleanupSnapshot struct {
 	Failed       bool
 }
 
+func (s ResourceCleanupSnapshot) Closing() bool {
+	return s.Available && s.State == uint8(resourceClosing)
+}
+
+func (s ResourceCleanupSnapshot) Closed() bool {
+	return s.Available && s.State == uint8(resourceClosed)
+}
+
 func (o *ResourceOwner) CleanupSnapshot() ResourceCleanupSnapshot {
 	r := o.owner
 	if !r.mu.TryLock() {
