@@ -30,15 +30,17 @@ import (
 
 func TestGoAndroidTunHandoverKeepsTCPFlow(t *testing.T) {
 	for _, testCase := range []struct {
-		name       string
-		failOpen   bool
-		failEpoll  bool
-		failAttach bool
+		name        string
+		failOpen    bool
+		failEpoll   bool
+		failAttach  bool
+		failRestore bool
 	}{
 		{name: "replacement"},
 		{name: "restore_after_epoll_add_failure", failEpoll: true},
 		{name: "restore_after_opener_error", failOpen: true},
 		{name: "restore_after_attachment_callback_error", failAttach: true},
+		{name: "restore_callback_error_is_not_success", failEpoll: true, failRestore: true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			oldOwner, oldPeer := newTunHandoverSocketPair(t)
@@ -94,6 +96,7 @@ func TestGoAndroidTunHandoverKeepsTCPFlow(t *testing.T) {
 				writeTunHandoverTCP(t, peer, flow, clientSeq, serverSeq, header.TCPFlagAck, "")
 			}
 			exchange(oldPeer, "old request", "old reply")
+			oldClientEnd, oldServerEnd := clientSeq, serverSeq
 
 			var opens []bool
 			wantOpens := []bool{false}
@@ -133,14 +136,15 @@ func TestGoAndroidTunHandoverKeepsTCPFlow(t *testing.T) {
 					return err
 				}
 				attached = append(attached, stat.Ino)
-				if testCase.failAttach && len(attached) == 1 {
+				if testCase.failRestore || (testCase.failAttach && len(attached) == 1) {
 					return unix.EIO
 				}
 				return nil
 			})
-			if err != nil || changed == wantRestore || !slices.Equal(opens, wantOpens) {
+			if changed == wantRestore || !slices.Equal(opens, wantOpens) {
 				t.Fatalf("handover changed=%v err=%v open(restore)=%v", changed, err, opens)
 			}
+			handoverErr := err
 			var wantInodes []uint64
 			for _, fd := range wantAttached {
 				var stat unix.Stat_t
@@ -151,6 +155,15 @@ func TestGoAndroidTunHandoverKeepsTCPFlow(t *testing.T) {
 			}
 			if !slices.Equal(attached, wantInodes) {
 				t.Fatalf("attached descriptor inodes %v, want %v", attached, wantInodes)
+			}
+			if testCase.failRestore {
+				if !errors.Is(handoverErr, unix.EPERM) || !errors.Is(handoverErr, unix.EIO) {
+					t.Fatalf("unconfirmed restore lost the original or restore error: %v", handoverErr)
+				}
+				return
+			}
+			if handoverErr != nil {
+				t.Fatal(handoverErr)
 			}
 			if len(stack.engines) != 1 || stack.engines[0] != engine || conn.engine != engine {
 				t.Fatal("handover replaced the running TCP engine")
@@ -163,8 +176,25 @@ func TestGoAndroidTunHandoverKeepsTCPFlow(t *testing.T) {
 				t.Fatal(err)
 			}
 			var buffer [1500]byte
-			if n, err := oldPeer.Read(buffer[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("retired FD produced %d bytes, err=%v", n, err)
+			for {
+				n, err := oldPeer.Read(buffer[:])
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				parsed, valid := parseForwardPacket(buffer[:n])
+				if !valid || parsed.flowKey() != flow.reversed() {
+					t.Fatalf("unexpected packet from retired FD: %v", parsed.flowKey())
+				}
+				segment := header.TCP(parsed.transport)
+				// The peer can still have an ACK queued by the last old-path transfer.
+				if len(segment.Payload()) != 0 || segment.Flags() != header.TCPFlagAck ||
+					int32(segment.SequenceNumber()-oldServerEnd) > 0 || int32(segment.AckNumber()-oldClientEnd) > 0 {
+					t.Fatalf("retired FD sent segment after handover: seq=%d ack=%d flags=%s payload=%d", segment.SequenceNumber(), segment.AckNumber(), segment.Flags(), len(segment.Payload()))
+				}
+				t.Logf("old path retained a pure ACK at seq offset %d and ack offset %d", int32(segment.SequenceNumber()-oldServerEnd), int32(segment.AckNumber()-oldClientEnd))
 			}
 		})
 	}
