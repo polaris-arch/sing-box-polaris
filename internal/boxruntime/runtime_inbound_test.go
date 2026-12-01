@@ -5,6 +5,7 @@ import (
 	stdjson "encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/listener"
 	C "github.com/sagernet/sing-box/constant"
@@ -19,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/mixed"
+	"github.com/sagernet/sing-box/protocol/wireguard"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 
@@ -260,7 +263,13 @@ func TestRuntimeClientMixedPublicPlanAndOccupiedPortRollback(t *testing.T) {
 func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T) {
 	f, _ := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "canary.test"), nil)
 	direct.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
+	wireguard.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](f.ctx).(*endpoint.Registry))
 	valid := `{"inbounds":[{"type":"direct","tag":"np-probe-in","listen":"127.0.0.1","listen_port":12345,"network":"udp"}],"route":{"rules":[{"inbound":["np-probe-in"],"action":"hijack-dns"}]},"dns":{"rules":[{"inbound":["np-probe-in"],"domain":["p0.np-canary.polaris.invalid"],"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},{"inbound":["np-probe-in"],"action":"predefined","rcode":"REFUSED"}]}}`
+	withMeshPrefix := func(section, rule string) string {
+		content := strings.Replace(valid, `"inbounds":`, `"endpoints":[{"type":"wireguard","tag":"mesh-endpoint"}],"inbounds":`, 1)
+		head := `"` + section + `":{"rules":[`
+		return strings.Replace(content, head, head+rule+",", 1)
+	}
 	for _, test := range []struct {
 		name, content string
 		valid         bool
@@ -270,14 +279,16 @@ func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T
 		{"wrong route", strings.Replace(valid, "hijack-dns", "reject", 1), false},
 		{"foreign domain", strings.ReplaceAll(valid, "p0.np-canary.polaris.invalid", "external.example"), false},
 		{"public UDP", strings.Replace(valid, "127.0.0.1", "0.0.0.0", 1), false},
+		{"inverted ingress", withMeshPrefix("route", `{"inbound":"mesh-endpoint","invert":true,"action":"reject","no_drop":true}`), false},
+		{"mixed ingress", withMeshPrefix("route", `{"inbound":["mesh-endpoint","np-probe-in"],"action":"reject","no_drop":true}`), false},
+		{"unknown ingress", withMeshPrefix("route", `{"inbound":"unrelated","action":"reject","no_drop":true}`), false},
+		{"wide DNS", withMeshPrefix("dns", `{"query_type":"A","action":"reject","no_drop":true}`), false},
+		{"unknown DNS shape", withMeshPrefix("dns", `{"inbound":"mesh-endpoint","action":"reject","no_drop":true,"clash_mode":"Direct"}`), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var next option.Options
 			if err := json.UnmarshalContext(f.ctx, []byte(test.content), &next); err != nil {
-				if test.valid {
-					t.Fatal(err)
-				}
-				return
+				t.Fatal(err)
 			}
 			if got := len(runtimeClientCanaryProblems(f.ctx, next)) == 0; got != test.valid {
 				t.Fatal("canary route/REFUSED custody mismatch", got)
@@ -289,6 +300,11 @@ func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T
 // Exercise the real direct UDP listener, graph route hijack and DNS prefix
 // when adding and retiring the only canary.
 func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.T) {
+	t.Run("standalone", func(t *testing.T) { runRuntimeClientCanaryPublicPlan(t, false) })
+	t.Run("behind_mesh_ingress_policy", func(t *testing.T) { runRuntimeClientCanaryPublicPlan(t, true) })
+}
+
+func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy bool) {
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "canary.test"), nil)
 	registry := service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry)
 	direct.RegisterInbound(registry)
@@ -296,6 +312,30 @@ func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.
 	clientShapeUseDirect(&options)
 	mixedPort := runtimeClientFreePort(t)
 	options.Inbounds = []option.Inbound{{Type: C.TypeMixed, Tag: "mixed-in", Options: clientShapeMixedOptions(t, "127.0.0.1", mixedPort)}}
+	routeHead, dnsHead := 0, 0
+	if meshPolicy {
+		wireguard.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](f.ctx).(*endpoint.Registry))
+		options.Endpoints = []option.Endpoint{{Type: C.TypeWireGuard, Tag: "mesh-endpoint", Options: &option.WireGuardEndpointOptions{
+			Address: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}, PrivateKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", OnDemand: true,
+		}}}
+		// App apply_mesh_inbound_policies output: local grant, endpoint
+		// terminal rejection, and its independent DNS terminal rejection.
+		var route []option.Rule
+		var dns []option.DNSRule
+		if err := json.Unmarshal([]byte(`[
+			{"inbound":["mesh-endpoint"],"source_ip_cidr":["192.0.2.2/32"],"ip_cidr":["127.0.0.1/32","::1/128"],"network":["tcp"],"port":[443],"action":"route","outbound":"direct"},
+			{"inbound":["mesh-endpoint"],"ip_cidr":["127.0.0.0/8","::1/128","::ffff:127.0.0.0/104","0.0.0.0/32","::/128","::ffff:0.0.0.0/128"],"action":"reject","no_drop":true},
+			{"inbound":["mesh-endpoint"],"action":"reject","no_drop":true}
+		]`), &route); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(`[{"inbound":["mesh-endpoint"],"action":"reject","method":"default","no_drop":true}]`), &dns); err != nil {
+			t.Fatal(err)
+		}
+		options.Route.Rules = append(route, options.Route.Rules...)
+		options.DNS.Rules = append(dns, options.DNS.Rules...)
+		routeHead, dnsHead = len(route), len(dns)
+	}
 	original, err := json.MarshalContext(f.ctx, options.Options)
 	if err != nil {
 		t.Fatal(err)
@@ -327,18 +367,18 @@ func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.
 		return stdjson.RawMessage(fmt.Sprintf(`{"type":"direct","tag":"np-probe-in","listen":"127.0.0.1","listen_port":%d,"network":"udp"}`, port))
 	}
 	root["inbounds"], _ = stdjson.Marshal(append(inbounds, canary(port)))
-	prepend := func(key string, prefix []stdjson.RawMessage) {
+	prepend := func(key string, preceding int, prefix []stdjson.RawMessage) {
 		var object map[string]stdjson.RawMessage
 		if err := stdjson.Unmarshal(root[key], &object); err != nil {
 			t.Fatal(err)
 		}
 		var previous []stdjson.RawMessage
 		_ = stdjson.Unmarshal(object["rules"], &previous)
-		object["rules"], _ = stdjson.Marshal(append(prefix, previous...))
+		object["rules"], _ = stdjson.Marshal(slices.Insert(previous, preceding, prefix...))
 		root[key], _ = stdjson.Marshal(object)
 	}
-	prepend("route", []stdjson.RawMessage{stdjson.RawMessage(`{"inbound":["np-probe-in"],"action":"hijack-dns"}`)})
-	prepend("dns", []stdjson.RawMessage{
+	prepend("route", routeHead, []stdjson.RawMessage{stdjson.RawMessage(`{"inbound":["np-probe-in"],"action":"hijack-dns"}`)})
+	prepend("dns", dnsHead, []stdjson.RawMessage{
 		stdjson.RawMessage(`{"inbound":["np-probe-in"],"domain":["p0.np-canary.polaris.invalid"],"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]}`),
 		stdjson.RawMessage(`{"inbound":["np-probe-in"],"action":"predefined","rcode":"REFUSED"}`),
 	})

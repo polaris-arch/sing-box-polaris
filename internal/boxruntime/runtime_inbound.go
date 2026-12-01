@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	boxService "github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/common/listener"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing/common/json"
@@ -500,7 +501,9 @@ func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring b
 		var parent struct {
 			Rules []map[string]stdjson.RawMessage
 		}
-		_ = stdjson.Unmarshal(raw, &parent)
+		if stdjson.Unmarshal(raw, &parent) != nil {
+			return nil
+		}
 		return parent.Rules
 	}
 	tags := func(raw stdjson.RawMessage) bool {
@@ -508,10 +511,31 @@ func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring b
 		return ok && len(list) == 1 && list[0] == "np-probe-in"
 	}
 	route := rules(root["route"])
+	dns := rules(root["dns"])
+	if len(route) == 0 || len(dns) == 0 {
+		return false
+	}
+	if !tags(route[0]["inbound"]) || !tags(dns[0]["inbound"]) {
+		endpoints, valid := runtimeClientInboundInventory(root["endpoints"])
+		if !valid {
+			return false
+		}
+		userspace := make(map[string]bool)
+		for _, endpoint := range endpoints {
+			switch runtimeResourceString(endpoint["type"]) {
+			case C.TypeWireGuard, C.TypeTailscale, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeMASQUEClient:
+				if string(endpoint["system"]) != "true" && string(endpoint["system_interface"]) != "true" {
+					userspace[runtimeResourceString(endpoint["tag"])] = true
+				}
+			}
+		}
+		route = runtimeSkipClientMeshPolicy(route, userspace, false)
+		dns = runtimeSkipClientMeshPolicy(dns, userspace, true)
+	}
 	if len(route) == 0 || len(route[0]) != 2 || !tags(route[0]["inbound"]) || runtimeResourceString(route[0]["action"]) != "hijack-dns" {
 		return false
 	}
-	for _, rule := range rules(root["dns"]) {
+	for _, rule := range dns {
 		if !tags(rule["inbound"]) || runtimeResourceString(rule["action"]) != "predefined" {
 			return false
 		}
@@ -540,6 +564,51 @@ func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring b
 		}
 	}
 	return false
+}
+
+// The App puts userspace mesh policy first. A supported rule's positive
+// singleton inbound matcher cannot match the separate loopback canary.
+func runtimeSkipClientMeshPolicy(rules []map[string]stdjson.RawMessage, endpoints map[string]bool, dns bool) []map[string]stdjson.RawMessage {
+	for index, rule := range rules {
+		inbound, ok := runtimeResourceList(rule["inbound"])
+		if !ok || len(inbound) != 1 || inbound[0] == "np-probe-in" || !endpoints[inbound[0]] {
+			return rules[index:]
+		}
+		switch runtimeResourceString(rule["action"]) {
+		case C.RuleActionTypeReject:
+			if string(rule["no_drop"]) != "true" ||
+				(len(rule["method"]) != 0 && runtimeResourceString(rule["method"]) != C.RuleActionRejectMethodDefault) {
+				return rules[index:]
+			}
+			for key := range rule {
+				switch key {
+				case "inbound", "action", "method", "no_drop":
+				case "ip_cidr":
+					if dns {
+						return rules[index:]
+					}
+				default:
+					return rules[index:]
+				}
+			}
+		case "", C.RuleActionTypeRoute:
+			if dns || runtimeResourceString(rule["outbound"]) != "direct" ||
+				len(rule["source_ip_cidr"]) == 0 || len(rule["ip_cidr"]) == 0 || len(rule["network"]) == 0 ||
+				(len(rule["port"]) == 0) == (len(rule["port_range"]) == 0) {
+				return rules[index:]
+			}
+			for key := range rule {
+				switch key {
+				case "inbound", "action", "outbound", "source_ip_cidr", "ip_cidr", "network", "port", "port_range":
+				default:
+					return rules[index:]
+				}
+			}
+		default:
+			return rules[index:]
+		}
+	}
+	return nil
 }
 
 // Keep structural handoff refusal distinct from an actual failed native bind.
