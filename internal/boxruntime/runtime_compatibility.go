@@ -217,15 +217,21 @@ func runtimeConfigCompatibilityWithClientImpactPolicy(ctx context.Context, previ
 				}
 			}
 		}
-		if path == "inbounds" && policy == RuntimeClientImpactPolicyExplicit && runtimeOnlyAddsClientCanary(before["inbounds"], after["inbounds"]) {
-			impact.Reason = "add a dedicated loopback UDP canary without replacing existing ingress"
-		} else if path == "inbounds" {
-			impact.ReconnectRequired = true
-			impact.Reason = "local listener handoff may require exclusive socket rebind; compensation can require reconnect"
-			impact.AffectedSessionClasses = []string{"changed ingress admissions", "affected UDP associations"}
-			if policy == RuntimeClientImpactPolicyExplicit && runtimeClientTunInventoryChanged(before["inbounds"], after["inbounds"]) {
-				impact.Reason = "replace the TUN device or original provider FD/settings; compensation cannot restore reset sessions"
-				impact.AffectedSessionClasses = []string{"existing TUN TCP flows", "existing TUN UDP associations", "changed ingress admissions"}
+		if path == "inbounds" {
+			switch {
+			case policy == RuntimeClientImpactPolicyExplicit && runtimeOnlyAddsClientCanary(before["inbounds"], after["inbounds"]):
+				impact.Reason = "add a dedicated loopback UDP canary without replacing existing ingress"
+			case policy == RuntimeClientImpactPolicyExplicit && runtimeOnlyRemovesClientCanary(before, after):
+				impact.Reason = "retire the dedicated loopback UDP canary after publication without rebinding existing ingress"
+				impact.retireClientCanary = true
+			default:
+				impact.ReconnectRequired = true
+				impact.Reason = "local listener handoff may require exclusive socket rebind; compensation can require reconnect"
+				impact.AffectedSessionClasses = []string{"changed ingress admissions", "affected UDP associations"}
+				if policy == RuntimeClientImpactPolicyExplicit && runtimeClientTunInventoryChanged(before["inbounds"], after["inbounds"]) {
+					impact.Reason = "replace the TUN device or original provider FD/settings; compensation cannot restore reset sessions"
+					impact.AffectedSessionClasses = []string{"existing TUN TCP flows", "existing TUN UDP associations", "changed ingress admissions"}
+				}
 			}
 		}
 		if path == "http_clients" || path == "route" {

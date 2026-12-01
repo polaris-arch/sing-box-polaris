@@ -9,12 +9,14 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter/inbound"
 	boxService "github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
 )
@@ -37,7 +39,7 @@ func runtimeResourceListeners(resources []*runtimeResource) []*listener.Listener
 // Stage pauses only replaced/removed ingress. Retained listeners continue to
 // admit against the stable current-graph gateway. All physical bind effects
 // precede publication and remain owned by the compensation record on failure.
-func (s *Box) stageRuntimeListeners(ctx context.Context, g *preparedRuntimeGraph, allowReconnect bool) error {
+func (s *Box) stageRuntimeListeners(ctx context.Context, g *preparedRuntimeGraph, impacts []RuntimeImpact) error {
 	current := make(map[*runtimeResource]bool, len(g.resources))
 	for _, r := range g.resources {
 		current[r] = true
@@ -55,7 +57,9 @@ func (s *Box) stageRuntimeListeners(ctx context.Context, g *preparedRuntimeGraph
 	}
 	previous := runtimeResourceListeners(replaced)
 	next := runtimeResourceListeners(g.created)
-	if len(previous) == 0 && len(next) == 0 {
+	allowReconnect := runtimeAcceptedListenerReconnect(impacts)
+	retireCanary := !allowReconnect && slices.ContainsFunc(impacts, func(impact RuntimeImpact) bool { return impact.retireClientCanary })
+	if !retireCanary && len(previous) == 0 && len(next) == 0 {
 		return nil
 	}
 	// Include unchanged occupancy in validation, without pausing its ingress.
@@ -63,7 +67,31 @@ func (s *Box) stageRuntimeListeners(ctx context.Context, g *preparedRuntimeGraph
 	if _, err := listener.PlanListenerSet(nil, all); err != nil {
 		return runtimeListenerPreparationError(err)
 	}
-	transaction, err := listener.ReserveListenerSet(previous, next, allowReconnect)
+	var transaction *listener.ListenerSetTransaction
+	var err error
+	if retireCanary {
+		// Honor the plan only for the actual removed Direct socket. A dependency
+		// change can rebuild listeners even when their declared options match.
+		if len(previous) != 1 || len(next) != 0 {
+			return errors.New("private canary withdrawal requires exactly one retiring listener")
+		}
+		for _, resource := range replaced {
+			component := resource.components["inbound:np-probe-in"]
+			if component == nil {
+				continue
+			}
+			canary, ok := component.inbound.(*direct.Inbound)
+			if ok && slices.Contains(canary.RuntimeListeners(), previous[0]) {
+				transaction, err = listener.ReserveUDPListenerRetirement(previous[0])
+			}
+			break
+		}
+		if transaction == nil && err == nil {
+			return errors.New("retiring UDP listener has no private canary owner")
+		}
+	} else {
+		transaction, err = listener.ReserveListenerSet(previous, next, allowReconnect)
+	}
 	if err != nil {
 		return runtimeListenerPreparationError(err)
 	}
@@ -268,6 +296,29 @@ func runtimeOnlyAddsClientCanary(before, after stdjson.RawMessage) bool {
 	return true
 }
 
+func runtimeOnlyRemovesClientCanary(before, after map[string]stdjson.RawMessage) bool {
+	if !runtimeOnlyAddsClientCanary(after["inbounds"], before["inbounds"]) || !runtimeClientCanaryClosedDNS(before, true) {
+		return false
+	}
+	return !runtimeClientCanaryRuleReference(after["route"]) && !runtimeClientCanaryRuleReference(after["dns"])
+}
+
+func runtimeClientCanaryRuleReference(section stdjson.RawMessage) bool {
+	if !bytes.Contains(section, []byte(`"np-probe-in"`)) {
+		return false
+	}
+	type rule struct {
+		Inbound badoption.Listable[string] `json:"inbound"`
+		Rules   []rule                     `json:"rules"`
+	}
+	var visit func(rule) bool
+	visit = func(r rule) bool {
+		return slices.Contains(r.Inbound, "np-probe-in") || slices.ContainsFunc(r.Rules, visit)
+	}
+	var root rule
+	return stdjson.Unmarshal(section, &root) != nil || visit(root)
+}
+
 func runtimeClientCanaryInbound(item option.Inbound) bool {
 	encoded, err := json.MarshalContext(context.Background(), &item)
 	var fields map[string]stdjson.RawMessage
@@ -438,9 +489,13 @@ func runtimeClientCanaryProblems(ctx context.Context, options option.Options) []
 	problem := []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "inbounds", DependencyPath: []string{"canary.dns_custody"}, Message: "network canary requires the original hijack and terminal REFUSED rule prefix"}}
 	encoded, err := json.MarshalContext(ctx, options)
 	var root map[string]stdjson.RawMessage
-	if err != nil || stdjson.Unmarshal(encoded, &root) != nil {
+	if err != nil || stdjson.Unmarshal(encoded, &root) != nil || !runtimeClientCanaryClosedDNS(root, false) {
 		return problem
 	}
+	return nil
+}
+
+func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring bool) bool {
 	rules := func(raw stdjson.RawMessage) []map[string]stdjson.RawMessage {
 		var parent struct {
 			Rules []map[string]stdjson.RawMessage
@@ -454,26 +509,37 @@ func runtimeClientCanaryProblems(ctx context.Context, options option.Options) []
 	}
 	route := rules(root["route"])
 	if len(route) == 0 || len(route[0]) != 2 || !tags(route[0]["inbound"]) || runtimeResourceString(route[0]["action"]) != "hijack-dns" {
-		return problem
+		return false
 	}
 	for _, rule := range rules(root["dns"]) {
 		if !tags(rule["inbound"]) || runtimeResourceString(rule["action"]) != "predefined" {
-			return problem
+			return false
 		}
 		if runtimeResourceString(rule["rcode"]) == "REFUSED" && len(rule) == 3 {
-			return nil
+			return true
 		}
 		domains, ok := runtimeResourceList(rule["domain"])
 		if !ok || len(domains) != 1 || !strings.HasSuffix(domains[0], ".np-canary.polaris.invalid") {
-			return problem
+			return false
+		}
+		if retiring {
+			// Eligibility of existing files stays unchanged. Automatic
+			// retirement requires a positive App canary matcher and known fields.
+			for key := range rule {
+				switch key {
+				case "inbound", "domain", "dns_server_address", "dns_search_domain", "action", "rcode", "answer":
+				default:
+					return false
+				}
+			}
 		}
 		switch runtimeResourceString(rule["rcode"]) {
 		case "NOERROR", "NXDOMAIN":
 		default:
-			return problem
+			return false
 		}
 	}
-	return problem
+	return false
 }
 
 // Keep structural handoff refusal distinct from an actual failed native bind.

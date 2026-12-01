@@ -22,6 +22,7 @@ type RuntimeImpact struct {
 	Reason                 string   `json:"reason"`
 	AffectedSessionClasses []string `json:"affected_session_classes"`
 	ReconnectRequired      bool     `json:"reconnect_required"`
+	retireClientCanary     bool     // private authority from the accepted plan
 }
 type (
 	RuntimePlanError struct {

@@ -153,7 +153,7 @@ func (s *Box) startRuntime() error {
 	if err := s.stageRuntimeTun(c.ctx, prepared, false); err != nil {
 		return err
 	}
-	if err := s.stageRuntimeListeners(c.ctx, prepared, false); err != nil {
+	if err := s.stageRuntimeListeners(c.ctx, prepared, nil); err != nil {
 		return err
 	}
 	if err := prepared.stageRuntimePostBindEffects(c.ctx); err != nil {

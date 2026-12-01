@@ -124,7 +124,6 @@ func planListenerSetMode(previous, next []*Listener, standalone bool) (*Listener
 			t.impact.Reasons = append(t.impact.Reasons, "old ordinary or non-interruptible socket requires local handoff; exclusive IPv6 ingress is retained until publication")
 		}
 	}
-	t.retirement = newListenerRetirement(previous, t.holdOld)
 	return t, nil
 }
 
@@ -145,10 +144,31 @@ func reserveListenerSetMode(previous, next []*Listener, allowLocalReconnect, sta
 	if err != nil {
 		return nil, err
 	}
+	return t.reserve(allowLocalReconnect)
+}
+
+// ReserveUDPListenerRetirement pauses a single UDP-only listener without
+// releasing its socket until publication. The caller owns the listener's scope.
+func ReserveUDPListenerRetirement(previous *Listener) (*ListenerSetTransaction, error) {
+	t, err := planListenerSet([]*Listener{previous}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(previous.network) != 1 || !hasRuntimeUDP(previous) || len(previous.runtimeTCPMembers()) != 0 {
+		return nil, errors.New("deferred listener retirement requires a bound UDP-only socket")
+	}
+	delete(t.releaseOld, previous)
+	t.holdOld[previous] = true
+	t.impact = ListenerSetImpact{}
+	return t.reserve(false)
+}
+
+func (t *ListenerSetTransaction) reserve(allowLocalReconnect bool) (*ListenerSetTransaction, error) {
 	if t.impact.LocalReconnect && !allowLocalReconnect {
 		return nil, errors.New("listener set requires explicit local-reconnect impact acceptance")
 	}
-	all := append(append([]*Listener(nil), previous...), next...)
+	t.retirement = newListenerRetirement(t.previous, t.holdOld)
+	all := append(append([]*Listener(nil), t.previous...), t.next...)
 	replacementReservations.Lock()
 	defer replacementReservations.Unlock()
 	for _, l := range all {
@@ -159,7 +179,7 @@ func reserveListenerSetMode(previous, next []*Listener, allowLocalReconnect, sta
 			return nil, errors.New("listener is already reserved")
 		}
 	}
-	for _, l := range previous {
+	for _, l := range t.previous {
 		l.runtime.mu.Lock()
 		phase := l.runtime.phase
 		l.runtime.mu.Unlock()
@@ -167,7 +187,7 @@ func reserveListenerSetMode(previous, next []*Listener, allowLocalReconnect, sta
 			return nil, errors.New("previous listener is not active")
 		}
 	}
-	for _, l := range next {
+	for _, l := range t.next {
 		l.runtime.mu.Lock()
 		phase := l.runtime.phase
 		l.runtime.mu.Unlock()

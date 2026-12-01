@@ -286,18 +286,16 @@ func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T
 	}
 }
 
-// Exercise the real direct UDP listener, graph route hijack and DNS prefix on
-// first canary creation, rather than granting eligibility from the tag alone.
+// Exercise the real direct UDP listener, graph route hijack and DNS prefix
+// when adding and retiring the only canary.
 func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.T) {
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "canary.test"), nil)
 	registry := service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry)
 	direct.RegisterInbound(registry)
 	mixed.RegisterInbound(registry)
-	var mixedOptions option.HTTPMixedInboundOptions
-	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"listen":"127.0.0.1","listen_port":%d}`, runtimeClientFreePort(t))), &mixedOptions); err != nil {
-		t.Fatal(err)
-	}
-	options.Inbounds = []option.Inbound{{Type: C.TypeMixed, Tag: "mixed-in", Options: &mixedOptions}}
+	clientShapeUseDirect(&options)
+	mixedPort := runtimeClientFreePort(t)
+	options.Inbounds = []option.Inbound{{Type: C.TypeMixed, Tag: "mixed-in", Options: clientShapeMixedOptions(t, "127.0.0.1", mixedPort)}}
 	original, err := json.MarshalContext(f.ctx, options.Options)
 	if err != nil {
 		t.Fatal(err)
@@ -386,29 +384,122 @@ func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.
 		t.Fatal("canary not published", operation)
 	}
 	newLease, newView := f.acquire(t)
-	defer newLease.Release()
-	if oldID := oldView.componentIDs["inbound:mixed-in"]; oldID == (adapter.RuntimeResourceID{}) || newView.componentIDs["inbound:mixed-in"] != oldID {
+	mixedID := newView.componentIDs["inbound:mixed-in"]
+	originalCanary, ok := newView.inbounds.Get("np-probe-in")
+	newLease.Release()
+	if mixedID == (adapter.RuntimeResourceID{}) || mixedID != oldView.componentIDs["inbound:mixed-in"] {
 		t.Fatal("first canary replaced an unrelated listener")
 	}
+	if !ok {
+		t.Fatal("published canary has no live owner")
+	}
+	originalSocket := originalCanary.(inbound.RuntimePreparedInbound).RuntimeListeners()[0]
 	client := &mdns.Client{Net: "udp", Timeout: time.Second}
-	for _, row := range []struct {
-		name  string
-		rcode int
-	}{{"p0.np-canary.polaris.invalid.", mdns.RcodeSuccess}, {"foreign.example.", mdns.RcodeRefused}} {
-		message := new(mdns.Msg)
-		message.SetQuestion(row.name, mdns.TypeA)
-		answer, _, err := client.Exchange(message, fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil || answer == nil || answer.Rcode != row.rcode {
-			t.Fatal("published canary escaped closed DNS prefix", answer, err)
+	checkCanary := func() {
+		t.Helper()
+		for _, row := range []struct {
+			name  string
+			rcode int
+		}{{"p0.np-canary.polaris.invalid.", mdns.RcodeSuccess}, {"foreign.example.", mdns.RcodeRefused}} {
+			message := new(mdns.Msg)
+			message.SetQuestion(row.name, mdns.TypeA)
+			answer, _, err := client.Exchange(message, fmt.Sprintf("127.0.0.1:%d", port))
+			if err != nil || answer == nil || answer.Rcode != row.rcode {
+				t.Fatal("published canary escaped closed DNS prefix", answer, err)
+			}
 		}
 	}
+	checkCanary()
 	root["inbounds"], _ = stdjson.Marshal(append(inbounds, canary(port%65535+1)))
 	replacement, err := stdjson.Marshal(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	planFor(replacement, true)
-	planFor(original, true)
+	mixedChanged := options.Options
+	mixedChanged.Inbounds = []option.Inbound{{Type: C.TypeMixed, Tag: "mixed-in", Options: clientShapeMixedOptions(t, "127.0.0.1", runtimeClientFreePort(t))}}
+	planFor(runtimeResourceEncode(t, f, mixedChanged), true)
+	root["inbounds"], _ = stdjson.Marshal(inbounds)
+	retainedRules, err := stdjson.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planFor(retainedRules, true)
+	var prior, target map[string]stdjson.RawMessage
+	if err := stdjson.Unmarshal(original, &target); err != nil {
+		t.Fatal(err)
+	}
+	if err := stdjson.Unmarshal([]byte(strings.Replace(string(content), `"domain":`, `"invert":true,"domain":`, 1)), &prior); err != nil {
+		t.Fatal(err)
+	}
+	if runtimeOnlyRemovesClientCanary(prior, target) {
+		t.Fatal("inverted old DNS rule acquired private retirement by tag")
+	}
+	var route map[string]stdjson.RawMessage
+	if err := stdjson.Unmarshal(target["route"], &route); err != nil {
+		t.Fatal(err)
+	}
+	route["auto_detect_interface"] = stdjson.RawMessage(`true`)
+	target["route"], _ = stdjson.Marshal(route)
+	mixedRoute, _ := stdjson.Marshal(target)
+	routePlan, err := instance.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "actor-a", f.identity(), mixedRoute, nil, RuntimeClientImpactPolicyExplicit)
+	if err != nil || routePlan.Applicable || !slices.ContainsFunc(routePlan.Errors, func(problem RuntimePlanError) bool {
+		return problem.Path == "route.auto_detect_interface"
+	}) {
+		t.Fatal("canary removal bypassed an independent structural route change", routePlan, err)
+	}
+
+	address := fmt.Sprintf("127.0.0.1:%d", mixedPort)
+	held := clientShapeOpenTunnel(t, "tcp4", address)
+	held.exchange(t, "before canary retirement")
+	withdrawal := planFor(original, false)
+	next := withdrawal.Expected
+	next.Revision++
+	next.EffectiveDigest = withdrawal.CandidateDigest
+	ctx := runtimeContextWithClientImpactPolicy(context.Background(), RuntimeClientImpactPolicyExplicit)
+	prepared, err := instance.prepareRuntimeGraphWithSelections(ctx, next, options.Options, nil, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.abort()
+	if err := instance.stageRuntimeListeners(ctx, prepared, withdrawal.Impacts); err != nil {
+		t.Fatal("stage the withdrawal without reconnect permission", err)
+	}
+	if phase := originalSocket.RuntimeStatus().Phase; phase != "paused" {
+		t.Fatal("withdrawal did not stage the old native socket", phase)
+	}
+	prepared.abort()
+	if r := prepared.listenerRestoration; r == nil || !r.Restored || r.LocalReconnect || f.identity() != withdrawal.Expected {
+		t.Fatal("pre-publication abort did not preserve the previous graph and socket", r)
+	}
+	checkCanary()
+	held.exchange(t, "after aborted canary retirement")
+
+	if operation := apply(withdrawal); operation.Active != next || !strings.HasPrefix(operation.State, "COMMITTED") {
+		t.Fatal("canary retirement did not publish", operation)
+	}
+	finalLease, finalView := f.acquire(t)
+	defer finalLease.Release()
+	if _, exists := finalView.inbounds.Get("np-probe-in"); exists || finalView.componentIDs["inbound:mixed-in"] != mixedID {
+		t.Fatal("withdrawal retained the canary or replaced an unrelated listener")
+	}
+	rebound, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal("cannot rebind retired canary's exact UDP port", err)
+	}
+	if err := rebound.Close(); err != nil {
+		t.Fatal(err)
+	}
+	held.exchange(t, "after committed canary retirement")
+	held.finish(t)
+	fresh := clientShapeOpenTunnel(t, "tcp4", address)
+	fresh.exchange(t, "new connection after canary retirement")
+	fresh.finish(t)
+	readded := planFor(content, false)
+	if operation := apply(readded); operation.Active.Revision != readded.Expected.Revision+1 {
+		t.Fatal("canary could not restart on the same UDP port", operation)
+	}
+	checkCanary()
 }
 
 func TestRuntimeClientTunRejectsUnimplementedFieldsDespiteStableTag(t *testing.T) {

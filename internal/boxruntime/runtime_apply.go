@@ -255,7 +255,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			prepareErr = s.stageRuntimeTun(ctx, prepared, runtimeAcceptedListenerReconnect(record.plan.Impacts))
 		}
 		if prepareErr == nil {
-			prepareErr = s.stageRuntimeListeners(ctx, prepared, runtimeAcceptedListenerReconnect(record.plan.Impacts))
+			prepareErr = s.stageRuntimeListeners(ctx, prepared, record.plan.Impacts)
 		}
 		if prepareErr == nil {
 			prepareErr = prepared.stageRuntimePostBindEffects(ctx)
