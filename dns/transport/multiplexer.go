@@ -151,7 +151,49 @@ type pendingQuery struct {
 	stopConn    func() bool
 	retryCtx    context.Context
 
-	writeSucceeded atomic.Bool
+	writeAccess    sync.Mutex
+	writing        bool
+	writeSucceeded bool
+	writeDone      chan struct{}
+}
+
+func (p *pendingQuery) beginWrite(connCtx context.Context) bool {
+	p.writeAccess.Lock()
+	defer p.writeAccess.Unlock()
+	if connCtx.Err() != nil {
+		return false
+	}
+	p.writing = true
+	return true
+}
+
+func (p *pendingQuery) finishWrite(succeeded bool) {
+	p.writeAccess.Lock()
+	defer p.writeAccess.Unlock()
+	p.writing = false
+	p.writeSucceeded = succeeded
+	if p.writeDone != nil {
+		close(p.writeDone)
+	}
+}
+
+func (p *pendingQuery) awaitWriteSuccess() bool {
+	p.writeAccess.Lock()
+	if !p.writing {
+		succeeded := p.writeSucceeded
+		p.writeAccess.Unlock()
+		return succeeded
+	}
+	// Only the retry completion can wait for the original write.
+	done := make(chan struct{})
+	p.writeDone = done
+	p.writeAccess.Unlock()
+	select {
+	case <-done:
+		return p.writeSucceeded
+	case <-p.retryCtx.Done():
+		return false
+	}
 }
 
 func newQueryMultiplexer(options queryMultiplexerOptions) *queryMultiplexer {
@@ -607,6 +649,10 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			}
 			return
 		}
+		if pending.retryCtx != nil && !pending.beginWrite(connCtx) {
+			conn.writeAccess.Unlock()
+			return // The connection callback already owns completion.
+		}
 		deadline, _ := ctx.Deadline()
 		conn.SetWriteDeadline(deadline)
 		var (
@@ -621,6 +667,9 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			writeCancelAccess.Unlock()
 		})
 		writeErr := m.writePooled(conn, message, queryId)
+		if pending.retryCtx != nil {
+			pending.finishWrite(writeErr == nil)
+		}
 		if !stopWrite() {
 			writeCancelAccess.Lock()
 			writeDone = true
@@ -630,9 +679,6 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 		conn.writeAccess.Unlock()
 		if writeErr == nil {
 			conn.refreshDeadline()
-			if pending.retryCtx != nil {
-				pending.writeSucceeded.Store(true)
-			}
 			return
 		}
 		pending = m.take(queryId)
@@ -718,8 +764,13 @@ func (m *queryMultiplexer) completeConnDone(queryId uint16, connCtx context.Cont
 			!adapter.IsOutboundCapacity(connErr) {
 			deliver := callback
 			callback = func(response *mDNS.Msg, err error) {
-				if adapter.IsOutboundForegroundSlot(err) && pending.writeSucceeded.Load() {
-					err = errors.Join(connErr, err)
+				if adapter.IsOutboundForegroundSlot(err) {
+					succeeded := pending.awaitWriteSuccess()
+					if ctxErr := pending.retryCtx.Err(); ctxErr != nil {
+						err = ctxErr
+					} else if succeeded {
+						err = errors.Join(connErr, err)
+					}
 				}
 				deliver(response, err)
 			}
