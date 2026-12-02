@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
@@ -134,6 +136,100 @@ func (release publisherRelease) hasIdentity(id int64, tag string) bool {
 	return id > 0 && release.ID == id && release.Tag == tag
 }
 
+// The REST release list can omit a draft that is already readable by ID.
+// Read all pages of the release connection before changing release state.
+const publisherReleaseQuery = `query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    databaseId
+    releases(first: 100, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes { databaseId tagName isDraft }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}`
+
+func (p *publisher) checkReleaseListing(expectedDraftID int64) error {
+	owner, name, _ := strings.Cut(repository, "/")
+	var cursor *string
+	cursors := make(map[string]bool)
+	foundDraft := false
+	for page := 0; page < 10000; page++ {
+		payload, err := json.Marshal(map[string]any{
+			"query":     publisherReleaseQuery,
+			"variables": map[string]any{"owner": owner, "name": name, "cursor": cursor},
+		})
+		if err != nil {
+			return err
+		}
+		var body bytes.Buffer
+		reset := func() error { body.Reset(); return nil }
+		_, err = retryGitHubRead(p.ctx, reset, publisherJSONLimit, &p.reads, defaultReadLimits, nil, func(timeout time.Duration) (readResult, error) {
+			command := exec.Command("gh", "api", "--include", "--method", "POST", "graphql", "--input", "-")
+			command.Stdin = bytes.NewReader(payload)
+			return githubReadAttempt(p.ctx, command, &body, publisherJSONLimit, timeout)
+		})
+		if err != nil {
+			return fmt.Errorf("list GitHub releases via GraphQL: %w", err)
+		}
+		var reply struct {
+			Errors []json.RawMessage
+			Data   struct {
+				Repository struct {
+					DatabaseID int64
+					Releases   struct {
+						Nodes []struct {
+							DatabaseID int64
+							TagName    *string
+							IsDraft    *bool
+						}
+						PageInfo struct {
+							HasNextPage *bool
+							EndCursor   string
+						}
+					}
+				}
+			}
+		}
+		if err := uniqueJSON(&body, &reply); err != nil {
+			return fmt.Errorf("decode GitHub release listing: %w", err)
+		}
+		repo := reply.Data.Repository
+		releases := repo.Releases
+		if len(reply.Errors) != 0 || strconv.FormatInt(repo.DatabaseID, 10) != repositoryID ||
+			releases.Nodes == nil || releases.PageInfo.HasNextPage == nil {
+			return fmt.Errorf("incomplete GitHub release listing")
+		}
+		for _, release := range releases.Nodes {
+			if release.TagName == nil {
+				return fmt.Errorf("incomplete GitHub release listing entry")
+			}
+			if *release.TagName != p.tag {
+				continue
+			}
+			if expectedDraftID == 0 {
+				return fmt.Errorf("existing Release (including draft) will never be changed")
+			}
+			if foundDraft || release.DatabaseID != expectedDraftID || release.IsDraft == nil || !*release.IsDraft {
+				return fmt.Errorf("competing release or draft state changed")
+			}
+			foundDraft = true
+		}
+		if !*releases.PageInfo.HasNextPage {
+			if expectedDraftID != 0 && !foundDraft {
+				return fmt.Errorf("expected draft missing from GitHub release listing")
+			}
+			return nil
+		}
+		end := releases.PageInfo.EndCursor
+		if end == "" || cursors[end] {
+			return fmt.Errorf("GitHub release listing cursor did not advance")
+		}
+		cursors[end] = true
+		cursor = &end
+	}
+	return fmt.Errorf("GitHub release listing pagination bound exceeded")
+}
+
 func publisherUploadEndpoint(release publisherRelease, name string) (string, error) {
 	if release.ID <= 0 {
 		return "", fmt.Errorf("invalid release ID")
@@ -253,14 +349,8 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 		return err
 	}
 	releasesPath := publisherRepositoryPath + "/releases"
-	releases, err := githubPages[publisherRelease](p.get, releasesPath, "", 0)
-	if err != nil {
+	if err := p.checkReleaseListing(0); err != nil {
 		return err
-	}
-	for _, release := range releases {
-		if release.Tag == p.tag {
-			return fmt.Errorf("existing Release (including draft) will never be changed")
-		}
 	}
 	expected := make(map[string]publisherAsset, len(receipt.Assets))
 	var stagingPeak int64
@@ -348,21 +438,8 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 	if err := p.requireTag("tag changed; retained as draft"); err != nil {
 		return err
 	}
-	releases, err = githubPages[publisherRelease](p.get, releasesPath, "", 0)
-	if err != nil {
+	if err := p.checkReleaseListing(release.ID); err != nil {
 		return err
-	}
-	count := 0
-	for _, item := range releases {
-		if item.Tag == p.tag {
-			if !item.hasIdentity(release.ID, p.tag) || item.Draft == nil || !*item.Draft {
-				return fmt.Errorf("competing release or draft state changed")
-			}
-			count++
-		}
-	}
-	if count != 1 {
-		return fmt.Errorf("competing release; retained as draft")
 	}
 	if err := p.ctx.Err(); err != nil {
 		return err

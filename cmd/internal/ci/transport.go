@@ -146,6 +146,10 @@ type readResult struct {
 // Use owned pipes on both platforms. Waiting for gh and draining both streams
 // are separate conditions, including EOF while the child is still alive.
 func githubAttempt(ctx context.Context, path string, sink io.Writer, maximum int64, timeout time.Duration) (result readResult, err error) {
+	return githubReadAttempt(ctx, exec.Command("gh", "api", "--include", "--method", "GET", path), sink, maximum, timeout)
+}
+
+func githubReadAttempt(ctx context.Context, child *exec.Cmd, sink io.Writer, maximum int64, timeout time.Duration) (result readResult, err error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -164,7 +168,6 @@ func githubAttempt(ctx context.Context, path string, sink io.Writer, maximum int
 	}
 	defer stderr.Close()
 	defer errWriter.Close()
-	child := exec.Command("gh", "api", "--include", "--method", "GET", path)
 	child.Stdout, child.Stderr = outWriter, errWriter
 	if err := child.Start(); err != nil {
 		return result, &readFailure{Kind: "transport start"}
@@ -296,6 +299,12 @@ func readGitHubSink(ctx context.Context, path string, sink io.Writer, reset func
 	if path != "rate_limit" && path != "repos/"+repository && !githubGETPath.MatchString(path) || slices.Contains(strings.Split(strings.SplitN(path, "?", 2)[0], "/"), "..") {
 		return readResult{}, &readFailure{Kind: "unapproved GET path"}
 	}
+	return retryGitHubRead(ctx, reset, maximum, budget, limits, record, func(timeout time.Duration) (readResult, error) {
+		return githubAttempt(ctx, path, sink, maximum, timeout)
+	})
+}
+
+func retryGitHubRead(ctx context.Context, reset func() error, maximum int64, budget *retryBudget, limits readLimits, record func(map[string]any), read func(time.Duration) (readResult, error)) (readResult, error) {
 	if maximum <= 0 || limits.Attempt <= 0 || limits.Attempt > defaultReadLimits.Attempt || limits.Total <= 0 || limits.Total > defaultReadLimits.Total || limits.RetryWait <= 0 || limits.RetryWait > defaultReadLimits.RetryWait {
 		return readResult{}, &readFailure{Kind: "invalid read limit"}
 	}
@@ -311,7 +320,7 @@ func readGitHubSink(ctx context.Context, path string, sink io.Writer, reset func
 		if remaining <= 0 {
 			return readResult{}, &readFailure{Kind: "total read deadline"}
 		}
-		result, err := githubAttempt(ctx, path, sink, maximum, min(limits.Attempt, remaining))
+		result, err := read(min(limits.Attempt, remaining))
 		if record != nil {
 			headers := result.Headers
 			if headers == nil {

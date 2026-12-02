@@ -24,16 +24,24 @@ func publisherFixtureGitHub() int {
 	if len(args) < 4 || args[0] != "api" {
 		return 3
 	}
-	get := args[1] == "--include"
+	included := args[1] == "--include"
 	var method, endpoint string
-	if get {
-		if len(args) != 5 || args[2] != "--method" || args[3] != "GET" {
+	if included {
+		if len(args) < 5 || args[2] != "--method" {
 			return 4
 		}
-		method, endpoint = "GET", args[4]
+		method, endpoint = args[3], args[4]
+		if method == "POST" && endpoint == "graphql" {
+			if len(args) != 7 || args[5] != "--input" || args[6] != "-" {
+				return 4
+			}
+		} else if method != "GET" || len(args) != 5 {
+			return 4
+		}
 	} else {
 		method, endpoint = args[2], args[3]
 	}
+	get := method == "GET"
 	log, err := os.OpenFile(filepath.Join(root, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return 5
@@ -47,8 +55,28 @@ func publisherFixtureGitHub() int {
 	draft := filepath.Join(root, "draft")
 	_, draftErr := os.Stat(draft)
 	switch {
-	case get && endpoint == publisherRepositoryPath+"/releases?per_page=100&page=1" && draftErr == nil:
-		endpoint = "listed-draft"
+	case included && method == "POST" && endpoint == "graphql":
+		var request struct {
+			Query     string
+			Variables struct {
+				Owner  string
+				Name   string
+				Cursor *string
+			}
+		}
+		owner, name, _ := strings.Cut(repository, "/")
+		if err := uniqueJSON(os.Stdin, &request); err != nil || request.Query != publisherReleaseQuery ||
+			request.Variables.Owner != owner || request.Variables.Name != name {
+			return 4
+		}
+		if draftErr == nil {
+			endpoint = "graphql-draft"
+		} else {
+			endpoint = "graphql-before"
+		}
+		if request.Variables.Cursor != nil {
+			endpoint += "/" + *request.Variables.Cursor
+		}
 	case get && endpoint == publisherRepositoryPath+"/releases/9" && draftErr == nil:
 		payload, err := os.ReadFile(draft)
 		if err != nil {
@@ -109,7 +137,7 @@ func publisherFixtureGitHub() int {
 	if !found {
 		return 17
 	}
-	if get {
+	if included {
 		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\nx-github-request-id: fixture\r\n\r\n")
 	}
 	if strings.HasPrefix(reply, "@") {
@@ -190,7 +218,6 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 		"GET " + api + "/git/ref/tags/" + tag:                                 encode(map[string]any{"object": map[string]any{"type": "tag", "sha": tagObject}}),
 		"GET " + api + "/git/tags/" + tagObject:                               encode(map[string]any{"sha": tagObject, "tag": tag, "object": map[string]any{"type": "commit", "sha": source}}),
 		"GET " + api + "/actions/runs/42/attempts/1/jobs?per_page=100&page=1": `{"jobs":[{"id":39}]}`,
-		"GET " + releases + "?per_page=100&page=1":                            "[]",
 	}
 	draft := encode(map[string]any{
 		"id": 9, "tag_name": tag, "draft": true,
@@ -199,7 +226,21 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	finalized := encode(map[string]any{"id": 9, "tag_name": tag, "draft": false, "html_url": "https://fixture.invalid/release/9"})
 	routes["POST "+releases], routes["PATCH "+releases+"/9"] = draft, finalized
 	routes["draft-record"], routes["finalized"] = draft, finalized
-	routes["GET listed-draft"] = "[" + draft + "]"
+	releaseNode := func(id int64, name string, draft bool) map[string]any {
+		return map[string]any{"databaseId": id, "tagName": name, "isDraft": draft}
+	}
+	releasePage := func(cursor string, nodes ...map[string]any) string {
+		return encode(map[string]any{"data": map[string]any{"repository": map[string]any{
+			"databaseId": 1421657509,
+			"releases": map[string]any{
+				"nodes":    append([]map[string]any{}, nodes...),
+				"pageInfo": map[string]any{"hasNextPage": cursor != "", "endCursor": cursor},
+			},
+		}}})
+	}
+	routes["POST graphql-before"] = releasePage("")
+	routes["POST graphql-draft"] = releasePage("next", releaseNode(3, "v.other", false))
+	routes["POST graphql-draft/next"] = releasePage("", releaseNode(9, tag, true))
 	routes["GET "+releases+"/9/assets?per_page=100&page=1"] = encode([]map[string]any{{
 		"name": publicName, "state": "uploaded",
 		"size": len("fixture public bytes"), "digest": "sha256:" + sha256Hex([]byte("fixture public bytes")),
@@ -324,6 +365,9 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	if err := run("publish", "publish", sha256Hex(proposal)); err != nil {
 		t.Fatal(err)
 	}
+	if strings.Contains(string(read("calls")), "GET "+releases+"?") {
+		t.Fatal("publication relied on the REST release listing")
+	}
 	upload := "https://uploads.github.com/" + releases + "/9/assets?name=" + publicName
 	if string(read("uploaded")) != upload {
 		t.Fatal("upload used an unexpected release or asset name")
@@ -385,6 +429,30 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 		override                  map[string]string
 		noUpload                  bool
 	}{
+		{"existing-draft-later-page", "existing Release", "", map[string]string{
+			"POST graphql-before":       releasePage("later", releaseNode(3, "v.other", false)),
+			"POST graphql-before/later": releasePage("", releaseNode(90, tag, true)),
+		}, true},
+		{"competing-draft-later-page", "competing release", "", map[string]string{
+			"POST graphql-draft":      releasePage("next", releaseNode(9, tag, true)),
+			"POST graphql-draft/next": releasePage("", releaseNode(90, tag, true)),
+		}, false},
+		{"competing-published-later-page", "competing release", "", map[string]string{
+			"POST graphql-draft":      releasePage("next", releaseNode(9, tag, true)),
+			"POST graphql-draft/next": releasePage("", releaseNode(90, tag, false)),
+		}, false},
+		{"own-draft-missing", "expected draft missing", "", map[string]string{
+			"POST graphql-draft/next": releasePage(""),
+		}, false},
+		{"own-draft-published", "draft state changed", "", map[string]string{
+			"POST graphql-draft/next": releasePage("", releaseNode(9, tag, false)),
+		}, false},
+		{"graphql-partial-error", "incomplete GitHub release listing", "", map[string]string{
+			"POST graphql-draft/next": strings.Replace(releasePage("", releaseNode(9, tag, true)), "{", `{"errors":[{"message":"incomplete listing"}],`, 1),
+		}, false},
+		{"graphql-repeated-cursor", "cursor did not advance", "", map[string]string{
+			"POST graphql-draft/next": releasePage("next", releaseNode(9, tag, true)),
+		}, false},
 		{"wrong-draft-tag", "draft creation response", "", map[string]string{"POST " + releases: strings.Replace(draft, tag, "different", 1)}, true},
 		{"wrong-draft-id", "draft identity or state changed", "", map[string]string{"draft-get": wrongDraft}, false},
 		{"lost-final-reply", "PATCH failed", "finalization-readback", map[string]string{"PATCH " + releases + "/9": "@absent"}, false},
@@ -404,6 +472,9 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 				t.Fatalf("publication result differs: %v", err)
 			}
 			calls := string(read("calls")[start:])
+			if test.name == "existing-draft-later-page" && strings.Contains(calls, "POST "+releases+"\n") {
+				t.Fatalf("preexisting draft reached draft creation: %s", calls)
+			}
 			if test.noUpload && strings.Contains(calls, "POST https://uploads.github.com/") {
 				t.Fatal("asset written without matching release or bytes")
 			}
