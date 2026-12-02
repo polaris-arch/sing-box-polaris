@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -62,10 +64,12 @@ type Transport struct {
 	dialer            N.Dialer
 	preferGo          bool
 	interfaceMonitor  tun.DefaultInterfaceMonitor
+	networkManager    adapter.NetworkManager
 	resolved          ResolvedResolver
 	mdnsTransport     adapter.DNSTransport
 	mdnsScope         *adapter.Scope
 	configSource      *systemconfig.Source
+	ruleMetadata      darwinRuleMetadata
 	system            systemResolver
 	serverSet         atomic.Pointer[localServerSet]
 	serverSetAccess   sync.Mutex
@@ -73,8 +77,12 @@ type Transport struct {
 	idleDisabled      bool
 }
 
-// closeConfigSource is replaced by tests.
-var closeConfigSource = (*systemconfig.Source).Close
+var (
+	// Configuration hooks are replaced by tests.
+	closeConfigSource        = (*systemconfig.Source).Close
+	loadRuleMetadata         = (*darwinRuleMetadata).configuration
+	unknownRuleConfiguration = &systemconfig.Config{}
+)
 
 func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, options option.LocalDNSServerOptions) (adapter.DNSTransport, error) {
 	transportDialer, err := dns.NewLocalDialer(ctx, options)
@@ -96,6 +104,7 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 		configSource:      configSource,
 	}
 	if manager := service.FromContext[adapter.NetworkManager](ctx); manager != nil {
+		t.networkManager = manager
 		t.interfaceMonitor = manager.InterfaceMonitor()
 	}
 	t.initRuntime()
@@ -178,6 +187,7 @@ func (t *Transport) Reset() {
 		}
 	}
 	t.system.reset()
+	t.ruleMetadata.reset()
 	t.configSource.Reset()
 	if t.resolved != nil {
 		t.resolved.Reset()
@@ -201,6 +211,74 @@ func (t *Transport) useSystemResolver() bool {
 	return C.IsDarwin && (!t.preferGo || C.IsIos || (t.interfaceMonitor != nil && len(t.interfaceMonitor.MyInterfaces()) > 0))
 }
 
+// The native query follows Apple's split DNS policy. Its rule metadata describes
+// the selected physical interface, or the unscoped default when none is selected.
+func (t *Transport) ruleConfiguration() (*systemconfig.Config, *control.Interface) {
+	if !t.useSystemResolver() {
+		return t.configSource.Configuration(), nil
+	}
+	defaultInterface, scope := t.systemInterface()
+	name := ""
+	if defaultInterface != nil {
+		if scope == 0 {
+			return unknownRuleConfiguration, defaultInterface
+		}
+		name = defaultInterface.Name
+		if t.networkManager != nil {
+			iif := t.networkManager.DefaultNetworkInterface()
+			if iif != nil && iif.Index == scope && iif.Name == name && (len(iif.DNSServers) > 0 || len(iif.DNSSearchDomains) > 0) {
+				return interfaceDNSConfig(iif.DNSServers, iif.DNSSearchDomains, name), defaultInterface
+			}
+		}
+	}
+	// The App may install tunnel DNS on a physical service while a managed
+	// TUN is active. Only an explicit host-supplied physical snapshot is usable then.
+	if t.interfaceMonitor != nil && len(t.interfaceMonitor.MyInterfaces()) > 0 {
+		return unknownRuleConfiguration, defaultInterface
+	}
+	return loadRuleMetadata(&t.ruleMetadata, name, scope, t.logger), defaultInterface
+}
+
+func interfaceDNSConfig(servers, search []string, name string) *systemconfig.Config {
+	if len(servers) == 0 && len(search) == 0 {
+		return unknownRuleConfiguration
+	}
+	config := new(systemconfig.Config)
+	for _, server := range servers {
+		addr, err := netip.ParseAddr(server)
+		if err != nil || addr.IsUnspecified() || addr.IsMulticast() {
+			continue
+		}
+		if addr.Is6() && addr.IsLinkLocalUnicast() {
+			if addr.Zone() != "" && addr.Zone() != name {
+				continue
+			}
+			addr = addr.WithZone(name)
+		}
+		config.Servers = append(config.Servers, M.SocksaddrFrom(addr, 53))
+	}
+	for _, domain := range search {
+		if fqdn := mDNS.Fqdn(domain); fqdn != "." {
+			config.Search = append(config.Search, fqdn)
+		}
+	}
+	if len(config.Servers) == 0 && len(config.Search) == 0 {
+		return unknownRuleConfiguration
+	}
+	return config
+}
+
+func (t *Transport) systemInterface() (*control.Interface, int) {
+	if t.interfaceMonitor == nil {
+		return nil, 0
+	}
+	defaultInterface := t.interfaceMonitor.DefaultInterface()
+	if defaultInterface != nil && !slices.Contains(t.interfaceMonitor.MyInterfaces(), defaultInterface.Name) {
+		return defaultInterface, defaultInterface.Index
+	}
+	return defaultInterface, 0
+}
+
 func (t *Transport) ServerAddresses() []netip.Addr {
 	t.initRuntime()
 	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
@@ -208,10 +286,7 @@ func (t *Transport) ServerAddresses() []netip.Addr {
 		return nil
 	}
 	defer done()
-	if t.useSystemResolver() {
-		return nil
-	}
-	systemConfig := t.configSource.Configuration()
+	systemConfig, _ := t.ruleConfiguration()
 	if t.resolved != nil && systemConfig.SystemdResolved {
 		return t.resolved.ServerAddresses()
 	}
@@ -227,10 +302,7 @@ func (t *Transport) SearchDomains() []string {
 		return nil
 	}
 	defer done()
-	if t.useSystemResolver() {
-		return nil
-	}
-	systemConfig := t.configSource.Configuration()
+	systemConfig, _ := t.ruleConfiguration()
 	if t.resolved != nil && systemConfig.SystemdResolved {
 		return t.resolved.SearchDomains()
 	}
@@ -244,15 +316,16 @@ func (t *Transport) Environment() []string {
 		return nil
 	}
 	defer done()
-	if t.useSystemResolver() {
-		if t.interfaceMonitor != nil {
-			if defaultInterface := t.interfaceMonitor.DefaultInterface(); defaultInterface != nil {
-				return []string{defaultInterface.Name, strconv.Itoa(defaultInterface.Index)}
-			}
+	systemConfig, defaultInterface := t.ruleConfiguration()
+	if systemConfig == unknownRuleConfiguration {
+		if defaultInterface == nil {
+			return nil
 		}
-		return nil
+		return []string{defaultInterface.Name, strconv.Itoa(defaultInterface.Index)}
 	}
-	systemConfig := t.configSource.Configuration()
+	if defaultInterface != nil {
+		return append([]string{defaultInterface.Name, strconv.Itoa(defaultInterface.Index)}, systemConfig.Signature()...)
+	}
 	if t.resolved != nil && systemConfig.SystemdResolved {
 		return t.resolved.Environment()
 	}
@@ -373,6 +446,7 @@ func (t *Transport) close() error {
 		t.StopRuntimeOperations()
 		t.work.Wait()
 		t.producers.Wait()
+		t.closeErr = E.Errors(t.closeErr, lifecycle.Uncertain("local DNS rule metadata", t.ruleMetadata.close()))
 		t.closeErr = E.Errors(t.closeErr, t.system.close())
 		if t.resolved != nil {
 			t.closeErr = E.Errors(t.closeErr, lifecycle.Uncertain("resolved resolver", t.resolved.Close()))

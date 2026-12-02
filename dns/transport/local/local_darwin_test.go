@@ -5,14 +5,207 @@ package local
 import (
 	"cmp"
 	"context"
+	"maps"
 	"net"
+	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+
 	mDNS "github.com/miekg/dns"
 )
+
+type ruleInterfaceMonitor struct {
+	tun.DefaultInterfaceMonitor
+	device control.Interface
+	owned  []string
+}
+
+func (m *ruleInterfaceMonitor) DefaultInterface() *control.Interface { return &m.device }
+func (m *ruleInterfaceMonitor) MyInterfaces() []string               { return m.owned }
+
+type ruleNetworkManager struct {
+	adapter.NetworkManager
+	device adapter.NetworkInterface
+}
+
+func (m *ruleNetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
+	return &m.device
+}
+
+func TestSystemRuleMetadata(t *testing.T) {
+	monitor := &ruleInterfaceMonitor{device: control.Interface{Name: "en0", Index: 3}}
+	transport := &Transport{interfaceMonitor: monitor}
+	original := loadRuleMetadata
+	t.Cleanup(func() { loadRuleMetadata = original })
+	name, scope := "en0", 3
+	nativeReads := 0
+	config := &systemconfig.Config{
+		Servers: []M.Socksaddr{M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"), 53)},
+		Search:  []string{"first.example."},
+	}
+	loadRuleMetadata = func(_ *darwinRuleMetadata, interfaceName string, index int, _ logger.Logger) *systemconfig.Config {
+		nativeReads++
+		if interfaceName != name || index != scope {
+			t.Fatalf("resolver scope = %q/%d, want %q/%d", interfaceName, index, name, scope)
+		}
+		return config
+	}
+	if !slices.Equal(transport.ServerAddresses(), []netip.Addr{config.Servers[0].Addr}) ||
+		!slices.Equal(transport.SearchDomains(), config.Search) {
+		t.Fatal("native DNS rule metadata missing")
+	}
+	environment := transport.Environment()
+	config.Search = []string{"second.example."}
+	if slices.Equal(transport.Environment(), environment) || !slices.Equal(transport.SearchDomains(), config.Search) {
+		t.Fatal("same-interface DNS search change did not update the cache and rule")
+	}
+	environment = transport.Environment()
+	config.Servers[0].Addr = netip.MustParseAddr("2001:db8::53")
+	if slices.Equal(transport.Environment(), environment) || transport.ServerAddresses()[0] != config.Servers[0].Addr {
+		t.Fatal("same-interface DNS address change did not update the cache and rule")
+	}
+	platform := &ruleNetworkManager{device: adapter.NetworkInterface{
+		Interface:        monitor.device,
+		DNSServers:       []string{"127.0.0.1", "::1"},
+		DNSSearchDomains: []string{"host.example"},
+	}}
+	transport.networkManager = platform
+	monitor.owned = []string{"utun9"}
+	readsBeforeHost := nativeReads
+	if !slices.Equal(transport.ServerAddresses(), []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.IPv6Loopback()}) ||
+		!slices.Equal(transport.SearchDomains(), []string{"host.example."}) {
+		t.Fatal("matching host did not provide DNS rule metadata")
+	}
+	platform.device.Index++
+	if len(transport.ServerAddresses()) != 0 || len(transport.SearchDomains()) != 0 {
+		t.Fatal("host metadata from the wrong interface index was used")
+	}
+	platform.device.Index = monitor.device.Index
+	monitor.owned = []string{"en0"}
+	if len(transport.ServerAddresses()) != 0 || len(transport.SearchDomains()) != 0 {
+		t.Fatal("owned interface exposed DNS rule metadata")
+	}
+	if environment := transport.Environment(); len(environment) < 2 || !slices.Equal(environment[:2], []string{"en0", "3"}) {
+		t.Fatalf("owned interface identity missing from environment: %v", environment)
+	}
+	if nativeReads != readsBeforeHost {
+		t.Fatal("native metadata was read while an owned interface was active")
+	}
+
+	transport.interfaceMonitor = nil
+	name, scope = "", 0
+	transport.ServerAddresses()
+	if nativeReads != readsBeforeHost+1 {
+		t.Fatal("missing interface did not use native unscoped metadata")
+	}
+	if err := transport.close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(transport.Environment()) != 0 || len(transport.ServerAddresses()) != 0 || len(transport.SearchDomains()) != 0 {
+		t.Fatal("closed transport still exposed DNS rule metadata")
+	}
+}
+
+func TestPublishedDarwinDNS(t *testing.T) {
+	const (
+		physical     = "en0"
+		server       = "192.0.2.53"
+		search       = "corp.example"
+		stateService = "State:/Network/Service/network"
+		setupService = "Setup:/Network/Service/network"
+		globalIPv6   = "State:/Network/Global/IPv6"
+		otherState   = "State:/Network/Service/other"
+		otherSetup   = "Setup:/Network/Service/other"
+	)
+	dns := darwinServiceState{ServerAddresses: []string{server}, SearchDomains: []string{search}}
+	wantServers := []M.Socksaddr{M.SocksaddrFrom(netip.MustParseAddr(server), 53)}
+	primary := darwinServiceState{PrimaryInterface: physical, PrimaryService: "network"}
+	interfaceState := darwinServiceState{InterfaceName: physical}
+	interfaceSetup := darwinServiceState{DeviceName: physical, Type: "Ethernet"}
+	records := map[string]darwinServiceState{
+		"State:/Network/Global/IPv4": primary,
+		globalIPv6:                   primary,
+		"State:/Network/Global/DNS":  dns,
+		stateService + "/IPv4":       interfaceState,
+		stateService + "/IPv6":       interfaceState,
+		stateService + "/DNS":        dns,
+		setupService + "/DNS":        dns,
+		setupService + "/Interface":  interfaceSetup,
+	}
+	differentSearch := darwinServiceState{ServerAddresses: []string{server}, SearchDomains: []string{"other.example"}}
+	for _, testCase := range []struct {
+		name        string
+		changes     map[string]darwinServiceState
+		wantServers []M.Socksaddr
+		wantSearch  []string
+	}{
+		{
+			name:        "same physical service",
+			wantServers: wantServers,
+			wantSearch:  []string{search + "."},
+		},
+		{
+			name: "service scope mismatch",
+			changes: map[string]darwinServiceState{
+				stateService + "/IPv4": {InterfaceName: "en1"},
+				stateService + "/IPv6": {InterfaceName: "en1"},
+			},
+		},
+		{
+			name: "different primary services",
+			changes: map[string]darwinServiceState{
+				globalIPv6: {PrimaryInterface: physical, PrimaryService: "other"},
+			},
+		},
+		{
+			name: "another active service on the physical interface",
+			changes: map[string]darwinServiceState{
+				otherState + "/IPv4":      interfaceState,
+				otherState + "/DNS":       dns,
+				otherSetup + "/Interface": interfaceSetup,
+			},
+		},
+		{
+			name: "tunnel service",
+			changes: map[string]darwinServiceState{
+				setupService + "/Interface": {DeviceName: physical, Type: "VPN"},
+			},
+		},
+		{
+			name: "search domains disagree independently",
+			changes: map[string]darwinServiceState{
+				stateService + "/DNS": differentSearch,
+				setupService + "/DNS": differentSearch,
+			},
+			wantServers: wantServers,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			testRecords := maps.Clone(records)
+			maps.Copy(testRecords, testCase.changes)
+			config := publishedDNS(testRecords, physical)
+			if config == nil {
+				config = &systemconfig.Config{}
+			}
+			if !slices.Equal(config.Servers, testCase.wantServers) {
+				t.Errorf("servers = %v, want %v", config.Servers, testCase.wantServers)
+			}
+			if !slices.Equal(config.Search, testCase.wantSearch) {
+				t.Errorf("search domains = %v, want %v", config.Search, testCase.wantSearch)
+			}
+		})
+	}
+}
 
 // "localhost" is answered by the mDNSResponder daemon itself.
 

@@ -44,7 +44,7 @@ func TestLocalCancellationDoesNotReleaseUncompletedCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolver := &barrierResolved{callback: make(chan func(*mDNS.Msg, error), 1)}
-	transport = &Transport{ctx: adapter.ContextWithRuntimeResourceSource(context.Background(), owner), logger: log.NewNOPFactory().Logger(), preferredResolver: &PreferredDomainResolver{}, resolved: resolver}
+	transport = &Transport{ctx: adapter.ContextWithRuntimeResourceSource(context.Background(), owner), logger: log.NewNOPFactory().Logger(), preferGo: true, preferredResolver: &PreferredDomainResolver{}, resolved: resolver}
 	ctx, cancel := context.WithCancel(adapter.ContextWithRuntimeResourceLease(context.Background(), root))
 	request := new(mDNS.Msg)
 	request.SetQuestion("retained.example.", mDNS.TypeA)

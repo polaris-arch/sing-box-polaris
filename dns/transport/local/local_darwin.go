@@ -11,26 +11,92 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/dns"
 	dnsTransport "github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/dns/transport/lifecycle"
+	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
 	"github.com/sagernet/sing-box/dns/transport/mdns"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	mDNS "github.com/miekg/dns"
 )
 
+type darwinServiceState struct {
+	InterfaceName, PrimaryInterface, PrimaryService, DeviceName, Type, DomainName string
+	ServerAddresses, SearchDomains, SupplementalMatchDomains                      []string
+}
+
+// configd publishes merged default DNS without its interface identity. Require
+// both a unique physical service and evidence from that service for each field.
+func publishedDNS(records map[string]darwinServiceState, physicalName string) *systemconfig.Config {
+	var serviceID, name string
+	for _, family := range []string{"IPv4", "IPv6"} {
+		global, exists := records["State:/Network/Global/"+family]
+		if !exists {
+			continue
+		}
+		if global.PrimaryService == "" || global.PrimaryInterface == "" ||
+			serviceID != "" && (global.PrimaryService != serviceID || global.PrimaryInterface != name) {
+			return unknownRuleConfiguration
+		}
+		serviceID, name = global.PrimaryService, global.PrimaryInterface
+	}
+	if serviceID == "" || physicalName != "" && name != physicalName {
+		return unknownRuleConfiguration
+	}
+	state := "State:/Network/Service/" + serviceID + "/"
+	setup := "Setup:/Network/Service/" + serviceID + "/"
+	device := records[setup+"Interface"]
+	if device.DeviceName != name || (device.Type != "Ethernet" && device.Type != "IEEE80211") {
+		return unknownRuleConfiguration
+	}
+	active := false
+	for key, value := range records {
+		if !strings.HasPrefix(key, "State:/Network/Service/") || !strings.HasSuffix(key, "/IPv4") && !strings.HasSuffix(key, "/IPv6") {
+			continue
+		}
+		if strings.HasPrefix(key, state) {
+			if value.InterfaceName != name {
+				return unknownRuleConfiguration
+			}
+			active = true
+		} else if value.InterfaceName == name {
+			return unknownRuleConfiguration
+		}
+	}
+	if !active {
+		return unknownRuleConfiguration
+	}
+	global := records["State:/Network/Global/DNS"]
+	var servers, search []string
+	for _, service := range []darwinServiceState{records[state+"DNS"], records[setup+"DNS"]} {
+		if len(service.SupplementalMatchDomains) > 0 {
+			continue
+		}
+		if slices.Equal(global.ServerAddresses, service.ServerAddresses) {
+			servers = global.ServerAddresses
+		}
+		domains := service.SearchDomains
+		if len(domains) == 0 && service.DomainName != "" {
+			domains = []string{service.DomainName}
+		}
+		if slices.Equal(global.SearchDomains, domains) {
+			search = global.SearchDomains
+		}
+	}
+	return interfaceDNSConfig(servers, search, name)
+}
+
 func (t *Transport) systemExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	question := message.Question[0]
 	var interfaceIndex uint32
-	if t.interfaceMonitor != nil && !mdns.IsLocalDomain(question.Name) {
-		defaultInterface := t.interfaceMonitor.DefaultInterface()
-		if defaultInterface != nil && !slices.Contains(t.interfaceMonitor.MyInterfaces(), defaultInterface.Name) {
-			interfaceIndex = uint32(defaultInterface.Index)
-		}
+	if !mdns.IsLocalDomain(question.Name) {
+		_, scope := t.systemInterface()
+		interfaceIndex = uint32(scope)
 	}
 	t.system.exchangeAsync(ctx, interfaceIndex, question.Name, question.Qtype, question.Qclass, func(response *mDNS.Msg, err error) {
 		if err != nil {

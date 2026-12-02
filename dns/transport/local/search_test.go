@@ -75,6 +75,7 @@ func exchangeWithSearch(t *testing.T, search []string, ndots int, records map[st
 		logger:            log.NewNOPFactory().Logger(),
 		preferredResolver: new(PreferredDomainResolver),
 		dialer:            N.SystemDialer,
+		preferGo:          true,
 	}
 	t.Cleanup(func() {
 		serverSet := transport.serverSet.Swap(nil)
