@@ -31,6 +31,7 @@ func (o *referenceTestOutbound) Type() string                     { return "test
 func (o *referenceTestOutbound) Tag() string                      { return o.tag }
 func (o *referenceTestOutbound) Dependencies() []string           { return nil }
 func (o *referenceTestOutbound) References() ([]string, []string) { return o.references, o.dnsServers }
+
 func (o *referenceTestOutbound) SetKeepIdleConnections(keep bool) {
 	if o.keep != nil {
 		o.keep(keep)

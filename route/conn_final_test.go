@@ -40,9 +40,11 @@ func (c *finalTestCloser) Close() error {
 	}
 	return c.err
 }
+
 func finalManager() *ConnectionManager {
 	return NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 }
+
 func finalAwaitClose(t *testing.T, m *ConnectionManager) error {
 	t.Helper()
 	done := make(chan error, 1)
