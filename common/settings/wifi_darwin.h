@@ -11,5 +11,6 @@ typedef struct {
 
 void *box_wifi_open(void);
 CFDataRef box_wifi_read(void *client);
+bool box_wifi_invalidated(void *client);
 bool box_wifi_watch(void *client, uintptr_t handle);
 bool box_wifi_close(void *client);

@@ -8,8 +8,10 @@ extern void box_wifi_changed(uintptr_t handle);
 
 @interface BoxWiFiMonitor : NSObject <CWEventDelegate> {
 	uintptr_t _handle;
+	BOOL _invalidated;
 }
 @property(nonatomic, readonly) CWWiFiClient *client;
+- (BOOL)isInvalidated;
 - (BOOL)startWithHandle:(uintptr_t)handle;
 - (BOOL)stop;
 @end
@@ -46,32 +48,41 @@ extern void box_wifi_changed(uintptr_t handle);
 }
 
 - (BOOL)stop {
+	BOOL invalidated;
 	@synchronized (self) {
 		if (!_handle) {
 			return YES;
 		}
 		_handle = 0;
+		invalidated = _invalidated;
 	}
 	_client.delegate = nil;
-	return [_client stopMonitoringAllEventsAndReturnError:NULL];
+	return invalidated || [_client stopMonitoringAllEventsAndReturnError:NULL];
 }
 
-- (void)changed {
+- (BOOL)isInvalidated {
+	@synchronized (self) {
+		return _invalidated;
+	}
+}
+
+- (void)changed:(BOOL)invalidated {
 	// Keep the handle alive until any in-flight call into Go has returned.
 	@synchronized (self) {
-		if (_handle) {
+		if (_handle && !_invalidated) {
+			_invalidated = invalidated;
 			box_wifi_changed(_handle);
 		}
 	}
 }
 
-- (void)ssidDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed]; }
-- (void)bssidDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed]; }
-- (void)linkDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed]; }
-- (void)powerStateDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed]; }
-- (void)modeDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed]; }
-- (void)clientConnectionInterrupted { [self changed]; }
-- (void)clientConnectionInvalidated { [self changed]; }
+- (void)ssidDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed:NO]; }
+- (void)bssidDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed:NO]; }
+- (void)linkDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed:NO]; }
+- (void)powerStateDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed:NO]; }
+- (void)modeDidChangeForWiFiInterfaceWithName:(NSString *)name { [self changed:NO]; }
+- (void)clientConnectionInterrupted { [self changed:NO]; }
+- (void)clientConnectionInvalidated { [self changed:YES]; }
 @end
 
 void *box_wifi_open(void) {
@@ -116,6 +127,10 @@ CFDataRef box_wifi_read(void *client) {
 		}
 		return (__bridge_retained CFDataRef)snapshot;
 	}
+}
+
+bool box_wifi_invalidated(void *client) {
+	return [(__bridge BoxWiFiMonitor *)client isInvalidated];
 }
 
 bool box_wifi_watch(void *client, uintptr_t handle) {
