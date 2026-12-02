@@ -16,16 +16,19 @@ type ReadRetry struct {
 	delay time.Duration
 }
 
-func (r *ReadRetry) Wait(err error) {
-	if errors.Is(err, ErrTooManySegments) {
-		return
-	}
+func (r *ReadRetry) NextDelay() time.Duration {
 	if r.delay == 0 {
 		r.delay = 5 * time.Millisecond
 	} else {
 		r.delay = min(2*r.delay, time.Second)
 	}
-	time.Sleep(r.delay)
+	return r.delay
+}
+
+func (r *ReadRetry) Wait(err error) {
+	if !errors.Is(err, ErrTooManySegments) {
+		time.Sleep(r.NextDelay())
+	}
 }
 
 func (r *ReadRetry) Reset() {

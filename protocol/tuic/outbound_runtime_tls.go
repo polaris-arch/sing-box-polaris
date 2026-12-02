@@ -36,31 +36,31 @@ func newOutboundRuntimeTLS(config tls.Config, owner *outboundRuntime) (tls.Confi
 	return &outboundRuntimeTLS{Config: config, owner: owner}, nil
 }
 
-func (c *outboundRuntimeTLS) Dial(ctx context.Context, raw net.Conn, config *quic.Config) (*quic.Conn, error) {
-	return c.dial(ctx, raw, config, false)
+func (c *outboundRuntimeTLS) Dial(ctx context.Context, raw net.Conn, config *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
+	return c.dial(ctx, raw, config, codec, false)
 }
 
-func (c *outboundRuntimeTLS) DialEarly(ctx context.Context, raw net.Conn, config *quic.Config) (*quic.Conn, error) {
-	return c.dial(ctx, raw, config, true)
+func (c *outboundRuntimeTLS) DialEarly(ctx context.Context, raw net.Conn, config *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
+	return c.dial(ctx, raw, config, codec, true)
 }
 
-func (c *outboundRuntimeTLS) dial(ctx context.Context, raw net.Conn, config *quic.Config, early bool) (*quic.Conn, error) {
+func (c *outboundRuntimeTLS) dial(ctx context.Context, raw net.Conn, config *quic.Config, codec quic.PacketCodec, early bool) (*quic.Conn, error) {
 	standard, err := c.Config.STDConfig()
 	if err != nil {
 		c.owner.boundary.RecordClose(raw.Close())
 		return nil, err
 	}
-	return c.dialNative(ctx, raw, config, early, standard)
+	return c.dialNative(ctx, raw, config, codec, early, standard)
 }
 
-func (c *outboundRuntimeTLS) dialNative(ctx context.Context, raw net.Conn, config *quic.Config, early bool, standard *stdTLS.Config) (*quic.Conn, error) {
+func (c *outboundRuntimeTLS) dialNative(ctx context.Context, raw net.Conn, config *quic.Config, codec quic.PacketCodec, early bool, standard *stdTLS.Config) (*quic.Conn, error) {
 	ctx, leave, err := c.owner.boundary.BeginDial(ctx)
 	if err != nil {
 		c.owner.boundary.RecordClose(raw.Close())
 		return nil, err
 	}
 	defer leave()
-	session, err := httpclient.DialRuntimeQUIC(ctx, c.owner.nativeCarrier(raw), standard, config, c.owner.boundary.RecordClose)
+	session, err := httpclient.DialRuntimeQUIC(ctx, c.owner.nativeCarrier(raw), standard, config, codec, c.owner.boundary.RecordClose)
 	if err != nil {
 		return nil, err
 	}
@@ -80,14 +80,14 @@ func (c *outboundRuntimeTLS) dialNative(ctx context.Context, raw net.Conn, confi
 	return session.Conn, nil
 }
 
-func (c *outboundRuntimeTLS) CreateTransport(raw net.Conn, connection **quic.Conn, config *quic.Config) http.RoundTripper {
+func (c *outboundRuntimeTLS) CreateTransport(raw net.Conn, connection **quic.Conn, config *quic.Config, codec quic.PacketCodec) http.RoundTripper {
 	standard, err := c.Config.STDConfig()
 	if err != nil {
 		return outboundFailedRoundTripper{err}
 	}
 	transport := &http3.Transport{TLSClientConfig: standard, QUICConfig: config, Dial: func(ctx context.Context, _ string, negotiated *stdTLS.Config, config *quic.Config) (*quic.Conn, error) {
 		// Preserve http3.Transport's ALPN/SNI adjustments to its private clone.
-		conn, err := c.dialNative(ctx, raw, config, true, negotiated)
+		conn, err := c.dialNative(ctx, raw, config, codec, true, negotiated)
 		if err == nil {
 			*connection = conn
 		}
@@ -101,7 +101,7 @@ func (c *outboundRuntimeTLS) CreateTransport(raw net.Conn, connection **quic.Con
 	return transport
 }
 
-func (c *outboundRuntimeTLS) CreatePacketTransport(net.PacketConn, net.Addr, **quic.Conn, *quic.Config) http.RoundTripper {
+func (c *outboundRuntimeTLS) CreatePacketTransport(net.PacketConn, net.Addr, **quic.Conn, *quic.Config, quic.PacketCodec) http.RoundTripper {
 	return outboundFailedRoundTripper{errors.New("realm packet transport has no ordinary-node runtime contract")}
 }
 

@@ -68,7 +68,7 @@ func TestFinalLogicalFlowActualTCPAndOwner(t *testing.T) {
 	defer owner.Seal()
 	inboundObserved := &finalReadObserved{Conn: incoming, entered: make(chan struct{})}
 	outboundObserved := &finalReadObserved{Conn: raw, entered: make(chan struct{})}
-	manager := NewConnectionManager(log.NewNOPFactory().Logger())
+	manager := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 	flowDone := make(chan struct{})
 	var doneOnce sync.Once
 	manager.NewConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalVirtualDialer{owner, outboundObserved}, inboundObserved, adapter.InboundContext{Destination: M.ParseSocksaddr("virtual.invalid:443")}, func(error) { doneOnce.Do(func() { close(flowDone) }) })
@@ -194,7 +194,7 @@ func TestFinalLogicalFlowActualPacketCopyAndOwner(t *testing.T) {
 	b := &finalReadObserved{Conn: raw, entered: make(chan struct{})}
 	local := bufio.NewPacketConn(bufio.NewUnbindPacketConn(a))
 	remote := bufio.NewUnbindPacketConn(b)
-	manager := NewConnectionManager(log.NewNOPFactory().Logger())
+	manager := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 	manager.NewPacketConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalPacketDialer{owner, remote}, local, adapter.InboundContext{Destination: M.ParseSocksaddr("virtual.invalid:12345")}, nil)
 	managerAwait(t, a.entered)
 	managerAwait(t, b.entered)
@@ -250,7 +250,7 @@ func TestFinalLogicalFlowActualHalfCloseKeepsDownload(t *testing.T) {
 	eof := make(chan struct{})
 	remote := &finalHalfRemote{Conn: raw, closedWrite: make(chan struct{})}
 	source := &finalHalfSource{Conn: incoming, eof: eof}
-	manager := NewConnectionManager(log.NewNOPFactory().Logger())
+	manager := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 	manager.NewConnection(context.Background(), finalVirtualDialer{conn: remote}, source, adapter.InboundContext{Destination: M.ParseSocksaddr("half.invalid:443")}, nil)
 	close(eof)
 	managerAwait(t, remote.closedWrite)

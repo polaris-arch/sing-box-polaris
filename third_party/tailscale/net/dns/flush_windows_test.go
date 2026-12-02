@@ -7,11 +7,8 @@ package dns
 
 import (
 	"errors"
-	"go/parser"
-	"go/token"
 	"os"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -38,63 +35,52 @@ func (p *fakeResolverCacheFlushProcedure) Call(args ...uintptr) (uintptr, uintpt
 }
 
 func TestWindowsResolverCacheFlush(t *testing.T) {
-	// These tests are deliberately serial: every entry point uses this private
-	// procedure seam, and no test resolves or calls the real Windows procedure.
-	for _, entry := range []struct {
-		name string
-		call func() error
+	// This runs serially against the private seam without loading a DLL.
+	for _, tt := range []struct {
+		name    string
+		findErr error
+		result  uintptr
+		lastErr error
+		wantErr error
+		wantMsg string
 	}{
-		{"private", flushCaches},
-		{"public", Flush},
+		{name: "true-zero-last-error", result: 1, lastErr: windows.ERROR_SUCCESS},
+		{name: "true-stale-last-error", result: 1, lastErr: windows.ERROR_ACCESS_DENIED},
+		{name: "true-nil-last-error", result: 1},
+		{name: "true-noncanonical-bool", result: 2, lastErr: windows.ERROR_ACCESS_DENIED},
+		{name: "true-negative-bool", result: 0x80000000, lastErr: windows.ERROR_ACCESS_DENIED},
+		{name: "false-last-error", lastErr: windows.ERROR_ACCESS_DENIED, wantErr: windows.ERROR_ACCESS_DENIED},
+		{name: "false-zero-last-error", lastErr: windows.ERROR_SUCCESS, wantMsg: "returned FALSE without a last error"},
+		{name: "false-nil-last-error", wantMsg: "returned FALSE without a last error"},
+		{name: "missing-dll", findErr: windows.ERROR_MOD_NOT_FOUND, wantErr: windows.ERROR_MOD_NOT_FOUND},
+		{name: "missing-procedure", findErr: windows.ERROR_PROC_NOT_FOUND, wantErr: windows.ERROR_PROC_NOT_FOUND},
 	} {
-		t.Run(entry.name, func(t *testing.T) {
-			for _, tt := range []struct {
-				name    string
-				findErr error
-				result  uintptr
-				lastErr error
-				wantErr error
-				wantMsg string
-			}{
-				{name: "true-zero-last-error", result: 1, lastErr: windows.ERROR_SUCCESS},
-				{name: "true-stale-last-error", result: 1, lastErr: windows.ERROR_ACCESS_DENIED},
-				{name: "true-nil-last-error", result: 1},
-				{name: "true-noncanonical-bool", result: 2, lastErr: windows.ERROR_ACCESS_DENIED},
-				{name: "true-negative-bool", result: 0x80000000, lastErr: windows.ERROR_ACCESS_DENIED},
-				{name: "false-last-error", lastErr: windows.ERROR_ACCESS_DENIED, wantErr: windows.ERROR_ACCESS_DENIED},
-				{name: "false-zero-last-error", lastErr: windows.ERROR_SUCCESS, wantMsg: "returned FALSE without a last error"},
-				{name: "false-nil-last-error", wantMsg: "returned FALSE without a last error"},
-				{name: "missing-dll", findErr: windows.ERROR_MOD_NOT_FOUND, wantErr: windows.ERROR_MOD_NOT_FOUND},
-				{name: "missing-procedure", findErr: windows.ERROR_PROC_NOT_FOUND, wantErr: windows.ERROR_PROC_NOT_FOUND},
-			} {
-				t.Run(tt.name, func(t *testing.T) {
-					fake := &fakeResolverCacheFlushProcedure{findErr: tt.findErr, result: tt.result, lastErr: tt.lastErr}
-					original := resolverCacheFlush
-					resolverCacheFlush = fake
-					t.Cleanup(func() { resolverCacheFlush = original })
-					err := entry.call()
-					if tt.wantErr != nil {
-						if !errors.Is(err, tt.wantErr) {
-							t.Fatalf("error = %v, want wrapped %v", err, tt.wantErr)
-						}
-					} else if tt.wantMsg != "" {
-						if err == nil || !strings.Contains(err.Error(), tt.wantMsg) {
-							t.Fatalf("error = %v, want %q", err, tt.wantMsg)
-						}
-					} else if err != nil {
-						t.Fatalf("successful BOOL returned error: %v", err)
-					}
-					wantEvents := []string{"find", "call"}
-					if tt.findErr != nil {
-						wantEvents = []string{"find"}
-					}
-					if !reflect.DeepEqual(fake.events, wantEvents) {
-						t.Fatalf("native sequence = %v, want %v", fake.events, wantEvents)
-					}
-					if len(fake.args) != 0 {
-						t.Fatalf("native call received arguments: %v", fake.args)
-					}
-				})
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeResolverCacheFlushProcedure{findErr: tt.findErr, result: tt.result, lastErr: tt.lastErr}
+			original := resolverCacheFlush
+			resolverCacheFlush = fake
+			t.Cleanup(func() { resolverCacheFlush = original })
+			err := flushCaches()
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("error = %v, want wrapped %v", err, tt.wantErr)
+				}
+			} else if tt.wantMsg != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantMsg) {
+					t.Fatalf("error = %v, want %q", err, tt.wantMsg)
+				}
+			} else if err != nil {
+				t.Fatalf("successful BOOL returned error: %v", err)
+			}
+			wantEvents := []string{"find", "call"}
+			if tt.findErr != nil {
+				wantEvents = []string{"find"}
+			}
+			if !reflect.DeepEqual(fake.events, wantEvents) {
+				t.Fatalf("native sequence = %v, want %v", fake.events, wantEvents)
+			}
+			if len(fake.args) != 0 {
+				t.Fatalf("native call received arguments: %v", fake.args)
 			}
 		})
 	}
@@ -113,17 +99,7 @@ func TestWindowsResolverCacheFlushUsesSystemDLL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), "flush_windows.go", source, parser.ImportsOnly)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, imp := range file.Imports {
-		name, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if name != "fmt" && name != "golang.org/x/sys/windows" {
-			t.Fatalf("cache flush imported unexpected package %q", name)
-		}
+	if strings.Contains(string(source), `"/flushdns"`) {
+		t.Fatal("resolver cache flush fell back to ipconfig")
 	}
 }

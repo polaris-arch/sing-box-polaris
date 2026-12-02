@@ -234,7 +234,7 @@ func TestPolicyScopedActionStrategyRejectedDuringInitialize(t *testing.T) {
 					rules []option.DNSRule
 				}{{"direct", rules}, {"json", roundTrip}} {
 					t.Run(input.name, func(t *testing.T) {
-						router := raceTestRouter(t)
+						router := raceTestRouter(t, &fakeDNSTransport{tag: "hit"})
 						err := router.Initialize(input.rules)
 						if strategy == C.DomainStrategyAsIS {
 							require.NoError(t, err)

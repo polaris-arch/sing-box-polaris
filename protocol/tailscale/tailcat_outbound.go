@@ -36,6 +36,7 @@ import (
 var (
 	_ adapter.Outbound                   = (*TailcatOutbound)(nil)
 	_ adapter.IdleConnectionKeeper       = (*TailcatOutbound)(nil)
+	_ adapter.OutboundWithMultiplex      = (*TailcatOutbound)(nil)
 	_ adapter.InterfaceUpdateListener    = (*TailcatOutbound)(nil)
 	_ dialer.PacketDialerWithDestination = (*TailcatOutbound)(nil)
 )
@@ -145,6 +146,7 @@ func (o *TailcatOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) 
 // every actual join execute outside access; a completion may release a public
 // carrier that itself needs access. Publication rechecks this exact sentinel.
 func (o *TailcatOutbound) acquire(ctx context.Context) (*tailcatNode, func(), error) {
+	keepSession := adapter.KeepSessionFromContext(ctx)
 	for {
 		o.access.Lock()
 		if o.runtimeStopped || o.nodeContext == nil || o.nodeContext.Err() != nil || o.runtimeErr != nil {
@@ -165,7 +167,7 @@ func (o *TailcatOutbound) acquire(ctx context.Context) (*tailcatNode, func(), er
 			o.active++
 			o.access.Unlock()
 			node.requestMeow()
-			return node, sync.OnceFunc(o.releaseNode), nil
+			return node, sync.OnceFunc(func() { o.releaseNode(keepSession) }), nil
 		}
 		op := &runtimeTailcatOperation{done: make(chan struct{})}
 		o.operation = op
@@ -195,7 +197,7 @@ func (o *TailcatOutbound) acquire(ctx context.Context) (*tailcatNode, func(), er
 		if !publish {
 			return nil, nil, err
 		}
-		return node, sync.OnceFunc(o.releaseNode), nil
+		return node, sync.OnceFunc(func() { o.releaseNode(keepSession) }), nil
 	}
 }
 
@@ -230,7 +232,7 @@ func (o *TailcatOutbound) buildNode(ctx context.Context) (node *tailcatNode, ses
 		return nil, nil, err
 	}
 	options := tailcatNodeOptions{
-		Context: o.nodeContext, Logger: o.logger, PrivateKey: o.privateKey, PresharedKey: o.presharedKey, Region: region, Hooks: binding.hooks(o.dialer),
+		Context: o.nodeContext, Logger: o.logger, PrivateKey: o.privateKey, PresharedKey: o.presharedKey, Region: region, Dialer: o.dialer, Binding: binding,
 		LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return o.dnsRouter.Lookup(ctx, host, o.queryOptions)
 		},
@@ -276,10 +278,10 @@ func closeTailcatNative(node *tailcatNode, session *runtimeTailcatSession) (resu
 	return nil
 }
 
-func (o *TailcatOutbound) releaseNode() {
+func (o *TailcatOutbound) releaseNode(keepSession bool) {
 	o.access.Lock()
 	o.active--
-	closeIdle := o.active == 0 && o.idle
+	closeIdle := o.active == 0 && o.idle && !keepSession
 	o.access.Unlock()
 	if closeIdle {
 		_ = o.closeIdleNode()
@@ -339,6 +341,10 @@ func (o *TailcatOutbound) RuntimeCloseAndWait() error {
 	}
 }
 
+func (o *TailcatOutbound) MultiplexEnabled() bool {
+	return true
+}
+
 func (o *TailcatOutbound) SetKeepIdleConnections(keep bool) {
 	o.access.Lock()
 	o.idle = !keep
@@ -365,7 +371,7 @@ func (o *TailcatOutbound) InterfaceUpdated(ctx context.Context) {
 	}
 	o.active++
 	o.access.Unlock()
-	defer o.releaseNode()
+	defer o.releaseNode(false)
 	node.interfaceUpdated()
 }
 

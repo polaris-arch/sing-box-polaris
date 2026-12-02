@@ -83,7 +83,12 @@ type Port interface {
 // A nil identity retains the ordinary logical-port namespace. Identity is sampled
 // once per attachment and must not change during that attachment's lifetime.
 type PortWithNATIdentity interface {
- NATIdentity() Port
+	NATIdentity() Port
+}
+
+type RoutedPort interface {
+	Port
+	RoutedPort()
 }
 
 type SelectorRange struct {

@@ -271,9 +271,15 @@ func dependenciesRefreshIsolation(t *testing.T, rejected bool) {
 	packed, err := stale.Pack()
 	require.NoError(t, err)
 	require.NoError(t, oldStore.SaveDNSCache(key.persistentName(), key.Name, key.Qtype, packed, time.Now().Add(-time.Minute)))
-	response, err := old.Exchange(context.Background(), transport, question, adapter.DNSQueryOptions{}, func(*mDNS.Msg) bool { return !rejected })
-	require.NoError(t, err)
-	require.NotNil(t, response)
+	checkResponse := func(*mDNS.Msg) bool { return !rejected }
+	response, err := old.Exchange(context.Background(), transport, question, adapter.DNSQueryOptions{}, checkResponse)
+	if rejected {
+		require.ErrorIs(t, err, ErrResponseRejectedCached)
+		require.Nil(t, response)
+	} else {
+		require.NoError(t, err)
+		require.NotNil(t, response)
+	}
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -287,13 +293,12 @@ func dependenciesRefreshIsolation(t *testing.T, rejected bool) {
 	releaseOnce.Do(func() { close(release) })
 	// Check actual worker removal after save/log, not transport callback completion.
 	require.NoError(t, dependenciesWaitRefresh(old, key))
+	require.Equal(t, 2, oldStore.writeCount())
+	require.Zero(t, oldRDRC.writeCount())
 	if rejected {
-		require.Equal(t, 1, oldStore.writeCount())
-		require.True(t, oldRDRC.LoadRDRC(transport.Tag(), key.Name, key.Qtype))
-		require.Equal(t, 1, oldRDRC.writeCount())
-	} else {
-		require.Equal(t, 2, oldStore.writeCount())
-		require.Zero(t, oldRDRC.writeCount())
+		response, err = old.Exchange(context.Background(), transport, question, adapter.DNSQueryOptions{}, checkResponse)
+		require.ErrorIs(t, err, ErrResponseRejectedCached)
+		require.Nil(t, response)
 	}
 	require.False(t, nextRDRC.LoadRDRC(transport.Tag(), key.Name, key.Qtype))
 	require.Zero(t, nextRDRC.writeCount())

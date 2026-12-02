@@ -433,7 +433,7 @@ func TestResolverPolicyDoesNotChangeOrdinaryLegacyMode(t *testing.T) {
 	prefix := badoption.Prefixable(netip.MustParsePrefix("192.0.2.0/24"))
 	legacy.DefaultOptions.IPCIDR = []*badoption.Prefixable{&prefix}
 	raw := append([]option.DNSRule{legacy}, policyTestRules(t, []string{"node"})...)
-	router := raceTestRouter(t)
+	router := raceTestRouter(t, &fakeDNSTransport{tag: "final"}, &fakeDNSTransport{tag: "node"})
 	router.rawRules = raw
 	rules, mode, _, err := router.buildRules(false)
 	require.NoError(t, err)

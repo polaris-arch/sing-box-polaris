@@ -157,56 +157,33 @@ func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
-	if s.realmServer != nil {
-		return s.startWithRealm(conn)
-	}
-	if s.geckoPassword != "" {
-		conn = NewGeckoConn(conn, []byte(s.geckoPassword), s.geckoMinPacketSize, s.geckoMaxPacketSize)
-	} else if s.salamanderPassword != "" {
-		conn = NewSalamanderConn(conn, []byte(s.salamanderPassword))
-	}
 	err := qtls.ConfigureHTTP3(s.tlsConfig)
 	if err != nil {
 		return err
 	}
-	obfsEnabled := s.geckoPassword != "" || s.salamanderPassword != ""
-	listener, err := qtls.ListenWithOptions(conn, s.tlsConfig, s.quicConfig, qtls.ListenOptions{
-		DisableVersionNegotiationPackets: obfsEnabled,
-		StatelessReset:                   !obfsEnabled,
-	})
+	var options qtls.ListenOptions
+	if s.geckoPassword != "" {
+		options.PacketCodec = NewGeckoCodec([]byte(s.geckoPassword), s.geckoMinPacketSize, s.geckoMaxPacketSize)
+	} else if s.salamanderPassword != "" {
+		options.PacketCodec = NewSalamanderCodec([]byte(s.salamanderPassword))
+	}
+	options.DisableVersionNegotiationPackets = options.PacketCodec != nil
+	options.StatelessReset = options.PacketCodec == nil
+	var (
+		transport *quic.Transport
+		punchConn *realm.PunchPacketConn
+	)
+	if s.realmServer != nil {
+		punchConn = realm.NewPunchPacketConn(conn)
+		options.PacketInterceptor = punchConn.InterceptPacket
+		options.Transport = &transport
+	}
+	listener, err := qtls.Listen(conn, s.tlsConfig, s.quicConfig, options)
 	if err != nil {
 		return err
 	}
-	s.quicListener = listener
-	if !qtls.RunServerTask(s.tlsConfig, s.ctx, func(context.Context) { s.loopConnections(listener) }) {
-		_ = listener.Close()
-		return net.ErrClosed
-	}
-	return nil
-}
-
-func (s *Service[U]) startWithRealm(conn net.PacketConn) error {
-	punchConn, err := s.realmServer.Start(s.ctx, conn)
-	if err != nil {
-		return E.Cause(err, "start realm server")
-	}
-	var quicConn net.PacketConn = punchConn
-	if s.geckoPassword != "" {
-		quicConn = NewGeckoConn(quicConn, []byte(s.geckoPassword), s.geckoMinPacketSize, s.geckoMaxPacketSize)
-	} else if s.salamanderPassword != "" {
-		quicConn = NewSalamanderConn(quicConn, []byte(s.salamanderPassword))
-	}
-	err = qtls.ConfigureHTTP3(s.tlsConfig)
-	if err != nil {
-		return E.Errors(err, s.realmServer.Close())
-	}
-	obfsEnabled := s.geckoPassword != "" || s.salamanderPassword != ""
-	listener, err := qtls.ListenWithOptions(quicConn, s.tlsConfig, s.quicConfig, qtls.ListenOptions{
-		DisableVersionNegotiationPackets: obfsEnabled,
-		StatelessReset:                   !obfsEnabled,
-	})
-	if err != nil {
-		return E.Errors(err, s.realmServer.Close())
+	if s.realmServer != nil {
+		s.realmServer.Start(s.ctx, punchConn, transport)
 	}
 	s.quicListener = listener
 	if !qtls.RunServerTask(s.tlsConfig, s.ctx, func(context.Context) { s.loopConnections(listener) }) {
@@ -242,7 +219,10 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
 			return
 		}
 		ctx, contextErr := qtls.ServerConnectionContext(s.tlsConfig, s.ctx, connection)
-		if contextErr != nil { _ = connection.CloseWithError(0, ""); continue }
+		if contextErr != nil {
+			_ = connection.CloseWithError(0, "")
+			continue
+		}
 		if !qtls.RunServerTask(s.tlsConfig, ctx, func(context.Context) { s.handleConnection(ctx, connection) }) {
 			_ = connection.CloseWithError(0, "")
 		}
@@ -259,7 +239,7 @@ func (s *Service[U]) handleConnection(ctx context.Context, connection *quic.Conn
 	}
 	httpServer := http3.Server{
 		Handler:          session,
-		ConnContext: func(context.Context, *quic.Conn) context.Context { return ctx },
+		ConnContext:      func(context.Context, *quic.Conn) context.Context { return ctx },
 		StreamDispatcher: session.dispatchStream,
 	}
 	_ = httpServer.ServeQUICConn(connection)
@@ -329,10 +309,16 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					s.closeWithError(s.ctx.Err())
 				case <-s.connDone:
 				}
-			}) { s.closeWithError(net.ErrClosed); return }
+			}) {
+				s.closeWithError(net.ErrClosed)
+				return
+			}
 		}
 		if !s.udpDisabled {
-			if !qtls.RunServerTask(s.tlsConfig, s.ctx, func(context.Context) { s.loopMessages() }) { s.closeWithError(net.ErrClosed); return }
+			if !qtls.RunServerTask(s.tlsConfig, s.ctx, func(context.Context) { s.loopMessages() }) {
+				s.closeWithError(net.ErrClosed)
+				return
+			}
 		}
 	} else {
 		s.masqueradeHandler.ServeHTTP(w, r)
@@ -358,7 +344,10 @@ func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *qui
 			stream.Close()
 			s.logger.Error(E.Cause(hErr, "handle stream request"))
 		}
-	}) { stream.CancelRead(0); stream.CancelWrite(0) }
+	}) {
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+	}
 	return true, nil
 }
 

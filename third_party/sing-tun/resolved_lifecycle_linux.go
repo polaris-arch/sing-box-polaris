@@ -54,6 +54,19 @@ func (r *resolvedLifecycle) configure(parent context.Context, run func(context.C
 	return nil
 }
 
+func (r *resolvedLifecycle) flush(run func(context.Context, ...string) error) {
+	r.access.Lock()
+	defer r.access.Unlock()
+	r.state.Lock()
+	active := r.attempted && !r.closed
+	r.state.Unlock()
+	if active {
+		ctx, cancel := context.WithTimeout(context.Background(), resolvedRevertTimeout)
+		defer cancel()
+		_ = run(ctx, "flush-caches")
+	}
+}
+
 func (r *resolvedLifecycle) stop() {
 	r.state.Lock()
 	defer r.state.Unlock()

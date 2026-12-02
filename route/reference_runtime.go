@@ -31,6 +31,7 @@ type RuntimeReferenceOptions struct {
 	dnsRules         []option.DNSRule
 	staticOutbounds  []string
 	staticTransports []string
+	domainResolvers  map[string]string
 }
 
 func NewRuntimeReferenceOptions(ctx context.Context, options option.Options) (*RuntimeReferenceOptions, error) {
@@ -56,15 +57,7 @@ func NewRuntimeReferenceOptions(ctx context.Context, options option.Options) (*R
 		return nil, err
 	}
 	result := &RuntimeReferenceOptions{rules: frozen.Rules, dnsRules: frozen.DNSRules}
-	if options.NTP != nil && options.NTP.Enabled && options.NTP.Detour != "" {
-		result.staticOutbounds = append(result.staticOutbounds, options.NTP.Detour)
-	}
-	for _, outbound := range options.Outbounds {
-		result.staticTransports = appendDomainResolver(result.staticTransports, outbound.Options)
-	}
-	for _, endpoint := range options.Endpoints {
-		result.staticTransports = appendDomainResolver(result.staticTransports, endpoint.Options)
-	}
+	result.staticOutbounds, result.staticTransports, result.domainResolvers = referenceRoots(options)
 	return result, nil
 }
 
@@ -523,9 +516,19 @@ func (r *runtimeReferenceReservation) prepare() (referenceInventory, error) {
 			return referenceInventory{}, errors.New("runtime DNS reference adapter requires idle-only connection control")
 		}
 	}
+	var certificateProviders []adapter.CertificateProviderService
+	for object := range s.Resources {
+		if certificate, ok := object.(adapter.CertificateProviderService); ok {
+			if err := retainObject(certificate); err != nil {
+				return referenceInventory{}, err
+			}
+			certificateProviders = append(certificateProviders, certificate)
+		}
+	}
 	return referenceInventory{
 		rules: s.Options.rules, dnsRules: s.Options.dnsRules,
 		staticOutbounds: s.Options.staticOutbounds, staticTransports: s.Options.staticTransports,
+		domainResolvers: s.Options.domainResolvers, certificateProviders: certificateProviders,
 		mode: s.Mode, outbounds: view.OutboundManager(), endpoints: view.EndpointManager(),
 		inbounds: s.Inbounds, services: s.Services, transports: view.DNSTransportManager(),
 		network: view.NetworkManager(), httpClient: s.HTTPClient,

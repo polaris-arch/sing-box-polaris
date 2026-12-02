@@ -63,16 +63,16 @@ func IsSafePacketReader(reader any) ThreadSafePacketReader {
 
 const DefaultHeadroom = 1024
 
+type LazyHeadroom interface {
+	LazyHeadroom() bool
+}
+
 type FrontHeadroom interface {
 	FrontHeadroom() int
 }
 
 type RearHeadroom interface {
 	RearHeadroom() int
-}
-
-type LazyHeadroom interface {
-	LazyHeadroom() bool
 }
 
 func CalculateFrontHeadroom(writer any) int {

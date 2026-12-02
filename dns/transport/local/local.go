@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -14,11 +15,13 @@ import (
 	"github.com/sagernet/sing-box/dns/transport/mdns"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -58,6 +61,7 @@ type Transport struct {
 	preferredResolver *PreferredDomainResolver
 	dialer            N.Dialer
 	preferGo          bool
+	interfaceMonitor  tun.DefaultInterfaceMonitor
 	resolved          ResolvedResolver
 	mdnsTransport     adapter.DNSTransport
 	mdnsScope         *adapter.Scope
@@ -91,6 +95,9 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 		preferGo:          options.PreferGo,
 		configSource:      configSource,
 	}
+	if manager := service.FromContext[adapter.NetworkManager](ctx); manager != nil {
+		t.interfaceMonitor = manager.InterfaceMonitor()
+	}
 	t.initRuntime()
 	t.constructionOwned, err = lifecycle.ConstructionCleanup(ctx, t.close)
 	if err != nil {
@@ -120,7 +127,7 @@ func (t *Transport) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 	t.preferredResolver.Start(stage)
 	switch stage {
 	case adapter.StartStateInitialize:
-		if !t.preferGo && isSystemdResolvedManaged() {
+		if !t.preferGo && C.IsLinux && !C.IsAndroid {
 			resolvedResolver, err := NewResolvedResolver(adapter.ContextWithRuntimeOwnership(t.operationCtx, t.ctx), t.logger)
 			if err == nil {
 				t.installResolved(resolvedResolver)
@@ -190,6 +197,10 @@ func (t *Transport) PreferredDomain(domain string) bool {
 	return t.preferredResolver.PreferredDomain(domain)
 }
 
+func (t *Transport) useSystemResolver() bool {
+	return C.IsDarwin && (!t.preferGo || C.IsIos || (t.interfaceMonitor != nil && len(t.interfaceMonitor.MyInterfaces()) > 0))
+}
+
 func (t *Transport) ServerAddresses() []netip.Addr {
 	t.initRuntime()
 	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
@@ -197,10 +208,14 @@ func (t *Transport) ServerAddresses() []netip.Addr {
 		return nil
 	}
 	defer done()
-	if t.resolved != nil {
+	if t.useSystemResolver() {
+		return nil
+	}
+	systemConfig := t.configSource.Configuration()
+	if t.resolved != nil && systemConfig.SystemdResolved {
 		return t.resolved.ServerAddresses()
 	}
-	return common.Map(t.configSource.Configuration().Servers, func(it M.Socksaddr) netip.Addr {
+	return common.Map(systemConfig.Servers, func(it M.Socksaddr) netip.Addr {
 		return it.Addr
 	})
 }
@@ -212,7 +227,14 @@ func (t *Transport) SearchDomains() []string {
 		return nil
 	}
 	defer done()
-	return t.configSource.Configuration().Search
+	if t.useSystemResolver() {
+		return nil
+	}
+	systemConfig := t.configSource.Configuration()
+	if t.resolved != nil && systemConfig.SystemdResolved {
+		return t.resolved.SearchDomains()
+	}
+	return systemConfig.Search
 }
 
 func (t *Transport) Environment() []string {
@@ -222,10 +244,19 @@ func (t *Transport) Environment() []string {
 		return nil
 	}
 	defer done()
-	if t.resolved != nil {
+	if t.useSystemResolver() {
+		if t.interfaceMonitor != nil {
+			if defaultInterface := t.interfaceMonitor.DefaultInterface(); defaultInterface != nil {
+				return []string{defaultInterface.Name, strconv.Itoa(defaultInterface.Index)}
+			}
+		}
+		return nil
+	}
+	systemConfig := t.configSource.Configuration()
+	if t.resolved != nil && systemConfig.SystemdResolved {
 		return t.resolved.Environment()
 	}
-	return t.configSource.Configuration().Signature()
+	return systemConfig.Signature()
 }
 
 func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
@@ -273,19 +304,20 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 		callback(response, nil)
 		return
 	}
+	if t.useSystemResolver() || C.IsDarwin && mdns.IsLocalDomain(question.Name) {
+		t.systemExchangeAsync(ctx, message, callback)
+		return
+	}
 	if mdns.IsLocalDomain(question.Name) {
-		if C.IsDarwin {
-			t.systemExchangeAsync(ctx, message, callback)
-			return
-		}
 		t.mdnsTransport.ExchangeAsync(ctx, message, callback)
 		return
 	}
-	if t.resolved != nil {
+	systemConfig := loadConfiguration(t.configSource)
+	if t.resolved != nil && systemConfig.SystemdResolved {
 		t.resolved.ExchangeAsync(ctx, message, callback)
 		return
 	}
-	t.exchangeAsync(ctx, message, searchName(question.Name), callback)
+	t.exchangeAsync(ctx, message, systemConfig, searchName(question.Name), callback)
 }
 
 func (t *Transport) initRuntime() {

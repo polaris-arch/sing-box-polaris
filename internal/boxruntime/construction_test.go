@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	boxService "github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 )
@@ -59,7 +60,9 @@ func newConstructionProbe() *constructionProbe {
 }
 
 func (p *constructionProbe) options(tags ...string) Options {
-	ctx := Context(context.Background(), inbound.NewRegistry(), outbound.NewRegistry(), endpoint.NewRegistry(), dns.NewTransportRegistry(), p.registry, boxCertificate.NewRegistry())
+	transports := dns.NewTransportRegistry()
+	local.RegisterTransport(transports)
+	ctx := Context(context.Background(), inbound.NewRegistry(), outbound.NewRegistry(), endpoint.NewRegistry(), transports, p.registry, boxCertificate.NewRegistry())
 	options := option.Options{Log: &option.LogOptions{Disabled: true}}
 	for _, tag := range tags {
 		options.Services = append(options.Services, option.Service{Type: "construction-probe", Tag: tag, Options: &struct{}{}})

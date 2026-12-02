@@ -59,7 +59,7 @@ func newRuntimeHTTPClient(t *testing.T, dialer runtimeTestDialer) (*Client, *run
 	scope = adapter.NewScope(owner.Context(), log.NewNOPFactory().Logger())
 	ctx := adapter.ContextWithConstructionScope(owner.Context(), scope)
 	ctx = adapter.ContextWithRuntimeResourceSource(ctx, owner)
-	client, err := NewClientWithTLS(ctx, log.NewNOPFactory().Logger(), dialer, option.ServerOptions{Server: "192.0.2.1", ServerPort: 8080}, option.OutboundTLSOptions{}, ClientOptions{Version: 1})
+	client, err := NewClientWithTLS(ctx, log.NewNOPFactory().Logger(), dialer, option.ServerOptions{Server: "192.0.2.1", ServerPort: 8080}, option.OutboundTLSOptions{}, nil, ClientOptions{Version: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func newRuntimeHTTPClient(t *testing.T, dialer runtimeTestDialer) (*Client, *run
 func TestHTTPClientConstructorFailureBeforeStart(t *testing.T) {
 	scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
 	ctx := adapter.ContextWithConstructionScope(context.Background(), scope)
-	client, err := NewClientWithTLS(ctx, log.NewNOPFactory().Logger(), nil, option.ServerOptions{Server: "192.0.2.1", ServerPort: 8080}, option.OutboundTLSOptions{}, ClientOptions{Version: 1})
+	client, err := NewClientWithTLS(ctx, log.NewNOPFactory().Logger(), nil, option.ServerOptions{Server: "192.0.2.1", ServerPort: 8080}, option.OutboundTLSOptions{}, nil, ClientOptions{Version: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestHTTPClientCanceledConstructionScope(t *testing.T) {
 	cancel()
 	// Deliberately use a live outer context. The scope itself is canceled.
 	ctx := adapter.ContextWithConstructionScope(context.Background(), scope)
-	client, err := NewClientWithTLS(ctx, log.NewNOPFactory().Logger(), nil, option.ServerOptions{Server: "192.0.2.1", ServerPort: 8080}, option.OutboundTLSOptions{}, ClientOptions{Version: 1})
+	client, err := NewClientWithTLS(ctx, log.NewNOPFactory().Logger(), nil, option.ServerOptions{Server: "192.0.2.1", ServerPort: 8080}, option.OutboundTLSOptions{}, nil, ClientOptions{Version: 1})
 	if client != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled scope returned a client: %v, %v", client, err)
 	}
@@ -318,8 +318,9 @@ func (*incompleteHTTP3) DialContext(context.Context, M.Socksaddr) (net.Conn, err
 func (*incompleteHTTP3) OpenTunnel(context.Context, tunnelRequest) (DatagramStream, error) {
 	return nil, os.ErrInvalid
 }
-func (*incompleteHTTP3) ResetConnection() {}
-func (c *incompleteHTTP3) Close() error   { return c.closeErr }
+func (*incompleteHTTP3) CloseIdleConnections() {}
+func (*incompleteHTTP3) ResetConnection()      {}
+func (c *incompleteHTTP3) Close() error        { return c.closeErr }
 
 func TestHTTPTunnelForegroundSlotRefusalKeepsHTTP3Available(t *testing.T) {
 	testHTTPForegroundSlotRefusalKeepsHTTP3Available(t, false)
@@ -375,7 +376,7 @@ func testHTTPForegroundSlotRefusalKeepsHTTP3Available(t *testing.T, tcp bool) {
 			})
 			client, err := NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), dialer, option.ServerOptions{
 				Server: "192.0.2.1", ServerPort: 443,
-			}, option.OutboundTLSOptions{Enabled: true}, ClientOptions{Version: 3})
+			}, option.OutboundTLSOptions{Enabled: true}, nil, ClientOptions{Version: 3})
 			if err != nil {
 				t.Fatal(err)
 			}

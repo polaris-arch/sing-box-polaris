@@ -157,6 +157,15 @@ func validateOwnedSourcePins(root string, original, owned materialIdentity) erro
 }
 
 func ownedExpectedNotices(notice distributionNotices, original materialIdentity) ([]any, map[string][]byte, error) {
+	// The alpha.16 OpenConnect ZIP has the same sole LICENSE as the
+	// historical bundle. Reuse that exact slice; verifyOwnedArchive still
+	// checks the pinned replacement ZIP for missing or additional notices.
+	if original.module == originalOpenConnect &&
+		original.version == "v0.1.1-0.20261130041732-acaff5a92919" &&
+		(original.h1 == "" || original.h1 == "h1:sZTw+b6oWT1MWzJZXyE/FENMnV8hHPl9pzQe3fqwEhg=") {
+		original.version = "v0.1.1-0.20260929151226-29757281a247"
+		original.h1 = "h1:Ui4XtxNgQiEquK+ch4dYhthKsVlGQpdCdKIpOuJVyog="
+	}
 	var component map[string]any
 	for _, item := range notice.Components {
 		if item["module"] != original.module || item["version"] != original.version {

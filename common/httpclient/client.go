@@ -41,6 +41,10 @@ func newManagedTransport(ctx context.Context, logger logger.ContextLogger, tag s
 	headers := options.Headers.Build()
 	host := headers.Get("Host")
 	headers.Del("Host")
+	var domainResolver string
+	if options.DomainResolver != nil {
+		domainResolver = options.DomainResolver.Server
+	}
 
 	var cheapRebuild bool
 	switch options.Engine {
@@ -65,6 +69,7 @@ func newManagedTransport(ctx context.Context, logger logger.ContextLogger, tag s
 			host:            host,
 			tag:             tag,
 			detour:          options.Detour,
+			domainResolver:  domainResolver,
 			defaultOutbound: options.DefaultOutbound,
 			factory: func() (innerTransport, error) {
 				return newAppleTransportWithRuntime(ctx, logger, rawDialer, options, admitOwned)
@@ -86,6 +91,8 @@ func newManagedTransport(ctx context.Context, logger logger.ContextLogger, tag s
 		Logger:               logger,
 		Options:              tlsOptions,
 		AllowEmptyServerName: true,
+		DomainResolver:       options.DomainResolver,
+		DirectResolver:       options.DirectResolver,
 	})
 	if err != nil {
 		return nil, err
@@ -101,6 +108,7 @@ func newManagedTransport(ctx context.Context, logger logger.ContextLogger, tag s
 		host:            host,
 		tag:             tag,
 		detour:          options.Detour,
+		domainResolver:  domainResolver,
 		defaultOutbound: options.DefaultOutbound,
 		factory: func() (innerTransport, error) {
 			return newTransport(rawDialer, baseTLSConfig, options)

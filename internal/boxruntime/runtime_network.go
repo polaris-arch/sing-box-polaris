@@ -58,6 +58,18 @@ func (c *runtimeCoordinator) VisitRuntimeNetwork(ctx context.Context, visit func
 	}
 }
 
+// VisitActiveInbounds keeps the published inventory alive across the callback.
+func (c *runtimeCoordinator) VisitActiveInbounds(visit func(adapter.InboundManager)) {
+	lease, err := c.store.Acquire()
+	if err != nil {
+		return
+	}
+	defer lease.Release()
+	if view, ok := lease.View().(*runtimeView); ok {
+		visit(view.inbounds)
+	}
+}
+
 // RuntimeWIFIState borrows the selected graph while copying monitor state.
 func (c *runtimeCoordinator) RuntimeWIFIState() (adapter.WIFIState, bool, bool) {
 	lease, err := c.store.Acquire()

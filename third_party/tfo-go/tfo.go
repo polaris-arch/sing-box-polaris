@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"time"
 )
@@ -73,7 +74,7 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (ne
 	if lc.tfoDisabled() || !networkIsTCP(network) || lc.tfoNeedsFallback() {
 		return lc.ListenConfig.Listen(ctx, network, address)
 	}
-	return lc.listenTFO(ctx, network, address) // tfo_darwin.go, tfo_listen_generic.go, tfo_listen_stub.go
+	return lc.listen(ctx, network, address) // tfo_darwin.go, tfo_listen_generic.go, tfo_listen_stub.go
 }
 
 // ListenContext is like [net.ListenContext] but enables TFO whenever possible.
@@ -97,7 +98,7 @@ func ListenTCP(network string, laddr *net.TCPAddr) (*net.TCPListener, error) {
 		address = laddr.String()
 	}
 	var lc ListenConfig
-	ln, err := lc.listenTFO(context.Background(), network, address) // tfo_darwin.go, tfo_listen_generic.go, tfo_listen_stub.go
+	ln, err := lc.listen(context.Background(), network, address) // tfo_darwin.go, tfo_listen_generic.go, tfo_listen_stub.go
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +117,11 @@ type atomicDialTFOSupport struct {
 	v atomic.Uint32
 }
 
-func (a *atomicDialTFOSupport) load() dialTFOSupport {
+func (a *atomicDialTFOSupport) Load() dialTFOSupport {
 	return dialTFOSupport(a.v.Load())
 }
 
-func (a *atomicDialTFOSupport) storeNone() {
+func (a *atomicDialTFOSupport) StoreNone() {
 	a.v.Store(uint32(dialTFOSupportNone))
 }
 
@@ -154,21 +155,21 @@ func (d *Dialer) dialAndWrite(ctx context.Context, network, address string, b []
 	return c, nil
 }
 
-func (d *Dialer) dialAndWriteTCPConn(ctx context.Context, network, address string, b []byte) (*net.TCPConn, error) {
-	c, err := d.Dialer.DialContext(ctx, network, address)
+func (d *Dialer) dialTCPAndWrite(ctx context.Context, network string, laddr, raddr netip.AddrPort, b []byte) (*net.TCPConn, error) {
+	c, err := d.Dialer.DialTCP(ctx, network, laddr, raddr)
 	if err != nil {
 		return nil, err
 	}
-	if err = netConnWriteBytes(ctx, c, b); err != nil {
+	if err = netTCPConnWriteBytes(ctx, c, b); err != nil {
 		c.Close()
 		return nil, err
 	}
-	return c.(*net.TCPConn), nil
+	return c, nil
 }
 
 // TFO returns true if the next dial call will attempt to enable TFO.
 func (d *Dialer) TFO() bool {
-	return !d.DisableTFO && (!d.Fallback || !comptimeDialNoTFO && runtimeDialTFOSupport.load() != dialTFOSupportNone)
+	return !d.DisableTFO && (!d.Fallback || !comptimeDialNoTFO && runtimeDialTFOSupport.Load() != dialTFOSupportNone)
 }
 
 // DialContext is like [net.Dialer.DialContext] but enables TFO whenever possible,
@@ -180,17 +181,28 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string, b []b
 	if d.DisableTFO || !networkIsTCP(network) {
 		return d.dialAndWrite(ctx, network, address, b)
 	}
-	tc, err := d.dialTFO(ctx, network, address, b) // tfo_bsd+windows.go, tfo_connect_stub.go, tfo_linux.go
-	if err != nil {
-		return nil, err // return nil [net.Conn] instead of non-nil [net.Conn] with nil [*net.TCPConn] pointer
-	}
-	return tc, nil
+	return d.dial(ctx, network, address, b) // tfo_bsd+windows.go, tfo_connect_stub.go, tfo_linux.go
 }
 
 // Dial is like [net.Dialer.Dial] but enables TFO whenever possible,
 // unless [Dialer.DisableTFO] is set to true.
 func (d *Dialer) Dial(network, address string, b []byte) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address, b)
+}
+
+// DialTCP is like [net.Dialer.DialTCP] but enables TFO whenever possible,
+// unless [Dialer.DisableTFO] is set to true.
+func (d *Dialer) DialTCP(ctx context.Context, network string, laddr, raddr netip.AddrPort, b []byte) (*net.TCPConn, error) {
+	if len(b) == 0 {
+		return d.Dialer.DialTCP(ctx, network, laddr, raddr)
+	}
+	if !networkIsTCP(network) {
+		return nil, &net.OpError{Op: "dial", Net: network, Source: opAddrPort(laddr), Addr: opAddrPort(raddr), Err: net.UnknownNetworkError(network)}
+	}
+	if d.DisableTFO {
+		return d.dialTCPAndWrite(ctx, network, laddr, raddr, b)
+	}
+	return d.dialTCP(ctx, network, laddr, raddr, b) // tfo_bsd+windows.go, tfo_connect_stub.go, tfo_linux.go
 }
 
 // Dial is like [net.Dial] but enables TFO whenever possible.
@@ -208,16 +220,11 @@ func DialTimeout(network, address string, timeout time.Duration, b []byte) (net.
 
 // DialTCP is like [net.DialTCP] but enables TFO whenever possible.
 func DialTCP(network string, laddr, raddr *net.TCPAddr, b []byte) (*net.TCPConn, error) {
-	if len(b) == 0 {
-		return net.DialTCP(network, laddr, raddr)
-	}
-	if !networkIsTCP(network) {
-		return nil, &net.OpError{Op: "dial", Net: network, Source: opAddr(laddr), Addr: opAddr(raddr), Err: net.UnknownNetworkError(network)}
-	}
 	if raddr == nil {
 		return nil, &net.OpError{Op: "dial", Net: network, Source: opAddr(laddr), Addr: nil, Err: errMissingAddress}
 	}
-	return dialTCPAddr(network, laddr, raddr, b) // tfo_bsd+windows.go, tfo_connect_stub.go, tfo_linux.go
+	var d Dialer
+	return d.DialTCP(context.Background(), network, laddr.AddrPort(), raddr.AddrPort(), b)
 }
 
 func networkIsTCP(network string) bool {
@@ -234,6 +241,13 @@ func opAddr(a *net.TCPAddr) net.Addr {
 		return nil
 	}
 	return a
+}
+
+func opAddrPort(addr netip.AddrPort) net.Addr {
+	if !addr.IsValid() {
+		return nil
+	}
+	return net.TCPAddrFromAddrPort(addr)
 }
 
 // aLongTimeAgo is a non-zero time, far in the past, used for immediate deadlines.
@@ -257,7 +271,9 @@ func connWriteFunc[C writeDeadliner](ctx context.Context, c C, fn func(C) error)
 		if !stop() {
 			// Cancellation is not completion: join the actual deadline mutation.
 			<-done
-			if err == nil { err = ctx.Err() }
+			if err == nil {
+				err = ctx.Err()
+			}
 		}
 	}()
 	return fn(c)
@@ -271,8 +287,17 @@ func netConnWriteBytes(ctx context.Context, c net.Conn, b []byte) error {
 	})
 }
 
+// netTCPConnWriteBytes is a convenience wrapper around [connWriteFunc] for writing bytes to a [*net.TCPConn].
+func netTCPConnWriteBytes(ctx context.Context, c *net.TCPConn, b []byte) error {
+	return connWriteFunc(ctx, c, func(c *net.TCPConn) error {
+		_, err := c.Write(b)
+		return err
+	})
+}
+
 // runtimeCleanupFailure preserves native cleanup uncertainty across callers
 // without conflating an ordinary canceled/failed dial with incomplete cleanup.
-type runtimeCleanupFailure struct { cause error }
-func (e *runtimeCleanupFailure) Error() string { return e.cause.Error() }
+type runtimeCleanupFailure struct{ cause error }
+
+func (e *runtimeCleanupFailure) Error() string                { return e.cause.Error() }
 func (*runtimeCleanupFailure) RuntimeCleanupIncomplete() bool { return true }

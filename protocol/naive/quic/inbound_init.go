@@ -79,7 +79,7 @@ func init() {
 			return nil, E.New("unknown quic congestion control: ", options.QUICCongestionControl)
 		}
 
-		quicListener, err := qtls.ListenEarly(udpConn, tlsConfig, newQUICConfig())
+		quicListener, err := qtls.ListenEarly(udpConn, tlsConfig, newQUICConfig(), qtls.ListenOptions{})
 		if err != nil {
 			udpConn.Close()
 			return nil, err

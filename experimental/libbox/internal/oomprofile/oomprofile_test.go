@@ -30,8 +30,10 @@ func TestOOMHeapRuntimeRecordLayout(t *testing.T) {
 	}
 	sawFrame := false
 	for _, record := range records[:n] {
-		if record.ObjectSize <= 0 || record.AllocObjects < 0 || record.FreeObjects < 0 {
-			t.Fatalf("invalid runtime record counters: size=%d alloc=%d free=%d", record.ObjectSize, record.AllocObjects, record.FreeObjects)
+		allocBytes, inUseBytes := record.allocBytes(), record.inUseBytes()
+		if record.AllocObjects < 0 || record.FreeObjects < 0 || record.inUseObjects() < 0 ||
+			allocBytes < 0 || inUseBytes < 0 || inUseBytes > allocBytes {
+			t.Fatalf("invalid runtime record counters: allocated bytes=%d in-use bytes=%d alloc=%d free=%d", allocBytes, inUseBytes, record.AllocObjects, record.FreeObjects)
 		}
 		for _, pc := range record.Stack {
 			if pc != 0 && runtime.FuncForPC(pc) != nil {
@@ -54,10 +56,6 @@ func TestOOMHeapRuntimeRecordLayout(t *testing.T) {
 		requireDecodedHeapProfile(t, output.Bytes())
 	}
 	runtime.KeepAlive(allocations)
-	record := memProfileRecord{ObjectSize: 16, AllocObjects: 9, FreeObjects: 4}
-	if record.InUseBytes() != 80 || record.InUseObjects() != 5 {
-		t.Fatal("Go 1.27 object-size accounting differs from actual bytes")
-	}
 }
 
 func TestOOMAdjacentRuntimeProfilesEncode(t *testing.T) {

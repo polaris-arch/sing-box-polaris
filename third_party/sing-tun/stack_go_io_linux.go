@@ -34,16 +34,13 @@ type goLinuxDevice struct {
 }
 
 type goLinuxIO struct {
-	device        *goLinuxDevice
-	tun           *NativeTun
-	tunFd         int
-	ownsFd        bool
-	tunRegistered bool
-	epollFd       int
-	eventFd       int
-	fdAccess      sync.RWMutex
-	receiveSlots  goReadSlots
-	events        [goSocketEventBatch + 2]unix.EpollEvent
+	device *goLinuxDevice
+	tun    *NativeTun
+	tunFd  int
+	ownsFd bool
+	goPoller
+	fdAccess     sync.RWMutex
+	receiveSlots goReadSlots
 }
 
 func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
@@ -97,34 +94,11 @@ func (o *goLinuxIO) start() error {
 		o.tunFd = queueFd
 		o.ownsFd = true
 	}
-	err := o.startPoller()
+	err := o.goPoller.open(o.tunFd)
 	if err != nil && o.ownsFd {
 		err = E.Errors(err, unix.Close(o.tunFd))
 	}
 	return err
-}
-
-func (o *goLinuxIO) startPoller() error {
-	epollFd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
-	if err != nil {
-		return E.Cause(err, "go: create epoll")
-	}
-	eventFd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
-	if err != nil {
-		unix.Close(epollFd)
-		return E.Cause(err, "go: create eventfd")
-	}
-	err = unix.EpollCtl(epollFd, unix.EPOLL_CTL_ADD, o.tunFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataTun})
-	if err == nil {
-		err = unix.EpollCtl(epollFd, unix.EPOLL_CTL_ADD, eventFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataWake})
-	}
-	if err != nil {
-		return E.Errors(E.Cause(err, "go: register epoll events"), unix.Close(epollFd), unix.Close(eventFd))
-	}
-	o.epollFd = epollFd
-	o.eventFd = eventFd
-	o.tunRegistered = true
-	return nil
 }
 
 // HandoverAndroidTun rebinds the default Android single-queue stack to the fd
@@ -190,19 +164,15 @@ func (o *goLinuxIO) replaceTunFD(fd int, attached func(int) error) error {
 	}
 	// epoll registrations follow the open file description. Replace the
 	// registration as well as the fd behind the stack's existing owned file.
-	if o.tunRegistered {
-		if err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_DEL, o.tunFd, nil); err != nil {
-			return err
-		}
-		o.tunRegistered = false
+	if err := o.setDeviceReadEnabled(false); err != nil {
+		return err
 	}
 	if err := unix.Dup3(fd, o.tunFd, unix.O_CLOEXEC); err != nil {
 		return err
 	}
-	if err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_ADD, o.tunFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataTun}); err != nil {
+	if err := o.setDeviceReadEnabled(true); err != nil {
 		return err
 	}
-	o.tunRegistered = true
 	if attached != nil {
 		return attached(o.tunFd)
 	}
@@ -253,104 +223,9 @@ func (o *goLinuxIO) probeTransmitOffload() error {
 	return nil
 }
 
-const (
-	goEpollDataTun  int32 = -1
-	goEpollDataWake int32 = -2
-)
-
 func (o *goLinuxIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
-	milliseconds := -1
-	if timeout >= 0 {
-		milliseconds = int((timeout + time.Millisecond - 1) / time.Millisecond)
-	}
-	var eventCount int
-	var err error
-	if timeout == 0 {
-		//nolint:staticcheck
-		count, _, errno := unix.RawSyscall6(unix.SYS_EPOLL_PWAIT, uintptr(o.epollFd), uintptr(unsafe.Pointer(&o.events[0])), uintptr(len(o.events)), 0, 0, 0)
-		eventCount = int(count)
-		if errno != 0 {
-			err = errno
-		}
-	} else {
-		eventCount, err = unix.EpollWait(o.epollFd, o.events[:], milliseconds)
-	}
-	if err != nil {
-		if err == unix.EINTR {
-			return false, 0, nil
-		}
-		return false, 0, E.Cause(err, "go: epoll wait")
-	}
-	tunReadable := false
-	socketCount := 0
-	for index := range eventCount {
-		event := &o.events[index]
-		switch event.Fd {
-		case goEpollDataWake:
-			var value [8]byte
-			_, _ = unix.Read(o.eventFd, value[:])
-		case goEpollDataTun:
-			if event.Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
-				return false, 0, unix.ECONNRESET
-			}
-			tunReadable = true
-		default:
-			if socketCount == len(events) {
-				continue
-			}
-			events[socketCount] = goSocketEvent{
-				token:    uint32(event.Fd),
-				readable: event.Events&(unix.EPOLLIN|unix.EPOLLERR|unix.EPOLLHUP|unix.EPOLLRDHUP) != 0,
-				writable: event.Events&unix.EPOLLOUT != 0,
-			}
-			socketCount++
-		}
-	}
-	return tunReadable, socketCount, nil
-}
-
-func (o *goLinuxIO) registerSocket(socket *goSocket, token uint32, interest uint8) error {
-	socket.token = token
-	err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_ADD, socket.fd, &unix.EpollEvent{Events: goEpollEvents(interest), Fd: int32(token)})
-	if err != nil {
-		return E.Cause(err, "go: register socket")
-	}
-	socket.registered = true
-	return nil
-}
-
-func (o *goLinuxIO) updateSocket(socket *goSocket, interest uint8) error {
-	operation := unix.EPOLL_CTL_MOD
-	if interest == 0 {
-		operation = unix.EPOLL_CTL_DEL
-	} else if !socket.registered {
-		operation = unix.EPOLL_CTL_ADD
-	}
-	err := unix.EpollCtl(o.epollFd, operation, socket.fd, &unix.EpollEvent{Events: goEpollEvents(interest), Fd: int32(socket.token)})
-	if err != nil {
-		return E.Cause(err, "go: update socket interest")
-	}
-	socket.registered = interest != 0
-	return nil
-}
-
-func (o *goLinuxIO) unregisterSocket(socket *goSocket) {
-	if !socket.registered {
-		return
-	}
-	unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_DEL, socket.fd, nil)
-	socket.registered = false
-}
-
-func goEpollEvents(interest uint8) uint32 {
-	var events uint32
-	if interest&goInterestRead != 0 {
-		events |= unix.EPOLLIN | unix.EPOLLRDHUP
-	}
-	if interest&goInterestWrite != 0 {
-		events |= unix.EPOLLOUT
-	}
-	return events
+	ready, count, err := o.goPoller.wait(timeout, events)
+	return ready&goInterestRead != 0, count, err
 }
 
 func (o *goLinuxIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int, bool, error) {
@@ -577,23 +452,12 @@ func (o *goLinuxIO) takeTransmitWritable(writable []*goBlockedWriters) []*goBloc
 	return writable
 }
 
-func (o *goLinuxIO) wake() {
-	o.fdAccess.RLock()
-	defer o.fdAccess.RUnlock()
-	if o.device.closing.Load() {
-		return
-	}
-	var value [8]byte
-	binary.NativeEndian.PutUint64(value[:], 1)
-	_, _ = unix.Write(o.eventFd, value[:])
-}
-
 func (o *goLinuxIO) close() error {
 	o.device.closing.Store(true)
 	o.fdAccess.Lock()
 	defer o.fdAccess.Unlock()
 	o.receiveSlots.release()
-	err := E.Errors(unix.Close(o.epollFd), unix.Close(o.eventFd))
+	err := o.goPoller.close()
 	if o.ownsFd {
 		err = E.Errors(err, unix.Close(o.tunFd))
 	}

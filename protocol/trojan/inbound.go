@@ -319,6 +319,6 @@ func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.
 	(*Inbound)(h).NewConnection(ctx, conn, metadata, onClose)
 }
 
-func (h *Inbound) References() []string {
-	return append([]string(nil), h.references...)
+func (h *Inbound) References() ([]string, []string) {
+	return append([]string(nil), h.references...), nil
 }

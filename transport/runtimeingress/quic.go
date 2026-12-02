@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/tls"
+	qtls "github.com/sagernet/sing-quic"
 )
 
 type (
@@ -33,24 +34,18 @@ type (
 // ListenQUIC uses the pinned transport's handshake-before-admission hook. A
 // private packet queue is installed before physical listener staging. Session
 // lineage is acquired exactly once at connection creation, never per stream.
-type QUICTransportOptions struct {
-	StatelessReset                   bool
-	DisableVersionNegotiationPackets bool
-	StatelessResetKey                *quic.StatelessResetKey
-}
-
 func ListenQUIC(ctx context.Context, ingress *listener.Listener, config tls.ServerConfig, options *quic.Config, early bool) (*QUICEndpoint, error) {
 	packet, err := ingress.PrepareRuntimePacketTransport()
 	if err != nil {
 		return nil, err
 	}
-	return ListenQUICPacket(ctx, ingress, packet, config, options, early, QUICTransportOptions{})
+	return ListenQUICPacket(ctx, ingress, packet, config, options, early, qtls.ListenOptions{})
 }
 
-// ListenQUICPacket preserves the caller's protocol obfuscation wrapper. The
+// ListenQUICPacket preserves the caller's protocol codec and packet hooks. The
 // supplied packet must wrap this ingress's private endpoint, not an independently
 // opened socket; the caller retains no competing reader or transport owner.
-func ListenQUICPacket(ctx context.Context, ingress *listener.Listener, packet net.PacketConn, config tls.ServerConfig, options *quic.Config, early bool, transportOptions QUICTransportOptions) (*QUICEndpoint, error) {
+func ListenQUICPacket(ctx context.Context, ingress *listener.Listener, packet net.PacketConn, config tls.ServerConfig, options *quic.Config, early bool, transportOptions qtls.ListenOptions) (*QUICEndpoint, error) {
 	if ingress == nil || packet == nil {
 		return nil, errors.New("missing private QUIC ingress packet endpoint")
 	}
@@ -74,11 +69,13 @@ func ListenQUICPacket(ctx context.Context, ingress *listener.Listener, packet ne
 	}
 	guarded, packetFence := outbound.WrapRuntimeOwnedPacketConn(packet)
 	endpoint := &QUICEndpoint{packet: packetFence}
-	native := &quic.Transport{Conn: &quicPacketAddressView{PacketConn: guarded, address: ingress.RuntimePacketLocalAddr}, DisableVersionNegotiationPackets: transportOptions.DisableVersionNegotiationPackets}
-	if transportOptions.StatelessResetKey != nil {
-		key := *transportOptions.StatelessResetKey
-		native.StatelessResetKey = &key
-	} else if transportOptions.StatelessReset {
+	native := &quic.Transport{
+		Conn:                             &quicPacketAddressView{PacketConn: guarded, address: ingress.RuntimePacketLocalAddr},
+		DisableVersionNegotiationPackets: transportOptions.DisableVersionNegotiationPackets,
+		PacketCodec:                      transportOptions.PacketCodec,
+		PacketInterceptor:                transportOptions.PacketInterceptor,
+	}
+	if transportOptions.StatelessReset {
 		var key quic.StatelessResetKey
 		if _, err := rand.Read(key[:]); err != nil {
 			return nil, errors.Join(err, packetFence.RuntimeCloseAndWait())
@@ -122,6 +119,9 @@ func ListenQUICPacket(ctx context.Context, ingress *listener.Listener, packet ne
 	}
 	if err = adapter.ConstructionScopeErr(ctx); err != nil {
 		return nil, err
+	}
+	if transportOptions.Transport != nil {
+		*transportOptions.Transport = native
 	}
 	return endpoint, nil
 }

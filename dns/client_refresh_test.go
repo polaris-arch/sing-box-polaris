@@ -148,7 +148,7 @@ func TestRefreshDuplicateAndSealedNestedLeaveNoWork(t *testing.T) {
 	newQuestion := question.Copy()
 	newQuestion.Question[0].Name = "sealed.example."
 	newKey := client.newCacheKey(transport, newQuestion.Question[0], newQuestion, adapter.DNSQueryOptions{})
-	client.backgroundRefreshDNS(marked, transport, newKey, newQuestion, adapter.DNSQueryOptions{}, nil)
+	client.backgroundRefreshDNS(marked, transport, newKey, newQuestion, adapter.DNSQueryOptions{})
 	_, loaded := client.backgroundRefresh.Load(newKey)
 	require.False(t, loaded)
 	refreshTestPending(t, client)

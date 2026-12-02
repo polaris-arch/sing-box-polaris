@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 
@@ -22,11 +23,17 @@ func (*barrierResolved) SetKeepIdleConnections(bool)   {}
 func (*barrierResolved) CloseIdleConnections()         {}
 func (*barrierResolved) Environment() []string         { return nil }
 func (*barrierResolved) ServerAddresses() []netip.Addr { return nil }
+func (*barrierResolved) SearchDomains() []string       { return nil }
 func (r *barrierResolved) ExchangeAsync(_ context.Context, _ *mDNS.Msg, callback func(*mDNS.Msg, error)) {
 	r.callback <- callback
 }
 
 func TestLocalCancellationDoesNotReleaseUncompletedCallback(t *testing.T) {
+	original := loadConfiguration
+	loadConfiguration = func(*systemconfig.Source) *systemconfig.Config {
+		return &systemconfig.Config{SystemdResolved: true}
+	}
+	t.Cleanup(func() { loadConfiguration = original })
 	var transport *Transport
 	owner, err := runtimegraph.NewResourceOwner(context.Background(), adapter.RuntimeResourceID{Incarnation: "local-callback", Sequence: 1}, nil, func() error { return transport.close() })
 	if err != nil {

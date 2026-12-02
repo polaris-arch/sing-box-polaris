@@ -16,11 +16,13 @@ func TestDERPSTUNListenOptionsMarshalJSONScalar(t *testing.T) {
 	}{
 		{"zero", `{}`, `false`},
 		{"enabled", `{"enabled":true}`, `true`},
-		{"enabled_with_port", `{"enabled":true,"listen_port":3478}`, `true`},
-		{"disabled_with_port", `{"listen_port":3478}`, `false`},
+		{"enabled_with_port", `{"enabled":true,"listen_port":3478}`, `3478`},
+		{"disabled_with_port", `{"listen_port":3478}`, `{"listen_port":3478}`},
 		{"numeric_zero", `0`, `true`},
-		{"numeric_port", `3478`, `true`},
-		{"numeric_maximum", `65535`, `true`},
+		{"numeric_port", `3478`, `3478`},
+		{"numeric_maximum", `65535`, `65535`},
+		{"boolean_enabled", `true`, `true`},
+		{"boolean_disabled", `false`, `false`},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			var options DERPSTUNListenOptions
@@ -28,6 +30,9 @@ func TestDERPSTUNListenOptionsMarshalJSONScalar(t *testing.T) {
 			content, err := json.Marshal(options)
 			require.NoError(t, err)
 			require.JSONEq(t, testCase.want, string(content))
+			var roundTrip DERPSTUNListenOptions
+			require.NoError(t, json.Unmarshal(content, &roundTrip))
+			require.Equal(t, options, roundTrip)
 		})
 	}
 }

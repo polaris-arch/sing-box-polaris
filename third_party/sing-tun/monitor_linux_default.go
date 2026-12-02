@@ -4,6 +4,7 @@ package tun
 
 import (
 	"github.com/sagernet/netlink"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	"golang.org/x/sys/unix"
@@ -14,27 +15,39 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 	if err != nil {
 		return E.Cause(err, "list routes")
 	}
+	var linkIndex int
 	for _, route := range routes {
-		if route.Dst != nil {
+		if route.Dst != nil || route.Type != unix.RTN_UNICAST {
 			continue
 		}
+		if len(route.MultiPath) == 0 {
+			linkIndex = route.LinkIndex
+		} else if nexthop := common.Find(route.MultiPath, func(it *netlink.NexthopInfo) bool {
+			return it.Flags&unix.RTNH_F_DEAD == 0
+		}); nexthop != nil {
+			linkIndex = nexthop.LinkIndex
+		}
+		if linkIndex != 0 {
+			break
+		}
+	}
+	if linkIndex == 0 {
+		return ErrNoRoute
+	}
 
-		var link netlink.Link
-		link, err = netlink.LinkByIndex(route.LinkIndex)
-		if err != nil {
-			return E.Cause(err, "find link by index")
-		}
+	link, err := netlink.LinkByIndex(linkIndex)
+	if err != nil {
+		return E.Cause(err, "find link by index")
+	}
 
-		newInterface, err := m.interfaceFinder.ByIndex(link.Attrs().Index)
-		if err != nil {
-			return E.Cause(err, "find updated interface: ", link.Attrs().Name)
-		}
-		oldInterface := m.defaultInterface.Swap(newInterface)
-		if !defaultInterfaceChanged(oldInterface, newInterface) {
-			return nil
-		}
-		m.emit(newInterface, 0)
+	newInterface, err := m.interfaceFinder.ByIndex(link.Attrs().Index)
+	if err != nil {
+		return E.Cause(err, "find updated interface: ", link.Attrs().Name)
+	}
+	oldInterface := m.defaultInterface.Swap(newInterface)
+	if !InterfaceChanged(oldInterface, newInterface) {
 		return nil
 	}
-	return ErrNoRoute
+	m.emit(newInterface, 0)
+	return nil
 }

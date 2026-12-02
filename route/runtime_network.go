@@ -11,6 +11,7 @@ import (
 // Async listeners must retain their own continuation before returning.
 type RuntimeNetworkInventory interface {
 	VisitRuntimeNetwork(context.Context, func(context.Context, adapter.Outbound, adapter.Router))
+	VisitActiveInbounds(func(adapter.InboundManager))
 }
 
 // BindRuntimeInventory is called once, before network monitors are started.

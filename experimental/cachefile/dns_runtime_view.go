@@ -231,9 +231,9 @@ func (v *DNSRuntimeView) flush() error {
 				c.pending.size += len(key.QuestionName) + len(value.value)
 			}
 		}
-		for key := range writing.rdrc {
+		for key, expiresAt := range writing.rdrc {
 			if _, newer := c.pending.rdrc[key]; !newer {
-				c.pending.rdrc[key] = struct{}{}
+				c.pending.rdrc[key] = expiresAt
 				c.pending.count++
 				c.pending.size += len(key.QuestionName)
 			}

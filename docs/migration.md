@@ -12,6 +12,9 @@ Remove the `stack` option to use it.
 
 The `stack` option is deprecated in sing-box 1.15.0 and will be removed in sing-box 1.17.0.
 
+The `with_gvisor` [build tag](/installation/build-from-source/#build-tags) is no longer included by default;
+configuring `gvisor` or `mixed` without it triggers a deprecation warning and falls back to sing-tun's own TCP/IP stack.
+
 === ":material-card-remove: Deprecated"
 
     ```json
@@ -582,7 +585,7 @@ DNS servers are refactored for better performance and scalability.
             "fakeip": {
               "enabled": true,
               "inet4_range": "198.18.0.0/15",
-              "inet6_range": "fc00::/18"
+              "inet6_range": "2001:2::/48"
             }
           }
         }
@@ -602,7 +605,7 @@ DNS servers are refactored for better performance and scalability.
                 "type": "fakeip",
                 "tag": "fakeip",
                 "inet4_range": "198.18.0.0/15",
-                "inet6_range": "fc00::/18"
+                "inet6_range": "2001:2::/48"
               }
             ],
             "rules": [
@@ -808,7 +811,7 @@ The legacy outbound DNS rules are deprecated and can be replaced by new domain r
 
     [DNS rule](/configuration/dns/rule/#outbound) /
     [Dial Fields](/configuration/shared/dial/#domain_resolver) /
-    [Route](/configuration/route/#domain_resolver)
+    [Route](/configuration/route/#default_domain_resolver)
 
 === ":material-card-remove: Deprecated"
 

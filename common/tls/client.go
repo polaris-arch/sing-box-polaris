@@ -43,16 +43,11 @@ func applyTLSSpoof(conn net.Conn, spoof string, method tlsspoof.Method) (net.Con
 	return tlsspoof.NewConn(conn, method, spoof)
 }
 
-func NewDialerFromOptions(ctx context.Context, logger logger.ContextLogger, dialer N.Dialer, serverAddress string, options option.OutboundTLSOptions) (N.Dialer, error) {
-	if !options.Enabled {
+func NewDialerFromOptions(dialer N.Dialer, options ClientOptions) (N.Dialer, error) {
+	if !options.Options.Enabled {
 		return dialer, nil
 	}
-	config, err := NewClientWithOptions(ClientOptions{
-		Context:       ctx,
-		Logger:        logger,
-		ServerAddress: serverAddress,
-		Options:       options,
-	})
+	config, err := NewClientWithOptions(options)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +70,8 @@ type ClientOptions struct {
 	Options              option.OutboundTLSOptions
 	AllowEmptyServerName bool
 	KTLSCompatible       bool
+	DomainResolver       *option.DomainResolveOptions
+	DirectResolver       bool
 }
 
 func HasECH(options option.OutboundTLSOptions) bool {
@@ -113,13 +110,12 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
 	default:
 		return nil, E.New("unknown tls engine: ", options.Options.Engine)
 	}
-	if standardGoClient(options.Options) {
-		return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
-	}
 	if options.Options.Reality != nil && options.Options.Reality.Enabled {
 		return newRealityClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+	} else if options.Options.UTLS != nil && options.Options.UTLS.Enabled {
+		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
 	}
-	return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
 }
 
 func ClientHandshake(ctx context.Context, conn net.Conn, config Config) (Conn, error) {
@@ -169,7 +165,11 @@ func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr
 	if err != nil {
 		var echErr *tls.ECHRejectionError
 		if echRetry && errors.As(err, &echErr) && len(echErr.RetryConfigList) > 0 {
-			if echConfig, isECH := config.(ECHCapableConfig); isECH {
+			echTarget := config
+			if kTLSConfig, isKTLS := echTarget.(*KTLSClientConfig); isKTLS {
+				echTarget = kTLSConfig.Config
+			}
+			if echConfig, isECH := echTarget.(ECHCapableConfig); isECH {
 				echConfig.SetECHConfigList(echErr.RetryConfigList)
 				return d.dialContext(ctx, destination, config, false)
 			}

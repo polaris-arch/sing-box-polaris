@@ -2,6 +2,7 @@ package mdns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
@@ -205,11 +206,7 @@ func (t *Transport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 	if err != nil {
 		return nil, E.Cause(err, "mdns: pack request")
 	}
-	deadline, loaded := ctx.Deadline()
-	if !loaded || deadline.IsZero() {
-		deadline = time.Now().Add(mdnsTimeout)
-	}
-	exchangeCtx, cancel := context.WithDeadline(ctx, deadline)
+	exchangeCtx, cancel := context.WithTimeout(ctx, mdnsTimeout)
 	defer cancel()
 	results := make(chan exchangeResult, len(targets))
 	var group sync.WaitGroup
@@ -217,7 +214,7 @@ func (t *Transport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 		group.Add(1)
 		go func(target queryTarget) {
 			defer group.Done()
-			response, err := t.exchangeTarget(exchangeCtx, target, rawMessage, message.Question[0], deadline)
+			response, err := t.exchangeTarget(exchangeCtx, target, rawMessage, message.Question[0])
 			if err != nil || response != nil {
 				results <- exchangeResult{response: response, err: err}
 			}
@@ -229,25 +226,29 @@ func (t *Transport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 	close(results)
 	response := newResponse(message)
 	seenRecords := make(map[string]bool)
-	var lastErr error
+	var (
+		exchangeErr      error
+		completedTargets int
+	)
 	for result := range results {
 		if result.err != nil {
-			lastErr = result.err
+			exchangeErr = E.Errors(exchangeErr, result.err)
 			t.logger.TraceContext(ctx, result.err)
 			continue
 		}
+		completedTargets++
 		mergeResponse(response, result.response, seenRecords)
 	}
 	if len(response.Answer) > 0 || len(response.Ns) > 0 || len(response.Extra) > 0 {
 		return response, nil
 	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return nil, E.New("mdns: query timeout")
+	if completedTargets == 0 && exchangeErr != nil {
+		return nil, exchangeErr
+	}
+	return response, nil
 }
 
 func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
@@ -272,7 +273,7 @@ type queryTarget struct {
 // listenTargetPacket is replaced by completion-barrier tests.
 var listenTargetPacket = (*Transport).listenPacket
 
-func (t *Transport) exchangeTarget(ctx context.Context, target queryTarget, rawMessage []byte, question mDNS.Question, deadline time.Time) (*mDNS.Msg, error) {
+func (t *Transport) exchangeTarget(ctx context.Context, target queryTarget, rawMessage []byte, question mDNS.Question) (*mDNS.Msg, error) {
 	packetConn, destination, err := listenTargetPacket(t, ctx, target)
 	if err != nil {
 		return nil, err
@@ -291,9 +292,10 @@ func (t *Transport) exchangeTarget(ctx context.Context, target queryTarget, rawM
 	if err != nil {
 		return nil, E.Cause(err, "mdns: write request on ", target.iface.Name, " ", target.family)
 	}
-	err = packetConn.SetReadDeadline(deadline)
-	if err != nil {
-		return nil, E.Cause(err, "mdns: set deadline on ", target.iface.Name, " ", target.family)
+	if deadline, ok := ctx.Deadline(); ok {
+		if err = packetConn.SetReadDeadline(deadline); err != nil {
+			return nil, E.Cause(err, "mdns: set deadline on ", target.iface.Name, " ", target.family)
+		}
 	}
 	response := newResponseFromQuestion(question)
 	seenRecords := make(map[string]bool)
@@ -302,11 +304,8 @@ func (t *Transport) exchangeTarget(ctx context.Context, target queryTarget, rawM
 	for {
 		n, source, readErr := packetConn.ReadFrom(buffer)
 		if readErr != nil {
-			if E.IsTimeout(readErr) {
-				if len(response.Answer) > 0 || len(response.Ns) > 0 || len(response.Extra) > 0 {
-					return response, nil
-				}
-				return nil, nil
+			if E.IsTimeout(readErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return response, nil
 			}
 			return nil, E.Cause(readErr, "mdns: read response on ", target.iface.Name, " ", target.family)
 		}
@@ -407,7 +406,14 @@ func (t *Transport) fetchInterfaces() ([]control.Interface, error) {
 			interfaces = append(interfaces, *iface)
 		}
 	} else {
-		interfaces = common.Filter(finder.Interfaces(), isUsableInterface)
+		var myInterfaces []string
+		interfaceMonitor := t.networkManager.InterfaceMonitor()
+		if interfaceMonitor != nil {
+			myInterfaces = interfaceMonitor.MyInterfaces()
+		}
+		interfaces = common.Filter(finder.Interfaces(), func(iface control.Interface) bool {
+			return isUsableInterface(iface) && iface.Flags&net.FlagPointToPoint == 0 && !slices.Contains(myInterfaces, iface.Name)
+		})
 	}
 	if len(interfaces) == 0 {
 		return nil, E.New("mdns: missing usable interface")

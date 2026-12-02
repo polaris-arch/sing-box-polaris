@@ -3,6 +3,7 @@ package tun
 import (
 	"encoding/binary"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,7 @@ type ForwardWriteback interface {
 }
 
 type ForwardFrameMeta struct {
+	dataValid      bool
 	needsChecksum  bool
 	checksumStart  uint16
 	checksumOffset uint16
@@ -158,6 +160,8 @@ type ForwardDispatcher struct {
 	portsAccess     sync.Mutex
 	ports           map[Port]*portReturn
 	returnTarget Return
+	returns         atomic.Pointer[[]*sealedReturn]
+	returnsAccess   sync.Mutex
 	stagesAccess    sync.Mutex
 	stages          []*ForwardStage
 	stageCount      atomic.Int32
@@ -494,6 +498,10 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	defer func() { if !keepAttachment { attachment.release() } }()
 	nat := attachment.returnPath.nat
 	server := netip.AddrPortFrom(serverAddress, serverPort)
+	_, routed := portCapability[RoutedPort](verdict.Port)
+	if routed {
+		portAddress = packet.source.Addr()
+	}
 	reservation, reserved := nat.reserveForPort(s.dispatcher, verdict.Port, packet.protocol, portAddress, packet.source, server)
 	if !reserved {
 		rangedPort, isRanged := portCapability[PortWithSelectorRange](verdict.Port)
@@ -528,9 +536,9 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 		dnatAddress:              serverAddress != clientDestinationAddress,
 		dnatPort:                 serverPort != clientDestinationPort && !isICMP,
 	}
-	flow.forwardRule = rewriteRule{
-		sourceAddress:     addrToTCPIP(portAddress),
-		rewriteSourcePort: true,
+	flow.forwardRule = rewriteRule{rewriteSourcePort: true}
+	if !routed {
+		flow.forwardRule.sourceAddress = addrToTCPIP(portAddress)
 	}
 	if flow.dnatAddress {
 		flow.forwardRule.destinationAddress = addrToTCPIP(serverAddress)
@@ -631,7 +639,13 @@ func (d *ForwardDispatcher) natFor(port Port, ownership FlowOwnership) *attachme
 		if err != nil { d.detachIdle(r); return nil }
 		if r.ownership != nil {
 			go func() {
-				select { case <-r.ownership.Retiring(): d.detachIdle(r); case <-r.detached: }
+				select {
+				case <-r.ownership.Retiring():
+				case <-physicalRetiring(r.ownership):
+				case <-r.detached:
+					return
+				}
+				d.detachIdle(r)
 			}()
 		}
 		return use
@@ -675,7 +689,10 @@ func (s *ForwardStage) forwardToPort(flow *forwardFlow, packet *forwardPacket, r
 				return
 			}
 		}
-		reply := buildICMPError(packet, ICMPErrorPacketTooBig, flow.effectiveMTU, s.writeback.ReturnHeadroom())
+		reply, ok := BuildICMPError(raw, ICMPErrorPacketTooBig, netip.Addr{}, flow.effectiveMTU, s.writeback.ReturnHeadroom())
+		if !ok {
+			return
+		}
 		s.access.Lock()
 		s.writebackBatch = append(s.writebackBatch, reply)
 		s.access.Unlock()
@@ -729,6 +746,99 @@ func (s *ForwardStage) stageReject(packet *forwardPacket, raw []byte, meta *Forw
 		s.writebackBatch = append(s.writebackBatch, reply)
 		s.access.Unlock()
 	}
+}
+
+func (d *ForwardDispatcher) attachReturn(returnPath Return) error {
+	if d == nil {
+		return E.New("stack has no flow dispatcher")
+	}
+	path, ok := returnPath.(*sealedReturn)
+	if !ok {
+		return E.New("unsupported return path")
+	}
+	d.returnsAccess.Lock()
+	defer d.returnsAccess.Unlock()
+	if d.closed.Load() {
+		return os.ErrClosed
+	}
+	var current []*sealedReturn
+	if paths := d.returns.Load(); paths != nil {
+		current = *paths
+	}
+	if !slices.Contains(current, path) {
+		updated := append(slices.Clone(current), path)
+		d.returns.Store(&updated)
+	}
+	return nil
+}
+
+func (d *ForwardDispatcher) detachReturn(returnPath Return) {
+	if d == nil {
+		return
+	}
+	d.returnsAccess.Lock()
+	defer d.returnsAccess.Unlock()
+	if paths := d.returns.Load(); paths != nil {
+		for index, path := range *paths {
+			if path == returnPath {
+				updated := slices.Delete(slices.Clone(*paths), index, index+1)
+				d.returns.Store(&updated)
+				return
+			}
+		}
+	}
+}
+
+func (s *ForwardStage) returnParsed(packet []byte, meta ForwardFrameMeta, parsed *forwardPacket) bool {
+	paths := s.dispatcher.returns.Load()
+	if paths == nil {
+		return false
+	}
+	for _, path := range *paths {
+		if s.returnThrough(path, packet, meta, parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ForwardStage) returnThrough(path *sealedReturn, packet []byte, meta ForwardFrameMeta, parsed *forwardPacket) bool {
+	owner, ok := path.enter()
+	if !ok {
+		return false
+	}
+	defer path.leave(owner)
+	returnPath, ok := path.target.(*portReturn)
+	if !ok {
+		headroom := path.target.ReturnHeadroom()
+		output := make([]byte, headroom+len(packet))
+		copy(output[headroom:], packet)
+		meta.completeChecksum(output[headroom:])
+		return len(path.target.ReturnPackets([][]byte{output})) == 0
+	}
+	decision, writeback, use := returnPath.classifyParsedReturn(parsed, len(packet), returnPath.dispatcher.now(), &meta)
+	defer use.release()
+	if decision != returnWrite {
+		return decision == returnDrop
+	}
+	packets := [][]byte{packet}
+	if meta.gsoType != 0 && meta.gsoSize != 0 {
+		packets, ok = goSegmentPacket(packet, meta)
+		if !ok {
+			return true
+		}
+	}
+	if headroom := writeback.ReturnHeadroom(); headroom != 0 {
+		for index, data := range packets {
+			output := make([]byte, headroom+len(data))
+			copy(output[headroom:], data)
+			packets[index] = output
+		}
+	}
+	if err := writeback.WriteReturnPackets(packets); err != nil {
+		s.dispatcher.logger.Trace(E.Cause(err, "write return packets"))
+	}
+	return true
 }
 
 func (d *ForwardDispatcher) ResetNetwork() {
@@ -953,22 +1063,46 @@ func (r *portReturn) ReturnPackets(packets [][]byte) [][]byte {
 func (r *portReturn) classifyReturn(raw []byte, headroom int, now int64) (returnDecision, ForwardWriteback, *forwardUse) {
 	if len(raw) < headroom+header.IPv4MinimumSize { return returnPass, nil, nil }
 	parsed, ok := parseForwardPacket(raw[headroom:])
-	if !ok { return returnPass, nil, nil }
-	if parsed.fragment { return r.classifyFragment(&parsed, len(raw)-headroom, now) }
+	if !ok {
+		return returnPass, nil, nil
+	}
+	return r.classifyParsedReturn(&parsed, len(raw)-headroom, now, nil)
+}
+
+func (r *portReturn) classifyParsedReturn(parsed *forwardPacket, length int, now int64, meta *ForwardFrameMeta) (returnDecision, ForwardWriteback, *forwardUse) {
+	if r.dispatcher.closed.Load() {
+		return returnPass, nil, nil
+	}
+	if parsed.fragment {
+		return r.classifyFragment(parsed, length, now)
+	}
 	if !parsed.hasFlow {
 		if parsed.isICMPError() {
-			use := r.returnICMPError(&parsed)
+			use := r.returnICMPError(parsed)
 			if use != nil { return returnWrite, use.flow.owner.writeback, use }
 		}
 		return returnPass, nil, nil
 	}
-	use, rule := r.matchReverse(&parsed)
+	use, rule := r.matchReverse(parsed)
 	if use == nil { return returnPass, nil, nil }
 	flow := use.flow
-	if flow.closed.Load() { return returnDrop, nil, use }
-	if flow.tracker != nil { flow.tracker.CountReverse(len(raw)-headroom) }
-	flow.observeReverse(&parsed, now)
-	if parsed.isTCPSyn() { applyRewriteRaw(&parsed, rule); clampTCPMSS(&parsed, flow.effectiveMTU); recomputeChecksums(&parsed) } else { applyRewrite(&parsed, rule) }
+	if flow.closed.Load() {
+		return returnDrop, nil, use
+	}
+	if flow.tracker != nil {
+		flow.tracker.CountReverse(length)
+	}
+	flow.observeReverse(parsed, now)
+	if meta != nil {
+		meta.completeChecksum(parsed.network)
+	}
+	if parsed.isTCPSyn() {
+		applyRewriteRaw(parsed, rule)
+		clampTCPMSS(parsed, flow.effectiveMTU)
+		recomputeChecksums(parsed)
+	} else {
+		applyRewrite(parsed, rule)
+	}
 	return returnWrite, flow.owner.writeback, use
 }
 

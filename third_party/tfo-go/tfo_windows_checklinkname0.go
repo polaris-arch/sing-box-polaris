@@ -6,9 +6,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
-	"syscall"
 	"unsafe"
 
 	"github.com/database64128/netx-go"
@@ -33,14 +33,17 @@ func setUpdateConnectContext(fd windows.Handle) error {
 	return windows.Setsockopt(fd, windows.SOL_SOCKET, windows.SO_UPDATE_CONNECT_CONTEXT, nil, 0)
 }
 
-func (d *Dialer) dialSingle(ctx context.Context, network string, laddr, raddr *net.TCPAddr, b []byte, ctrlCtxFn func(context.Context, string, string, syscall.RawConn) error) (*net.TCPConn, error) {
+func (d *Dialer) dialSingle(ctx context.Context, network string, laddr, raddr netip.AddrPort, b []byte) (*net.TCPConn, error) {
 	family, ipv6only := favoriteDialAddrFamily(network, laddr, raddr)
 
-	lsa, err := windowsSockaddrFromTCPAddr(laddr, family)
-	if err != nil {
-		return nil, err
-	}
-	if lsa == nil {
+	var lsa windows.Sockaddr
+	if laddr.IsValid() {
+		var err error
+		lsa, err = windowsSockaddrFromAddrPort(laddr, family)
+		if err != nil {
+			return nil, err
+		}
+	} else {
 		// ConnectEx requires a bound socket.
 		switch family {
 		case windows.AF_INET:
@@ -50,7 +53,7 @@ func (d *Dialer) dialSingle(ctx context.Context, network string, laddr, raddr *n
 		}
 	}
 
-	rsa, err := windowsSockaddrFromTCPAddr(raddr, family)
+	rsa, err := windowsSockaddrFromAddrPort(raddr, family)
 	if err != nil {
 		return nil, err
 	}
@@ -60,11 +63,7 @@ func (d *Dialer) dialSingle(ctx context.Context, network string, laddr, raddr *n
 		return nil, os.NewSyscallError("WSASocket", err)
 	}
 
-	fd, err := newFD(handle, family, windows.SOCK_STREAM, network)
-	if err != nil {
-		windows.Closesocket(handle)
-		return nil, err
-	}
+	fd := newFD(handle, family, windows.SOCK_STREAM, network)
 
 	if err = setIPv6Only(handle, family, ipv6only); err != nil {
 		fd.Close()
@@ -81,11 +80,21 @@ func (d *Dialer) dialSingle(ctx context.Context, network string, laddr, raddr *n
 			fd.Close()
 			return nil, os.NewSyscallError("setsockopt(TCP_FASTOPEN)", err)
 		}
-		runtimeDialTFOSupport.storeNone()
+		runtimeDialTFOSupport.StoreNone()
 	}
 
-	if ctrlCtxFn != nil {
-		if err = ctrlCtxFn(ctx, fd.ctrlNetwork(), raddr.String(), newRawConn(fd)); err != nil {
+	if d.ControlContext != nil || d.Control != nil {
+		ctrlNet := ctrlNetwork(network, family)
+		address := raddr.String()
+		rawConn := newRawConn(fd)
+		var err error
+		switch {
+		case d.ControlContext != nil:
+			err = d.ControlContext(ctx, ctrlNet, address, rawConn)
+		case d.Control != nil:
+			err = d.Control(ctrlNet, address, rawConn)
+		}
+		if err != nil {
 			fd.Close()
 			return nil, err
 		}
@@ -135,40 +144,44 @@ func (d *Dialer) dialSingle(ctx context.Context, network string, laddr, raddr *n
 		return nil, err
 	}
 
+	// This call might get replaced with [runtime.AddCleanup] in the future.
 	runtime.SetFinalizer(fd, netFDClose)
-	return (*net.TCPConn)(unsafe.Pointer(&fd)), nil
+
+	tc := (*net.TCPConn)(unsafe.Pointer(&fd))
+
+	keepAliveCfg := d.KeepAliveConfig
+	if !keepAliveCfg.Enable && d.KeepAlive >= 0 {
+		keepAliveCfg = net.KeepAliveConfig{
+			Enable: true,
+			Idle:   d.KeepAlive,
+		}
+	}
+	if keepAliveCfg.Enable {
+		_ = tc.SetKeepAliveConfig(keepAliveCfg)
+	}
+
+	return tc, nil
 }
 
-func windowsSockaddrFromTCPAddr(a *net.TCPAddr, family int) (windows.Sockaddr, error) {
-	if a == nil {
-		return nil, nil
-	}
-	ip := a.IP
+func windowsSockaddrFromAddrPort(addr netip.AddrPort, family int) (windows.Sockaddr, error) {
+	ip := addr.Addr()
 	switch family {
 	case windows.AF_INET:
-		if len(ip) == 0 {
-			ip = net.IPv4zero
-		}
-		ip4 := ip.To4()
-		if ip4 == nil {
+		if !ip.Is4() && !ip.Is4In6() {
 			return nil, &net.AddrError{Err: "non-IPv4 address", Addr: ip.String()}
 		}
 		return &windows.SockaddrInet4{
-			Port: a.Port,
-			Addr: [4]byte(ip4),
+			Port: int(addr.Port()),
+			Addr: ip.As4(),
 		}, nil
 	case windows.AF_INET6:
-		if len(ip) == 0 || ip.Equal(net.IPv4zero) {
-			ip = net.IPv6zero
-		}
-		ip6 := ip.To16()
-		if ip6 == nil {
+		if !ip.Is6() {
 			return nil, &net.AddrError{Err: "non-IPv6 address", Addr: ip.String()}
 		}
 		return &windows.SockaddrInet6{
-			Port:   a.Port,
-			ZoneId: uint32(netx.ZoneCache.Index(a.Zone)),
-			Addr:   [16]byte(ip6),
+			Port:   int(addr.Port()),
+			ZoneId: uint32(netx.ZoneCache.Index(ip.Zone())),
+			Addr:   ip.As16(),
 		}, nil
 	}
 	return nil, &net.AddrError{Err: "invalid address family", Addr: ip.String()}

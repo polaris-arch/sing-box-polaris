@@ -179,6 +179,7 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 		return dnsQueryOptions, nil
 	}
 	defaultOptions := service.FromContext[adapter.NetworkManager](ctx).DefaultOptions()
+	defaultOptions.DomainResolveOptions.DisableReverseMapping = true
 	if defaultOptions.DomainResolveOptions.UseRules {
 		if err := validateResolverPolicy(ctx, defaultOptions.DomainResolveOptions.Policy); err != nil {
 			return adapter.DNSQueryOptions{}, err
@@ -195,13 +196,13 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 		return dnsQueryOptions, nil
 	}
 	if len(dnsTransport.Transports()) < 2 {
-		return adapter.DNSQueryOptions{Transport: dnsTransport.Default()}, nil
+		return adapter.DNSQueryOptions{Transport: dnsTransport.Default(), DisableReverseMapping: true}, nil
 	}
 	if newDialer {
 		return adapter.DNSQueryOptions{}, E.New("missing domain resolver for domain server address")
 	}
 	deprecated.Report(ctx, deprecated.OptionMissingDomainResolver)
-	return adapter.DNSQueryOptions{}, nil
+	return adapter.DNSQueryOptions{DisableReverseMapping: true}, nil
 }
 
 // Policy existence is checked when constructing a dialer, after DNS router
@@ -227,18 +228,14 @@ func domainResolveQueryOptions(domainResolver *option.DomainResolveOptions) adap
 		DisableOptimisticCache: domainResolver.DisableOptimisticCache,
 		RewriteTTL:             domainResolver.RewriteTTL,
 		ClientSubnet:           domainResolver.ClientSubnet.Build(netip.Prefix{}),
+		DisableReverseMapping:  true,
 	}
 }
 
-type ParallelInterfaceDialer interface {
-	N.Dialer
-	DialParallelInterface(ctx context.Context, network string, destination M.Socksaddr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error)
-	ListenSerialInterfacePacket(ctx context.Context, destination M.Socksaddr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, error)
-}
-
 type ParallelNetworkDialer interface {
-	DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error)
-	ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, netip.Addr, error)
+	N.Dialer
+	DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, fallbackDelay time.Duration) (net.Conn, error)
+	ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy) (net.PacketConn, netip.Addr, error)
 }
 
 type PacketDialerWithDestination interface {

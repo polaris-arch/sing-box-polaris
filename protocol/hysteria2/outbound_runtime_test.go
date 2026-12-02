@@ -18,7 +18,6 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
-	nativeHysteria2 "github.com/sagernet/sing-quic/hysteria2"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -631,51 +630,31 @@ func (p *outboundRealmPeerPacket) WriteTo(b []byte, peer net.Addr) (int, error) 
 	return len(b), nil
 }
 
-func TestRealmPacketQUICCarrierKeepsSelectedPeerAndObfuscation(t *testing.T) {
-	for _, obfs := range []string{"plain", "salamander", "gecko"} {
-		t.Run(obfs, func(t *testing.T) {
-			peer := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.2:443"))
-			raw := &outboundRealmPeerPacket{peers: []net.Addr{net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.3:443")), peer}}
-			var packet net.PacketConn = raw
-			switch obfs {
-			case "salamander":
-				packet = nativeHysteria2.NewSalamanderConn(raw, []byte("test"))
-			case "gecko":
-				packet = nativeHysteria2.NewGeckoConn(raw, []byte("test"), 64, 128)
-			}
-			carrier, err := newOutboundRealmPacketCarrier(packet, peer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			peer.IP[0] = 203 // caller-owned mutable address must not rebind this session
-			if carrier.RemoteAddr().String() != "192.0.2.2:443" {
-				t.Fatal("selected peer aliased")
-			}
-			payload := []byte("QUIC payload")
-			if n, err := carrier.Write(payload); err != nil || n != len(payload) {
-				t.Fatal(n, err)
-			}
-			if raw.writtenPeer.String() != "192.0.2.2:443" {
-				t.Fatal("write selected a different peer")
-			}
-			if obfs != "plain" && string(raw.wire) == string(payload) {
-				t.Fatal("native path bypassed obfuscation")
-			}
-			if _, ok := carrier.(interface{ Upstream() any }); ok {
-				t.Fatal("raw upstream escaped")
-			}
-			if _, ok := carrier.(syscall.Conn); ok {
-				t.Fatal("raw descriptor escaped")
-			}
-			if obfs == "plain" {
-				// Restore the immutable receive fixture after mutating the caller.
-				raw.peers[1] = carrier.RemoteAddr()
-				buf := make([]byte, 16)
-				if n, err := carrier.Read(buf); err != nil || string(buf[:n]) != "peer" || len(raw.peers) != 0 {
-					t.Fatal("foreign peer was accepted or selected peer dropped", err)
-				}
-			}
-		})
+func TestRealmPacketQUICCarrierKeepsSelectedPeer(t *testing.T) {
+	peer := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.2:443"))
+	raw := &outboundRealmPeerPacket{peers: []net.Addr{net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.3:443")), peer}}
+	carrier, err := newOutboundRealmPacketCarrier(raw, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.IP[0] = 203 // caller-owned mutable address must not rebind this session
+	if carrier.RemoteAddr().String() != "192.0.2.2:443" {
+		t.Fatal("selected peer aliased")
+	}
+	payload := []byte("QUIC payload")
+	if n, err := carrier.Write(payload); err != nil || n != len(payload) || raw.writtenPeer.String() != "192.0.2.2:443" || string(raw.wire) != string(payload) {
+		t.Fatal("write selected a different peer", n, err)
+	}
+	if _, ok := carrier.(interface{ Upstream() any }); ok {
+		t.Fatal("raw upstream escaped")
+	}
+	if _, ok := carrier.(syscall.Conn); ok {
+		t.Fatal("raw descriptor escaped")
+	}
+	raw.peers[1] = carrier.RemoteAddr()
+	buf := make([]byte, 16)
+	if n, err := carrier.Read(buf); err != nil || string(buf[:n]) != "peer" || len(raw.peers) != 0 {
+		t.Fatal("foreign peer was accepted or selected peer dropped", err)
 	}
 	if _, err := newOutboundRealmPacketCarrier(&outboundRealmTestPacket{}, &net.TCPAddr{}); err == nil {
 		t.Fatal("non-UDP peer accepted")

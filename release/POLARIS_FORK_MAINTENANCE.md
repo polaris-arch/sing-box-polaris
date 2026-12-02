@@ -1,6 +1,6 @@
 # Polaris fork maintenance and scope
 
-The source-owned production plan pins upstream `v1.15.0-alpha.12` / `25b0d5ea3e466d246c708ac0f20d0448110e566c`. `polaris-main` carries the full reviewed runtime and producer history, and the work branch accumulates the current implementation. The pinned upstream release is the production baseline. Self-check fetches it into `refs/polaris/upstream-baseline` and compares the exact peeled commit. Polaris releases have their own product tags, such as `v1.15.0-polaris-alpha.12.42`.
+The source-owned production plan pins upstream `v1.15.0-alpha.16` / `21ce047e1941eddc15f3bb99e77f99f3163a1f05`. `polaris-main` carries the full reviewed runtime and producer history, and the work branch accumulates the current implementation. The pinned upstream release is the production baseline. Self-check fetches it into `refs/polaris/upstream-baseline` and compares the exact peeled commit. Polaris releases have their own product tags, such as `v1.15.0-polaris-alpha.12.42`.
 
 ## Original functionality and later additions
 
@@ -9,6 +9,8 @@ The original capabilities are API listener close ownership, Naive inbound HTTP/3
 The CLI presets and Android/Apple build helper retain `with_gvisor` and preserve the default stack. `DEFAULT_BUILD_TAGS_OTHERS` is the source preset for non-Naive builds. The [published asset matrix](POLARIS_ASSETS.md#published-cli-matrix) describes the five desktop archives used by the current publisher. The historical publisher also defined four OpenWrt packages with static musl Cronet. The 12.42 OpenWrt fw4 acceptance used a separate same-source static build without Naive. Android JNI and Apple framework helpers link matching prebuilt libraries. The App's mobile production, carrier, and on-device receipts cover their own acceptance stages.
 
 Source inventory plus per-file upstream differences supports the periodic semantic review; it cannot decide that upstream replaced a patch. The reviewer compares actual normal/error/cancellation/default/platform behavior and the patch's regression assertions at the selected released commit. Record retained/adjusted/retired decisions with exact source, upstream evidence and rationale. Do this at startup and once before candidate freeze; after freeze do not switch input beneath in-flight gates. Additional scheduled monitoring or an automatic force-sync bot is not implied by this maintenance contract.
+
+Use the last released Polaris Core as the behavior baseline when updating upstream. Preserve protocol registration, options, dialing and cleanup, and hot reload including rejection, rollback, repeated reloads and TUN ownership. When upstream removes an implementation, check its replacement against the existing consumers and regressions. Retire the fork delta once the replacement covers its behavior or the capability has explicitly been retired. Keep unresolved changes on the integration branch and record the upstream commit, remaining gap and affected platforms.
 
 ## Go source and test ownership
 

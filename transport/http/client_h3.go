@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,15 +37,22 @@ type http3ClientImpl struct {
 	authorization string
 	quicConfig    *quic.Config
 	transport     *http3.Transport
+	closeIdle     *atomic.Bool
 	access        sync.Mutex
-	conn          *http3.ClientConn
-	rawConn       *httpclient.RuntimeQUICSession
+	conn          *http3Conn
+	dial          *dialOffer
+	retiring      []*http3Conn
 	closed        bool
-	epoch         uint64
 	closeErr      error
 }
 
-func newHTTP3Client(options ClientOptions, authorization string) (http3Client, error) {
+type http3Conn struct {
+	*http3.ClientConn
+	streams int
+	raw     *httpclient.RuntimeQUICSession
+}
+
+func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atomic.Bool) (http3Client, error) {
 	if options.TLSConfig == nil {
 		return nil, E.New("HTTP/3 requires TLS")
 	}
@@ -74,74 +82,173 @@ func newHTTP3Client(options ClientOptions, authorization string) (http3Client, e
 		authorization: authorization,
 		quicConfig:    quicConfig,
 		transport:     &http3.Transport{EnableDatagrams: true, DisableCompression: true},
+		closeIdle:     closeIdle,
 	}, nil
 }
 
-func (c *http3ClientImpl) acquire(ctx context.Context) (*http3.ClientConn, error) {
+func (c *http3ClientImpl) acquire(ctx context.Context) (*http3Conn, error) {
+	for {
+		c.access.Lock()
+		if c.closed {
+			c.access.Unlock()
+			return nil, net.ErrClosed
+		}
+		if c.conn != nil && c.conn.Context().Err() == nil {
+			conn := c.conn
+			conn.streams++
+			c.access.Unlock()
+			return conn, nil
+		}
+		offer := c.dial
+		if offer == nil {
+			offer = &dialOffer{done: make(chan struct{})}
+			c.dial = offer
+			c.access.Unlock()
+			return c.dialConn(ctx, offer)
+		}
+		c.access.Unlock()
+		select {
+		case <-offer.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if offer.err != nil {
+			return nil, offer.err
+		}
+	}
+}
+
+func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http3Conn, error) {
+	defer close(offer.done)
 	c.access.Lock()
-	if c.closed {
+	if c.dial != offer {
 		c.access.Unlock()
 		return nil, net.ErrClosed
 	}
-	if c.conn != nil && c.conn.Context().Err() == nil {
-		connection := c.conn
-		c.access.Unlock()
-		return connection, nil
+	previous := c.conn
+	if previous != nil {
+		c.conn = nil
+		c.retiring = append(c.retiring, previous)
 	}
-	previous, previousRaw, epoch := c.conn, c.rawConn, c.epoch
-	c.conn, c.rawConn = nil, nil
 	c.access.Unlock()
-	c.recordClose(closeHTTP3Connection(previous, previousRaw))
-	// Pending creation is owned by the enclosing Client operation. Close seals
-	// publication and cancels/joins that operation without holding this lock.
-	rawConn, err := c.dialer.DialContext(ctx, N.NetworkUDP, c.server)
+	c.closeDrained(previous)
+
+	raw, err := c.dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkUDP, c.server)
+	var quicSession *httpclient.RuntimeQUICSession
+	if err == nil {
+		stdConfig, configErr := c.tlsConfig.STDConfig()
+		if configErr != nil {
+			c.recordClose(closeHTTPResource(raw.Close))
+			err = configErr
+		} else {
+			quicSession, err = httpclient.DialRuntimeQUIC(ctx, raw, stdConfig, c.quicConfig, nil, c.recordClose)
+		}
+	}
+	c.access.Lock()
+	current := c.dial == offer && !c.closed
+	if current {
+		c.dial = nil
+	}
 	if err != nil {
+		c.access.Unlock()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if rawConn == nil && adapter.IsOutboundForegroundSlot(err) {
+		if raw == nil && adapter.IsOutboundForegroundSlot(err) {
 			return nil, err
 		}
-		return nil, E.Cause1(ErrHTTP3Unavailable, err)
+		offer.err = E.Cause1(ErrHTTP3Unavailable, err)
+		return nil, offer.err
 	}
-	stdConfig, err := c.tlsConfig.STDConfig()
-	if err != nil {
-		c.recordClose(closeHTTPResource(rawConn.Close))
-		return nil, err
-	}
-	quicSession, err := httpclient.DialRuntimeQUIC(ctx, rawConn, stdConfig, c.quicConfig, c.recordClose)
-	if err != nil {
-		return nil, E.Cause1(ErrHTTP3Unavailable, err)
-	}
-	connection := c.transport.NewClientConn(quicSession.Conn)
-	c.access.Lock()
-	if c.closed || c.epoch != epoch || ctx.Err() != nil {
+	session := &http3Conn{ClientConn: c.transport.NewClientConn(quicSession.Conn), streams: 1, raw: quicSession}
+	if !current || ctx.Err() != nil {
 		c.access.Unlock()
-		c.recordClose(closeHTTP3Connection(connection, quicSession))
+		c.recordClose(closeHTTP3Connection(session.ClientConn, session.raw))
 		return nil, errors.Join(net.ErrClosed, ctx.Err())
 	}
-	if c.conn != nil {
-		existing := c.conn
-		c.access.Unlock()
-		c.recordClose(closeHTTP3Connection(connection, quicSession))
-		return existing, nil
-	}
-	c.conn, c.rawConn = connection, quicSession
+	c.conn = session
 	c.access.Unlock()
-	return connection, nil
+	return session, nil
 }
 
-func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request) (*http3.RequestStream, *http3.ClientConn, error) {
-	clientConn, err := c.acquire(ctx)
-	if err != nil {
+func (c *http3ClientImpl) closeDrained(conn *http3Conn) {
+	if conn == nil {
+		return
+	}
+	c.access.Lock()
+	closeNow := false
+	if conn.streams == 0 {
+		if idx := slices.Index(c.retiring, conn); idx >= 0 {
+			c.retiring = slices.Delete(c.retiring, idx, idx+1)
+			closeNow = true
+		}
+	}
+	c.access.Unlock()
+	if closeNow {
+		c.recordClose(closeHTTP3Connection(conn.ClientConn, conn.raw))
+	}
+}
+
+func (c *http3ClientImpl) release(conn *http3Conn, keepSession bool) {
+	c.access.Lock()
+	conn.streams--
+	if c.conn == conn && conn.streams == 0 && !keepSession && c.closeIdle.Load() {
+		c.conn = nil
+		c.retiring = append(c.retiring, conn)
+	}
+	c.access.Unlock()
+	c.closeDrained(conn)
+}
+
+func (c *http3ClientImpl) openRequestStream(ctx context.Context, extendedConnect bool, keepSession bool) (*http3Conn, *http3.RequestStream, error) {
+	for retry := true; ; retry = false {
+		conn, err := c.acquire(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if extendedConnect {
+			select {
+			case <-conn.ReceivedSettings():
+				if !conn.Settings().EnableExtendedConnect {
+					err = errHTTP3ExtendedConnectUnsupported
+				}
+			case <-conn.Context().Done():
+				err = E.Cause1(ErrHTTP3Unavailable, context.Cause(conn.Context()))
+			case <-ctx.Done():
+				err = E.Cause(ctx.Err(), "wait for HTTP/3 SETTINGS")
+			}
+		}
+		if err == nil {
+			var stream *http3.RequestStream
+			stream, err = conn.OpenRequestStream(ctx)
+			if err == nil {
+				return conn, stream, nil
+			}
+			if retry && errors.Is(err, http3.ErrNoMoreStreams) {
+				c.access.Lock()
+				if c.conn == conn {
+					c.conn = nil
+					c.retiring = append(c.retiring, conn)
+				}
+				c.access.Unlock()
+				c.release(conn, keepSession)
+				continue
+			}
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else {
+				err = E.Cause1(ErrHTTP3Unavailable, err)
+			}
+		}
+		c.release(conn, keepSession)
 		return nil, nil, err
 	}
-	stream, err := clientConn.OpenRequestStream(ctx)
+}
+
+func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request, extendedConnect bool, keepSession bool) (*http3.RequestStream, *http3Conn, error) {
+	conn, stream, err := c.openRequestStream(ctx, extendedConnect, keepSession)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
-		}
-		return nil, nil, E.Cause1(ErrHTTP3Unavailable, err)
+		return nil, nil, err
 	}
 	stop := joinedAfterFunc(ctx, func() {
 		stream.CancelRead(0)
@@ -152,21 +259,13 @@ func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request)
 	if err == nil {
 		response, err = stream.ReadResponse()
 	}
-	if err == nil {
-		select {
-		case <-clientConn.ReceivedSettings():
-		case <-clientConn.Context().Done():
-			err = context.Cause(clientConn.Context())
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-	}
 	if !stop() {
 		err = ctx.Err()
 	}
 	if err != nil {
 		stream.CancelRead(0)
 		stream.Close()
+		c.release(conn, keepSession)
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
@@ -175,22 +274,28 @@ func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request)
 	if response.StatusCode != http.StatusOK {
 		stream.CancelRead(0)
 		stream.Close()
+		c.release(conn, keepSession)
 		return nil, nil, statusError(response)
 	}
-	return stream, clientConn, nil
+	return stream, conn, nil
 }
 
 func (c *http3ClientImpl) DialContext(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	stream, _, err := c.openStream(ctx, &http.Request{
+	keepSession := adapter.KeepSessionFromContext(ctx)
+	stream, conn, err := c.openStream(ctx, &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: destination.String()},
 		Host:   destination.String(),
 		Header: buildRequestHeader(c.headers, c.authorization, false),
-	})
+	}, false, keepSession)
 	if err != nil {
 		return nil, err
 	}
-	return &http3StreamConn{stream: stream, remoteAddr: destination}, nil
+	return &http3StreamConn{
+		stream:     stream,
+		remoteAddr: destination,
+		onClose:    func() { c.release(conn, keepSession) },
+	}, nil
 }
 
 func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request tunnelRequest) (DatagramStream, error) {
@@ -199,17 +304,33 @@ func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request tunnelRequest)
 	requestURL.Host = c.authority
 	header := buildRequestHeader(c.headers, c.authorization, request.originAuthorization)
 	header.Set("Capsule-Protocol", "?1")
-	stream, clientConn, err := c.openStream(ctx, &http.Request{
+	keepSession := adapter.KeepSessionFromContext(ctx)
+	stream, conn, err := c.openStream(ctx, &http.Request{
 		Method: http.MethodConnect,
 		Proto:  request.protocol,
 		URL:    &requestURL,
 		Host:   c.authority,
 		Header: header,
-	})
+	}, true, keepSession)
 	if err != nil {
 		return nil, err
 	}
-	return &http3RequestDatagramStream{stream: stream, datagramsEnabled: clientConn.Settings().EnableDatagrams}, nil
+	return &http3RequestDatagramStream{
+		stream:           stream,
+		datagramsEnabled: conn.Settings().EnableDatagrams,
+		onClose:          func() { c.release(conn, keepSession) },
+	}, nil
+}
+
+func (c *http3ClientImpl) CloseIdleConnections() {
+	c.access.Lock()
+	conn := c.conn
+	if conn != nil && conn.streams == 0 {
+		c.conn = nil
+		c.retiring = append(c.retiring, conn)
+	}
+	c.access.Unlock()
+	c.closeDrained(conn)
 }
 
 func closeHTTP3Connection(connection *http3.ClientConn, raw *httpclient.RuntimeQUICSession) error {
@@ -232,27 +353,28 @@ func (c *http3ClientImpl) recordClose(err error) {
 	c.access.Unlock()
 }
 
-func (c *http3ClientImpl) ResetConnection() {
+func (c *http3ClientImpl) resetConnection(final bool) {
 	c.access.Lock()
 	if c.closed {
 		c.access.Unlock()
 		return
 	}
-	connection, raw := c.conn, c.rawConn
-	c.conn, c.rawConn = nil, nil
-	c.epoch++
+	c.closed = final
+	sessions := c.retiring
+	if c.conn != nil {
+		sessions = append(sessions, c.conn)
+	}
+	c.conn, c.retiring, c.dial = nil, nil, nil
 	c.access.Unlock()
-	c.recordClose(closeHTTP3Connection(connection, raw))
+	for _, session := range sessions {
+		c.recordClose(closeHTTP3Connection(session.ClientConn, session.raw))
+	}
 }
 
+func (c *http3ClientImpl) ResetConnection() { c.resetConnection(false) }
+
 func (c *http3ClientImpl) Close() error {
-	c.access.Lock()
-	c.closed = true
-	connection, raw := c.conn, c.rawConn
-	c.conn, c.rawConn = nil, nil
-	c.epoch++
-	c.access.Unlock()
-	c.recordClose(closeHTTP3Connection(connection, raw))
+	c.resetConnection(true)
 	c.recordClose(closeHTTPResource(c.transport.Close))
 	c.access.Lock()
 	defer c.access.Unlock()
@@ -262,6 +384,7 @@ func (c *http3ClientImpl) Close() error {
 type http3StreamConn struct {
 	stream      *http3.RequestStream
 	remoteAddr  net.Addr
+	onClose     func()
 	writeAccess sync.Mutex
 	closed      atomic.Bool
 }
@@ -295,12 +418,16 @@ func (c *http3StreamConn) CloseWrite() error {
 }
 
 func (c *http3StreamConn) Close() error {
-	c.closed.Store(true)
+	if c.closed.Swap(true) {
+		return nil
+	}
 	c.stream.SetWriteDeadline(time.Now())
 	c.writeAccess.Lock()
-	defer c.writeAccess.Unlock()
 	c.stream.CancelRead(0)
-	return c.stream.Close()
+	err := c.stream.Close()
+	c.writeAccess.Unlock()
+	c.onClose()
+	return err
 }
 
 func (c *http3StreamConn) LocalAddr() net.Addr {
@@ -330,6 +457,8 @@ func (c *http3StreamConn) NeedAdditionalReadDeadline() bool {
 type http3RequestDatagramStream struct {
 	stream           *http3.RequestStream
 	datagramsEnabled bool
+	onClose          func()
+	closed           atomic.Bool
 }
 
 func (s *http3RequestDatagramStream) Read(p []byte) (int, error) {
@@ -341,9 +470,14 @@ func (s *http3RequestDatagramStream) Write(p []byte) (int, error) {
 }
 
 func (s *http3RequestDatagramStream) Close() error {
+	if s.closed.Swap(true) {
+		return nil
+	}
 	s.stream.SetWriteDeadline(time.Now())
 	s.stream.CancelRead(0)
-	return s.stream.Close()
+	err := s.stream.Close()
+	s.onClose()
+	return err
 }
 
 func (s *http3RequestDatagramStream) SendDatagram(payload []byte) error {

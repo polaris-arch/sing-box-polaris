@@ -22,14 +22,15 @@ type referenceTestOutbound struct {
 	adapter.Outbound
 	tag        string
 	references []string
+	dnsServers []string
 	keep       func(bool)
 	idle       func()
 }
 
-func (o *referenceTestOutbound) Type() string           { return "test" }
-func (o *referenceTestOutbound) Tag() string            { return o.tag }
-func (o *referenceTestOutbound) Dependencies() []string { return nil }
-func (o *referenceTestOutbound) References() []string   { return o.references }
+func (o *referenceTestOutbound) Type() string                     { return "test" }
+func (o *referenceTestOutbound) Tag() string                      { return o.tag }
+func (o *referenceTestOutbound) Dependencies() []string           { return nil }
+func (o *referenceTestOutbound) References() ([]string, []string) { return o.references, o.dnsServers }
 func (o *referenceTestOutbound) SetKeepIdleConnections(keep bool) {
 	if o.keep != nil {
 		o.keep(keep)
@@ -61,11 +62,11 @@ type referenceTestTransport struct {
 	resets       atomic.Int32
 }
 
-func (d *referenceTestTransport) Type() string           { return "test-dns" }
-func (d *referenceTestTransport) Tag() string            { return d.tag }
-func (d *referenceTestTransport) Dependencies() []string { return d.dependencies }
-func (d *referenceTestTransport) References() []string   { return d.references }
-func (d *referenceTestTransport) Reset()                 { d.resets.Add(1) }
+func (d *referenceTestTransport) Type() string                     { return "test-dns" }
+func (d *referenceTestTransport) Tag() string                      { return d.tag }
+func (d *referenceTestTransport) Dependencies() []string           { return d.dependencies }
+func (d *referenceTestTransport) References() ([]string, []string) { return d.references, nil }
+func (d *referenceTestTransport) Reset()                           { d.resets.Add(1) }
 func (d *referenceTestTransport) SetKeepIdleConnections(keep bool) {
 	if d.keep != nil {
 		d.keep(keep)
@@ -874,11 +875,11 @@ func TestRuntimeReferenceMissingAllocationNeverEffectsSameTag(t *testing.T) {
 func TestRuntimeReferenceCensusTraversesSelectedCurrentDependencies(t *testing.T) {
 	selected, other, dnsValues := make(chan bool, 2), make(chan bool, 2), make(chan bool, 2)
 	group := &referenceTestOutbound{tag: "group", references: []string{"selected"}}
-	first := &referenceTestOutbound{tag: "selected", keep: func(keep bool) { selected <- keep }}
+	first := &referenceTestOutbound{tag: "selected", dnsServers: []string{"upstream"}, keep: func(keep bool) { selected <- keep }}
 	second := &referenceTestOutbound{tag: "other", keep: func(keep bool) { other <- keep }}
 	upstream := &referenceTestTransport{tag: "upstream", dependencies: []string{"resolver"}}
-	resolver := &referenceTestTransport{tag: "resolver", keep: func(keep bool) { dnsValues <- keep }}
-	graph := newReferenceTestGraph(1, []adapter.Outbound{group, first, second}, []adapter.DNSTransport{upstream, resolver})
+	resolver := &referenceTestTransport{tag: "resolver", references: []string{"selected"}, keep: func(keep bool) { dnsValues <- keep }}
+	graph := newReferenceTestGraph(1, []adapter.Outbound{group, first, second}, []adapter.DNSTransport{&referenceTestTransport{tag: "default"}, upstream, resolver})
 	provider := &referenceTestProvider{graph: graph, options: referenceTestOptions(t, option.Options{})}
 	hooks := new(referenceTestHooks)
 	m := startReferenceTestManager(t, context.Background(), provider, hooks)
@@ -897,6 +898,7 @@ func TestRuntimeReferenceCensusTraversesSelectedCurrentDependencies(t *testing.T
 	token.Resume()
 	awaitReferenceKeep(t, selected, false)
 	awaitReferenceKeep(t, other, true)
+	awaitReferenceKeep(t, dnsValues, false)
 	if upstream.resets.Load() != 0 || resolver.resets.Load() != 0 {
 		t.Fatal("reference census reset a live dependency")
 	}

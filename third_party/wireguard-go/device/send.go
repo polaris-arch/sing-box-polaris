@@ -47,15 +47,16 @@ import (
  */
 
 type QueueOutboundElement struct {
-	buffer []byte // sing-allocated buffer holding the packet data
-	// packet is always a slice of "buffer". The starting offset in buffer
-	// is either:
-	//  a) MessageEncapsulatingTransportSize+MessageTransportHeaderSize (plaintext)
-	//  b) 0 (post-encryption)
-	packet  []byte
-	nonce   uint64   // nonce for encryption
-	keypair *Keypair // keypair for encryption
-	peer    *Peer    // related peer
+	buffer *packetBuf // shared packet buffer that contains packet
+	packet []byte     // packet is always a slice of buffer.slab
+	// plaintextOffset describes the pre-encryption offset of packet within
+	// buffer.slab. The encryption process grows packet on both ends to make
+	// room for any potential encapsulating transport, WireGuard header, and
+	// tail padding.
+	plaintextOffset int
+	nonce           uint64   // nonce for encryption
+	keypair         *Keypair // keypair for encryption
+	peer            *Peer    // related peer
 }
 
 type QueueOutboundElementsContainer struct {
@@ -66,14 +67,6 @@ type QueueOutboundElementsContainer struct {
 	// reading the encrypted packets.
 	filling sync.WaitGroup
 	elems   []*QueueOutboundElement
-}
-
-func (device *Device) NewOutboundElement() *QueueOutboundElement {
-	elem := device.GetOutboundElement()
-	elem.buffer = device.GetOutboundBuffer(MaxMessageSize)
-	elem.nonce = 0
-	// keypair and peer were cleared (if necessary) by clearPointers.
-	return elem
 }
 
 // clearPointers clears elem fields that contain pointers.
@@ -87,24 +80,32 @@ func (elem *QueueOutboundElement) clearPointers() {
 	elem.peer = nil
 }
 
-/* Queues a keepalive if no packets are queued for peer
- */
+// SendKeepalive queues a keepalive if no packets are queued for
+// peer.
 func (peer *Peer) SendKeepalive() {
-	if len(peer.queue.staged) == 0 && peer.isRunning.Load() {
-		elem := peer.device.NewOutboundElement()
+	var stagedDelta int
+	if len(peer.queue.staged) == 0 {
+		elem := peer.device.GetOutboundElement()
+		elem.buffer = peer.device.getSmallPacketBuf()
+		elem.plaintextOffset = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
 		elemsContainer := peer.device.GetOutboundElementsContainer()
 		elemsContainer.elems = append(elemsContainer.elems, elem)
-		select {
-		case peer.queue.staged <- elemsContainer:
-			peer.stagedPackets.Add(1)
-			peer.device.log.Verbosef("%v - Sending keepalive packet", peer)
-		default:
-			peer.device.PutOutboundBuffer(elem.buffer)
+		if queued := peer.doIfRunning(func() {
+			select {
+			case peer.queue.staged <- elemsContainer:
+				peer.stagedPackets.Add(1)
+				stagedDelta++
+				peer.device.log.Verbosef("%v - Sending keepalive packet", peer)
+			default:
+				peer.device.PutOutboundElement(elem)
+				peer.device.PutOutboundElementsContainer(elemsContainer)
+			}
+		}); !queued {
 			peer.device.PutOutboundElement(elem)
 			peer.device.PutOutboundElementsContainer(elemsContainer)
 		}
 	}
-	peer.SendStagedPackets()
+	peer.SendStagedPackets(stagedDelta)
 }
 
 // SendPriorityMessage invokes the [PeerPriorityMessageFunc] callback if one is
@@ -116,7 +117,7 @@ func (peer *Peer) SendPriorityMessage() {
 		return
 	}
 	keypair := peer.keypairs.Current()
-	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || time.Since(keypair.created) >= RejectAfterTime {
+	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || sinceIncludingSleep(keypair.created) >= RejectAfterTime {
 		// SendStagedPackets initializes a handshake when the keypair is invalid,
 		// but we explicitly avoid that here. A priority message is only intended
 		// to flow around symmetric session establishment, but it should never
@@ -137,38 +138,33 @@ func (peer *Peer) SendPriorityMessage() {
 	}
 
 	// get pooled elements
-	elem := peer.device.NewOutboundElement()
+	elem := peer.device.GetOutboundElement()
 	elemsContainer := peer.device.GetOutboundElementsContainer()
 	elemsContainer.elems = append(elemsContainer.elems, elem)
-	packetQueued := false
-	defer func() {
-		if !packetQueued {
-			peer.device.PutOutboundBuffer(elem.buffer)
-			peer.device.PutOutboundElement(elem)
-			peer.device.PutOutboundElementsContainer(elemsContainer)
-		}
-	}()
+	buf := peer.device.getSmallPacketBuf()
 
 	// initialize outbound element
 	const offset = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
-	n := copy(elem.buffer[offset:], msg)
-	elem.packet = elem.buffer[offset : offset+n]
+
+	n := copy(buf.slab[offset:], msg)
+	elem.buffer = buf
+	elem.packet = buf.slab[offset : offset+n]
+	elem.plaintextOffset = offset
 	elem.peer = peer
+	peer.queue.nonceMu.Lock()
+	defer peer.queue.nonceMu.Unlock()
 	elem.nonce = keypair.sendNonce.Add(1) - 1
 	if elem.nonce >= RejectAfterMessages {
 		keypair.sendNonce.Store(RejectAfterMessages)
+		peer.device.PutOutboundElement(elem)
+		peer.device.PutOutboundElementsContainer(elemsContainer)
 		return
 	}
 	elem.keypair = keypair
 
 	// add to parallel and sequential queue
-	if peer.isRunning.Load() {
-		elemsContainer.filling.Add(1)
-		peer.queuedOutboundPackets.Add(1)
-		peer.queue.outbound.c <- elemsContainer
-		peer.device.queue.encryption.c <- elemsContainer
-		packetQueued = true
-	}
+	peer.queuedOutboundPackets.Add(1)
+	peer.queueOutboundIfRunning(elemsContainer)
 }
 
 func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
@@ -177,31 +173,49 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	}
 
 	peer.handshake.mutex.RLock()
-	if time.Since(peer.handshake.lastSentHandshake) < RekeyTimeout {
+	if sinceIncludingSleep(peer.handshake.lastSentHandshake) < RekeyTimeout {
 		peer.handshake.mutex.RUnlock()
 		return nil
 	}
 	peer.handshake.mutex.RUnlock()
 
 	peer.handshake.mutex.Lock()
-	if time.Since(peer.handshake.lastSentHandshake) < RekeyTimeout {
+	if sinceIncludingSleep(peer.handshake.lastSentHandshake) < RekeyTimeout {
 		peer.handshake.mutex.Unlock()
 		return nil
 	}
+	// handshakeOnUserSend is flipped false after lastSentHandshake checks,
+	// enabling eventual transmission at a future call of this method, while
+	// still honoring [RekeyTimeout].
+	peer.handshakeOnUserSend.Store(false)
 	peer.handshake.lastSentHandshake = time.Now()
 	peer.handshake.mutex.Unlock()
-
-	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
 
 	candidates := peer.resolveEndpoints()
 
 	msg, err := peer.device.CreateMessageInitiation(peer)
 	if err != nil {
-		peer.device.log.Errorf("%v - Failed to create initiation message: %v", peer, err)
+		if err != errPeerStopped {
+			peer.device.log.Errorf("%v - Failed to create initiation message: %v", peer, err)
+		}
 		return err
 	}
+	handshakeType := ""
+	if msg.HasKEM {
+		if isRetry {
+			handshakeType = " (hybrid, retry)"
+		} else {
+			handshakeType = " (hybrid)"
+		}
+		msg.IsRetry = isRetry
+	}
+	peer.device.log.Verbosef("%v - Sending handshake initiation%s", peer, handshakeType)
 
-	buf := make([]byte, MessageEncapsulatingTransportSize+MessageInitiationSize)
+	sz := MessageInitiationSize
+	if msg.HasKEM {
+		sz = MessageHybridInitiationSize
+	}
+	buf := make([]byte, MessageEncapsulatingTransportSize+sz)
 	packet := buf[MessageEncapsulatingTransportSize:]
 	_ = msg.marshal(packet)
 	peer.cookieGenerator.AddMacs(packet)
@@ -209,6 +223,19 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 
+	if isRetry {
+		if msg.HasKEM {
+			peer.device.config.metrics.MessageHybridInitiationTXAttemptRetry.Add(1)
+		} else {
+			peer.device.config.metrics.MessageInitiationTXAttemptRetry.Add(1)
+		}
+	} else {
+		if msg.HasKEM {
+			peer.device.config.metrics.MessageHybridInitiationTXAttemptInitial.Add(1)
+		} else {
+			peer.device.config.metrics.MessageInitiationTXAttemptInitial.Add(1)
+		}
+	}
 	if len(candidates) > 0 {
 		err = peer.sendHandshakeBuffers([][]byte{buf}, candidates)
 	} else {
@@ -222,20 +249,34 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	return err
 }
 
-func (peer *Peer) SendHandshakeResponse() error {
+func (peer *Peer) SendHandshakeResponse(isRetry bool) error {
 	peer.handshake.mutex.Lock()
 	peer.handshake.lastSentHandshake = time.Now()
 	peer.handshake.mutex.Unlock()
 
-	peer.device.log.Verbosef("%v - Sending handshake response", peer)
-
 	response, err := peer.device.CreateMessageResponse(peer)
 	if err != nil {
-		peer.device.log.Errorf("%v - Failed to create response message: %v", peer, err)
+		if err != errPeerStopped {
+			peer.device.log.Errorf("%v - Failed to create response message: %v", peer, err)
+		}
 		return err
 	}
+	handshakeType := ""
+	if response.HasKEM {
+		if isRetry {
+			handshakeType = " (hybrid, retry)"
+		} else {
+			handshakeType = " (hybrid)"
+		}
+		response.IsRetry = isRetry
+	}
+	peer.device.log.Verbosef("%v - Sending handshake response%s", peer, handshakeType)
 
-	buf := make([]byte, MessageEncapsulatingTransportSize+MessageResponseSize)
+	sz := MessageResponseSize
+	if response.HasKEM {
+		sz = MessageHybridResponseSize
+	}
+	buf := make([]byte, MessageEncapsulatingTransportSize+sz)
 	packet := buf[MessageEncapsulatingTransportSize:]
 	_ = response.marshal(packet)
 	peer.cookieGenerator.AddMacs(packet)
@@ -250,6 +291,11 @@ func (peer *Peer) SendHandshakeResponse() error {
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 
+	if response.HasKEM {
+		peer.device.config.metrics.MessageHybridResponseTXAttempt.Add(1)
+	} else {
+		peer.device.config.metrics.MessageResponseTXAttempt.Add(1)
+	}
 	// TODO: allocation could be avoided
 	err = peer.SendBuffers([][]byte{buf})
 	if err != nil {
@@ -259,10 +305,10 @@ func (peer *Peer) SendHandshakeResponse() error {
 }
 
 func (device *Device) SendHandshakeCookie(initiatingElem *QueueHandshakeElement) error {
-	device.log.Verbosef("Sending cookie response for denied handshake message for %v", initiatingElem.endpoint.DstToString())
+	device.log.Verbosef("Sending cookie response for denied handshake message for %v", initiatingElem.packetMeta.Endpoint.DstToString())
 
 	sender := binary.LittleEndian.Uint32(initiatingElem.packet[4:8])
-	reply, err := device.cookieChecker.CreateReply(initiatingElem.packet, sender, initiatingElem.endpoint.DstToBytes())
+	reply, err := device.cookieChecker.CreateReply(initiatingElem.packet, sender, initiatingElem.packetMeta.Endpoint.DstToBytes())
 	if err != nil {
 		device.log.Errorf("Failed to create cookie reply: %v", err)
 		return err
@@ -271,8 +317,9 @@ func (device *Device) SendHandshakeCookie(initiatingElem *QueueHandshakeElement)
 	buf := make([]byte, MessageEncapsulatingTransportSize+MessageCookieReplySize)
 	packet := buf[MessageEncapsulatingTransportSize:]
 	_ = reply.marshal(packet)
+	device.config.metrics.MessageCookieReplyTXAttempt.Add(1)
 	// TODO: allocation could be avoided
-	device.net.bind.Send([][]byte{buf}, initiatingElem.endpoint, MessageEncapsulatingTransportSize)
+	device.net.sendTo(0, [][]byte{buf}, initiatingElem.packetMeta.Endpoint, MessageEncapsulatingTransportSize)
 
 	return nil
 }
@@ -282,75 +329,132 @@ func (peer *Peer) keepKeyFreshSending() {
 	if keypair == nil {
 		return
 	}
+	txHandshake := peer.handshakeOnUserSend.Load()
 	nonce := keypair.sendNonce.Load()
-	if nonce > RekeyAfterMessages || (keypair.isInitiator && time.Since(keypair.created) > RekeyAfterTime) {
+	if txHandshake || nonce > RekeyAfterMessages || (keypair.isInitiator && sinceIncludingSleep(keypair.created) > RekeyAfterTime) {
 		peer.SendHandshakeInitiation(false)
 	}
 }
 
-func (device *Device) RoutineReadFromTUN() {
+// copyPacketBufIfFits copies the prefix of src.slab ending at the final packet
+// into dst.slab if that prefix+[outboundPlaintextTailroom] fits. It reports
+// whether the copy occurred. Packet descriptors must be in offset ascending order.
+func copyPacketBufIfFits(dst, src *packetBuf, packets []tun.ReadPacket) bool {
+	if dst == nil || len(packets) < 1 {
+		return false
+	}
+	// validate tail descriptor as it relates to src
+	tailPkt := packets[len(packets)-1]
+	if tailPkt.Offset < 0 || tailPkt.Size < 1 {
+		return false
+	}
+	end := tailPkt.Offset + tailPkt.Size
+	if end < tailPkt.Offset || end > len(src.slab) ||
+		outboundPlaintextTailroom > len(src.slab)-end {
+		return false
+	}
+	// validate src fits in dst
+	if end+outboundPlaintextTailroom > len(dst.slab) {
+		return false
+	}
+	copy(dst.slab, src.slab[:end])
+	return true
+}
+
+func (device *Device) RoutineReadFromTUN(id int, queue tun.Reader) {
 	defer func() {
-		device.log.Verbosef("Routine: TUN reader - stopped")
+		device.log.Verbosef("Routine: TUN reader %d - stopped", id)
 		device.state.stopping.Done()
 		device.queue.encryption.wg.Done()
 	}()
 
-	device.log.Verbosef("Routine: TUN reader - started")
+	device.log.Verbosef("Routine: TUN reader %d - started", id)
 
 	var (
-		batchSize   = device.tun.device.BatchSize()
+		batchSize   = device.BatchSize()
+		packets     = make([]tun.ReadPacket, batchSize)
+		fullSizeBuf = device.getPacketBuf()
+		smallBuf    *packetBuf
 		readErr     error
 		elems       = make([]*QueueOutboundElement, batchSize)
-		bufs        = make([][]byte, batchSize)
 		elemsByPeer = make(map[*Peer]*QueueOutboundElementsContainer, batchSize)
 		count       = 0
-		sizes       = make([]int, batchSize)
-		offset      = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
 	)
 
+	if device.hasDistinctSmallPacketBufPool() {
+		smallBuf = device.getSmallPacketBuf()
+	}
+
+	defer func() {
+		fullSizeBuf.decRef()
+		if smallBuf != nil {
+			smallBuf.decRef()
+		}
+	}()
+
 	for i := range elems {
-		elems[i] = device.NewOutboundElement()
-		bufs[i] = elems[i].buffer[:]
+		elems[i] = device.GetOutboundElement()
 	}
 
 	defer func() {
 		for _, elem := range elems {
 			if elem != nil {
-				device.PutOutboundBuffer(elem.buffer)
 				device.PutOutboundElement(elem)
 			}
 		}
 	}()
 
+	var (
+		buf          *packetBuf // either fullSizeBuf or smallBuf
+		bufHandedOff bool
+	)
+
 	for {
+		if bufHandedOff {
+			if buf == smallBuf {
+				smallBuf.decRef()
+				smallBuf = device.getSmallPacketBuf()
+			} else {
+				fullSizeBuf.decRef()
+				fullSizeBuf = device.getPacketBuf()
+			}
+		}
+		buf = fullSizeBuf
+		bufHandedOff = false
+
 		// read packets
-		count, readErr = device.tun.device.Read(bufs, sizes, offset)
-		for i := 0; i < count; i++ {
-			if sizes[i] < 1 {
+		count, readErr = queue.Read(fullSizeBuf.slab, packets)
+		if copyPacketBufIfFits(smallBuf, fullSizeBuf, packets[:count]) {
+			buf = smallBuf
+		}
+
+		for i, meta := range packets[:count] {
+			if meta.Size < 1 || meta.Size > MaxContentSize {
 				continue
 			}
 
-			elem := elems[i]
-			elem.packet = bufs[i][offset : offset+sizes[i]]
+			// explicitly pin slice capacity, so downstream expansion of length
+			// never leak into an adjacent packet
+			packet := buf.slab[meta.Offset : meta.Offset+meta.Size : meta.Offset+meta.Size+outboundPlaintextTailroom]
 
 			// lookup peer
 			var peer *Peer
-			switch elem.packet[0] >> 4 {
+			switch packet[0] >> 4 {
 			case 4:
-				if len(elem.packet) < ipv4.HeaderLen {
+				if len(packet) < ipv4.HeaderLen {
 					continue
 				}
-				src := netip.AddrFrom4([4]byte(elem.packet[IPv4offsetSrc : IPv4offsetSrc+net.IPv4len]))
-				dst := netip.AddrFrom4([4]byte(elem.packet[IPv4offsetDst : IPv4offsetDst+net.IPv4len]))
-				peer = device.allowedips.LookupFromPacket(src, dst, elem.packet)
+				src := netip.AddrFrom4([4]byte(packet[IPv4offsetSrc : IPv4offsetSrc+net.IPv4len]))
+				dst := netip.AddrFrom4([4]byte(packet[IPv4offsetDst : IPv4offsetDst+net.IPv4len]))
+				peer = device.allowedips.LookupFromPacket(src, dst, packet)
 
 			case 6:
-				if len(elem.packet) < ipv6.HeaderLen {
+				if len(packet) < ipv6.HeaderLen {
 					continue
 				}
-				src := netip.AddrFrom16([16]byte(elem.packet[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len]))
-				dst := netip.AddrFrom16([16]byte(elem.packet[IPv6offsetDst : IPv6offsetDst+net.IPv6len]))
-				peer = device.allowedips.LookupFromPacket(src, dst, elem.packet)
+				src := netip.AddrFrom16([16]byte(packet[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len]))
+				dst := netip.AddrFrom16([16]byte(packet[IPv6offsetDst : IPv6offsetDst+net.IPv6len]))
+				peer = device.allowedips.LookupFromPacket(src, dst, packet)
 
 			default:
 				device.log.Verbosef("Received packet with unknown IP version")
@@ -359,27 +463,26 @@ func (device *Device) RoutineReadFromTUN() {
 			if peer == nil {
 				continue
 			}
+
+			elem := elems[i]
+			buf.incRef()
+			bufHandedOff = true
+			elem.buffer = buf
+			elem.packet = packet
+			elem.plaintextOffset = meta.Offset
+
 			elemsForPeer, ok := elemsByPeer[peer]
 			if !ok {
 				elemsForPeer = device.GetOutboundElementsContainer()
 				elemsByPeer[peer] = elemsForPeer
 			}
 			elemsForPeer.elems = append(elemsForPeer.elems, elem)
-			elems[i] = device.NewOutboundElement()
-			bufs[i] = elems[i].buffer[:]
+			elems[i] = device.GetOutboundElement()
 		}
 
 		for peer, elemsForPeer := range elemsByPeer {
-			if peer.isRunning.Load() {
-				peer.StagePackets(elemsForPeer)
-				peer.SendStagedPackets()
-			} else {
-				for _, elem := range elemsForPeer.elems {
-					device.PutOutboundBuffer(elem.buffer)
-					device.PutOutboundElement(elem)
-				}
-				device.PutOutboundElementsContainer(elemsForPeer)
-			}
+			stagedDelta := peer.StagePackets(elemsForPeer)
+			peer.SendStagedPackets(stagedDelta)
 			delete(elemsByPeer, peer)
 		}
 
@@ -465,9 +568,9 @@ func (device *Device) newInputElement(packetSlices ...[]byte) *QueueOutboundElem
 		return nil
 	}
 	elem := device.GetOutboundElement()
-	elem.buffer = device.GetOutboundBuffer(allocLength)
-	elem.nonce = 0
-	packet := elem.buffer[MessageEncapsulatingTransportSize+MessageTransportHeaderSize:]
+	elem.buffer = device.getInputPacketBuf(allocLength)
+	elem.plaintextOffset = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
+	packet := elem.buffer.slab[elem.plaintextOffset:]
 	var n int
 	for _, packetSlice := range packetSlices {
 		n += copy(packet[n:], packetSlice)
@@ -487,14 +590,18 @@ func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef 
 			unmatched = append(unmatched, packetRef)
 			continue
 		}
-		if peer.stagedPackets.Load() >= maxStagedPackets || peer.queuedOutboundPackets.Load() >= maxQueuedOutboundPackets {
+		containers := elemsByPeer[peer]
+		var collected int
+		if len(containers) > 0 {
+			collected = (len(containers)-1)*conn.IdealBatchSize + len(containers[len(containers)-1].elems)
+		}
+		if peer.stagedFull(collected) || peer.queuedOutboundPackets.Load()+int32(collected) >= maxQueuedOutboundPackets {
 			continue
 		}
 		elem := device.newInputElement(packetRef.PacketSlices...)
 		if elem == nil {
 			continue
 		}
-		containers := elemsByPeer[peer]
 		if len(containers) == 0 || len(containers[len(containers)-1].elems) >= conn.IdealBatchSize {
 			containers = append(containers, device.GetOutboundElementsContainer())
 			elemsByPeer[peer] = containers
@@ -503,10 +610,11 @@ func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef 
 		elemsForPeer.elems = append(elemsForPeer.elems, elem)
 	}
 	for peer, containers := range elemsByPeer {
+		var stagedDelta int
 		for _, elemsForPeer := range containers {
-			peer.stageInputPackets(elemsForPeer)
+			stagedDelta += peer.StagePackets(elemsForPeer)
 		}
-		peer.SendStagedPackets()
+		peer.SendStagedPackets(stagedDelta)
 	}
 	return unmatched
 }
@@ -522,7 +630,7 @@ func (peer *Peer) WritePackets(packets [][]byte) {
 		}
 		batch := packets[:min(len(packets), conn.IdealBatchSize)]
 		packets = packets[len(batch):]
-		if peer.stagedPackets.Load() >= maxStagedPackets {
+		if peer.stagedFull(0) {
 			continue
 		}
 		elemsForPeer := device.GetOutboundElementsContainer()
@@ -532,53 +640,25 @@ func (peer *Peer) WritePackets(packets [][]byte) {
 				elemsForPeer.elems = append(elemsForPeer.elems, elem)
 			}
 		}
-		peer.stageInputPackets(elemsForPeer)
-		peer.SendStagedPackets()
-	}
-}
-
-func (peer *Peer) stageInputPackets(elemsForPeer *QueueOutboundElementsContainer) {
-	if len(elemsForPeer.elems) > 0 && peer.isRunning.Load() {
-		peer.StagePackets(elemsForPeer)
-		return
-	}
-	for _, elem := range elemsForPeer.elems {
-		peer.device.PutOutboundBuffer(elem.buffer)
-		peer.device.PutOutboundElement(elem)
-	}
-	peer.device.PutOutboundElementsContainer(elemsForPeer)
-}
-
-func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
-	peer.stagedPackets.Add(int32(len(elems.elems)))
-	for {
-		select {
-		case peer.queue.staged <- elems:
-			return
-		default:
-			peer.dropOldestStaged()
+		if len(elemsForPeer.elems) == 0 {
+			device.PutOutboundElementsContainer(elemsForPeer)
+			continue
 		}
+		peer.SendStagedPackets(peer.StagePackets(elemsForPeer))
 	}
 }
 
-func (peer *Peer) dropOldestStaged() bool {
-	select {
-	case tooOld := <-peer.queue.staged:
-		peer.stagedPackets.Add(-int32(len(tooOld.elems)))
-		for _, elem := range tooOld.elems {
-			peer.device.PutOutboundBuffer(elem.buffer)
-			peer.device.PutOutboundElement(elem)
-		}
-		peer.device.PutOutboundElementsContainer(tooOld)
-		return true
-	default:
+func (peer *Peer) stagedFull(pending int) bool {
+	if peer.stagedPackets.Load()+int32(pending) < maxStagedPackets {
 		return false
 	}
+	keypair := peer.keypairs.Current()
+	return keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || sinceIncludingSleep(keypair.created) >= RejectAfterTime
 }
 
 func (peer *Peer) waitOutboundSpace() bool {
 	for {
-		if !peer.isRunning.Load() {
+		if !peer.runningState.isRunning.Load() {
 			return false
 		}
 		if peer.queuedOutboundPackets.Load() < maxQueuedOutboundPackets {
@@ -590,7 +670,7 @@ func (peer *Peer) waitOutboundSpace() bool {
 		}
 		ready := peer.outboundSpace.ready
 		peer.outboundSpace.Unlock()
-		if !peer.isRunning.Load() {
+		if !peer.runningState.isRunning.Load() {
 			return false
 		}
 		if peer.queuedOutboundPackets.Load() < maxQueuedOutboundPackets {
@@ -616,14 +696,84 @@ func (peer *Peer) wakeOutboundWaiters() {
 	peer.outboundSpace.Unlock()
 }
 
-func (peer *Peer) SendStagedPackets() {
+// StagePackets attempts to enqueue elements into the peer's staging queue.
+// If the queue is full, its oldest member is dropped to make room.
+// If the peer is not running, the data is quietly dropped.
+//
+// It returns a delta for len(peer.queue.staged) operations, which must be
+// passed in a subsequent call to [Peer.SendStagedPackets], where global stage
+// queue accounting changes are committed.
+//
+// [Peer.nonceMu] relies on this function being non-blocking.
+func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) (stagedDelta int) {
+	if running := peer.doIfRunning(func() {
+		peer.stagedPackets.Add(int32(len(elems.elems)))
+		for {
+			select {
+			case peer.queue.staged <- elems:
+				stagedDelta++
+				return
+			default:
+			}
+			select {
+			case tooOld := <-peer.queue.staged:
+				peer.stagedPackets.Add(-int32(len(tooOld.elems)))
+				stagedDelta--
+				for _, elem := range tooOld.elems {
+					peer.device.PutOutboundElement(elem)
+				}
+				peer.device.PutOutboundElementsContainer(tooOld)
+			default:
+			}
+		}
+	}); !running {
+		for _, elem := range elems.elems {
+			peer.device.PutOutboundElement(elem)
+		}
+		peer.device.PutOutboundElementsContainer(elems)
+	}
+	return stagedDelta
+}
+
+// SendStagedPackets sends any staged packets to Peer, if a valid keypair and
+// nonce are available.
+//
+// It accepts a delta for preceding len(peer.queue.staged) operations. Said
+// delta gets combined with what it performs, and committed to device-wide stage
+// queue accounting, if a global staged queue limit is configured.
+//
+// SendStagedPackets accepts stagedDelta in order to intentionally delay
+// device-wide stage queue accounting commit until the end of this func. This
+// strategy limits staged queue accounting to long-lived elements, i.e. those
+// awaiting a future handshake, and does not include elements that stage and are
+// immediately transmitted.
+func (peer *Peer) SendStagedPackets(stagedDelta int) {
+	defer func() {
+		if peer.device.config.queueStagedGlobalLimit > 0 {
+			stagedCount := peer.device.queue.stagedCount.Add(int64(stagedDelta))
+			if stagedCount > peer.device.config.queueStagedGlobalLimit {
+				// TODO(jwhited): count when this happens
+				peer.FlushStagedPackets(int(stagedCount - peer.device.config.queueStagedGlobalLimit))
+			}
+		}
+	}()
+
+	// SendStagedPackets may be called concurrently. Serialize nonce assignment
+	// with outbound enqueue so packets are transmitted in nonce order; excessive
+	// reordering can cause the receiver's replay filter to drop packets.
+	//
+	// Unlock explicitly before each return to avoid holding nonceMu across
+	// SendHandshakeInitiation, whose expensive work would stall TUN readers.
+	peer.queue.nonceMu.Lock()
 top:
 	if len(peer.queue.staged) == 0 || !peer.device.isUp() {
+		peer.queue.nonceMu.Unlock()
 		return
 	}
 
 	keypair := peer.keypairs.Current()
-	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || time.Since(keypair.created) >= RejectAfterTime {
+	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || sinceIncludingSleep(keypair.created) >= RejectAfterTime {
+		peer.queue.nonceMu.Unlock()
 		peer.SendHandshakeInitiation(false)
 		return
 	}
@@ -632,6 +782,7 @@ top:
 		var elemsContainerOOO *QueueOutboundElementsContainer
 		select {
 		case elemsContainer := <-peer.queue.staged:
+			stagedDelta--
 			peer.stagedPackets.Add(-int32(len(elemsContainer.elems)))
 			i := 0
 			for _, elem := range elemsContainer.elems {
@@ -654,7 +805,7 @@ top:
 			elemsContainer.elems = elemsContainer.elems[:i]
 
 			if elemsContainerOOO != nil {
-				peer.StagePackets(elemsContainerOOO) // XXX: Out of order, but we can't front-load go chans
+				stagedDelta += peer.StagePackets(elemsContainerOOO) // XXX: Out of order, but we can't front-load go chans
 			}
 
 			if len(elemsContainer.elems) == 0 {
@@ -662,31 +813,41 @@ top:
 				goto top
 			}
 
-			// add to parallel and sequential queue
-			if peer.isRunning.Load() {
-				elemsContainer.filling.Add(1)
-				peer.queuedOutboundPackets.Add(int32(len(elemsContainer.elems)))
-				peer.queue.outbound.c <- elemsContainer
-				peer.device.queue.encryption.c <- elemsContainer
-			} else {
-				for _, elem := range elemsContainer.elems {
-					peer.device.PutOutboundBuffer(elem.buffer)
-					peer.device.PutOutboundElement(elem)
-				}
-				peer.device.PutOutboundElementsContainer(elemsContainer)
-			}
+			peer.queuedOutboundPackets.Add(int32(len(elemsContainer.elems)))
+			peer.queueOutboundIfRunning(elemsContainer)
 
 			if elemsContainerOOO != nil {
 				goto top
 			}
 		default:
+			peer.queue.nonceMu.Unlock()
 			return
 		}
 	}
 }
 
-func (peer *Peer) FlushStagedPackets() {
-	for peer.dropOldestStaged() {
+// FlushStagedPackets drains elements from [Peer.queue.staged] up to limit. If
+// limit is zero, FlushStagedPackets drains all elements.
+func (peer *Peer) FlushStagedPackets(limit int) {
+	var flushed int
+	defer func() {
+		peer.device.queue.stagedCount.Add(-(int64(flushed)))
+	}()
+	for {
+		if limit > 0 && flushed == limit {
+			return
+		}
+		select {
+		case elemsContainer := <-peer.queue.staged:
+			peer.stagedPackets.Add(-int32(len(elemsContainer.elems)))
+			flushed++
+			for _, elem := range elemsContainer.elems {
+				peer.device.PutOutboundElement(elem)
+			}
+			peer.device.PutOutboundElementsContainer(elemsContainer)
+		default:
+			return
+		}
 	}
 }
 
@@ -720,7 +881,7 @@ func (device *Device) RoutineEncryption(id int) {
 	for elemsContainer := range device.queue.encryption.c {
 		for _, elem := range elemsContainer.elems {
 			// populate header fields
-			header := elem.buffer[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+MessageTransportHeaderSize]
+			header := elem.buffer.slab[elem.plaintextOffset-MessageTransportHeaderSize : elem.plaintextOffset]
 
 			fieldType := header[0:4]
 			fieldReceiver := header[4:8]
@@ -732,6 +893,7 @@ func (device *Device) RoutineEncryption(id int) {
 
 			// pad content to multiple of 16
 			paddingSize := calculatePaddingSize(len(elem.packet), int(device.tun.mtu.Load()))
+
 			elem.packet = append(elem.packet, paddingZeros[:paddingSize]...)
 
 			// encrypt content and release to consumer
@@ -745,7 +907,9 @@ func (device *Device) RoutineEncryption(id int) {
 			)
 
 			// re-slice packet to include encapsulating transport space
-			elem.packet = elem.buffer[:MessageEncapsulatingTransportSize+len(elem.packet)]
+			start := elem.plaintextOffset - MessageTransportHeaderSize - MessageEncapsulatingTransportSize
+			end := elem.plaintextOffset - MessageTransportHeaderSize + len(elem.packet)
+			elem.packet = elem.buffer.slab[start:end]
 		}
 		elemsContainer.filling.Done()
 	}
@@ -755,16 +919,13 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 	device := peer.device
 	defer func() {
 		defer device.log.Verbosef("%v - Routine: sequential sender - stopped", peer)
-		peer.stopping.Done()
+		peer.runningState.queueReaders.Done()
 	}()
 	device.log.Verbosef("%v - Routine: sequential sender - started", peer)
 
 	bufs := make([][]byte, 0, max(maxBatchSize, conn.IdealBatchSize))
 
-	for elemsContainer := range peer.queue.outbound.c {
-		if elemsContainer == nil {
-			return
-		}
+	for elemsContainer := range peer.queue.outbound {
 		peer.processOutboundContainer(elemsContainer, bufs[:0])
 	}
 }
@@ -794,7 +955,7 @@ func (peer *Peer) processOutboundContainer(elemsContainer *QueueOutboundElements
 	// sole owner of the container until Put hands it back to the pool.
 	elemsContainer.filling.Wait()
 
-	if !peer.isRunning.Load() {
+	if !peer.runningState.isRunning.Load() {
 		// peer has been stopped; return re-usable elems to the shared pool.
 		// This is an optimization only. It is possible for the peer to be stopped
 		// immediately after this check, in which case, elem will get processed.
@@ -803,7 +964,6 @@ func (peer *Peer) processOutboundContainer(elemsContainer *QueueOutboundElements
 		// that we never accidentally keep timers alive longer than necessary.
 		peer.releaseOutboundPackets(len(elemsContainer.elems))
 		for _, elem := range elemsContainer.elems {
-			device.PutOutboundBuffer(elem.buffer)
 			device.PutOutboundElement(elem)
 		}
 		return
@@ -826,7 +986,6 @@ func (peer *Peer) processOutboundContainer(elemsContainer *QueueOutboundElements
 	}
 	peer.releaseOutboundPackets(len(elemsContainer.elems))
 	for _, elem := range elemsContainer.elems {
-		device.PutOutboundBuffer(elem.buffer)
 		device.PutOutboundElement(elem)
 	}
 	if err != nil {

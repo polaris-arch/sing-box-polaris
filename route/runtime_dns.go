@@ -85,6 +85,15 @@ func (r *RuntimeDNSRouter) LookupReverseMapping(ip netip.Addr) (string, bool) {
 	return lease.View().DNSRouter().LookupReverseMapping(ip)
 }
 
+func (r *RuntimeDNSRouter) LookupECHPublicName(domain string) string {
+	lease, err := r.admission.Acquire()
+	if err != nil {
+		return ""
+	}
+	defer lease.Release()
+	return lease.View().DNSRouter().LookupECHPublicName(domain)
+}
+
 func (r *RuntimeDNSRouter) ResetNetwork() {
 	lease, err := r.admission.Acquire()
 	if err != nil {

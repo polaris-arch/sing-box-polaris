@@ -385,16 +385,16 @@ func TestRuntimeRefreshDuplicateAndSealedRootLeaveNoReservations(t *testing.T) {
 		refreshTestDrain(t, client)
 		operationTestClosed(t, owner)
 	})
-	client.backgroundRefreshDNS(context.Background(), transport, key, question, adapter.DNSQueryOptions{}, nil)
+	client.backgroundRefreshDNS(context.Background(), transport, key, question, adapter.DNSQueryOptions{})
 	refreshTestAwait(t, entered)
 	for range 3 {
-		client.backgroundRefreshDNS(context.Background(), transport, key, question, adapter.DNSQueryOptions{}, nil)
+		client.backgroundRefreshDNS(context.Background(), transport, key, question, adapter.DNSQueryOptions{})
 	}
 	owner.Seal()
 	construction.Release()
 	newKey := key
 	newKey.Name = "sealed.example."
-	client.backgroundRefreshDNS(context.Background(), transport, newKey, question, adapter.DNSQueryOptions{}, nil)
+	client.backgroundRefreshDNS(context.Background(), transport, newKey, question, adapter.DNSQueryOptions{})
 	if _, loaded := client.backgroundRefresh.Load(newKey); loaded {
 		t.Fatal("sealed receiver published refresh key")
 	}

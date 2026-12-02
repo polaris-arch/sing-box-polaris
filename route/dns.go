@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	dnsOutbound "github.com/sagernet/sing-box/protocol/dns"
 	R "github.com/sagernet/sing-box/route/rule"
@@ -19,25 +18,18 @@ import (
 )
 
 func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	conn = dnsOutbound.NewDNSStreamConn(conn)
 	r.searchProcessInfo(ctx, &metadata)
-	metadata.Destination = M.Socksaddr{}
 	err := N.ReportConnHandshakeSuccess(conn, conn)
 	if err != nil {
 		return E.Cause(err, "report handshake success")
 	}
 	ctx, queryRouter := adapter.RuntimeDNSCarrierContext(ctx, r.dns)
-	for {
-		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
-		err = dnsOutbound.HandleStreamDNSRequest(ctx, queryRouter, conn, metadata)
-		if err != nil {
-			if !E.IsClosedOrCanceled(err) {
-				return err
-			} else {
-				return nil
-			}
-		}
+	err = dnsOutbound.NewDNSConnection(ctx, queryRouter, conn, metadata)
+	if E.IsClosedOrCanceled(err) {
+		conn.Close()
+		return nil
 	}
+	return err
 }
 
 func (r *Router) hijackDNSPacket(ctx context.Context, conn N.PacketConn, packetBuffers []*N.PacketBuffer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {

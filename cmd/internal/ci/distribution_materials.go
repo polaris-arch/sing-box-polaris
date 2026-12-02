@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	currentGoModuleSources      = "release/dependency-sources/go-modules.json"
 	distributionNoticeSelection = "release/ci/current44-notice-mappings.json"
 	moduleProxy                 = "https://proxy.golang.org"
 )
@@ -165,9 +166,10 @@ func distributionInputHashes(root, iosPatch string, trusted bool) (map[string]an
 	}
 	paths := []string{
 		"go.mod", "go.sum", ".gitmodules", ".github/go-toolchains.json",
+		".github/CRONET_GO_VERSION", nativeCronetInputs,
 		"release/dependency-sources/sing-vmess-replacement.json",
 		"release/dependency-sources/sing-vmess-vision.patch",
-		"release/ci/distribution-materials.json",
+		"release/ci/distribution-materials.json", currentGoModuleSources,
 		"release/ci/current-module-sources.json", "release/polaris-public-source-inputs.json",
 		distributionNoticeSelection, "release/licenses/CURRENT44-NOTICE-CANDIDATE.txt",
 		"release/dependency-sources/ACQUIRE-AND-BUILD-CURRENT.md",
@@ -221,6 +223,13 @@ func distributionMaterials(index map[string]any, root string, download ownedModu
 	var toolchain, catalog map[string]any
 	var baseline struct{ Modules []map[string]any }
 	var current struct{ Delta []map[string]any }
+	var cronet struct {
+		License struct {
+			SHA256            string
+			NoticeRecordIndex json.Number
+		}
+		Modules []map[string]any
+	}
 	for _, file := range []struct {
 		name string
 		json any
@@ -229,6 +238,7 @@ func distributionMaterials(index map[string]any, root string, download ownedModu
 		{"release/ci/distribution-materials.json", &catalog},
 		{"release/polaris-public-source-inputs.json", &baseline},
 		{"release/ci/current-module-sources.json", &current},
+		{nativeCronetInputs, &cronet},
 	} {
 		if err := readNativeSourceJSON(root, file.name, file.json); err != nil {
 			return nil, err
@@ -244,6 +254,14 @@ func distributionMaterials(index map[string]any, root string, download ownedModu
 	notice, err := readDistributionNotices(root)
 	if err != nil {
 		return nil, err
+	}
+	noticeIndex, err := cronet.License.NoticeRecordIndex.Int64()
+	if err != nil || noticeIndex < 0 || noticeIndex >= int64(len(notice.Records)) ||
+		notice.Records[noticeIndex].SHA256 != cronet.License.SHA256 {
+		return nil, fmt.Errorf("current Cronet module license differs from the retained notice")
+	}
+	for _, item := range cronet.Modules {
+		item["sourceEvidence"] = nativeCronetInputs
 	}
 	ios, _ := toolchain["iosCPU"].(map[string]any)
 	iosPatch, _ := ios["patch"].(string)
@@ -263,7 +281,7 @@ func distributionMaterials(index map[string]any, root string, download ownedModu
 	})
 	materials := distributionModuleRecords{
 		root: root, goVersion: version, notice: notice, download: download,
-		baseline: materialRecords(baseline.Modules), current: materialRecords(current.Delta),
+		baseline: materialRecords(baseline.Modules), current: materialRecords(append(current.Delta, cronet.Modules...)),
 		modules: make(map[string]any), missing: make(map[string]any), acquired: make(map[ownedMaterialIdentity]map[string]any),
 	}
 	materials.noticeComponents = make(map[materialIdentity]map[string]any)
@@ -271,6 +289,12 @@ func distributionMaterials(index map[string]any, root string, download ownedModu
 		if _, present := item["version"]; present {
 			materials.noticeComponents[materialID(item)] = item
 		}
+	}
+	for _, item := range cronet.Modules {
+		materials.noticeComponents[materialID(item)] = map[string]any{"noticeRecordIndexes": []any{cronet.License.NoticeRecordIndex}}
+	}
+	if err := materials.addGoModuleSources(inputs); err != nil {
+		return nil, err
 	}
 	native := make([]any, 0, len(rows))
 	for _, item := range rows {
@@ -434,6 +458,56 @@ func (materials distributionModuleRecords) module(item map[string]any) (string, 
 	return key, nil
 }
 
+func (materials distributionModuleRecords) addGoModuleSources(inputs map[string]any) error {
+	var catalog struct{ Modules []map[string]any }
+	if err := readNativeSourceJSON(materials.root, currentGoModuleSources, &catalog); err != nil {
+		return err
+	}
+	for _, item := range catalog.Modules {
+		id := materialID(item)
+		expectedURL, err := goModuleZipURL(id)
+		files, _ := item["noticeFiles"].([]any)
+		if err != nil || item["zipUrl"] != expectedURL || id.h1 == "" || item["verifiedH1"] != id.h1 || len(files) == 0 {
+			return fmt.Errorf("incomplete Go source or notice acquisition: %s", id.module)
+		}
+		indexes := []any{}
+		for _, raw := range files {
+			file, _ := raw.(map[string]any)
+			name, _ := file["sourcePath"].(string)
+			size, ok := nativePositiveInteger(file["bytes"])
+			hash, _ := file["sha256"].(string)
+			if !ok || !ownedNoticePath(name) {
+				return fmt.Errorf("invalid Go module notice: %s/%s", id.module, name)
+			}
+			if rawIndex, present := file["noticeRecordIndex"]; present {
+				number, _ := rawIndex.(json.Number)
+				index, err := number.Int64()
+				if err != nil || index < 0 || index >= int64(len(materials.notice.Records)) || file["retainedPath"] != nil {
+					return fmt.Errorf("invalid historical notice selection: %s/%s", id.module, name)
+				}
+				retained := materials.notice.Records[index]
+				if retained.SHA256 != hash || *retained.Bytes != size {
+					return fmt.Errorf("historical notice differs from Go source: %s/%s", id.module, name)
+				}
+				indexes = append(indexes, number)
+			} else {
+				retained := "release/licenses/current-modules/" + strings.ReplaceAll(id.module, "/", "_") + "/" + id.version + "/" + name
+				if file["retainedPath"] != retained {
+					return fmt.Errorf("unexpected retained notice path: %s/%s", id.module, name)
+				}
+				if err := checkNativeArchive(materials.root, retained, size, hash); err != nil {
+					return err
+				}
+				inputs[retained] = hash
+			}
+		}
+		item["sourceEvidence"] = currentGoModuleSources
+		materials.current[id] = item
+		materials.noticeComponents[id] = map[string]any{"noticeRecordIndexes": indexes}
+	}
+	return nil
+}
+
 func (materials distributionModuleRecords) externalModule(record map[string]any, id materialIdentity) error {
 	markMissing := func(reason string) error {
 		return materials.addMissing(map[string]any{"module": id.module, "version": id.version, "h1": id.h1, "reason": reason})
@@ -458,7 +532,7 @@ func (materials distributionModuleRecords) externalModule(record map[string]any,
 		record["sourceEvidence"] = "release/polaris-public-source-inputs.json (exact module/version/h1 match; historical acquisition)"
 	}
 	if current != nil {
-		record["sourceEvidence"] = "release/ci/current-module-sources.json"
+		record["sourceEvidence"] = materialField(current, "sourceEvidence", "release/ci/current-module-sources.json")
 		verified := current["verifiedH1"] == id.h1
 		record["availabilityVerified"] = verified
 		metadata, _ := current["publicInfo"].(map[string]any)

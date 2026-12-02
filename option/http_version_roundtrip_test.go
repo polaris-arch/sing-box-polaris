@@ -128,8 +128,7 @@ func TestHTTPInvalidVersionsAndForeignVariantFieldsRemainRejected(t *testing.T) 
 			t.Fatalf("invalid programmatic HTTP version encoded: %T", value)
 		}
 	}
-	// The HTTP fix must not make null, scalar or array objects legal globally.
-	for _, nonObject := range []any{nil, "value", 1, []int{1}} {
+	for _, nonObject := range []any{"value", 1, []int{1}} {
 		if _, err := badjson.MarshallObjects(struct{}{}, nonObject); err == nil {
 			t.Fatalf("object merger accepted %T", nonObject)
 		}

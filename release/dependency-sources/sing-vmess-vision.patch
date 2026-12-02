@@ -1,5 +1,3 @@
-diff --git a/go.mod b/go.mod
-index 531a4ec..d74ad4d 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -1,10 +1,11 @@
@@ -15,11 +13,9 @@ index 531a4ec..d74ad4d 100644
  	github.com/sagernet/sing v0.7.8-0.20250909124511-ab3827767cea
  	golang.org/x/crypto v0.33.0
  )
-diff --git a/go.sum b/go.sum
-index 028627b..43c5a89 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -10,6 +10,8 @@ github.com/klauspost/compress v1.17.9/go.mod h1:Di0epgTjJY877eYKx5yC51cX2A2Vl2ib
+@@ -10,6 +10,8 @@
  github.com/metacubex/utls v1.7.3 h1:yDcMEWojFh+t8rU9X0HPcZDPAoFze/rIIyssqivzj8A=
  github.com/metacubex/utls v1.7.3/go.mod h1:oknYT0qTOwE4hjPmZOEpzVdefnW7bAdGLvZcqmk4TLU=
  github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
@@ -28,11 +24,9 @@ index 028627b..43c5a89 100644
  github.com/sagernet/sing v0.7.8-0.20250909124511-ab3827767cea h1:vkWFzPVlqnKq3FMpmh43ZVDbqHWapbv0Sh3vQc8oo7o=
  github.com/sagernet/sing v0.7.8-0.20250909124511-ab3827767cea/go.mod h1:ARkL0gM13/Iv5VCZmci/NuoOlePoIsW0m7BWfln/Hak=
  github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=
-diff --git a/vless/vision.go b/vless/vision.go
-index 5d9b6c6..7a252b2 100644
 --- a/vless/vision.go
 +++ b/vless/vision.go
-@@ -20,18 +20,53 @@ import (
+@@ -21,16 +21,51 @@
  	N "github.com/sagernet/sing/common/network"
  )
  
@@ -54,8 +48,8 @@ index 5d9b6c6..7a252b2 100644
 +		}
 +		return true, tlsConn.NetConn(), tlsConn
  	})
- }
- 
++}
++
 +// Vision drains these provider-owned buffers when TLS record framing switches
 +// to direct mode. Validate the exact pinned layout before creating interior
 +// pointers. Value.UnsafePointer and unsafe.Add keep the allocation visible to
@@ -84,12 +78,10 @@ index 5d9b6c6..7a252b2 100644
 +	}
 +	base := value.UnsafePointer()
 +	return (*bytes.Reader)(unsafe.Add(base, inputOffset)), (*bytes.Buffer)(unsafe.Add(base, rawInputOffset)), nil
-+}
-+
- const xrayChunkSize = 8192
+ }
  
- type VisionConn struct {
-@@ -39,8 +74,10 @@ type VisionConn struct {
+ const xrayChunkSize = 8192
+@@ -40,8 +75,10 @@
  	reader      *bufio.ChunkReader
  	writer      N.VectorisedWriter
  	writeAccess sync.Mutex
@@ -100,7 +92,7 @@ index 5d9b6c6..7a252b2 100644
  	netConn     net.Conn
  	logger      logger.Logger
  
-@@ -66,13 +103,12 @@ type VisionConn struct {
+@@ -67,13 +104,12 @@
  
  func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger logger.Logger) (*VisionConn, error) {
  	var (
@@ -118,7 +110,7 @@ index 5d9b6c6..7a252b2 100644
  		if loaded {
  			break
  		}
-@@ -80,14 +116,20 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
+@@ -81,14 +117,20 @@
  	if !loaded {
  		return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(tlsConn))
  	}
@@ -143,7 +135,7 @@ index 5d9b6c6..7a252b2 100644
  		netConn:  netConn,
  		logger:   logger,
  
-@@ -137,7 +179,7 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
+@@ -138,7 +180,7 @@
  			}
  			bufferBytes = chunkBuffer.Bytes()
  		}
@@ -152,7 +144,7 @@ index 5d9b6c6..7a252b2 100644
  			buffers := c.unPadding(bufferBytes)
  			if chunkBuffer != nil {
  				chunkBuffer.Reset()
-@@ -175,15 +217,11 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
+@@ -176,15 +218,11 @@
  			} else {
  				c.withinPaddingBuffers = false
  			}
@@ -170,7 +162,7 @@ index 5d9b6c6..7a252b2 100644
  			if chunkBuffer != nil {
  				c.remainingBuffers = append(c.remainingBuffers, buf.As(chunkBuffer.Bytes()))
  				chunkBuffer.Reset() // chunkBuffer should not be release and only reused after c.remainingBuffers be emptied, so must reset at here
-@@ -197,30 +235,28 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
+@@ -198,30 +236,28 @@
  func (c *VisionConn) Write(p []byte) (n int, err error) {
  	c.writeAccess.Lock()
  	defer c.writeAccess.Unlock()
@@ -188,7 +180,7 @@ index 5d9b6c6..7a252b2 100644
  				var command byte = commandPaddingEnd
 -				if c.enableXTLS {
 +				if state.enableXTLS {
- 					c.directWrite = true
+ 					c.directWrite.Store(true)
  					specIndex = i
  					command = commandPaddingDirect
  				}
@@ -206,9 +198,9 @@ index 5d9b6c6..7a252b2 100644
 -			buffers[i] = c.padding(buffer, commandPaddingContinue)
 +			buffers[i] = c.padding(buffer, commandPaddingContinue, state.isTLS)
  		}
- 		if c.directWrite {
+ 		if c.directWrite.Load() {
  			encryptedBuffer := buffers[:specIndex+1]
-@@ -250,7 +286,29 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
+@@ -251,7 +287,29 @@
  	}
  }
  
@@ -239,14 +231,16 @@ index 5d9b6c6..7a252b2 100644
  	for _, buffer := range buffers {
  		c.numberOfPacketToFilter--
  		if len(buffer) > 6 {
-@@ -298,15 +356,16 @@ func (c *VisionConn) filterTLS(buffers [][]byte) {
+@@ -299,15 +357,16 @@
  			c.logger.Trace("XtlsFilterTls stop filtering ", len(buffer))
  		}
  	}
-+	return
- }
- 
+-}
+-
 -func (c *VisionConn) padding(buffer *buf.Buffer, command byte) *buf.Buffer {
++	return
++}
++
 +func (c *VisionConn) padding(buffer *buf.Buffer, command byte, isTLS bool) *buf.Buffer {
  	contentLen := 0
  	paddingLen := 0
@@ -258,9 +252,6 @@ index 5d9b6c6..7a252b2 100644
  		l, _ := rand.Int(rand.Reader, big.NewInt(500))
  		paddingLen = int(l.Int64()) + 900 - contentLen
  	} else {
-diff --git a/tmp/kernel-vision-compatibility-20261024/candidate/third_party/sing-vmess/vless/vision_buffers_test.go b/vless/vision_buffers_test.go
-new file mode 100644
-index 0000000..6d28061
 --- /dev/null
 +++ b/vless/vision_buffers_test.go
 @@ -0,0 +1,75 @@
@@ -339,9 +330,6 @@ index 0000000..6d28061
 +		}
 +	}
 +}
-diff --git a/tmp/kernel-vision-compatibility-20261024/candidate/third_party/sing-vmess/vless/vision_concurrent_test.go b/vless/vision_concurrent_test.go
-new file mode 100644
-index 0000000..1646cd7
 --- /dev/null
 +++ b/vless/vision_concurrent_test.go
 @@ -0,0 +1,106 @@
@@ -446,14 +434,11 @@ index 0000000..1646cd7
 +	if !bytes.Equal(actual, bytes.Repeat([]byte{receive}, len(actual))) {
 +		return errors.New("concurrent payload changed")
 +	}
-+	if conn.directRead || conn.directWrite {
++	if conn.directRead || conn.directWrite.Load() {
 +		return errors.New("plain payload incorrectly entered direct mode")
 +	}
 +	return nil
 +}
-diff --git a/tmp/kernel-vision-compatibility-20261024/candidate/third_party/sing-vmess/vless/vision_providers_test.go b/vless/vision_providers_test.go
-new file mode 100644
-index 0000000..d687b53
 --- /dev/null
 +++ b/vless/vision_providers_test.go
 @@ -0,0 +1,254 @@
@@ -647,7 +632,7 @@ index 0000000..d687b53
 +		if err == nil {
 +			_, err = inner.Write(actual)
 +		}
-+		if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
++		if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite.Load() != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
 +			err = errors.New("server Vision direct/record mode differs from detected TLS state")
 +		}
 +		serverDone <- err
@@ -692,7 +677,7 @@ index 0000000..d687b53
 +					err = errors.New("client payload mismatch")
 +				}
 +			}
-+			if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
++			if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite.Load() != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
 +				err = errors.New("client Vision direct/record mode differs from detected TLS state")
 +			}
 +			if err == nil && vision.tlsOwner == nil {
@@ -711,11 +696,9 @@ index 0000000..d687b53
 +		t.Fatal("TLS/Vision server not joined")
 +	}
 +}
-diff --git a/vless/vision_utls.go b/vless/vision_utls.go
-index fa6d9c9..05647ec 100644
 --- a/vless/vision_utls.go
 +++ b/vless/vision_utls.go
-@@ -4,23 +4,44 @@ package vless
+@@ -4,23 +4,44 @@
  
  import (
  	"net"

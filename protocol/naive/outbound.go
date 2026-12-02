@@ -54,6 +54,11 @@ func NewRuntimeClientGroup(ctx context.Context, logger log.ContextLogger, option
 	}, nil
 }
 
+var (
+	_ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper  = (*Outbound)(nil)
+)
+
 type Outbound struct {
 	runtime *outboundRuntime
 	outbound.Adapter
@@ -400,6 +405,10 @@ func (h *Outbound) listenPacketOwned(ctx context.Context, destination M.Socksadd
 		return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
 	}
 	return h.uotClient.ListenPacket(ctx, destination)
+}
+
+func (h *Outbound) MultiplexEnabled() bool {
+	return true
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {

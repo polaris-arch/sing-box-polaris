@@ -178,6 +178,10 @@ func TestHTTP1ProbeConnectHandshake(t *testing.T) {
 				t.Fatalf("CONNECT graph proof=%q want %q", got, wantProof)
 			}
 			if tc.wantNoDispatch || tc.wantStatus == stdhttp.StatusProxyAuthRequired || tc.wantStatus == stdhttp.StatusBadRequest {
+				// Consume the rejection body before waiting for the unbuffered pipe's writer.
+				if _, err := io.Copy(io.Discard, response.Body); err != nil {
+					t.Fatal(err)
+				}
 				select {
 				case <-served:
 				case <-time.After(3 * time.Second):

@@ -18,6 +18,23 @@ import (
 	"time"
 )
 
+const nativeCronetInputs = "release/dependency-sources/cronet-native.json"
+
+func currentCronetVersion(root string) (string, error) {
+	var pins struct{ CronetVersion, WrapperCommit string }
+	if err := readNativeSourceJSON(root, nativeCronetInputs, &pins); err != nil {
+		return "", err
+	}
+	wrapper, err := readNativeSource(root, ".github/CRONET_GO_VERSION")
+	if err != nil {
+		return "", err
+	}
+	if !sourceCommit.MatchString(pins.WrapperCommit) || strings.TrimSpace(string(wrapper)) != pins.WrapperCommit || pins.CronetVersion == "" {
+		return "", fmt.Errorf("current Cronet native inputs differ from the wrapper pin")
+	}
+	return pins.CronetVersion, nil
+}
+
 type nativeSmokeExecution struct {
 	command  func(context.Context, ...string) *exec.Cmd
 	proofKey string
@@ -75,23 +92,16 @@ func smokeNativeIndex(ctx context.Context, root string, args []string) (err erro
 		return fmt.Errorf("native row filename differs from receipt identity")
 	}
 
-	var pins struct{ CronetVersion, WrapperCommit string }
-	if err := readNativeSourceJSON(root, "release/polaris-candidate-inputs.json", &pins); err != nil {
-		return err
-	}
-	wrapper, err := readNativeSource(root, ".github/CRONET_GO_VERSION")
+	cronetVersion, err := currentCronetVersion(root)
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(string(wrapper)) != pins.WrapperCommit {
-		return fmt.Errorf("Cronet smoke pin mismatch")
 	}
 
 	members, err := loadNativeSmokeArchive(directory, archive)
 	if err != nil {
 		return err
 	}
-	if err := executeNativeSmoke(ctx, root, row, members, pins.CronetVersion); err != nil {
+	if err := executeNativeSmoke(ctx, root, row, members, cronetVersion); err != nil {
 		return err
 	}
 	if err := validateDocument(policy, "#/properties/platforms/items", row); err != nil {

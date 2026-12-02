@@ -194,13 +194,13 @@ func verifyMacNativeEvidence(row, archive, evidence, smoke map[string]any, root 
 		}
 	}
 
-	var inputs struct{ CronetVersion string }
-	if err := readNativeSourceJSON(root, "release/polaris-candidate-inputs.json", &inputs); err != nil {
+	cronetVersion, err := currentCronetVersion(root)
+	if err != nil {
 		return err
 	}
 	cronet := evidence["cronet"].(map[string]any)
 	expected := map[string]any{"os": "darwin", "arch": arch, "go": row["goVersion"], "gvisorCompiled": true, "linkage": "static-cgo"}
-	if !nativeFieldsMatch(cronet, expected) || cronet["version"] != inputs.CronetVersion {
+	if !nativeFieldsMatch(cronet, expected) || cronet["version"] != cronetVersion {
 		return fmt.Errorf("Mac source-owned Cronet version/native observation differs")
 	}
 	return verifyNativeSmoke(row, smoke, expected, cronet["version"], nil)

@@ -484,6 +484,7 @@ func fixtureVisionSource(t *testing.T) string {
 }
 
 func TestVisionSourceByteModeAndCheckoutBoundaries(t *testing.T) {
+	const expectedTree = "ccc710a1b4a226ed46c435c35ebf4bc56b55f2b1"
 	for _, kind := range []string{"valid", "bytes", "mode", "extra", "missing", "link", "root-replace", "provider-version", "patch", "notice", "tree", "crlf", "old-attributes"} {
 		t.Run(kind, func(t *testing.T) {
 			root := fixtureVisionSource(t)
@@ -550,7 +551,7 @@ func TestVisionSourceByteModeAndCheckoutBoundaries(t *testing.T) {
 			case "notice":
 				fixtureFile(t, root, "release/licenses/CURRENT44-NOTICE-CANDIDATE.txt", "different notice")
 			case "tree":
-				replace(visionBinding, `"replacementTree": "c06c20c35da9997e56b5f6169143e3c0261da672"`, `"replacementTree": "0000000000000000000000000000000000000000"`)
+				replace(visionBinding, `"replacementTree": "`+expectedTree+`"`, `"replacementTree": "0000000000000000000000000000000000000000"`)
 			}
 			if kind == "crlf" || kind == "old-attributes" {
 				if kind == "old-attributes" {
@@ -586,7 +587,7 @@ func TestVisionSourceByteModeAndCheckoutBoundaries(t *testing.T) {
 			if good := kind == "valid" || kind == "crlf"; (err == nil) != good {
 				t.Fatalf("Vision %s boundary differs: %v", kind, err)
 			}
-			if err == nil && actual["replacementTree"] != "c06c20c35da9997e56b5f6169143e3c0261da672" {
+			if err == nil && actual["replacementTree"] != expectedTree {
 				t.Fatalf("raw checkout tree changed: %v", actual)
 			}
 		})

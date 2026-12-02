@@ -10,14 +10,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (lc *ListenConfig) listenTFO(ctx context.Context, network, address string) (net.Listener, error) {
+func (lc *ListenConfig) listen(ctx context.Context, network, address string) (net.Listener, error) {
 	// When setting TCP_FASTOPEN_FORCE_ENABLE, the socket must be in the TCPS_CLOSED state.
 	// This means setting it before listen().
 	//
 	// However, setting TCP_FASTOPEN requires being in the TCPS_LISTEN state,
 	// which means setting it after listen().
 
+	// Copy these values to avoid referencing lc in llc.Control.
 	ctrlFn := lc.Control
+	fallback := lc.Fallback
 	llc := *lc
 	llc.Control = func(network, address string, c syscall.RawConn) (err error) {
 		if ctrlFn != nil {
@@ -33,7 +35,7 @@ func (lc *ListenConfig) listenTFO(ctx context.Context, network, address string) 
 		}
 
 		if err != nil {
-			if !lc.Fallback || !errors.Is(err, errors.ErrUnsupported) {
+			if !fallback || !errors.Is(err, errors.ErrUnsupported) {
 				return os.NewSyscallError("setsockopt(TCP_FASTOPEN_FORCE_ENABLE)", err)
 			}
 			runtimeListenNoTFO.Store(true)
@@ -61,7 +63,7 @@ func (lc *ListenConfig) listenTFO(ctx context.Context, network, address string) 
 
 	if err != nil {
 		ln.Close()
-		if !lc.Fallback || !errors.Is(err, errors.ErrUnsupported) {
+		if !fallback || !errors.Is(err, errors.ErrUnsupported) {
 			return nil, os.NewSyscallError("setsockopt(TCP_FASTOPEN)", err)
 		}
 		runtimeListenNoTFO.Store(true)
@@ -70,10 +72,9 @@ func (lc *ListenConfig) listenTFO(ctx context.Context, network, address string) 
 	return ln, nil
 }
 
-const AF_MULTIPATH = 39
-
 func (d *Dialer) socket(domain int) (fd int, err error) {
 	if d.MultipathTCP() {
+		const AF_MULTIPATH = 39
 		domain = AF_MULTIPATH
 	}
 

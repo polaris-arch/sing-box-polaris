@@ -257,8 +257,8 @@ func TestRuntimeProbeSlotDisregardsImportedChoiceAndReplacementSnapshot(t *testi
 			t.Fatal("route-only publication rebuilt an unchanged probe resource")
 		}
 		check(f, slot, "direct")
-		if refs := probe.References(); len(refs) != 1 || refs[0] != "direct" {
-			t.Fatalf("retired probe member still contributes census references: %v", refs)
+		if outbounds, servers := probe.References(); len(outbounds) != 1 || outbounds[0] != "direct" || len(servers) != 0 {
+			t.Fatalf("retired probe member still contributes census references: outbounds=%v servers=%v", outbounds, servers)
 		}
 		if proofCurrent() {
 			t.Fatal("old in-flight probe could prove a reset selection")

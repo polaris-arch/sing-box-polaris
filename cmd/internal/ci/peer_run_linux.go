@@ -216,18 +216,18 @@ func executePeerSuite(ctx context.Context, root, workspace string, product peerP
 		"source": row["sourceCommit"], "version": row["version"], "coreSHA256": product.corePin["sha256"], "nativeRowSHA256": rowDigest,
 		"profile": row["variant"], "sidecar": row["sidecar"], "runtimeVersionOutputSHA256": sha256Hex([]byte(version)),
 	}
-	var pins struct{ CronetVersion string }
-	if err := readNativeSourceJSON(root, "release/polaris-candidate-inputs.json", &pins); err != nil {
+	cronetVersion, err := currentCronetVersion(root)
+	if err != nil {
 		return err
 	}
 	cronet, err := peerSuiteCommand(ctx, 30*time.Second, workspace, environment,
-		product.core, "tools", "cronet", "--expected-version", pins.CronetVersion,
+		product.core, "tools", "cronet", "--expected-version", cronetVersion,
 		"--library", product.sidecar, "--sha256", product.sidecarPin["sha256"].(string))
 	if err != nil {
 		return err
 	}
 	var observed map[string]any
-	if err := uniqueJSON(strings.NewReader(cronet), &observed); err != nil || observed["version"] != pins.CronetVersion ||
+	if err := uniqueJSON(strings.NewReader(cronet), &observed); err != nil || observed["version"] != cronetVersion ||
 		observed["sha256"] != product.sidecarPin["sha256"] || observed["gvisorCompiled"] != true {
 		return &peerDiagnosticError{"ValueError", "actual final native Cronet library smoke differs"}
 	}

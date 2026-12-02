@@ -128,7 +128,7 @@ type realmClientHooks struct {
 	discover     func(context.Context, net.PacketConn, []netip.AddrPort) ([]netip.AddrPort, error)
 	punch        func(context.Context, net.PacketConn, []netip.AddrPort, realm.PunchMetadata) (realm.PunchResult, error)
 	newMapper    func(context.Context, uint16, realm.PortMappingOptions) (realmPortMapper, error)
-	authenticate func(context.Context, net.PacketConn, net.Addr) (*clientQUICConnection, error)
+	authenticate func(context.Context, net.PacketConn, net.Addr, quic.PacketCodec) (*clientQUICConnection, error)
 }
 
 type realmPortMapper interface {

@@ -4,10 +4,6 @@ package cronet
 //
 // Priority: serverName (SNI) = ServerName config > ServerAddress
 //
-// A/AAAA queries for serverName:
-//   - If ServerAddress is a domain (different from serverName): redirect query to ServerAddress
-//   - If ServerAddress is an IP: return synthetic response (mismatched type returns empty SUCCESS)
-//
 // HTTPS queries for serverName (ECH):
 //   - If fixed ECHConfigList exists: return synthetic response immediately
 //   - Otherwise: forward query (priority: ECHQueryServerName > serverName)
@@ -25,7 +21,6 @@ import (
 
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -39,11 +34,32 @@ type DNSResolverFunc func(ctx context.Context, request *mDNS.Msg) (response *mDN
 
 const chromiumDNSUDPMaxSize = 512
 
+var (
+	fakeServerAddress4        = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	fakeServerAddress6        = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1})
+	fakeServerAddressLoopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	fakeServerAddresses       = []netip.Addr{fakeServerAddress4, fakeServerAddress6, fakeServerAddressLoopback}
+)
+
+// Chromium's AddressSorterPosix connects a kernel UDP socket to every resolved
+// address through the default socket factory, bypassing the custom dialers,
+// and drops the addresses whose connect fails.
+func selectFakeServerAddress() netip.Addr {
+	for _, address := range []netip.Addr{fakeServerAddress4, fakeServerAddress6} {
+		conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, 443)))
+		if err == nil {
+			conn.Close()
+			return address
+		}
+	}
+	return fakeServerAddressLoopback
+}
+
 func serveDNSPacketConn(ctx context.Context, conn net.PacketConn, resolver DNSResolverFunc) error {
 	defer conn.Close()
 
- stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
- defer stopWatch()
+	stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
+	defer stopWatch()
 
 	buffer := make([]byte, chromiumDNSUDPMaxSize)
 	for {
@@ -88,8 +104,8 @@ func serveDNSPacketConn(ctx context.Context, conn net.PacketConn, resolver DNSRe
 func serveDNSStreamConn(ctx context.Context, conn net.Conn, resolver DNSResolverFunc) error {
 	defer conn.Close()
 
- stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
- defer stopWatch()
+	stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
+	defer stopWatch()
 
 	for {
 		conn.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -383,53 +399,17 @@ func filterIPHintsFromSVCB(svcb *mDNS.SVCB) {
 	svcb.Value = filtered
 }
 
-func wrapDNSResolverForServerRedirect(
-	resolver DNSResolverFunc,
-	serverName string,
-	serverAddress M.Socksaddr,
-) DNSResolverFunc {
+func wrapDNSResolverWithFakeServerAddress(resolver DNSResolverFunc, serverName string) DNSResolverFunc {
+	serverFQDN := mDNS.Fqdn(serverName)
 	return func(ctx context.Context, request *mDNS.Msg) *mDNS.Msg {
 		if len(request.Question) == 0 {
 			return resolver(ctx, request)
 		}
-
 		question := request.Question[0]
-		if question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA {
+		if question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA || !strings.EqualFold(question.Name, serverFQDN) {
 			return resolver(ctx, request)
 		}
-
-		queryName := strings.TrimSuffix(question.Name, ".")
-		if !strings.EqualFold(queryName, serverName) {
-			return resolver(ctx, request)
-		}
-
-		if serverAddress.IsIP() {
-			return synthesizeAddressResponse(request, serverAddress.Addr)
-		}
-
-		redirectedRequest := request.Copy()
-		redirectedRequest.Question[0].Name = mDNS.Fqdn(serverAddress.AddrString())
-
-		response := resolver(ctx, redirectedRequest)
-		if response != nil {
-			response = response.Copy()
-			response.Question = request.Question
-			rewriteAddressAnswerNames(response, serverAddress.AddrString(), serverName)
-		}
-		return response
-	}
-}
-
-func rewriteAddressAnswerNames(response *mDNS.Msg, fromDomain, toDomain string) {
-	fromDomain = strings.TrimSuffix(fromDomain, ".")
-	toDomain = strings.TrimSuffix(toDomain, ".")
-	toFQDN := toDomain + "."
-
-	for _, rr := range response.Answer {
-		hdrName := strings.TrimSuffix(rr.Header().Name, ".")
-		if strings.EqualFold(hdrName, fromDomain) {
-			rr.Header().Name = toFQDN
-		}
+		return synthesizeAddressResponse(request, selectFakeServerAddress())
 	}
 }
 
@@ -470,7 +450,11 @@ func synthesizeAddressResponse(request *mDNS.Msg, address netip.Addr) *mDNS.Msg 
 // Join an already-running cancellation close before the serving function can
 // leave its native client's proxy-worker reservation.
 func watchNaiveDNSCancellation(ctx context.Context, closeConn func() error) func() {
- done := make(chan struct{})
- stop := context.AfterFunc(ctx, func() { defer close(done); _ = closeConn() })
- return func() { if !stop() { <-done } }
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { defer close(done); _ = closeConn() })
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
 }

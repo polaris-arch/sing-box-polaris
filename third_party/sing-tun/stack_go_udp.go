@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net/netip"
 	"os"
@@ -33,6 +34,63 @@ type goUDPFrame struct {
 	meta    ForwardFrameMeta
 }
 
+func goUDPSegmentRun(frames []goUDPFrame, index int) (int, int) {
+	frame := &frames[index]
+	end := index + 1
+	payloadLength := len(frame.payload)
+	if payloadLength == 0 {
+		return end, payloadLength
+	}
+	for end < len(frames) {
+		next := &frames[end]
+		if next.length != frame.length || len(next.payload) == 0 || len(next.payload) > len(frame.payload) || frame.length+payloadLength+len(next.payload) > 65535 {
+			break
+		}
+		udpOffset := frame.length - header.UDPMinimumSize
+		if binary.BigEndian.Uint32(next.header[udpOffset:]) != binary.BigEndian.Uint32(frame.header[udpOffset:]) {
+			break
+		}
+		if frame.length == header.IPv4MinimumSize+header.UDPMinimumSize {
+			if [8]byte(next.header[12:20]) != [8]byte(frame.header[12:20]) {
+				break
+			}
+		} else if [32]byte(next.header[8:40]) != [32]byte(frame.header[8:40]) {
+			break
+		}
+		payloadLength += len(next.payload)
+		end++
+		if len(next.payload) < len(frame.payload) {
+			break
+		}
+	}
+	return end, payloadLength
+}
+
+func (f *goUDPFrame) coalesce(payloadLength int) ForwardFrameMeta {
+	udpLength := uint16(header.UDPMinimumSize + payloadLength)
+	var sourceAddress, destinationAddress []byte
+	if f.length == header.IPv4MinimumSize+header.UDPMinimumSize {
+		ipHeader := header.IPv4(f.header[:header.IPv4MinimumSize])
+		ipHeader.SetTotalLength(uint16(f.length + payloadLength))
+		ipHeader.SetChecksum(0)
+		ipHeader.SetChecksum(^ipHeader.CalculateChecksum())
+		sourceAddress = ipHeader.SourceAddressSlice()
+		destinationAddress = ipHeader.DestinationAddressSlice()
+	} else {
+		ipHeader := header.IPv6(f.header[:header.IPv6MinimumSize])
+		ipHeader.SetPayloadLength(udpLength)
+		sourceAddress = ipHeader.SourceAddressSlice()
+		destinationAddress = ipHeader.DestinationAddressSlice()
+	}
+	udpHeader := header.UDP(f.header[f.length-header.UDPMinimumSize : f.length])
+	udpHeader.SetLength(udpLength)
+	udpHeader.SetChecksum(header.PseudoHeaderChecksum(header.UDPProtocolNumber, sourceAddress, destinationAddress, udpLength))
+	meta := f.meta
+	meta.gsoType = goUDPGSOType
+	meta.gsoSize = uint16(len(f.payload))
+	return meta
+}
+
 var goUDPFramePool = sync.Pool{
 	New: func() any {
 		return new([goPacketBatchSize]goUDPFrame)
@@ -47,7 +105,7 @@ type goUDPUserData struct {
 	meta      ForwardFrameMeta
 	ipVersion uint8
 	created   *GoPacketConn
-	verdict *FlowVerdict
+	verdict   *FlowVerdict
 }
 
 func (e *goEngine) processUDPSegments(frame *goFrame) {
@@ -76,7 +134,7 @@ func (e *goEngine) processUDPSegments(frame *goFrame) {
 	count, err := GSOSplit(packet, GSOOptions{
 		GSOType: GSOUDPL4, HdrLen: uint16(headerLength), GSOSize: meta.gsoSize,
 		CsumStart: meta.checksumStart, CsumOffset: meta.checksumOffset, NeedsCsum: meta.needsChecksum,
-	}, e.gsoSegments[:count], e.gsoSizes[:count], 0)
+	}, 0, e.gsoSegments[:count], e.gsoSizes[:count], 0)
 	if err != nil {
 		e.stack.logger.Trace(E.Cause(err, "go: split UDP segments"))
 		return
@@ -86,7 +144,9 @@ func (e *goEngine) processUDPSegments(frame *goFrame) {
 		buffer.Truncate(e.gsoSizes[index])
 		options.PostReturn(buffer)
 		delivery, retainErr := frame.verdict.CloneForDelivery()
-		if retainErr != nil { continue }
+		if retainErr != nil {
+			continue
+		}
 		e.gsoFrame = goFrame{buffer: buffer, verdict: delivery}
 		e.processFrame(&e.gsoFrame)
 	}
@@ -137,7 +197,7 @@ func (e *goEngine) demuxUDP(packetBuffer *buf.Buffer, meta ForwardFrameMeta, par
 		packet:    packet,
 		meta:      meta,
 		ipVersion: parsed.ipVersion,
-		verdict: &parsed.verdict,
+		verdict:   &parsed.verdict,
 	}
 	conn, ok := e.udpNat.getOrCreate(key, source, destination, userData, func(conn *UDPNatConn) {
 		e.attachUDPSession(conn, userData.created, &parsed.verdict)
@@ -151,14 +211,16 @@ func (e *goEngine) demuxUDP(packetBuffer *buf.Buffer, meta ForwardFrameMeta, par
 	}
 	if writer, isGoPacketConn := conn.writer.(*GoPacketConn); isGoPacketConn {
 		sessionOwner, retainErr := writer.ownership.retain()
-		if retainErr != nil { return }
+		if retainErr != nil {
+			return
+		}
 		defer releaseFlow(sessionOwner)
 		if writer.engine != e {
 			writer.engine.injectOwned(packet, meta, &parsed.verdict)
 			return
 		}
 		if writer.splice != nil {
-			if len(e.packetFlows) < goReadBatch {
+			if len(e.packetFlows) < e.stack.profile.readBatch {
 				e.packetFlows[parsed.flowKey()] = writer
 			}
 			e.packetSpliceInput(writer, packetBuffer, parsed)
@@ -179,7 +241,9 @@ func (e *goEngine) demuxUDP(packetBuffer *buf.Buffer, meta ForwardFrameMeta, par
 
 func (e *goEngine) packetSpliceInput(writer *GoPacketConn, packetBuffer *buf.Buffer, parsed *forwardPacket) {
 	owner, err := writer.ownership.retain()
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	defer releaseFlow(owner)
 	trackerPointer := writer.tracker.Load()
 	if trackerPointer != nil {
@@ -209,7 +273,9 @@ func (e *goEngine) attachUDPSession(conn *UDPNatConn, writer *GoPacketConn, verd
 			tracker.AttachFlow(writer)
 		}
 	}
-	if conn.isClosed() { writer.handleSessionClose(io.ErrClosedPipe) }
+	if conn.isClosed() {
+		writer.handleSessionClose(io.ErrClosedPipe)
+	}
 }
 
 func (s *Go) prepareUDPConnection(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
@@ -254,8 +320,8 @@ type goPacketCloseError struct {
 }
 
 type GoPacketConn struct {
-	ownership flowOwnershipSlot
-	preparedVerdict FlowVerdict
+	ownership        flowOwnershipSlot
+	preparedVerdict  FlowVerdict
 	engine           *goEngine
 	key              udpNatSessionKey
 	platformIO       goPlatformIO
@@ -371,7 +437,9 @@ func (w *GoPacketConn) FrontHeadroom() int {
 func (w *GoPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
 	owner, err := w.ownership.retain()
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer releaseFlow(owner)
 	return w.transmit(buffer, destination)
 }
@@ -386,7 +454,9 @@ func (w *GoPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
 func (w *GoPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
 	defer buf.ReleaseMulti(buffers)
 	owner, err := w.ownership.retain()
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer releaseFlow(owner)
 	if len(buffers) == 0 || len(buffers) != len(destinations) {
 		return os.ErrInvalid

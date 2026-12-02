@@ -31,6 +31,7 @@ import (
 var (
 	_ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
+	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
 )
@@ -48,6 +49,8 @@ type Endpoint struct {
 	dnsRouter      adapter.DNSRouter
 	logger         logger.ContextLogger
 	localAddresses []netip.Prefix
+	system         bool
+	network        adapter.NetworkManager
 	endpoint       *wireguard.Endpoint
 	onDemand       bool
 	bindAccess     sync.Mutex
@@ -62,6 +65,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
 		logger:         logger,
 		localAddresses: options.Address,
+		system:         options.System,
 		onDemand:       options.OnDemand,
 	}
 	if physical, ok := ctx.Value(runtimePhysicalEndpointKey{}).(*runtimeEndpointPhysical); ok {
@@ -101,6 +105,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		udpTimeout = C.UDPTimeout
 	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
+	ep.network = networkManager
 	wgEndpoint, err := wireguard.NewEndpoint(wireguard.EndpointOptions{
 		Context:         ctx,
 		Logger:          logger,
@@ -198,6 +203,10 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		})
 	}
 	return nil
+}
+
+func (w *Endpoint) MultiplexEnabled() bool {
+	return true
 }
 
 func (w *Endpoint) InterfaceUpdated(ctx context.Context) {
@@ -319,7 +328,7 @@ func (w *Endpoint) DetachReturn(returnPath tun.Return) error {
 	return w.endpoint.DetachReturn(returnPath)
 }
 
-func (w *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+func (w *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) (verdict tun.FlowVerdict) {
 	if w.runtimePhysical != nil {
 		if !w.runtimePhysical.ingress.Load() {
 			return tun.FlowVerdict{Action: tun.ActionDrop}
@@ -331,9 +340,26 @@ func (w *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination n
 		defer leave()
 	}
 
+	if w.onDemand {
+		defer func() {
+			// Routed packets skip the TCP/UDP callbacks that otherwise promote
+			// an on-demand device before admitting application traffic.
+			if verdict.Port != nil && !w.endpoint.AdmitInbound() {
+				verdict = tun.FlowVerdict{Action: tun.ActionDrop, Ownership: verdict.Ownership}
+			}
+		}()
+	}
+
 	for _, localPrefix := range w.localAddresses {
-		if localPrefix.Contains(destination.Addr()) {
-			return tun.FlowVerdict{Action: tun.ActionAccept}
+		if destination.Addr() == localPrefix.Addr() {
+			if w.system {
+				return tun.FlowVerdict{Action: tun.ActionAccept}
+			}
+			ctx := w.ctx
+			if w.runtimePhysical != nil {
+				ctx = adapter.ContextWithRuntimeResourceSource(ctx, w.runtimePhysical.source)
+			}
+			return adapter.JudgeHostFlow(ctx, w.router, w.network, w.logger, network, source, destination)
 		}
 	}
 	return adapter.JudgeFlow(w.router, adapter.InboundContext{Inbound: w.Tag(), InboundType: w.Type()}, network, source, destination, firstPacket)
@@ -429,7 +455,7 @@ func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.
 	metadata.InboundType = w.Type()
 	metadata.Source = source
 	for _, localPrefix := range w.localAddresses {
-		if localPrefix.Contains(destination.Addr) {
+		if destination.Addr == localPrefix.Addr() {
 			metadata.OriginDestination = destination
 			if destination.Addr.Is4() {
 				destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})
@@ -478,7 +504,7 @@ func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	metadata.Source = source
 	metadata.Destination = destination
 	for _, localPrefix := range w.localAddresses {
-		if localPrefix.Contains(destination.Addr) {
+		if destination.Addr == localPrefix.Addr() {
 			metadata.OriginDestination = destination
 			if destination.Addr.Is4() {
 				metadata.Destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})

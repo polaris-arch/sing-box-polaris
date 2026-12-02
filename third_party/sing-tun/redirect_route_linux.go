@@ -5,6 +5,7 @@ package tun
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 
 	"github.com/sagernet/netlink"
@@ -17,7 +18,7 @@ import (
 
 const redirectRouteRulePriority = 1
 
-func (r *autoRedirect) setupRedirectRoutes() (err error) {
+func (r *autoRedirect) setupRedirectRoutes(addresses routeAddresses) (err error) {
 	err = r.interfaceFinder.Update()
 	if err != nil {
 		return E.Cause(err, "update interfaces")
@@ -37,7 +38,7 @@ func (r *autoRedirect) setupRedirectRoutes() (err error) {
 	// tagged rules, after the exclusive backend lease is held: the owner nft
 	// table, or the bound NFQUEUE whose stale chains were reclaimed.
 	r.cleanupStaleRouteRules(redirectRouteRulePriority, 0)
-	r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tunOptions.AutoRedirectTProxyMark)
+	r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tproxyMark)
 	r.redirectRouteTableIndex = tableIndex
 	defer func() {
 		if err != nil {
@@ -73,6 +74,10 @@ func (r *autoRedirect) setupRedirectRoutes() (err error) {
 		if err != nil {
 			return err
 		}
+	}
+	err = r.reconcileTunFallbackRoutesLocked(addresses)
+	if err != nil {
+		return err
 	}
 	r.redirectRoutesActive = true
 	return nil
@@ -113,9 +118,9 @@ func (r *autoRedirect) tproxyRouteRule() *netlink.Rule {
 	rule := netlink.NewRule()
 	rule.Priority = redirectRouteRulePriority
 	rule.Family = unix.AF_INET6
-	rule.Mark = r.tunOptions.AutoRedirectTProxyMark
+	rule.Mark = r.tproxyMark
 	rule.MarkSet = true
-	rule.Mask = int(r.effectiveMarkMask())
+	rule.Mask = int(int32(r.packetMarkMask(r.tproxyMark)))
 	rule.Table = r.tproxyRouteTableIndex
 	return rule
 }
@@ -161,7 +166,8 @@ func (r *autoRedirect) cleanupRedirectRoutes() error {
 }
 
 func (r *autoRedirect) cleanupRedirectRoutesLocked() error {
-	return r.clearOwnedRedirectRoutes(netlink.RouteDel, netlink.RuleDel)
+	return errors.Join(r.clearOwnedRedirectRoutes(netlink.RouteDel, netlink.RuleDel),
+		removeTunFallbackRoute(&r.tunFallbackIPv4), removeTunFallbackRoute(&r.tunFallbackIPv6))
 }
 
 // Caller holds redirectRouteAccess. Every failed deletion keeps its receipt.
@@ -188,6 +194,72 @@ func (r *autoRedirect) addOwnedRedirectRule(rule *netlink.Rule) error {
 	}
 	receipt := *rule
 	r.redirectOwnedRules.rules = append(r.redirectOwnedRules.rules, &receipt)
+	return nil
+}
+
+func (r *autoRedirect) reconcileTunFallbackRoutes(addresses routeAddresses) error {
+	r.redirectRouteAccess.Lock()
+	defer r.redirectRouteAccess.Unlock()
+	if !r.redirectRoutesActive {
+		return nil
+	}
+	return r.reconcileTunFallbackRoutesLocked(addresses)
+}
+
+func (r *autoRedirect) reconcileTunFallbackRoutesLocked(addresses routeAddresses) error {
+	if !r.tunOptions.AutoRedirectMarkMode ||
+		r.androidVPNService ||
+		!r.tunOptions.AutoRoute ||
+		r.tunOptions.EXP_ExternalConfiguration ||
+		r.tunOptions.FileDescriptor != 0 ||
+		r.tunOptions.IPRoute2TableIndex == 0 {
+		return nil
+	}
+	wantIPv4 := r.enableIPv4 && len(r.tunOptions.Inet4RouteAddress) > 0 && addresses.dynamicInclude4
+	wantIPv6 := r.enableIPv6 && len(r.tunOptions.Inet6RouteAddress) > 0 && addresses.dynamicInclude6
+	return errors.Join(
+		r.reconcileTunFallbackRoute(unix.AF_INET, wantIPv4, &r.tunFallbackIPv4, r.tunOptions.Inet4GatewayAddr()),
+		r.reconcileTunFallbackRoute(unix.AF_INET6, wantIPv6, &r.tunFallbackIPv6, r.tunOptions.Inet6GatewayAddr()),
+	)
+}
+
+func (r *autoRedirect) reconcileTunFallbackRoute(family int, want bool, receipt **netlink.Route, gatewayAddr netip.Addr) error {
+	if !want {
+		return removeTunFallbackRoute(receipt)
+	}
+	if *receipt != nil {
+		return nil
+	}
+	tunLink, err := netlink.LinkByName(r.tunOptions.Name)
+	if err != nil {
+		return E.Cause(err, "find tun interface")
+	}
+	var gateway net.IP
+	if !gatewayAddr.IsUnspecified() {
+		gateway = gatewayAddr.AsSlice()
+	}
+	route := netlink.Route{
+		Dst:       defaultDestination(family),
+		Gw:        gateway,
+		LinkIndex: tunLink.Attrs().Index,
+		Table:     r.tunOptions.IPRoute2TableIndex,
+		Priority:  1,
+	}
+	if err := netlink.RouteAdd(&route); err != nil {
+		return E.Cause(err, "add owned tun fallback route")
+	}
+	*receipt = &route
+	return nil
+}
+
+func removeTunFallbackRoute(receipt **netlink.Route) error {
+	if *receipt == nil {
+		return nil
+	}
+	if err := netlink.RouteDel(*receipt); err != nil && !errors.Is(err, unix.ESRCH) && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENODEV) {
+		return E.Cause(err, "delete owned tun fallback route")
+	}
+	*receipt = nil
 	return nil
 }
 
@@ -393,6 +465,7 @@ func (r *autoRedirect) cleanupStaleRouteRules(priority int, mark uint32) {
 				continue
 			}
 			flushRouteTable(staleRule.Table)
+			staleRule.MarkSet = staleRule.Mark != 0
 			_ = netlink.RuleDel(staleRule)
 		}
 	}

@@ -1004,7 +1004,7 @@ func TestRuntimeClientBindJoinsPublishedCarrier(t *testing.T) {
 				go func() {
 					switch scenario.name {
 					case "read-error":
-						_, err := receive[0]([][]byte{{0}}, []int{0}, []conn.Endpoint{nil})
+						_, err := receive[0]([]byte{0}, []conn.ReceivedPacket{{}})
 						result <- err
 					case "send-error":
 						result <- bind.Send([][]byte{{0}}, remoteEndpoint(peerAddr), 0)

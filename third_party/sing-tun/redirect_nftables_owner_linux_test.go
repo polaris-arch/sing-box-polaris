@@ -64,8 +64,8 @@ func TestNFTOwnerEarlySetupFailureClosesAndLatches(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := &autoRedirect{tableName: "test", enableIPv4: true, tunOptions: &Options{}, interfaceFinder: ownerTestFinder{interfaces: []control.Interface{{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}}}}
-			err = r.setupNFTablesWithOwner(func() (*nftables.Conn, error) { return nft, nil })
+			r := &autoRedirect{tableName: "test", enableIPv4: true, customRedirectPort: 1234, tunOptions: &Options{}, interfaceFinder: ownerTestFinder{interfaces: []control.Interface{{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}}}}
+			err = r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { return nft, nil })
 			if !errors.Is(err, failure) || !sent || r.nftConn != nil || !r.nftClosed {
 				t.Fatalf("failure not retained/closed: sent=%v err=%v closed=%v", sent, err, r.nftClosed)
 			}
@@ -73,7 +73,7 @@ func TestNFTOwnerEarlySetupFailureClosesAndLatches(t *testing.T) {
 			if r.firewallSetupAttempted.Load() {
 				t.Fatal("final commit unexpectedly reached")
 			}
-			if err = r.setupNFTablesWithOwner(func() (*nftables.Conn, error) { t.Fatal("reopened closed owner"); return nil, nil }); err == nil {
+			if err = r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { t.Fatal("reopened closed owner"); return nil, nil }); err == nil {
 				t.Fatal("closed setup accepted")
 			}
 		})
@@ -86,8 +86,8 @@ func TestNFTOwnerPreFlushFailureCloses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &autoRedirect{interfaceFinder: ownerTestFinder{update: func() error { return failure }}}
-	if err = r.setupNFTablesWithOwner(func() (*nftables.Conn, error) { return nft, nil }); !errors.Is(err, failure) || r.nftConn != nil || !r.nftClosed {
+	r := &autoRedirect{tunOptions: &Options{}, interfaceFinder: ownerTestFinder{update: func() error { return failure }}}
+	if err = r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { return nft, nil }); !errors.Is(err, failure) || r.nftConn != nil || !r.nftClosed {
 		t.Fatalf("err=%v closed=%v", err, r.nftClosed)
 	}
 }
@@ -208,7 +208,7 @@ func TestNFTOwnerSuccessfulSetupUpdateAndFailedUpdate(t *testing.T) {
 			}
 			finder := &ownerTestFinder{interfaces: []control.Interface{{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}}}
 			r := &autoRedirect{tableName: "test-owner", customRedirectPort: 1234, enableIPv4: true, tunOptions: &Options{Name: "tun-test", NetNs: "synthetic"}, interfaceFinder: finder, logger: logger.NOP()}
-			if err := r.setupNFTablesWithOwner(func() (*nftables.Conn, error) { return nft, nil }); err != nil {
+			if err := r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { return nft, nil }); err != nil {
 				t.Fatal(err)
 			}
 			if batches < 2 || r.nftConn != nft || socket() != originalSocket {

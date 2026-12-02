@@ -15,7 +15,7 @@ const defaultBufferSize = 1024 * 1024
 
 type pendingWrites struct {
 	dnsCache       map[saveCacheKey]saveDNSCacheEntry
-	rdrc           map[saveCacheKey]struct{}
+	rdrc           map[saveCacheKey]time.Time
 	fakeIPDomain   map[netip.Addr]string
 	fakeIPAddress4 map[string]netip.Addr
 	fakeIPAddress6 map[string]netip.Addr
@@ -27,7 +27,7 @@ type pendingWrites struct {
 func newPendingWrites() *pendingWrites {
 	return &pendingWrites{
 		dnsCache:       make(map[saveCacheKey]saveDNSCacheEntry),
-		rdrc:           make(map[saveCacheKey]struct{}),
+		rdrc:           make(map[saveCacheKey]time.Time),
 		fakeIPDomain:   make(map[netip.Addr]string),
 		fakeIPAddress4: make(map[string]netip.Addr),
 		fakeIPAddress6: make(map[string]netip.Addr),
@@ -119,10 +119,10 @@ func (c *CacheFile) writePending(tx *bbolt.Tx, pending *pendingWrites) error {
 		if err != nil {
 			return err
 		}
-		expiresAt := make([]byte, 8)
-		binary.BigEndian.PutUint64(expiresAt, uint64(time.Now().Add(c.rdrcTimeout).Unix()))
-		for key := range pending.rdrc {
-			err = putCacheEntry(bucket, key, expiresAt)
+		expiresAtBytes := make([]byte, 8)
+		for key, expiresAt := range pending.rdrc {
+			binary.BigEndian.PutUint64(expiresAtBytes, uint64(expiresAt.Unix()))
+			err = putCacheEntry(bucket, key, expiresAtBytes)
 			if err != nil {
 				return err
 			}

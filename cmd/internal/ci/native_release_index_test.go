@@ -673,7 +673,14 @@ func TestDistributionAssessmentAndUnknownModuleRemainUnapproved(t *testing.T) {
 
 func TestOwnedReplacementRequiresPinnedSourceAndUnchangedNotices(t *testing.T) {
 	root := t.TempDir()
-	original := materialIdentity{module: originalOpenConnect, version: "v1.0.0"}
+	original := materialIdentity{
+		module: originalOpenConnect, version: "v0.1.1-0.20261130041732-acaff5a92919",
+		h1: "h1:sZTw+b6oWT1MWzJZXyE/FENMnV8hHPl9pzQe3fqwEhg=",
+	}
+	historical := materialIdentity{
+		module: originalOpenConnect, version: "v0.1.1-0.20260929151226-29757281a247",
+		h1: "h1:Ui4XtxNgQiEquK+ch4dYhthKsVlGQpdCdKIpOuJVyog=",
+	}
 	owned := materialIdentity{module: ownedOpenConnect, version: "v1.0.1"}
 	license := "unchanged historical license\n"
 	archive := func(license, additional, code string) []byte {
@@ -717,8 +724,8 @@ func TestOwnedReplacementRequiresPinnedSourceAndUnchangedNotices(t *testing.T) {
 	var offset int64
 	size := int64(len(license))
 	notice := distributionNotices{
-		Components: []map[string]any{{"module": original.module, "version": original.version, "noticeRecordIndexes": []any{json.Number("0")}}},
-		Records:    []noticeRecord{{SourcePath: original.module + "@" + original.version + "/LICENSE", ByteOffset: &offset, Bytes: &size}},
+		Components: []map[string]any{{"module": historical.module, "version": historical.version, "h1": historical.h1, "noticeRecordIndexes": []any{json.Number("0")}}},
+		Records:    []noticeRecord{{SourcePath: historical.module + "@" + historical.version + "/LICENSE", ByteOffset: &offset, Bytes: &size}},
 		data:       []byte(license),
 	}
 	for _, control := range []struct {
@@ -752,6 +759,20 @@ func TestOwnedReplacementRequiresPinnedSourceAndUnchangedNotices(t *testing.T) {
 			}
 		})
 	}
+	for _, identity := range []materialIdentity{
+		{module: original.module, version: original.version},
+		historical,
+	} {
+		if _, _, err := ownedExpectedNotices(notice, identity); err != nil {
+			t.Fatalf("missing verified notice mapping for %+v: %v", identity, err)
+		}
+	}
+	wrongOriginal := original
+	wrongOriginal.h1 = "h1:wrong"
+	if _, _, err := ownedExpectedNotices(notice, wrongOriginal); err == nil {
+		t.Fatal("original version with mismatched h1 reused the historical notice")
+	}
+
 	wrong := owned
 	wrong.h1 = "h1:wrong"
 	if _, err := ownedReplacementMaterials(item, wrong, root, notice, "1.27.4", func(string, string, materialIdentity) ([]byte, error) {

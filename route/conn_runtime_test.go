@@ -24,7 +24,7 @@ func managerAwait(t *testing.T, done <-chan struct{}) {
 }
 
 func TestConnectionManagerTerminalCloseJoinsActualOwnedTail(t *testing.T) {
-	m := NewConnectionManager(log.NewNOPFactory().Logger())
+	m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 	entered, release, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
@@ -52,7 +52,7 @@ func TestConnectionManagerTerminalCloseJoinsActualOwnedTail(t *testing.T) {
 }
 
 func TestConnectionManagerSpliceRollbackSealsLateCallback(t *testing.T) {
-	m := NewConnectionManager(log.NewNOPFactory().Logger())
+	m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 	local, remote := &managerTestCloser{}, &managerTestCloser{}
 	var callbacks atomic.Int32
 	callback, abort, err := m.spliceClose(context.Background(), local, remote, func(error) { callbacks.Add(1) })
@@ -70,7 +70,7 @@ func TestConnectionManagerSpliceRollbackSealsLateCallback(t *testing.T) {
 }
 
 func TestConnectionManagerReusableCloseAllDoesNotSealAdmission(t *testing.T) {
-	m := NewConnectionManager(log.NewNOPFactory().Logger())
+	m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 	m.CloseAll()
 	done, err := m.reserveTask()
 	if err != nil {

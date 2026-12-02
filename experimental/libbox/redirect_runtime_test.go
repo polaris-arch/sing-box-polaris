@@ -1,14 +1,19 @@
+//go:build linux
+
 package libbox
 
 import (
 	"context"
+	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-tun"
 )
 
-type classificationOwnership struct{ releases int }
+type classificationOwnership struct{ releases atomic.Int32 }
 
 func (*classificationOwnership) Retain() (tun.FlowOwnership, error) {
 	panic("classification cannot retain a flow")
@@ -21,41 +26,59 @@ func (*classificationOwnership) BindContext(context.Context) context.Context {
 func (*classificationOwnership) RetainPort(tun.Port) (tun.PortOwnership, error) {
 	panic("classification cannot retain a port")
 }
-func (o *classificationOwnership) Release() { o.releases++ }
+func (o *classificationOwnership) Release() { o.releases.Add(1) }
 
 type classificationHandler struct {
 	tun.AutoRedirectHandler
 	action tun.FlowAction
 	owner  *classificationOwnership
-	calls  int
+	calls  atomic.Int32
 }
 
 func (h *classificationHandler) JudgeFlow(uint8, netip.AddrPort, netip.AddrPort, []byte) tun.FlowVerdict {
-	h.calls++
+	h.calls.Add(1)
 	return tun.FlowVerdict{Action: h.action, Ownership: h.owner, NewTracker: func() tun.FlowTracker { panic("classification cannot create a tracker") }}
 }
 
+func newClassificationClient(t *testing.T, handler *classificationHandler) *judgeFlowClient {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	if err := clientConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	server := newJudgeFlowServer(serverConn, handler)
+	client := newJudgeFlowClient(clientConn)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	return client
+}
+
 func TestAutoRedirectClassificationReleasesEveryVerdict(t *testing.T) {
+	source := netip.MustParseAddrPort("192.0.2.1:10000")
+	destination := netip.MustParseAddrPort("192.0.2.2:53")
 	for _, action := range []tun.FlowAction{tun.ActionAccept, tun.ActionFlow, tun.ActionReject, tun.ActionDrop, tun.ActionBypass, tun.ActionHijackDNS} {
 		owner := &classificationOwnership{}
 		handler := &classificationHandler{action: action, owner: owner}
-		wrapper := &autoRedirectHandlerWrapper{handler: handler}
-		got, err := wrapper.JudgeFlow(17, "192.0.2.1", 10000, "192.0.2.2", 53, nil)
-		if err != nil || got != int32(action) || handler.calls != 1 || owner.releases != 1 {
-			t.Fatalf("action %d: scalar=%d calls=%d releases=%d err=%v", action, got, handler.calls, owner.releases, err)
+		client := newClassificationClient(t, handler)
+		got, err := client.JudgeFlow(17, source, destination, nil)
+		if calls, releases := handler.calls.Load(), owner.releases.Load(); err != nil || got != action || calls != 1 || releases != 1 {
+			t.Fatalf("action %d: scalar=%d calls=%d releases=%d err=%v", action, got, calls, releases, err)
 		}
 	}
 }
 
 func TestAutoRedirectInvalidAddressDoesNotAcquireVerdict(t *testing.T) {
 	handler := &classificationHandler{owner: &classificationOwnership{}}
-	wrapper := &autoRedirectHandlerWrapper{handler: handler}
-	for _, addresses := range [][2]string{{"invalid", "192.0.2.2"}, {"192.0.2.1", "invalid"}} {
-		if _, err := wrapper.JudgeFlow(17, addresses[0], 1, addresses[1], 2, nil); err == nil {
+	client := newClassificationClient(t, handler)
+	valid := netip.MustParseAddrPort("192.0.2.1:53")
+	for _, addresses := range [][2]netip.AddrPort{{{}, valid}, {valid, {}}} {
+		if _, err := client.JudgeFlow(17, addresses[0], addresses[1], nil); err == nil {
 			t.Fatal("invalid address accepted")
 		}
 	}
-	if handler.calls != 0 || handler.owner.releases != 0 {
+	if handler.calls.Load() != 0 || handler.owner.releases.Load() != 0 {
 		t.Fatal("parse failure admitted a graph")
 	}
 }

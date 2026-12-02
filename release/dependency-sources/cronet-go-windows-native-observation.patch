@@ -1,11 +1,74 @@
 --- a/bidirectional_conn.go
 +++ b/bidirectional_conn.go
-@@ -257,0 +258,2 @@
+@@ -16,0 +17 @@
++	abortContext     context.Context
+@@ -45,0 +47 @@
++		abortContext:     context.Background(),
+@@ -77,0 +80,5 @@
++	default:
++	}
++	select {
++	case <-gate:
++		return nil
+@@ -83,0 +91,3 @@
++	case <-c.abortContext.Done():
++		c.Close()
++		return c.abortContext.Err()
+@@ -257,0 +268,2 @@
 +	// Close only requests cancellation, so a repeated request reports the
 +	// first one's result instead of failing a second owner's cleanup.
-@@ -261 +263 @@
+@@ -261 +273 @@
 -		return net.ErrClosed
 +		return nil
+@@ -298,0 +311,4 @@
++	return c.WaitForHeadersContext(context.Background())
++}
++
++func (c *BidirectionalConn) WaitForHeadersContext(ctx context.Context) (map[string]string, error) {
+@@ -302,4 +318 @@
+-	case <-c.done:
+-		return nil, c.err
+-	case <-c.close:
+-		return nil, net.ErrClosed
++	default:
+@@ -307,3 +319,0 @@
+-}
+-
+-func (c *BidirectionalConn) WaitForHeadersContext(ctx context.Context) (map[string]string, error) {
+@@ -318,0 +329,3 @@
++	case <-c.abortContext.Done():
++		c.Close()
++		return nil, c.abortContext.Err()
+--- a/bidirectional_stream_cgo.go
++++ b/bidirectional_stream_cgo.go
+@@ -82 +82 @@
+-		cHeadersPtr := C.malloc(C.size_t(int(C.sizeof_struct_bidirectional_stream_header) * headerLen))
++		cHeadersPtr := C.calloc(C.size_t(headerLen), C.sizeof_struct_bidirectional_stream_header)
+--- a/cmd/build-naive/cmd_package.go
++++ b/cmd/build-naive/cmd_package.go
+@@ -149,5 +149 @@
+-		if t.GOOS == "darwin" || t.GOOS == "ios" {
+-			ldFlags = append(ldFlags, libraryPath)
+-		} else {
+-			ldFlags = append(ldFlags, fmt.Sprintf("-L${SRCDIR}/lib/%s", directoryName), "-l:libcronet.a")
+-		}
++		ldFlags = append(ldFlags, libraryPath)
+@@ -363,5 +359 @@
+-		if t.GOOS == "darwin" || t.GOOS == "ios" {
+-			ldFlags = append(ldFlags, "${SRCDIR}/libcronet.a")
+-		} else {
+-			ldFlags = append(ldFlags, "-L${SRCDIR}", "-l:libcronet.a")
+-		}
++		ldFlags = append(ldFlags, "${SRCDIR}/libcronet.a")
+--- a/include/cronet_c.h
++++ b/include/cronet_c.h
+@@ -49,0 +50,2 @@
++// Called on a blocking thread pool worker; it may block until the connection
++// is established. A socket returned after the request was abandoned is closed.
+@@ -79,0 +82,3 @@
++// Called on a blocking thread pool worker for asynchronous connects; it may
++// block. A socket returned after the request was abandoned is closed and its
++// on_close is notified.
 --- a/internal/cronet/loader_observation.go
 +++ b/internal/cronet/loader_observation.go
 @@ -1,2 +0,0 @@
@@ -412,36 +475,43 @@
 +	"bytes"
 @@ -7,0 +9 @@
 +	"net/netip"
-@@ -10,0 +13 @@
+@@ -10,0 +13,2 @@
++	"slices"
 +	"strings"
-@@ -20,0 +24,2 @@
+@@ -20,0 +25,2 @@
 +
 +	mDNS "github.com/miekg/dns"
-@@ -41,0 +47 @@
+@@ -41,0 +48 @@
 +	clientStateDormant
-@@ -43,0 +50 @@
+@@ -43,0 +51 @@
 +	clientStateSealed
-@@ -52,0 +60,4 @@
+@@ -52,0 +61,4 @@
 +	nativeOperations         int
 +	onIdle                   func()
 +	reserveEngines           func(context.Context, int) (func(int), error)
 +	releaseEngines           func(int)
-@@ -54,0 +66 @@
+@@ -54,0 +67 @@
 +	startError               error
-@@ -59,4 +71,2 @@
+@@ -59,4 +72,2 @@
 -	serverAddress            M.Socksaddr
 -	serverName               string
 -	serverURL                string
 -	authorization            string
 +	server                   *NaiveServer
 +	registry                 *NaiveServerRegistry
-@@ -64 +73,0 @@
+@@ -64 +74,0 @@
 -	extraHeaders             map[string]string
-@@ -69,3 +77,0 @@
+@@ -69,3 +78,0 @@
 -	echConfigList            []byte
 -	echQueryServerName       string
 -	echMutex                 sync.RWMutex
-@@ -85,0 +92,216 @@
+@@ -82,0 +90 @@
++	proxyContext             context.Context
+@@ -83,0 +92,225 @@
++	dialContext              context.Context
++	dialCancel               context.CancelFunc
++}
++
 +// NaiveServer is the identity of one proxy server: the URL and headers of its
 +// streams and the DNS answers its engine resolves for it.
 +type NaiveServer struct {
@@ -462,6 +532,7 @@
 +// Registries answer server names with addresses from this reserved block:
 +// never a real server, the in-process DNS server or a fake-IP pool.
 +var naiveSyntheticPrefix = netip.MustParsePrefix("240.0.0.0/4")
++var naiveIPv6ProbeAddress = netip.MustParseAddr("2001:4860:4860::8888")
 +
 +// NaiveServerRegistry lets clients with equal engine options share one engine
 +// across servers. Their DNS answers each registered server name with a unique
@@ -634,6 +705,12 @@
 +	}
 +}
 +
++func (r *NaiveServerRegistry) ownsAddress(addr netip.Addr) bool {
++	r.access.Lock()
++	defer r.access.Unlock()
++	return r.addresses[addr] != nil
++}
++
 +// relay maps a dialed address to its registered server and derives the
 +// physical connection's context, canceled with the server's connections.
 +func (r *NaiveServerRegistry) relay(ctx context.Context, destination M.Socksaddr) (context.Context, context.CancelFunc, M.Socksaddr, error) {
@@ -656,9 +733,7 @@
 +	}
 +	stop := context.AfterFunc(serverRelay, relayCancel)
 +	return relayContext, func() { stop(); relayCancel() }, destination, nil
-+}
-+
-@@ -106,0 +329,11 @@
+@@ -106,0 +340,11 @@
 +
 +	// OnIdle may run on a native callback thread and must not block on Close.
 +	OnIdle func()
@@ -670,13 +745,13 @@
 +	// Registry shares the engine across its servers, which open streams with
 +	// DialServerEarly. Its physical dials complete after the dial callback.
 +	Registry *NaiveServerRegistry
-@@ -114,2 +347,3 @@
+@@ -114,2 +358,3 @@
 -	if !config.ServerAddress.IsValid() {
 -		return nil, E.New("invalid server address")
 +	server, err := newNaiveServer(config)
 +	if err != nil {
 +		return nil, err
-@@ -121,16 +354,0 @@
+@@ -121,16 +365,0 @@
 -	serverName := config.ServerName
 -	if serverName == "" {
 -		serverName = config.ServerAddress.AddrString()
@@ -693,7 +768,9 @@
 -			[]byte(config.Username+":"+config.Password))
 -	}
 -
-@@ -161,5 +379,2 @@
+@@ -158,0 +388 @@
++		dialContext:              ctx,
+@@ -161,5 +391,2 @@
 -		serverAddress:            config.ServerAddress,
 -		serverName:               serverName,
 -		serverURL:                serverURL.String(),
@@ -701,14 +778,15 @@
 -		extraHeaders:             config.ExtraHeaders,
 +		server:                   server,
 +		registry:                 config.Registry,
-@@ -170,2 +384,0 @@
+@@ -170,2 +396,0 @@
 -		echConfigList:            config.ECHConfigList,
 -		echQueryServerName:       config.ECHQueryServerName,
-@@ -180,0 +394,2 @@
+@@ -180,0 +406,39 @@
 +		onIdle:                   config.OnIdle,
 +		reserveEngines:           config.ReserveEngines,
-@@ -184 +399,44 @@
--func (c *NaiveClient) Start() (startResult error) {
++	}, nil
++}
++
 +func newNaiveServer(config NaiveClientOptions) (*NaiveServer, error) {
 +	if !config.ServerAddress.IsValid() {
 +		return nil, E.New("invalid server address")
@@ -743,9 +821,8 @@
 +		extraHeaders:       config.ExtraHeaders,
 +		echConfigList:      config.ECHConfigList,
 +		echQueryServerName: echQueryServerName,
-+	}, nil
-+}
-+
+@@ -184 +448,7 @@
+-func (c *NaiveClient) Start() (startResult error) {
 +// Start starts a new or prepared client without waiting for its first dial.
 +func (c *NaiveClient) Start() error {
 +	return c.start(c.ctx, false)
@@ -753,7 +830,7 @@
 +
 +// StartOnDemand validates custom roots before the first dial starts the engine.
 +func (c *NaiveClient) StartOnDemand(ctx context.Context) error {
-@@ -186,10 +444,23 @@
+@@ -186,10 +456,23 @@
 -	if !c.state.CompareAndSwap(uint32(clientStateCreated), uint32(clientStateStarting)) {
 -		state := clientState(c.state.Load())
 -		c.lifecycle.Unlock()
@@ -787,7 +864,7 @@
 +			close(c.started)
 +			close(c.closed)
 +			return c.startError
-@@ -197,0 +469,28 @@
+@@ -197,0 +481,17 @@
 +	c.state.Store(uint32(clientStateDormant))
 +	return nil
 +}
@@ -805,7 +882,7 @@
 +func (c *NaiveClient) IsDormant() bool {
 +	return clientState(c.state.Load()) == clientStateDormant
 +}
-+
+@@ -198,0 +499,36 @@
 +func startStateError(state clientState) error {
 +	switch state {
 +	case clientStateDormant, clientStateStarting:
@@ -816,7 +893,7 @@
 +		return net.ErrClosed
 +	}
 +}
-@@ -198,0 +498,25 @@
++
 +func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult error) {
 +	c.lifecycle.Lock()
 +	state := clientState(c.state.Load())
@@ -842,37 +919,50 @@
 +		c.releaseEngines = release
 +	}
 +	c.state.Store(uint32(clientStateStarting))
-@@ -205,0 +530,3 @@
+@@ -205,0 +542,3 @@
 +			if c.releaseEngines != nil && len(engines) < engineCount {
 +				c.releaseEngines(engineCount - len(engines))
 +			}
-@@ -206,0 +534 @@
+@@ -206,0 +546 @@
 +			c.startError = startError
-@@ -222,3 +550,6 @@
+@@ -216,0 +557,2 @@
++	c.lifecycle.Lock()
++	c.proxyContext = proxyContext
+@@ -217,0 +560,2 @@
++	c.dialContext, c.dialCancel = context.WithCancel(proxyContext)
++	c.lifecycle.Unlock()
+@@ -220,0 +565 @@
++	var serverNameAddress netip.Addr
+@@ -222,3 +567,5 @@
 -	if c.serverName != c.serverAddress.AddrString() {
 -		dnsResolver = wrapDNSResolverForServerRedirect(dnsResolver, c.serverName, c.serverAddress)
 -	}
 +	if c.registry != nil {
 +		dnsResolver = c.registry.wrapDNSResolver(dnsResolver, c.echEnabled, c.quicEnabled, c.logger)
 +	} else {
-+		if c.server.name != c.server.address.AddrString() {
-+			dnsResolver = wrapDNSResolverForServerRedirect(dnsResolver, c.server.name, c.server.address)
-+		}
-@@ -226,4 +557,2 @@
++		serverNameAddress = M.ParseAddr(c.server.name)
++		dnsResolver = wrapDNSResolverWithFakeServerAddress(dnsResolver, c.server.name)
+@@ -226,4 +573,2 @@
 -	if c.echEnabled {
 -		echQueryServerName := c.echQueryServerName
 -		if echQueryServerName == "" {
 -			echQueryServerName = c.serverName
 +		if c.echEnabled {
 +			dnsResolver = wrapDNSResolverWithECH(dnsResolver, c.server.name, c.server.echQueryServerName, c.server.getECHConfigList, c.quicEnabled, c.logger)
-@@ -231 +559,0 @@
+@@ -231 +575,0 @@
 -		dnsResolver = wrapDNSResolverWithECH(dnsResolver, c.serverName, echQueryServerName, c.getECHConfigList, c.quicEnabled, c.logger)
-@@ -238 +566 @@
+@@ -235,2 +579,3 @@
+-		if !c.beginCallback() {
+-			return NetErrorConnectionFailed.Code()
++		dialContext := c.beginCallback()
++		if dialContext == nil {
++			return NetErrorAborted.Code()
+@@ -238 +583 @@
 -		defer c.callbacks.Done()
 +		defer c.finishOperation(&c.callbacks)
-@@ -255,0 +584,29 @@
+@@ -255,0 +601,33 @@
 +		if c.registry != nil {
-+			relayContext, relayCancel, server, err := c.registry.relay(proxyContext, destination)
++			relayContext, relayCancel, server, err := c.registry.relay(dialContext, destination)
 +			if err != nil {
 +				c.logger.ErrorContext(c.ctx, "open TCP connection to ", destination, ": ", err)
 +				return NetErrorConnectionFailed.Code()
@@ -883,7 +973,7 @@
 +				relayCancel()
 +				return NetErrorConnectionFailed.Code()
 +			}
-+			// The network thread serves every server: dial after returning.
++			// A relayed socket lets this registry cancel the server independently.
 +			c.proxyWaitGroup.Add(1)
 +			go func() {
 +				defer c.proxyWaitGroup.Done()
@@ -900,12 +990,38 @@
 +			}()
 +			return fd
 +		}
-@@ -294 +651 @@
++		if slices.Contains(fakeServerAddresses, destination.Addr) {
++			destination = c.server.address
++			destination.Port = port
++		}
+@@ -257 +635 @@
+-		conn, err := c.dialer.DialContext(proxyContext, N.NetworkTCP, destination)
++		conn, err := c.dialer.DialContext(dialContext, N.NetworkTCP, destination)
+@@ -291,2 +669,3 @@
+-		if !c.beginCallback() {
+-			return NetErrorConnectionFailed.Code(), "", 0, nil
++		dialContext := c.beginCallback()
++		if dialContext == nil {
++			return NetErrorAborted.Code(), "", 0, nil
+@@ -294 +673 @@
 -		defer c.callbacks.Done()
 +		defer c.finishOperation(&c.callbacks)
-@@ -318,0 +676,35 @@
+@@ -318,0 +698,52 @@
++		isFakeServerAddress := slices.Contains(fakeServerAddresses, destination.Addr)
++		if !c.quicEnabled || (c.registry == nil && !isFakeServerAddress && destination.Addr != serverNameAddress) ||
++			(c.registry != nil && destination.Addr == naiveIPv6ProbeAddress && port == 443 && !c.registry.ownsAddress(destination.Addr)) {
++			// Chromium needs a socket for its IPv6 reachability check. No
++			// traffic from this socket belongs to a configured Naive server.
++			fd, conn, err := createPacketSocketPair(c.testForceUDPLoopback)
++			if err != nil {
++				c.logger.ErrorContext(c.ctx, "socket pair failed: ", err)
++				return NetErrorConnectionFailed.Code(), "", 0, nil
++			}
++			conn.Close()
++			return fd, "", 0, nil
++		}
 +		if c.registry != nil {
-+			relayContext, relayCancel, server, err := c.registry.relay(proxyContext, destination)
++			relayContext, relayCancel, server, err := c.registry.relay(dialContext, destination)
 +			if err != nil {
 +				c.logger.ErrorContext(c.ctx, "open UDP connection to ", destination, ": ", err)
 +				return NetErrorConnectionFailed.Code(), "", 0, nil
@@ -939,16 +1055,23 @@
 +			}()
 +			return fd, localAddress, localPort, relayCancel
 +		}
-@@ -363,4 +754,0 @@
++		if isFakeServerAddress {
++			destination = c.server.address
++			destination.Port = port
++		}
+@@ -320 +751 @@
+-		conn, err := c.dialer.DialContext(proxyContext, N.NetworkUDP, destination)
++		conn, err := c.dialer.DialContext(dialContext, N.NetworkUDP, destination)
+@@ -363,4 +793,0 @@
 -	engineCount := 1
 -	if c.concurrency > 1 && !c.singleEngine {
 -		engineCount = c.concurrency
 -	}
-@@ -382,0 +771,3 @@
+@@ -382,0 +810,3 @@
 +	if version := c.Version(); version != "" {
 +		c.logger.Info("NaiveProxy started, version: ", version)
 +	}
-@@ -415,0 +807,10 @@
+@@ -415,0 +846,10 @@
 +			sessionReceiveWindow := c.quicSessionReceiveWindow
 +			if runtime.GOOS == "ios" {
 +				// Same receive backlog bound as the HTTP/2 default below.
@@ -959,15 +1082,21 @@
 +					sessionReceiveWindow = 4 * 1024 * 1024
 +				}
 +			}
-@@ -419 +819,0 @@
+@@ -419 +858,0 @@
 -			sessionReceiveWindow := c.quicSessionReceiveWindow
-@@ -465 +865 @@
+@@ -465 +904 @@
 -	defer c.pending.Done()
 +	defer c.finishOperation(&c.pending)
-@@ -477 +877 @@
+@@ -477 +916,7 @@
 -	defer c.pending.Done()
 +	defer c.finishOperation(&c.pending)
-@@ -484 +884,9 @@
++	c.lifecycle.Lock()
++	if c.dialCancel != nil {
++		c.dialCancel()
++		c.dialContext, c.dialCancel = context.WithCancel(c.proxyContext)
++	}
++	c.lifecycle.Unlock()
+@@ -484 +929,9 @@
 -	return c.dialEarly(ctx, destination, StreamEngine.CreateConn, (*BidirectionalConn).Start)
 +	return c.dialEarly(ctx, c.server, "", destination, StreamEngine.CreateConn, (*BidirectionalConn).Start)
 +}
@@ -978,14 +1107,14 @@
 +// the stream shares no connection or cached state with other keys.
 +func (c *NaiveClient) DialServerEarly(ctx context.Context, server *NaiveServer, isolationKey string, destination M.Socksaddr) (NaiveConn, error) {
 +	return c.dialEarly(ctx, server, isolationKey, destination, StreamEngine.CreateConn, (*BidirectionalConn).Start)
-@@ -489 +897 @@
+@@ -489 +942 @@
 -func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr,
 +func (c *NaiveClient) dialEarly(ctx context.Context, server *NaiveServer, isolationKey string, destination M.Socksaddr,
-@@ -492,0 +901,3 @@
+@@ -492,0 +946,3 @@
 +	if server.registry != c.registry {
 +		return nil, E.New("server is not registered with the client registry")
 +	}
-@@ -494,5 +905,13 @@
+@@ -494,5 +950,13 @@
 -	switch state {
 -	case clientStateRunning:
 -	case clientStateClosed, clientStateClosing:
@@ -1004,12 +1133,12 @@
 +		state = clientState(c.state.Load())
 +	}
 +	if state < clientStateRunning {
-@@ -501,3 +920 @@
+@@ -501,3 +965 @@
 -			if clientState(c.state.Load()) != clientStateRunning {
 -				return nil, net.ErrClosed
 -			}
 +			state = clientState(c.state.Load())
-@@ -509,0 +927,7 @@
+@@ -509,0 +972,7 @@
 +	if state != clientStateRunning {
 +		// A terminal startup error is published before the closing state.
 +		if c.startError != nil {
@@ -1017,22 +1146,22 @@
 +		}
 +		return nil, net.ErrClosed
 +	}
-@@ -513 +937 @@
+@@ -513 +982 @@
 -	defer c.pending.Done()
 +	defer c.finishOperation(&c.pending)
-@@ -521,2 +945,2 @@
+@@ -521,2 +990,2 @@
 -	if c.authorization != "" {
 -		headers["proxy-authorization"] = c.authorization
 +	if server.authorization != "" {
 +		headers["proxy-authorization"] = server.authorization
-@@ -527 +951 @@
+@@ -527 +996 @@
 -	for key, value := range c.extraHeaders {
 +	for key, value := range server.extraHeaders {
-@@ -531,0 +956,3 @@
+@@ -531,0 +1001,3 @@
 +	if isolationKey == "" {
 +		isolationKey = server.isolationKey
 +	}
-@@ -537 +964,20 @@
+@@ -537 +1009,20 @@
 -			headers["-network-isolation-key"] = F.ToString("https://pool-", concurrencyIndex, ":443")
 +			if isolationKey == "" {
 +				isolationKey = "pool"
@@ -1054,38 +1183,56 @@
 +		c.registry.access.Unlock()
 +		if entry == nil {
 +			return nil, net.ErrClosed
-@@ -541,2 +987,2 @@
+@@ -541,2 +1032,3 @@
 -	c.trackConnection(conn)
 -	err := startConn(conn, "CONNECT", c.serverURL, headers, 0, false)
++	conn.abortContext = c.loadDialContext()
 +	c.trackConnection(conn, entry)
 +	err := startConn(conn, "CONNECT", server.url, headers, 0, false)
-@@ -576 +1022 @@
+@@ -576 +1068 @@
 -		case clientStateCreated:
 +		case clientStateCreated, clientStateDormant:
-@@ -588 +1034 @@
+@@ -588 +1080 @@
 -		case clientStateRunning:
 +		case clientStateRunning, clientStateSealed:
-@@ -624 +1070 @@
+@@ -624 +1116 @@
 -		closeError = errors.Join(closeError, shutdownNaiveEngine(engine.Shutdown, engine.Destroy))
 +		closeError = errors.Join(closeError, shutdownNaiveEngine(engine.Shutdown, engine.Destroy, c.releaseEngines))
-@@ -634,4 +1080,4 @@
+@@ -634,4 +1126,10 @@
 -func (c *NaiveClient) getECHConfigList() []byte {
 -	c.echMutex.RLock()
 -	defer c.echMutex.RUnlock()
 -	return c.echConfigList
++func (c *NaiveClient) loadDialContext() context.Context {
++	c.lifecycle.Lock()
++	defer c.lifecycle.Unlock()
++	return c.dialContext
++}
++
 +func (s *NaiveServer) getECHConfigList() []byte {
 +	s.echMutex.RLock()
 +	defer s.echMutex.RUnlock()
 +	return s.echConfigList
-@@ -655 +1100,0 @@
+@@ -655 +1152,0 @@
 -
 --- a/naive_client_lifecycle.go
 +++ b/naive_client_lifecycle.go
-@@ -16,0 +17 @@
+@@ -3,0 +4 @@
++	"context"
+@@ -16,0 +18 @@
 +	c.nativeOperations++
-@@ -27,0 +29 @@
+@@ -21 +23 @@
+-func (c *NaiveClient) beginCallback() bool {
++func (c *NaiveClient) beginCallback() context.Context {
+@@ -26 +28 @@
+-		return false
++		return nil
+@@ -27,0 +30 @@
 +	c.nativeOperations++
-@@ -31,0 +34,27 @@
+@@ -28,0 +32,16 @@
++	return c.dialContext
++}
++
 +func (c *NaiveClient) idleLocked() bool {
 +	return clientState(c.state.Load()) == clientStateRunning && c.nativeOperations == 0 && len(c.connections) == 0
 +}
@@ -1099,9 +1246,7 @@
 +		return false
 +	}
 +	c.state.Store(uint32(clientStateSealed))
-+	return true
-+}
-+
+@@ -31,0 +51,11 @@
 +func (c *NaiveClient) finishOperation(pending *sync.WaitGroup) {
 +	defer pending.Done()
 +	c.lifecycle.Lock()
@@ -1113,26 +1258,26 @@
 +	}
 +}
 +
-@@ -34 +63 @@
+@@ -34 +64 @@
 -func (c *NaiveClient) trackConnection(conn *BidirectionalConn) {
 +func (c *NaiveClient) trackConnection(conn *BidirectionalConn, entry *naiveServerEntry) {
-@@ -41,0 +71 @@
+@@ -41,0 +72 @@
 +			defer c.activeConnections.Done()
-@@ -43,0 +74 @@
+@@ -43,0 +75 @@
 +			idle := c.onIdle != nil && c.idleLocked()
-@@ -44,0 +76,3 @@
+@@ -44,0 +77,3 @@
 +			if entry != nil {
 +				c.registry.finishStream(entry)
 +			}
-@@ -47 +81,3 @@
+@@ -47 +82,3 @@
 -			c.activeConnections.Done()
 +			if idle {
 +				c.onIdle()
 +			}
-@@ -54 +90 @@
+@@ -54 +91 @@
 -func shutdownNaiveEngine(shutdown func() Result, destroy func()) error {
 +func shutdownNaiveEngine(shutdown func() Result, destroy func(), release func(int)) error {
-@@ -58,0 +95,3 @@
+@@ -58,0 +96,3 @@
 +	if release != nil {
 +		release(1)
 +	}
@@ -1156,10 +1301,11 @@
 @@ -11,0 +25,2 @@
 +
 +	mDNS "github.com/miekg/dns"
-@@ -15 +30 @@
+@@ -15 +30,2 @@
 -	c := &NaiveClient{ctx: context.Background(), started: make(chan struct{}), closed: make(chan struct{}), connections: make(map[*BidirectionalConn]struct{})}
-+	c := &NaiveClient{ctx: context.Background(), server: &NaiveServer{}, started: make(chan struct{}), closed: make(chan struct{}), connections: make(map[*BidirectionalConn]struct{})}
-@@ -31,0 +47,188 @@
++	ctx := context.Background()
++	c := &NaiveClient{ctx: ctx, dialContext: ctx, server: &NaiveServer{}, started: make(chan struct{}), closed: make(chan struct{}), connections: make(map[*BidirectionalConn]struct{})}
+@@ -31,0 +48,188 @@
 +func TestNaiveDormantClientControlsAndClose(t *testing.T) {
 +	c := lifecycleTestClient(clientStateCreated)
 +	if err := c.StartOnDemand(t.Context()); err != nil {
@@ -1348,17 +1494,23 @@
 +	}
 +}
 +
-@@ -48,2 +251,2 @@
+@@ -34 +238 @@
+-	if !c.beginOperation() || !c.beginCallback() {
++	if !c.beginOperation() || c.beginCallback() == nil {
+@@ -41 +245 @@
+-	if c.beginOperation() || c.beginCallback() {
++	if c.beginOperation() || c.beginCallback() != nil {
+@@ -48,2 +252,2 @@
 -	c.pending.Done()
 -	c.callbacks.Done()
 +	c.finishOperation(&c.pending)
 +	c.finishOperation(&c.callbacks)
-@@ -58,0 +262,38 @@
+@@ -58,0 +263,38 @@
 +func TestNaiveIdleSealWaitsForNativeWorkAndStreams(t *testing.T) {
 +	c := lifecycleTestClient(clientStateRunning)
 +	idle := make(chan struct{}, 1)
 +	c.onIdle = func() { idle <- struct{}{} }
-+	if !c.beginOperation() || !c.beginCallback() {
++	if !c.beginOperation() || c.beginCallback() == nil {
 +		t.Fatal("running admission rejected")
 +	}
 +	if c.TrySealIdle() {
@@ -1381,7 +1533,7 @@
 +	}
 +	conn.onTerminate()
 +	awaitLifecycle(t, idle)
-+	if !c.TrySealIdle() || c.TrySealIdle() || c.beginOperation() || c.beginCallback() {
++	if !c.TrySealIdle() || c.TrySealIdle() || c.beginOperation() || c.beginCallback() != nil {
 +		t.Fatal("idle seal did not close both gates exactly once")
 +	}
 +	if _, err := c.DialEarly(t.Context(), M.Socksaddr{}); !errors.Is(err, net.ErrClosed) {
@@ -1392,12 +1544,12 @@
 +	}
 +}
 +
-@@ -69 +310 @@
+@@ -69 +311 @@
 -		c.trackConnection(conn)
 +		c.trackConnection(conn, nil)
-@@ -120,0 +362 @@
+@@ -120,0 +363 @@
 +		released := 0
-@@ -126 +368,6 @@
+@@ -126 +369,6 @@
 -		}, func() { called = true })
 +		}, func() { called = true }, func(count int) {
 +			if !called {
@@ -1405,17 +1557,33 @@
 +			}
 +			released += count
 +		})
-@@ -129,0 +377,3 @@
+@@ -129,0 +378,3 @@
 +		if (success && released != 1) || (!success && released != 0) {
 +			t.Fatalf("success=%v released=%d", success, released)
 +		}
-@@ -157 +407 @@
+@@ -157 +408 @@
 -		_, err := c.dialEarly(context.Background(), M.Socksaddr{},
 +		_, err := c.dialEarly(context.Background(), c.server, "", M.Socksaddr{},
-@@ -206 +456 @@
+@@ -206 +457 @@
 -		_, err := c.dialEarly(context.Background(), M.Socksaddr{},
 +		_, err := c.dialEarly(context.Background(), c.server, "", M.Socksaddr{},
-@@ -251,0 +502,230 @@
+@@ -230,0 +482,7 @@
++	c.proxyContext, c.proxyCancel = context.WithCancel(t.Context())
++	defer c.proxyCancel()
++	c.dialContext, c.dialCancel = context.WithCancel(c.proxyContext)
++	previous := c.beginCallback()
++	if previous == nil {
++		t.Fatal("running callback rejected")
++	}
+@@ -236,0 +495,6 @@
++	rebased := c.beginCallback()
++	if rebased == nil || rebased.Err() != nil || !errors.Is(previous.Err(), context.Canceled) {
++		t.Fatal("reset did not cancel the old dial context and admit a new one")
++	}
++	c.finishOperation(&c.callbacks)
++	c.finishOperation(&c.callbacks)
+@@ -250,0 +515,230 @@
++}
 +
 +func TestNaiveServerRegistryResolutionAndRelay(t *testing.T) {
 +	r := &NaiveServerRegistry{}
@@ -1645,4 +1813,116 @@
 +	for range 3 {
 +		awaitLifecycle(t, closed)
 +	}
+--- a/naive_dns.go
++++ b/naive_dns.go
+@@ -7,4 +6,0 @@
+-// A/AAAA queries for serverName:
+-//   - If ServerAddress is a domain (different from serverName): redirect query to ServerAddress
+-//   - If ServerAddress is an IP: return synthetic response (mismatched type returns empty SUCCESS)
+-//
+@@ -28 +23,0 @@
+-	M "github.com/sagernet/sing/common/metadata"
+@@ -41,0 +37,21 @@
++var (
++	fakeServerAddress4        = netip.AddrFrom4([4]byte{192, 0, 2, 1})
++	fakeServerAddress6        = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1})
++	fakeServerAddressLoopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
++	fakeServerAddresses       = []netip.Addr{fakeServerAddress4, fakeServerAddress6, fakeServerAddressLoopback}
++)
++
++// Chromium's AddressSorterPosix connects a kernel UDP socket to every resolved
++// address through the default socket factory, bypassing the custom dialers,
++// and drops the addresses whose connect fails.
++func selectFakeServerAddress() netip.Addr {
++	for _, address := range []netip.Addr{fakeServerAddress4, fakeServerAddress6} {
++		conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, 443)))
++		if err == nil {
++			conn.Close()
++			return address
++		}
++	}
++	return fakeServerAddressLoopback
 +}
++
+@@ -45,2 +61,2 @@
+- stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
+- defer stopWatch()
++	stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
++	defer stopWatch()
+@@ -91,2 +107,2 @@
+- stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
+- defer stopWatch()
++	stopWatch := watchNaiveDNSCancellation(ctx, conn.Close)
++	defer stopWatch()
+@@ -386,5 +402,2 @@
+-func wrapDNSResolverForServerRedirect(
+-	resolver DNSResolverFunc,
+-	serverName string,
+-	serverAddress M.Socksaddr,
+-) DNSResolverFunc {
++func wrapDNSResolverWithFakeServerAddress(resolver DNSResolverFunc, serverName string) DNSResolverFunc {
++	serverFQDN := mDNS.Fqdn(serverName)
+@@ -395 +407,0 @@
+-
+@@ -397,6 +409 @@
+-		if question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA {
+-			return resolver(ctx, request)
+-		}
+-
+-		queryName := strings.TrimSuffix(question.Name, ".")
+-		if !strings.EqualFold(queryName, serverName) {
++		if question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA || !strings.EqualFold(question.Name, serverFQDN) {
+@@ -405,28 +412 @@
+-
+-		if serverAddress.IsIP() {
+-			return synthesizeAddressResponse(request, serverAddress.Addr)
+-		}
+-
+-		redirectedRequest := request.Copy()
+-		redirectedRequest.Question[0].Name = mDNS.Fqdn(serverAddress.AddrString())
+-
+-		response := resolver(ctx, redirectedRequest)
+-		if response != nil {
+-			response = response.Copy()
+-			response.Question = request.Question
+-			rewriteAddressAnswerNames(response, serverAddress.AddrString(), serverName)
+-		}
+-		return response
+-	}
+-}
+-
+-func rewriteAddressAnswerNames(response *mDNS.Msg, fromDomain, toDomain string) {
+-	fromDomain = strings.TrimSuffix(fromDomain, ".")
+-	toDomain = strings.TrimSuffix(toDomain, ".")
+-	toFQDN := toDomain + "."
+-
+-	for _, rr := range response.Answer {
+-		hdrName := strings.TrimSuffix(rr.Header().Name, ".")
+-		if strings.EqualFold(hdrName, fromDomain) {
+-			rr.Header().Name = toFQDN
+-		}
++		return synthesizeAddressResponse(request, selectFakeServerAddress())
+@@ -473,3 +453,7 @@
+- done := make(chan struct{})
+- stop := context.AfterFunc(ctx, func() { defer close(done); _ = closeConn() })
+- return func() { if !stop() { <-done } }
++	done := make(chan struct{})
++	stop := context.AfterFunc(ctx, func() { defer close(done); _ = closeConn() })
++	return func() {
++		if !stop() {
++			<-done
++		}
++	}
+--- a/types.go
++++ b/types.go
+@@ -286,0 +287,2 @@
++// Called on a Cronet thread pool worker; it may block until the connection is
++// established. A socket returned after the request was abandoned is closed.
+@@ -302,2 +304,5 @@
+-//   - onClose: optional callback run on Cronet's network thread when the socket
+-//     is released, including adoption failure; it must not block.
++//   - onClose: optional callback run on a Cronet thread when the socket is
++//     released, including adoption failure and abandoned connects; it must not
++//     block.
++//
++// Called on a Cronet thread pool worker for asynchronous connects; it may block.

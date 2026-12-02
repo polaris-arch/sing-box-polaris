@@ -99,7 +99,7 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		}
 		if len(rawPeer.Reserved) > 0 {
 			if len(rawPeer.Reserved) != 3 {
-				return nil, E.New("invalid reserved value for peer ", peerIndex, ", required 3 bytes, got ", len(peer.reserved))
+				return nil, E.New("invalid reserved value for peer ", peerIndex, ", required 3 bytes, got ", len(rawPeer.Reserved))
 			}
 			copy(peer.reserved[:], rawPeer.Reserved[:])
 		}
@@ -513,15 +513,20 @@ func (e *Endpoint) onPauseUpdated(event int) {
 		return
 	}
 	switch event {
-	case pause.EventNetworkPause:
-		e.setNetworkPaused(true)
-	case pause.EventNetworkWake:
-		e.setNetworkPaused(false)
+	case pause.EventNetworkPause, pause.EventNetworkWake:
+		go func() {
+			e.stateAccess.Lock()
+			e.setNetworkPausedLocked(e.pause.IsNetworkPaused())
+		}()
 	}
 }
 
 func (e *Endpoint) setNetworkPaused(paused bool) {
 	e.stateAccess.Lock()
+	e.setNetworkPausedLocked(paused)
+}
+
+func (e *Endpoint) setNetworkPausedLocked(paused bool) {
 	wgDevice := e.device.Load()
 	if wgDevice == nil {
 		e.stateAccess.Unlock()

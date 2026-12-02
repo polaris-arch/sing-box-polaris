@@ -297,6 +297,10 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, server ovpnt
 	return dnsTransport.NewHTTPSRaw(t.TransportAdapter, t.logger, t.dialer, destination, http.Header{}, M.SocksaddrFrom(address.Addr(), port), tlsConfig), nil
 }
 
+func (t *DNSTransport) References() ([]string, []string) {
+	return []string{t.endpointTag}, nil
+}
+
 func (t *DNSTransport) Reset() {
 	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
 	if err != nil {

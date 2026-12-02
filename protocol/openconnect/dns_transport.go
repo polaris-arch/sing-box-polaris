@@ -256,6 +256,10 @@ func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Co
 	}
 }
 
+func (t *DNSTransport) References() ([]string, []string) {
+	return []string{t.endpointTag}, nil
+}
+
 func (t *DNSTransport) Reset() {
 	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
 	if err != nil {

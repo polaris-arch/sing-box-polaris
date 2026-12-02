@@ -201,7 +201,7 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	service.MustRegister[adapter.OutboundManager](ctx, &runtimeOutboundManager{coordinator})
 	service.MustRegister[adapter.ServiceManager](ctx, instance.service)
 	service.MustRegister[adapter.CertificateProviderManager](ctx, instance.certificateProvider)
-	instance.connection = route.NewConnectionManager(factory.NewLogger("connection"))
+	instance.connection = route.NewConnectionManager(ctx, factory.NewLogger("connection"))
 	service.MustRegister[adapter.ConnectionManager](ctx, instance.connection)
 	routeOptions := common.PtrValueOrDefault(options.Route)
 	dnsOptions := common.PtrValueOrDefault(options.DNS)

@@ -18,20 +18,19 @@ import (
 var _ adapter.DNSTransportManager = (*TransportManager)(nil)
 
 type TransportManager struct {
-	registry                 adapter.DNSTransportRegistry
-	outbound                 adapter.OutboundManager
-	defaultTag               string
-	access                   sync.RWMutex
-	transports               []adapter.DNSTransport
-	transportByTag           map[string]adapter.DNSTransport
-	defaultTransport         adapter.DNSTransport
-	defaultTransportFallback func() (adapter.DNSTransport, error)
-	fakeIPTransport          adapter.FakeIPTransport
-	runtime                  bool
-	frozen                   bool
-	owned                    map[string]*adapter.Scope
-	pending                  map[string]bool
-	stages                   map[adapter.StartStage]error
+	registry         adapter.DNSTransportRegistry
+	outbound         adapter.OutboundManager
+	defaultTag       string
+	access           sync.RWMutex
+	transports       []adapter.DNSTransport
+	transportByTag   map[string]adapter.DNSTransport
+	defaultTransport adapter.DNSTransport
+	fakeIPTransport  adapter.FakeIPTransport
+	runtime          bool
+	frozen           bool
+	owned            map[string]*adapter.Scope
+	pending          map[string]bool
+	stages           map[adapter.StartStage]error
 }
 
 func NewTransportManager(registry adapter.DNSTransportRegistry, outbound adapter.OutboundManager, defaultTag string) *TransportManager {
@@ -111,12 +110,25 @@ func (m *TransportManager) Freeze() error {
 	return nil
 }
 
-func (m *TransportManager) Initialize(defaultTransportFallback func() (adapter.DNSTransport, error)) {
+func (m *TransportManager) Initialize(defaultTransportFallback func() (adapter.DNSTransport, error)) error {
 	m.access.Lock()
 	defer m.access.Unlock()
-	if !m.frozen {
-		m.defaultTransportFallback = defaultTransportFallback
+	if m.runtime {
+		return nil
 	}
+	if m.defaultTag != "" && m.defaultTransport == nil {
+		return E.New("default DNS server not found: ", m.defaultTag)
+	}
+	if m.defaultTransport == nil {
+		defaultTransport, err := defaultTransportFallback()
+		if err != nil {
+			return E.Cause(err, "default DNS server fallback")
+		}
+		m.transports = append(m.transports, defaultTransport)
+		m.transportByTag[defaultTransport.Tag()] = defaultTransport
+		m.defaultTransport = defaultTransport
+	}
+	return nil
 }
 
 func (m *TransportManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -139,22 +151,7 @@ func (m *TransportManager) Start(stage adapter.StartStage, scope *adapter.Scope)
 		m.access.Unlock()
 		return err
 	}
-	if stage == adapter.StartStateInitialize {
-		if m.defaultTag != "" && m.defaultTransport == nil {
-			m.access.Unlock()
-			return E.New("default DNS server not found: ", m.defaultTag)
-		}
-		if m.defaultTransport == nil {
-			defaultTransport, err := m.defaultTransportFallback()
-			if err != nil {
-				m.access.Unlock()
-				return E.Cause(err, "default DNS server fallback")
-			}
-			m.transports = append(m.transports, defaultTransport)
-			m.transportByTag[defaultTransport.Tag()] = defaultTransport
-			m.defaultTransport = defaultTransport
-		}
-	}
+
 	transports := slices.Clone(m.transports)
 	m.access.Unlock()
 	if stage == adapter.StartStateStart {

@@ -35,6 +35,8 @@ type GunConn struct {
 	onClose       func()
 	closeOnce     sync.Once
 	closeErr      error
+	access        sync.Mutex
+	closed        bool
 }
 
 func newGunConn(reader io.Reader, writer io.Writer, flusher http.Flusher) *GunConn {
@@ -55,12 +57,22 @@ func newLateGunConn(writer io.Writer, cancel context.CancelFunc) *GunConn {
 }
 
 func (c *GunConn) setup(reader io.Reader, err error) {
-	if reader != nil {
-		c.rawReader = reader
-		c.reader = std_bufio.NewReader(reader)
+	c.access.Lock()
+	closed := c.closed
+	if closed {
+		c.err = net.ErrClosed
+	} else {
+		if reader != nil {
+			c.rawReader = reader
+			c.reader = std_bufio.NewReader(reader)
+		}
+		c.err = err
 	}
-	c.err = err
 	close(c.create)
+	c.access.Unlock()
+	if closed {
+		common.Close(reader)
+	}
 }
 
 func (c *GunConn) Read(b []byte) (n int, err error) {
@@ -149,6 +161,9 @@ func (c *GunConn) FrontHeadroom() int {
 
 func (c *GunConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.access.Lock()
+		c.closed = true
+		c.access.Unlock()
 		if c.cancel != nil {
 			c.cancel()
 		}

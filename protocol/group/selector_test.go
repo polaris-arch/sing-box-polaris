@@ -106,9 +106,7 @@ func TestSelectorLateDialAfterSwitch(t *testing.T) {
 				}
 				s.selected.Store(&selectorSelection{outbound: old})
 				ctx := context.Background()
-				if tc.external {
-					ctx = interrupt.ContextWithIsExternalConnection(ctx)
-				}
+				ctx = interrupt.ContextWithIsExternalConnection(ctx, tc.external)
 				wantErr := error(net.ErrClosed)
 				if tc.scoped {
 					pipe, peer := net.Pipe()

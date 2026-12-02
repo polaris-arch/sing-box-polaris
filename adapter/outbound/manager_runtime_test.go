@@ -45,6 +45,8 @@ func (o *runtimeOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) 
 // Keep this wrapper separate so outbound fixtures do not gain endpoint eligibility.
 type runtimeBorrowedEndpoint struct{ *runtimeOutbound }
 
+func (*runtimeBorrowedEndpoint) IsEndpoint() {}
+
 func (e *runtimeBorrowedEndpoint) RuntimeValidate() error { return nil }
 func (e *runtimeBorrowedEndpoint) RuntimeResourceID() adapter.RuntimeResourceID {
 	return adapter.RuntimeResourceID{Incarnation: "borrowed-endpoint-test", Sequence: 1}

@@ -3,6 +3,8 @@ package tun
 import (
 	"context"
 	"errors"
+	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 
@@ -27,8 +29,94 @@ type (
 		done        chan struct{}
 		err         error
 		nativeOwner *Inbound
+		hostPort    *runtimeTunHostPort
 	}
 )
+
+// admit joins active physical operations before the device scope can close.
+func (p *runtimeTunPhysical) admit() (func(), error) {
+	if !p.gate.Load() {
+		return nil, net.ErrClosed
+	}
+	leave, err := p.callbacks.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	if !p.gate.Load() {
+		leave()
+		return nil, net.ErrClosed
+	}
+	return leave, nil
+}
+
+type runtimeTunHostPort struct {
+	tun.Port
+	physical *runtimeTunPhysical
+}
+
+func (*runtimeTunHostPort) RoutedPort() {}
+
+func (p *runtimeTunHostPort) RuntimePortRetiring() <-chan struct{} {
+	return p.physical.scope.Context().Done()
+}
+
+func (p *runtimeTunHostPort) AttachReturn(returnPath tun.Return) error {
+	leave, err := p.physical.admit()
+	if err != nil {
+		return err
+	}
+	defer leave()
+	return p.Port.AttachReturn(returnPath)
+}
+
+func (p *runtimeTunHostPort) WritePackets(packets [][]byte) error {
+	leave, err := p.physical.admit()
+	if err != nil {
+		return err
+	}
+	defer leave()
+	return p.Port.WritePackets(packets)
+}
+
+func (p *runtimeTunHostPort) ReserveSelector(protocol uint8, address netip.AddrPort) bool {
+	leave, err := p.physical.admit()
+	if err != nil {
+		return false
+	}
+	defer leave()
+	reservation, ok := p.Port.(tun.PortWithSelectorReservation)
+	return !ok || reservation.ReserveSelector(protocol, address)
+}
+
+// DetachReturn and ReleaseSelector must still reach the original stack after
+// retirement. They only remove state from its dispatcher and directory.
+func (p *runtimeTunHostPort) ReleaseSelector(protocol uint8, address netip.AddrPort) {
+	if reservation, ok := p.Port.(tun.PortWithSelectorReservation); ok {
+		reservation.ReleaseSelector(protocol, address)
+	}
+}
+
+func (t *Inbound) activeRuntimePhysical() *runtimeTunPhysical {
+	t.runtime.mu.Lock()
+	p := t.runtime.physical
+	closing := t.runtime.closing
+	t.runtime.mu.Unlock()
+	if closing || p == nil || !p.gate.Load() {
+		return nil
+	}
+	return p
+}
+
+// RuntimeHostPort is resolved only from a leased active graph. The returned
+// port remains tied to this physical stack even if the graph later replaces it.
+func (t *Inbound) RuntimeHostPort() tun.RoutedPort {
+	if t.runtime != nil {
+		if p := t.activeRuntimePhysical(); p != nil && p.hostPort != nil {
+			return p.hostPort
+		}
+	}
+	return nil
+}
 
 func (p *runtimeTunPhysical) close() error {
 	p.once.Do(func() {
@@ -248,6 +336,11 @@ func (t *Inbound) RuntimeStagePhysical(ctx context.Context) error {
 		r.mu.Unlock()
 		if err := r.openPhysical(physical); err != nil {
 			return errors.Join(err, physical.close())
+		}
+		if physical.inbound != nil {
+			if port, ok := physical.inbound.tunStack.(tun.RoutedPort); ok {
+				physical.hostPort = &runtimeTunHostPort{Port: port, physical: physical}
+			}
 		}
 		return nil
 	})

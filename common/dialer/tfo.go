@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -21,6 +22,7 @@ import (
 
 type slowOpenConn struct {
 	dialer          *tfo.Dialer
+	netns           string
 	ctx             context.Context
 	cancel          context.CancelFunc
 	network         string
@@ -40,7 +42,7 @@ type slowOpenConn struct {
 	dial            func(context.Context, string, string, []byte) (net.Conn, error)
 }
 
-func DialSlowContext(dialer *tfo.Dialer, ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func DialSlowContext(dialer *tfo.Dialer, ctx context.Context, netns string, network string, destination M.Socksaddr) (net.Conn, error) {
 	if dialer.DisableTFO || N.NetworkName(network) != N.NetworkTCP {
 		switch N.NetworkName(network) {
 		case N.NetworkTCP, N.NetworkUDP:
@@ -54,6 +56,7 @@ func DialSlowContext(dialer *tfo.Dialer, ctx context.Context, network string, de
 		dialer:       dialer,
 		ctx:          dialCtx,
 		cancel:       cancel,
+		netns:        netns,
 		network:      network,
 		destination:  destination,
 		create:       make(chan struct{}),
@@ -117,7 +120,9 @@ func (c *slowOpenConn) Write(b []byte) (n int, err error) {
 		close(c.creationDone)
 		c.lifecycleAccess.Unlock()
 	}()
-	conn, err := c.dial(c.ctx, c.network, c.destination.String(), b)
+	conn, err := listener.ListenNetworkNamespace[net.Conn](c.ctx, c.netns, func() (net.Conn, error) {
+		return c.dial(c.ctx, c.network, c.destination.String(), b)
+	})
 	if err != nil {
 		// A failed dial can still transfer a partially created socket. Its actual
 		// Close belongs to this writer and is included in creationDone below.

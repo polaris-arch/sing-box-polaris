@@ -1,9 +1,9 @@
 {
   "module": "github.com/sagernet/netlink",
-  "version": "v0.0.0-20260814022025-64455d367bbf",
+  "version": "v0.0.0-20261125120807-b006b90aa077",
   "repository": "https://github.com/sagernet/netlink",
-  "commit": "64455d367bbf83b8d61570372bd30d485bdce2cb",
-  "moduleH1": "h1:b/3rm+KvxzuYRcnMdLq/hmcqX6/2B8k24l6SDHL2Piw=",
+  "commit": "b006b90aa077b4a3511bb0d91aa8cbd50b8fa603",
+  "moduleH1": "h1:L1pxwVWz02wU/ojtL/TpR9jfT/LUsDlP7AoXrc2SX+0=",
   "goModH1": "h1:xLnfdiJbSp8rNqYEdIW/6eDO4mVoogml14Bh2hSiFpM=",
   "scope": "Complete official module archive, including original LICENSE, module metadata, tests and tooling. No copied cache or git directory. Routing rules gain one optional attribute; no other request or dump field changes.",
   "localChanges": [
@@ -354,8 +354,8 @@
     },
     {
       "path": "nl/nl_linux.go",
-      "bytes": 21988,
-      "sha256": "00f5ccc743bccf5d608290a66154f986716393276a8328d58a4cca99bf9eabfe"
+      "bytes": 22419,
+      "sha256": "c8c1a413075b233b1e176a828927d7eeae848e03ae62610927079683f35f43aa"
     },
     {
       "path": "nl/nl_linux_test.go",
@@ -514,8 +514,8 @@
     },
     {
       "path": "route_linux.go",
-      "bytes": 42343,
-      "sha256": "eb1fe90cbccea04d869feca808db9da92281683d5ff81a94d573240b201f7e2d"
+      "bytes": 43436,
+      "sha256": "6a6989a340df8f663d5ac491980b31b35b77ba77848c64462ed46936f060bbf8"
     },
     {
       "path": "route_test.go",
@@ -534,8 +534,8 @@
     },
     {
       "path": "rule_linux.go",
-      "bytes": 9150,
-      "sha256": "12bb315914903771e99060b2da9efff988a91bb5acfcfad46cb8de1e178c7c9b"
+      "bytes": 9093,
+      "sha256": "d523203f8c55e638f0e6dcd91482892fe85d878402bdc9b53cde11d21ea79bc1"
     },
     {
       "path": "rule_test.go",

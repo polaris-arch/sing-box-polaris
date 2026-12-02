@@ -50,19 +50,38 @@ func (o *runtimeFlowOwnership) RetainPort(port tun.Port) (tun.PortOwnership, err
 	if err != nil {
 		return nil, err
 	}
-	return &runtimePortOwnership{lease: lease}, nil
+	var physicalRetiring <-chan struct{}
+	if physical, ok := port.(interface{ RuntimePortRetiring() <-chan struct{} }); ok {
+		physicalRetiring = physical.RuntimePortRetiring()
+		select {
+		case <-physicalRetiring:
+			lease.Release()
+			return nil, errors.New("physical port retired")
+		default:
+		}
+	}
+	return &runtimePortOwnership{lease: lease, physicalRetiring: physicalRetiring}, nil
 }
 
 func (o *runtimeFlowOwnership) Release() { o.lease.Release() }
 
-type runtimePortOwnership struct{ lease RuntimeResourceLease }
+type runtimePortOwnership struct {
+	lease            RuntimeResourceLease
+	physicalRetiring <-chan struct{}
+}
 
 func (o *runtimePortOwnership) Retain() (tun.PortOwnership, error) {
+	select {
+	case <-o.physicalRetiring:
+		return nil, errors.New("physical port retired")
+	default:
+	}
 	lease, err := o.lease.Fork()
 	if err != nil {
 		return nil, err
 	}
-	return &runtimePortOwnership{lease: lease}, nil
+	return &runtimePortOwnership{lease: lease, physicalRetiring: o.physicalRetiring}, nil
 }
-func (o *runtimePortOwnership) Retiring() <-chan struct{} { return o.lease.Retiring() }
-func (o *runtimePortOwnership) Release()                  { o.lease.Release() }
+func (o *runtimePortOwnership) PhysicalRetiring() <-chan struct{} { return o.physicalRetiring }
+func (o *runtimePortOwnership) Retiring() <-chan struct{}         { return o.lease.Retiring() }
+func (o *runtimePortOwnership) Release()                          { o.lease.Release() }

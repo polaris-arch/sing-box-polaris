@@ -3,6 +3,8 @@ package tun
 import (
 	"context"
 	"errors"
+	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
@@ -33,31 +35,94 @@ func (c runtimeTunObservedContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+type runtimeTunHostFixture struct {
+	nativeTun.Stack
+	nativeTun.Port
+	writes, attached, detached, reserved, released int
+}
+
+func (*runtimeTunHostFixture) RoutedPort() {}
+
+func (p *runtimeTunHostFixture) WritePackets([][]byte) error         { p.writes++; return nil }
+func (p *runtimeTunHostFixture) AttachReturn(nativeTun.Return) error { p.attached++; return nil }
+func (p *runtimeTunHostFixture) DetachReturn(nativeTun.Return) error { p.detached++; return nil }
+func (p *runtimeTunHostFixture) ReserveSelector(uint8, netip.AddrPort) bool {
+	p.reserved++
+	return true
+}
+func (p *runtimeTunHostFixture) ReleaseSelector(uint8, netip.AddrPort) { p.released++ }
+
+type runtimeTunDNSFixture struct {
+	nativeTun.LinuxTUN
+	flushes int
+}
+
+func (d *runtimeTunDNSFixture) FlushDNSCache() { d.flushes++ }
+
 func TestRuntimeTunStageDoesNotOpenPacketAdmission(t *testing.T) {
-	owner := runtimeTunFixture(func(*runtimeTunPhysical) error { return nil })
+	var stack *runtimeTunHostFixture
+	var device *runtimeTunDNSFixture
+	owner := runtimeTunFixture(func(physical *runtimeTunPhysical) error {
+		stack = new(runtimeTunHostFixture)
+		device = new(runtimeTunDNSFixture)
+		physical.inbound = &Inbound{ctx: physical.scope.Context(), runtimePhysical: physical, tunIf: device, tunStack: stack}
+		return nil
+	})
 	defer owner.RuntimeCloseAndWait()
-	if err := owner.RuntimeStagePhysical(context.Background()); err != nil {
+	if err := owner.RuntimeStagePhysical(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	owner.runtime.mu.Lock()
-	physical := owner.runtime.physical
-	owner.runtime.mu.Unlock()
-	if physical.gate.Load() {
-		t.Fatal("private stage opened packet admission")
+	owner.FlushSystemDNSCache()
+	if owner.RuntimeHostPort() != nil || device.flushes != 0 {
+		t.Fatal("private stage opened host port or DNS admission")
 	}
 	publication, err := PrepareRuntimeTunPublication([]*Inbound{owner})
 	if err != nil {
 		t.Fatal(err)
 	}
 	publication.Publish()
-	if !physical.gate.Load() {
-		t.Fatal("publication failed to open prepared gate")
+	port := owner.RuntimeHostPort()
+	if port == nil || owner.RuntimeHostPort() != port {
+		t.Fatal("publication did not expose one stable physical port")
 	}
-	if err := owner.RuntimeSuspendPhysical(context.Background()); err != nil {
+	selector := port.(nativeTun.PortWithSelectorReservation)
+	address := netip.MustParseAddrPort("192.0.2.1:1234")
+	if !selector.ReserveSelector(6, address) || port.AttachReturn(nil) != nil || port.WritePackets(nil) != nil {
+		t.Fatal("published host port did not admit operations")
+	}
+	owner.FlushSystemDNSCache()
+	if err := owner.RuntimeSuspendPhysical(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if physical.gate.Load() {
-		t.Fatal("suspended device still admits")
+	owner.FlushSystemDNSCache()
+	if owner.RuntimeHostPort() != nil || device.flushes != 1 ||
+		!errors.Is(port.WritePackets(nil), net.ErrClosed) || !errors.Is(port.AttachReturn(nil), net.ErrClosed) || selector.ReserveSelector(6, address) {
+		t.Fatal("suspended device still admits or DNS did not reach its active child")
+	}
+	select {
+	case <-port.(interface{ RuntimePortRetiring() <-chan struct{} }).RuntimePortRetiring():
+	default:
+		t.Fatal("physical retirement was not signaled")
+	}
+	old := stack
+	if err := owner.RuntimeStagePhysical(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	publication, err = PrepareRuntimeTunPublication([]*Inbound{owner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication.Publish()
+	if fresh := owner.RuntimeHostPort(); fresh == nil || fresh == port {
+		t.Fatal("restored graph reused the suspended physical port")
+	}
+	selector.ReleaseSelector(6, address)
+	if err := port.DetachReturn(nil); err != nil {
+		t.Fatal(err)
+	}
+	if old.writes != 1 || old.attached != 1 || old.reserved != 1 || old.detached != 1 || old.released != 1 ||
+		stack.detached != 0 || stack.released != 0 {
+		t.Fatal("old return or selector cleanup did not stay with its original stack")
 	}
 }
 

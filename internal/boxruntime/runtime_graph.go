@@ -32,6 +32,11 @@ import (
 
 // runtimeView is immutable once passed to NewGraph. Resource maps are never
 // caller-owned and contain the complete admitted transitive closure.
+type runtimeHostPort struct {
+	inbound *protocolTun.Inbound
+	id      adapter.RuntimeResourceID
+}
+
 type runtimeView struct {
 	platform           *route.RuntimePlatform
 	histories          map[string]*urltest.HistoryStorage
@@ -51,6 +56,7 @@ type runtimeView struct {
 	dashboardHTTP      map[runtimeDashboardHTTPKey]adapter.HTTPTransport
 	network            adapter.NetworkManager
 	ports              map[tun.Port]adapter.RuntimeResourceID
+	hostPorts          []runtimeHostPort
 	componentIDs       map[string]adapter.RuntimeResourceID
 }
 
@@ -74,8 +80,24 @@ func (v *runtimeView) RuntimeLocalRuleSetStatus(tag string) (adapter.RuleSetLoad
 }
 
 func (v *runtimeView) RuntimePortResource(port tun.Port) (adapter.RuntimeResourceID, bool) {
-	id, ok := v.ports[port]
-	return id, ok
+	if id, ok := v.ports[port]; ok {
+		return id, true
+	}
+	for _, binding := range v.hostPorts {
+		if current := binding.inbound.RuntimeHostPort(); current != nil && current == port {
+			return binding.id, true
+		}
+	}
+	return adapter.RuntimeResourceID{}, false
+}
+
+func (v *runtimeView) HostPort() tun.RoutedPort {
+	for _, binding := range v.hostPorts {
+		if port := binding.inbound.RuntimeHostPort(); port != nil {
+			return port
+		}
+	}
+	return nil
 }
 
 func (v *runtimeView) RuntimeOutboundResource(outbound adapter.Outbound) (adapter.RuntimeResourceID, bool) {

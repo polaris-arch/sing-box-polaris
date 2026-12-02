@@ -11,6 +11,9 @@ icon: material/arrange-bring-forward
 
 `stack` 参数自 sing-box 1.15.0 起废弃，并将在 sing-box 1.17.0 中被移除。
 
+`with_gvisor` [构建标记](/zh/installation/build-from-source/#构建标记)已不再默认启用；
+未包含该构建标记时配置 `gvisor` 或 `mixed` 将触发废弃警告并自动回退至 sing-tun 自有的 TCP/IP stack。
+
 === ":material-card-remove: 已废弃"
 
     ```json
@@ -576,7 +579,7 @@ DNS 服务器已经重构。
             "fakeip": {
               "enabled": true,
               "inet4_range": "198.18.0.0/15",
-              "inet6_range": "fc00::/18"
+              "inet6_range": "2001:2::/48"
             }
           }
         }
@@ -596,7 +599,7 @@ DNS 服务器已经重构。
                 "type": "fakeip",
                 "tag": "fakeip",
                 "inet4_range": "198.18.0.0/15",
-                "inet6_range": "fc00::/18"
+                "inet6_range": "2001:2::/48"
               }
             ],
             "rules": [

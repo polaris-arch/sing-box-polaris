@@ -11,7 +11,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/canceler"
@@ -22,9 +21,19 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
+func NewDNSConnection(ctx context.Context, router adapter.DNSRouter, conn net.Conn, metadata adapter.InboundContext) error {
+	metadata.Destination = M.Socksaddr{}
+	conn = NewDNSStreamConn(conn)
+	for {
+		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
+		if err := HandleStreamDNSRequest(ctx, router, conn, metadata); err != nil {
+			return err
+		}
+	}
+}
+
 // NewDNSStreamConn serializes complete framed responses, including pipelined
-// asynchronous replies. Query ownership is retained by the callback until the
-// entire Write returns. Close unblocks writers through the underlying socket.
+// asynchronous replies. Query ownership lasts until the entire Write returns.
 func NewDNSStreamConn(conn net.Conn) net.Conn {
 	if _, ok := conn.(*dnsStreamConn); ok {
 		return conn
@@ -101,12 +110,14 @@ func writeStreamResponse(conn net.Conn, response *mDNS.Msg, answers *adapter.Fak
 	responseBuffer := buf.NewSize(3 + responseLength)
 	defer responseBuffer.Release()
 	responseBuffer.Resize(2, 0)
-	n, err := response.PackBuffer(responseBuffer.FreeBytes())
+	compressedResponse := response.Copy()
+	compressedResponse.Compress = true
+	rawMessage, err := compressedResponse.PackBuffer(responseBuffer.FreeBytes())
 	if err != nil {
 		return
 	}
-	responseBuffer.Truncate(len(n))
-	binary.BigEndian.PutUint16(responseBuffer.ExtendHeader(2), uint16(len(n)))
+	responseBuffer.Truncate(len(rawMessage))
+	binary.BigEndian.PutUint16(responseBuffer.ExtendHeader(2), uint16(len(rawMessage)))
 	// Once Write is entered, a partial error or panic may have issued bytes.
 	defer func() { answers.Delivered(time.Now()) }()
 	conn.Write(responseBuffer.Bytes())
@@ -118,7 +129,6 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 	rearHeadroom := N.CalculateRearHeadroom(conn)
 	var reader N.PacketReader = conn
 	var counters []N.CountFunc
-	cachedPackets = common.Reverse(cachedPackets)
 	for {
 		reader, counters = N.UnwrapCountPacketReader(reader, counters)
 		if cachedReader, isCached := reader.(N.CachedPacketReader); isCached {
@@ -136,6 +146,7 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 	}
 	fastClose, cancel := context.WithCancelCause(ctx)
 	timeout := canceler.New(fastClose, cancel, C.DNSTimeout)
+	var writeAccess sync.Mutex
 	var group task.Group
 	group.Append0(func(_ context.Context) error {
 		for {
@@ -189,6 +200,8 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 					cancel(truncateErr)
 					return
 				}
+				writeAccess.Lock()
+				defer writeAccess.Unlock()
 				defer func() { answers.Delivered(time.Now()) }()
 				writeErr := conn.WritePacket(responseBuffer, destination)
 				if writeErr != nil {
@@ -208,6 +221,7 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 	rearHeadroom := N.CalculateRearHeadroom(conn)
 	fastClose, cancel := context.WithCancelCause(ctx)
 	timeout := canceler.New(fastClose, cancel, C.DNSTimeout)
+	var writeAccess sync.Mutex
 	var group task.Group
 	group.Append0(func(_ context.Context) error {
 		for {
@@ -263,6 +277,8 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 					cancel(truncateErr)
 					return
 				}
+				writeAccess.Lock()
+				defer writeAccess.Unlock()
 				defer func() { answers.Delivered(time.Now()) }()
 				writeErr := conn.WritePacket(responseBuffer, destination)
 				if writeErr != nil {

@@ -5,11 +5,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -52,12 +52,12 @@ type Inbound struct {
 	udpFiltering            tun.NATFiltering
 	udpNATMax               uint32
 	dnsHijackAddress        []netip.Addr
-	dnsHijackByPort         bool
 	stack                   string
 	tunIf                   tun.Tun
 	tunStack                tun.Stack
 	stackShutdown           *stackShutdown
 	platformInterface       adapter.PlatformInterface
+	usePlatformInterface    bool
 	platformOptions         option.TunPlatformOptions
 	enableAutoRedirect      bool
 	usePlatformAutoRedirect bool
@@ -69,6 +69,7 @@ type Inbound struct {
 	routeAddressSetAccess   sync.RWMutex
 	routeAddressSet         []*netipx.IPSet
 	routeExcludeAddressSet  []*netipx.IPSet
+	routeAddressFilter      atomic.Pointer[routeAddressFilter]
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TunInboundOptions) (adapter.Inbound, error) {
@@ -88,6 +89,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	if options.Stack != "" {
 		deprecated.Report(ctx, deprecated.OptionTunStack)
+	}
+	stack := options.Stack
+	if !tun.WithGVisor && (stack == "gvisor" || stack == "mixed") {
+		stack = ""
 	}
 
 	address := options.Address
@@ -133,7 +138,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	var enableGSO bool
 	if C.IsLinux && !usePlatformInterface {
-		switch options.Stack {
+		switch stack {
 		case "", "go", "gvisor":
 			enableGSO = tunMTU < 49152
 		}
@@ -145,7 +150,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		switch options.Stack {
 		case "", "go":
 		default:
-			return nil, E.New("`multi_queue` is only supported by the `go` stack")
+			return nil, E.New("`multi_queue` requires sing-tun's own TCP/IP stack, remove `stack` to use it")
 		}
 	}
 	var udpTimeout time.Duration
@@ -171,7 +176,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 
 	tableIndex := options.IPRoute2TableIndex
-	if tableIndex == 0 {
+	if tableIndex == 0 && options.AutoRoute {
 		tableIndex = tun.DefaultIPRoute2TableIndex
 	}
 	ruleIndex := options.IPRoute2RuleIndex
@@ -227,7 +232,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			AutoRedirectInputMark:                 uint32(options.AutoRedirectInputMark),
 			AutoRedirectOutputMark:                uint32(options.AutoRedirectOutputMark),
 			AutoRedirectResetMark:                 uint32(options.AutoRedirectResetMark),
-			AutoRedirectTProxyMark:                uint32(options.AutoRedirectTProxyMark),
 			AutoRedirectNFQueue:                   nfQueue,
 			ExcludeMPTCP:                          options.ExcludeMPTCP,
 			Inet4LoopbackAddress:                  common.Filter(options.LoopbackAddress, netip.Addr.Is4),
@@ -250,13 +254,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Logger:                                logger,
 			EXP_MultiPendingPackets:               C.IsDarwin,
 		},
-		udpTimeout:        udpTimeout,
-		udpMapping:        tun.NATMapping(options.UDPMapping),
-		udpFiltering:      tun.NATFiltering(options.UDPFiltering),
-		udpNATMax:         options.UDPNATMax,
-		stack:             options.Stack,
-		platformInterface: platformInterface,
-		platformOptions:   common.PtrValueOrDefault(options.Platform),
+		udpTimeout:           udpTimeout,
+		udpMapping:           tun.NATMapping(options.UDPMapping),
+		udpFiltering:         tun.NATFiltering(options.UDPFiltering),
+		udpNATMax:            options.UDPNATMax,
+		stack:                stack,
+		platformInterface:    platformInterface,
+		usePlatformInterface: usePlatformInterface,
+		platformOptions:      common.PtrValueOrDefault(options.Platform),
 	}
 	for _, routeAddressSet := range options.RouteAddressSet {
 		ruleSet, loaded := router.RuleSet(routeAddressSet)
@@ -284,7 +289,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		inbound.usePlatformAutoRedirect = platformInterface != nil && platformInterface.UsePlatformAutoRedirect()
 		inbound.disableNFTables = parseErr == nil && disableNFTables
 		inbound.tunOptions.AutoRedirectMarkMode = true
-		inbound.dnsHijackByPort = inbound.tunOptions.DNSModeOrDefault() == tun.DNSModeHijack
 		if !inbound.usePlatformAutoRedirect && options.NetNs == "" {
 			err = networkManager.RegisterAutoRedirectOutputMark(inbound.tunOptions.AutoRedirectOutputMarkOrDefault())
 			if err != nil {
@@ -355,7 +359,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			t.dnsHijackAddress = append(inet4DNSAddress, inet6DNSAddress...)
 		}
 	case adapter.StartStateStart:
-		if t.platformInterface == nil &&
+		if !t.usePlatformInterface &&
 			((C.IsLinux && !t.tunOptions.GSO) || (C.IsDarwin && !t.tunOptions.EXP_MultiPendingPackets)) {
 			outboundManager := service.FromContext[adapter.OutboundManager](t.ctx)
 			endpointManager := service.FromContext[adapter.EndpointManager](t.ctx)
@@ -398,6 +402,13 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if t.usePlatformAutoRedirect {
 				t.autoRedirect, err = newPlatformAutoRedirect(t)
 			} else {
+				var routeAddressSetCallback func() ([]netip.Prefix, []netip.Prefix, error)
+				if len(t.routeRuleSet) > 0 || len(t.routeExcludeRuleSet) > 0 {
+					routeAddressSetCallback = func() ([]netip.Prefix, []netip.Prefix, error) {
+						include, exclude := t.routeAddressSetPrefixes()
+						return include, exclude, nil
+					}
+				}
 				t.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
 					TunOptions:      &t.tunOptions,
 					Context:         t.ctx,
@@ -407,6 +418,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					InterfaceFinder: t.networkManager.InterfaceFinder(),
 					TableName:       "sing-box",
 					DisableNFTables: t.disableNFTables,
+					RouteAddressSet: routeAddressSetCallback,
 				})
 			}
 			if err != nil {
@@ -424,7 +436,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			routeAddressSet        []*netipx.IPSet
 			routeExcludeAddressSet []*netipx.IPSet
 		)
-		if t.autoRedirect != nil || t.platformInterface == nil || C.IsWindows {
+		if t.autoRedirect != nil || !t.usePlatformInterface {
 			for _, routeRuleSet := range t.routeRuleSet {
 				ipSets := routeRuleSet.ExtractIPSet()
 				if len(ipSets) == 0 {
@@ -444,10 +456,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				routeExcludeAddressSet = append(routeExcludeAddressSet, ipSets...)
 			}
 			if t.autoRedirect != nil {
-				t.routeAddressSetAccess.Lock()
-				t.routeAddressSet = routeAddressSet
-				t.routeExcludeAddressSet = routeExcludeAddressSet
-				t.routeAddressSetAccess.Unlock()
+				t.storeRouteAddressSet(routeAddressSet, routeExcludeAddressSet)
 				for _, routeRuleSet := range t.routeRuleSet {
 					callback := routeRuleSet.RegisterCallback(t.updateRouteAddressSet)
 					scope.Add(func() error {
@@ -466,7 +475,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		monitor := taskmonitor.New(t.logger, C.StartTimeout)
 		tunOptions := t.tunOptions
-		if t.autoRedirect == nil && !(runtime.GOOS == "android" && t.platformInterface != nil) {
+		if t.autoRedirect == nil {
 			for _, ipSet := range routeAddressSet {
 				for _, prefix := range ipSet.Prefixes() {
 					if prefix.Addr().Is4() {
@@ -551,6 +560,9 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return E.Cause(err, "starting TUN interface")
 		}
+		if routedPort, isRoutedPort := t.tunStack.(tun.RoutedPort); isRoutedPort && t.runtimePhysical == nil {
+			t.networkManager.RegisterHostPort(routedPort)
+		}
 		if t.autoRedirect != nil {
 			scope.Add(t.autoRedirectClose)
 			monitor.Start("initialize auto-redirect")
@@ -567,6 +579,101 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+type routeAddressFilter struct {
+	hasInclude4 bool
+	include4    *netipx.IPSet
+	hasInclude6 bool
+	include6    *netipx.IPSet
+	exclude4    *netipx.IPSet
+	exclude6    *netipx.IPSet
+}
+
+func (f *routeAddressFilter) allow(destination netip.Addr) bool {
+	destination = destination.Unmap()
+	if destination.Is4() {
+		if f.hasInclude4 && (f.include4 == nil || !f.include4.Contains(destination)) {
+			return false
+		}
+		if f.exclude4 != nil && f.exclude4.Contains(destination) {
+			return false
+		}
+		return true
+	}
+	if f.hasInclude6 && (f.include6 == nil || !f.include6.Contains(destination)) {
+		return false
+	}
+	if f.exclude6 != nil && f.exclude6.Contains(destination) {
+		return false
+	}
+	return true
+}
+
+func (t *Inbound) storeRouteAddressSet(routeAddressSet []*netipx.IPSet, routeExcludeAddressSet []*netipx.IPSet) {
+	t.routeAddressSetAccess.Lock()
+	t.routeAddressSet = routeAddressSet
+	t.routeExcludeAddressSet = routeExcludeAddressSet
+	t.routeAddressSetAccess.Unlock()
+
+	buildFamilySets := func(static4 []netip.Prefix, static6 []netip.Prefix, sets []*netipx.IPSet) (has4 bool, set4 *netipx.IPSet, has6 bool, set6 *netipx.IPSet, err error) {
+		var builder4, builder6 netipx.IPSetBuilder
+		for _, prefix := range static4 {
+			builder4.AddPrefix(prefix)
+			has4 = true
+		}
+		for _, prefix := range static6 {
+			builder6.AddPrefix(prefix)
+			has6 = true
+		}
+		for _, ipSet := range sets {
+			for _, prefix := range ipSet.Prefixes() {
+				if prefix.Addr().Is4() {
+					builder4.AddPrefix(prefix)
+					has4 = true
+				} else if prefix.Addr().Is6() {
+					builder6.AddPrefix(prefix)
+					has6 = true
+				}
+			}
+		}
+		if has4 {
+			set4, err = builder4.IPSet()
+			if err != nil {
+				return
+			}
+		}
+		if has6 {
+			set6, err = builder6.IPSet()
+			if err != nil {
+				return
+			}
+		}
+		return
+	}
+
+	hasInclude4, include4, hasInclude6, include6, err := buildFamilySets(t.tunOptions.Inet4RouteAddress, t.tunOptions.Inet6RouteAddress, routeAddressSet)
+	if err != nil {
+		t.logger.Error("build route address filter: ", err)
+		return
+	}
+	hasExclude4, exclude4, hasExclude6, exclude6, err := buildFamilySets(t.tunOptions.Inet4RouteExcludeAddress, t.tunOptions.Inet6RouteExcludeAddress, routeExcludeAddressSet)
+	if err != nil {
+		t.logger.Error("build route exclude address filter: ", err)
+		return
+	}
+	if !hasInclude4 && !hasInclude6 && !hasExclude4 && !hasExclude6 {
+		t.routeAddressFilter.Store(nil)
+		return
+	}
+	t.routeAddressFilter.Store(&routeAddressFilter{
+		hasInclude4: hasInclude4,
+		include4:    include4,
+		hasInclude6: hasInclude6,
+		include6:    include6,
+		exclude4:    exclude4,
+		exclude6:    exclude6,
+	})
+}
+
 func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
 	if t.runtimePhysical != nil {
 		leave, err := t.runtimePhysical.callbacks.Acquire()
@@ -577,61 +684,70 @@ func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
 	}
 	routeAddressSet := common.FlatMap(t.routeRuleSet, adapter.RuleSet.ExtractIPSet)
 	routeExcludeAddressSet := common.FlatMap(t.routeExcludeRuleSet, adapter.RuleSet.ExtractIPSet)
-	t.routeAddressSetAccess.Lock()
-	t.routeAddressSet = routeAddressSet
-	t.routeExcludeAddressSet = routeExcludeAddressSet
-	t.routeAddressSetAccess.Unlock()
+	t.storeRouteAddressSet(routeAddressSet, routeExcludeAddressSet)
 	err := t.autoRedirect.UpdateRouteAddressSet()
 	if err != nil {
 		t.logger.Error("update route address set: ", err)
 	}
 }
 
-//nolint:unused
 func (t *Inbound) routeAddressSetPrefixes() (include []netip.Prefix, exclude []netip.Prefix) {
 	t.routeAddressSetAccess.RLock()
 	defer t.routeAddressSetAccess.RUnlock()
 	include = common.FlatMap(t.routeAddressSet, (*netipx.IPSet).Prefixes)
-	if len(t.routeAddressSet) > 0 && len(include) == 0 {
-		include = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 32), netip.PrefixFrom(netip.IPv6Unspecified(), 128)}
-	}
 	exclude = common.FlatMap(t.routeExcludeAddressSet, (*netipx.IPSet).Prefixes)
 	return
 }
 
 func (t *Inbound) InterfaceUpdated(ctx context.Context) {
 	if t.runtime != nil {
-		t.runtime.mu.Lock()
-		physical := t.runtime.physical
-		var child *Inbound
-		if physical != nil {
-			child = physical.inbound
-		}
-		t.runtime.mu.Unlock()
-		if physical != nil && physical.gate.Load() && child != nil {
-			child.InterfaceUpdated(ctx)
+		if physical := t.activeRuntimePhysical(); physical != nil && physical.inbound != nil {
+			physical.inbound.InterfaceUpdated(ctx)
 		}
 		return
 	}
 	if t.runtimePhysical != nil {
-		leave, err := t.runtimePhysical.callbacks.Acquire()
+		leave, err := t.runtimePhysical.admit()
 		if err != nil {
 			return
 		}
 		defer leave()
 	}
-	tunStack := t.tunStack
-	if tunStack != nil {
-		tunStack.ResetNetwork()
+	if t.tunStack != nil {
+		t.tunStack.ResetNetwork()
 	}
+}
+
+func (t *Inbound) FlushSystemDNSCache() {
+	if t.runtime != nil {
+		if physical := t.activeRuntimePhysical(); physical != nil && physical.inbound != nil {
+			physical.inbound.FlushSystemDNSCache()
+		}
+		return
+	}
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			return
+		}
+		defer leave()
+	}
+	linuxTUN, isLinuxTUN := t.tunIf.(tun.LinuxTUN)
+	if !isLinuxTUN {
+		return
+	}
+	serviceManager := service.FromContext[adapter.ServiceManager](t.ctx)
+	if serviceManager != nil && slices.ContainsFunc(serviceManager.Services(), func(it adapter.Service) bool {
+		return it.Type() == C.TypeResolved
+	}) {
+		return
+	}
+	linuxTUN.FlushDNSCache()
 }
 
 func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	if t.runtimePhysical != nil {
-		if !t.runtimePhysical.gate.Load() {
-			return tun.FlowVerdict{Action: tun.ActionDrop}
-		}
-		leave, err := t.runtimePhysical.callbacks.Acquire()
+		leave, err := t.runtimePhysical.admit()
 		if err != nil {
 			return tun.FlowVerdict{Action: tun.ActionDrop}
 		}
@@ -643,33 +759,10 @@ func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination ne
 		}
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
-	t.routeAddressSetAccess.RLock()
-	routeAddressSet := t.routeAddressSet
-	routeExcludeAddressSet := t.routeExcludeAddressSet
-	t.routeAddressSetAccess.RUnlock()
-	destinationAddress := destination.Addr()
-	if len(routeAddressSet) > 0 && !slices.ContainsFunc(routeAddressSet, func(it *netipx.IPSet) bool {
-		return it.Contains(destinationAddress)
-	}) {
+	if filter := t.routeAddressFilter.Load(); filter != nil && !filter.allow(destination.Addr()) {
 		return tun.FlowVerdict{Action: tun.ActionBypass}
-	}
-	if slices.ContainsFunc(routeExcludeAddressSet, func(it *netipx.IPSet) bool {
-		return it.Contains(destinationAddress)
-	}) {
-		return tun.FlowVerdict{Action: tun.ActionBypass}
-	}
-	if t.dnsHijackByPort && destination.Port() == 53 &&
-		(network == uint8(header.TCPProtocolNumber) || network == uint8(header.UDPProtocolNumber)) {
-		if network == uint8(header.UDPProtocolNumber) {
-			return tun.FlowVerdict{Action: tun.ActionHijackDNS}
-		}
-		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
 	return adapter.JudgeFlow(t.router, adapter.InboundContext{Inbound: t.tag, InboundType: C.TypeTun}, network, source, destination, firstPacket)
-}
-
-func (t *Inbound) isDNSHijackDestination(destination M.Socksaddr) bool {
-	return slices.Contains(t.dnsHijackAddress, destination.Addr) || t.dnsHijackByPort && destination.Port == 53
 }
 
 func (t *Inbound) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
@@ -680,10 +773,7 @@ func (t *Inbound) NewDNSPacket(payload []byte, source M.Socksaddr, destination M
 // HijackDNSPacket owns the fork before asynchronous DNS work is published.
 func (t *Inbound) NewDNSPacketEx(ctx context.Context, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
 	if t.runtimePhysical != nil {
-		if !t.runtimePhysical.gate.Load() {
-			return
-		}
-		leave, err := t.runtimePhysical.callbacks.Acquire()
+		leave, err := t.runtimePhysical.admit()
 		if err != nil {
 			return
 		}
@@ -703,11 +793,7 @@ func (t *Inbound) NewDNSPacketEx(ctx context.Context, payload []byte, source M.S
 
 func (t *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	if t.runtimePhysical != nil {
-		if !t.runtimePhysical.gate.Load() {
-			N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
-			return
-		}
-		leave, err := t.runtimePhysical.callbacks.Acquire()
+		leave, err := t.runtimePhysical.admit()
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
@@ -720,7 +806,7 @@ func (t *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.InboundType = C.TypeTun
 	metadata.Source = source
 	metadata.Destination = destination
-	if t.isDNSHijackDestination(destination) {
+	if slices.Contains(t.dnsHijackAddress, destination.Addr) {
 		metadata.Protocol = C.ProtocolDNS
 	}
 	if metadata.Protocol == C.ProtocolDNS {
@@ -734,11 +820,7 @@ func (t *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 
 func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	if t.runtimePhysical != nil {
-		if !t.runtimePhysical.gate.Load() {
-			N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
-			return
-		}
-		leave, err := t.runtimePhysical.callbacks.Acquire()
+		leave, err := t.runtimePhysical.admit()
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
@@ -751,7 +833,7 @@ func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.InboundType = C.TypeTun
 	metadata.Source = source
 	metadata.Destination = destination
-	if t.isDNSHijackDestination(destination) {
+	if slices.Contains(t.dnsHijackAddress, destination.Addr) {
 		metadata.Protocol = C.ProtocolDNS
 	}
 	if metadata.Protocol == C.ProtocolDNS {
@@ -771,11 +853,7 @@ func (t *autoRedirectHandler) JudgeFlow(network uint8, source netip.AddrPort, de
 
 func (t *autoRedirectHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	if t.runtimePhysical != nil {
-		if !t.runtimePhysical.gate.Load() {
-			N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
-			return
-		}
-		leave, err := t.runtimePhysical.callbacks.Acquire()
+		leave, err := t.runtimePhysical.admit()
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
@@ -788,7 +866,7 @@ func (t *autoRedirectHandler) NewConnectionEx(ctx context.Context, conn net.Conn
 	metadata.InboundType = C.TypeTun
 	metadata.Source = source
 	metadata.Destination = destination
-	if (*Inbound)(t).isDNSHijackDestination(destination) {
+	if slices.Contains(t.dnsHijackAddress, destination.Addr) {
 		metadata.Protocol = C.ProtocolDNS
 	}
 	if metadata.Protocol == C.ProtocolDNS {
@@ -798,6 +876,14 @@ func (t *autoRedirectHandler) NewConnectionEx(ctx context.Context, conn net.Conn
 		t.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}
 	t.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+func (t *autoRedirectHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	(*Inbound)(t).NewPacketConnectionEx(ctx, conn, source, destination, onClose)
+}
+
+func (t *autoRedirectHandler) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	(*Inbound)(t).NewDNSPacket(payload, source, destination, writer)
 }
 
 var _ tun.AutoRedirectHandler = (*autoRedirectHandler)(nil)

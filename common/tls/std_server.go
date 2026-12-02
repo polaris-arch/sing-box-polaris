@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +28,7 @@ import (
 var errInsecureUnused = E.New("tls: insecure unused")
 
 type managedCertificateProvider interface {
-	adapter.CertificateProvider
+	adapter.ACMECertificateProvider
 	adapter.SimpleLifecycle
 }
 
@@ -104,7 +105,6 @@ type STDServerConfig struct {
 	handshakeTimeout      time.Duration
 	logger                log.Logger
 	certificateProvider   managedCertificateProvider
-	acmeService           adapter.SimpleLifecycle
 	certificate           []byte
 	key                   []byte
 	certificatePath       string
@@ -131,9 +131,6 @@ func (c *STDServerConfig) SetServerName(serverName string) {
 func (c *STDServerConfig) NextProtos() []string {
 	c.access.RLock()
 	defer c.access.RUnlock()
-	if c.hasACMEALPN() && len(c.config.NextProtos) > 1 && c.config.NextProtos[0] == C.ACMETLS1Protocol {
-		return c.config.NextProtos[1:]
-	}
 	return c.config.NextProtos
 }
 
@@ -141,11 +138,7 @@ func (c *STDServerConfig) SetNextProtos(nextProto []string) {
 	c.access.Lock()
 	defer c.access.Unlock()
 	config := c.config.Clone()
-	if c.hasACMEALPN() && len(c.config.NextProtos) > 1 && c.config.NextProtos[0] == C.ACMETLS1Protocol {
-		config.NextProtos = append(c.config.NextProtos[:1], nextProto...)
-	} else {
-		config.NextProtos = nextProto
-	}
+	config.NextProtos = nextProto
 	c.config = config
 }
 
@@ -159,18 +152,6 @@ func (c *STDServerConfig) SetHandshakeTimeout(timeout time.Duration) {
 	c.access.Lock()
 	defer c.access.Unlock()
 	c.handshakeTimeout = timeout
-}
-
-func (c *STDServerConfig) hasACMEALPN() bool {
-	if c.acmeService != nil {
-		return true
-	}
-	if c.certificateProvider != nil {
-		if acmeProvider, isACME := c.certificateProvider.(adapter.ACMECertificateProvider); isACME {
-			return len(acmeProvider.GetACMENextProtos()) > 0
-		}
-	}
-	return false
 }
 
 func (c *STDServerConfig) STDConfig() (*STDConfig, error) {
@@ -210,28 +191,6 @@ func (c *STDServerConfig) Start() error {
 func (c *STDServerConfig) startUnfenced() error {
 	if c.certificateProvider != nil {
 		err := c.certificateProvider.Start()
-		if err != nil {
-			return err
-		}
-		if acmeProvider, isACME := c.certificateProvider.(adapter.ACMECertificateProvider); isACME {
-			nextProtos := acmeProvider.GetACMENextProtos()
-			if len(nextProtos) > 0 {
-				c.access.Lock()
-				config := c.config.Clone()
-				mergedNextProtos := append([]string{}, nextProtos...)
-				for _, nextProto := range config.NextProtos {
-					if !common.Contains(mergedNextProtos, nextProto) {
-						mergedNextProtos = append(mergedNextProtos, nextProto)
-					}
-				}
-				config.NextProtos = mergedNextProtos
-				c.config = config
-				c.access.Unlock()
-			}
-		}
-	}
-	if c.acmeService != nil {
-		err := c.acmeService.Start()
 		if err != nil {
 			return err
 		}
@@ -391,7 +350,7 @@ func (c *STDServerConfig) Close() error {
 }
 
 func (c *STDServerConfig) closeUnfenced() error {
-	return common.Close(c.certificateProvider, c.acmeService, common.PtrOrNil(c.watcher))
+	return common.Close(c.certificateProvider, common.PtrOrNil(c.watcher))
 }
 
 func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.InboundTLSOptions) (ServerConfig, error) {
@@ -402,41 +361,33 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 	if options.CertificateProvider != nil && options.ACME != nil {
 		return nil, E.New("certificate_provider and acme are mutually exclusive")
 	}
-	var tlsConfig *tls.Config
 	var certificateProvider managedCertificateProvider
-	var acmeService adapter.SimpleLifecycle
 	var err error
 	if options.CertificateProvider != nil {
 		certificateProvider, err = newCertificateProvider(ctx, logger, options.CertificateProvider)
 		if err != nil {
 			return nil, err
 		}
-		tlsConfig = &tls.Config{
-			GetCertificate: certificateProvider.GetCertificate,
-		}
-		if options.Insecure {
-			return nil, errInsecureUnused
-		}
 	} else if options.ACME != nil && len(options.ACME.Domain) > 0 { //nolint:staticcheck
 		deprecated.Report(ctx, deprecated.OptionInlineACME)
 		//nolint:staticcheck
-		tlsConfig, acmeService, err = startACME(ctx, logger, common.PtrValueOrDefault(options.ACME))
+		certificateProvider, err = startACME(ctx, logger, common.PtrValueOrDefault(options.ACME))
 		if err != nil {
 			return nil, err
 		}
+	}
+	tlsConfig := &tls.Config{}
+	if certificateProvider != nil {
 		if options.Insecure {
 			return nil, errInsecureUnused
 		}
-	} else {
-		tlsConfig = &tls.Config{}
+		tlsConfig.GetCertificate = certificateProvider.GetCertificate
 	}
 	tlsConfig.Time = ntp.TimeFuncFromContext(ctx)
 	if options.ServerName != "" {
 		tlsConfig.ServerName = options.ServerName
 	}
-	if len(options.ALPN) > 0 {
-		tlsConfig.NextProtos = append(options.ALPN, tlsConfig.NextProtos...)
-	}
+	tlsConfig.NextProtos = options.ALPN
 	if options.MinVersion != "" {
 		minVersion, err := ParseTLSVersion(options.MinVersion)
 		if err != nil {
@@ -471,7 +422,7 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		certificate []byte
 		key         []byte
 	)
-	if certificateProvider == nil && acmeService == nil {
+	if certificateProvider == nil {
 		if len(options.Certificate) > 0 {
 			certificate = []byte(strings.Join(options.Certificate, "\n"))
 		} else if options.CertificatePath != "" {
@@ -574,7 +525,6 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		handshakeTimeout:      handshakeTimeout,
 		logger:                logger,
 		certificateProvider:   certificateProvider,
-		acmeService:           acmeService,
 		certificate:           certificate,
 		key:                   key,
 		certificatePath:       options.CertificatePath,
@@ -592,13 +542,21 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		}
 		serverConfig.access.RLock()
 		defer serverConfig.access.RUnlock()
+		if serverConfig.certificateProvider != nil && info.ServerName != "" {
+			acmeNextProtos := serverConfig.certificateProvider.GetACMENextProtos()
+			if len(acmeNextProtos) > 0 && slices.Equal(info.SupportedProtos, acmeNextProtos) {
+				config := serverConfig.config.Clone()
+				config.NextProtos = acmeNextProtos
+				return config, nil
+			}
+		}
 		return serverConfig.config, nil
 	}
 	if err := serverConfig.initializeRuntimeServer(); err != nil {
 		return nil, err
 	}
-	if adapter.IsRuntimePreparation(ctx) && acmeService != nil {
-		effect, ok := acmeService.(adapter.RuntimeStagedEffect)
+	if adapter.IsRuntimePreparation(ctx) && options.ACME != nil && certificateProvider != nil {
+		effect, ok := certificateProvider.(adapter.RuntimeStagedEffect)
 		if !ok {
 			return nil, E.New("inline ACME has no staged effect adapter")
 		}

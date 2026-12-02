@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,7 +87,10 @@ type NaiveClient struct {
 	streamEngines            []StreamEngine
 	activeConnections        sync.WaitGroup
 	proxyWaitGroup           sync.WaitGroup
+	proxyContext             context.Context
 	proxyCancel              context.CancelFunc
+	dialContext              context.Context
+	dialCancel               context.CancelFunc
 }
 
 // NaiveServer is the identity of one proxy server: the URL and headers of its
@@ -109,6 +113,7 @@ type NaiveServer struct {
 // Registries answer server names with addresses from this reserved block:
 // never a real server, the in-process DNS server or a fake-IP pool.
 var naiveSyntheticPrefix = netip.MustParsePrefix("240.0.0.0/4")
+var naiveIPv6ProbeAddress = netip.MustParseAddr("2001:4860:4860::8888")
 
 // NaiveServerRegistry lets clients with equal engine options share one engine
 // across servers. Their DNS answers each registered server name with a unique
@@ -281,6 +286,12 @@ func (r *NaiveServerRegistry) wrapDNSResolver(resolver DNSResolverFunc, echEnabl
 	}
 }
 
+func (r *NaiveServerRegistry) ownsAddress(addr netip.Addr) bool {
+	r.access.Lock()
+	defer r.access.Unlock()
+	return r.addresses[addr] != nil
+}
+
 // relay maps a dialed address to its registered server and derives the
 // physical connection's context, canceled with the server's connections.
 func (r *NaiveServerRegistry) relay(ctx context.Context, destination M.Socksaddr) (context.Context, context.CancelFunc, M.Socksaddr, error) {
@@ -374,6 +385,7 @@ func NewNaiveClient(config NaiveClientOptions) (*NaiveClient, error) {
 
 	return &NaiveClient{
 		ctx:                      ctx,
+		dialContext:              ctx,
 		dialer:                   dialer,
 		logger:                   l,
 		server:                   server,
@@ -542,17 +554,21 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 	}()
 
 	proxyContext, proxyCancel := context.WithCancel(c.ctx)
+	c.lifecycle.Lock()
+	c.proxyContext = proxyContext
 	c.proxyCancel = proxyCancel
+	c.dialContext, c.dialCancel = context.WithCancel(proxyContext)
+	c.lifecycle.Unlock()
 
 	dnsServerAddress := M.ParseSocksaddrHostPort("127.0.0.1", 53)
 	dnsResolver := c.dnsResolver
+	var serverNameAddress netip.Addr
 
 	if c.registry != nil {
 		dnsResolver = c.registry.wrapDNSResolver(dnsResolver, c.echEnabled, c.quicEnabled, c.logger)
 	} else {
-		if c.server.name != c.server.address.AddrString() {
-			dnsResolver = wrapDNSResolverForServerRedirect(dnsResolver, c.server.name, c.server.address)
-		}
+		serverNameAddress = M.ParseAddr(c.server.name)
+		dnsResolver = wrapDNSResolverWithFakeServerAddress(dnsResolver, c.server.name)
 
 		if c.echEnabled {
 			dnsResolver = wrapDNSResolverWithECH(dnsResolver, c.server.name, c.server.echQueryServerName, c.server.getECHConfigList, c.quicEnabled, c.logger)
@@ -560,8 +576,9 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 	}
 
 	tcpDialer := Dialer(func(address string, port uint16) int {
-		if !c.beginCallback() {
-			return NetErrorConnectionFailed.Code()
+		dialContext := c.beginCallback()
+		if dialContext == nil {
+			return NetErrorAborted.Code()
 		}
 		defer c.finishOperation(&c.callbacks)
 		if address == dnsServerAddress.AddrString() && port == dnsServerAddress.Port {
@@ -582,7 +599,7 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 
 		destination := M.ParseSocksaddrHostPort(address, port)
 		if c.registry != nil {
-			relayContext, relayCancel, server, err := c.registry.relay(proxyContext, destination)
+			relayContext, relayCancel, server, err := c.registry.relay(dialContext, destination)
 			if err != nil {
 				c.logger.ErrorContext(c.ctx, "open TCP connection to ", destination, ": ", err)
 				return NetErrorConnectionFailed.Code()
@@ -593,7 +610,7 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 				relayCancel()
 				return NetErrorConnectionFailed.Code()
 			}
-			// The network thread serves every server: dial after returning.
+			// A relayed socket lets this registry cancel the server independently.
 			c.proxyWaitGroup.Add(1)
 			go func() {
 				defer c.proxyWaitGroup.Done()
@@ -610,8 +627,12 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 			}()
 			return fd
 		}
+		if slices.Contains(fakeServerAddresses, destination.Addr) {
+			destination = c.server.address
+			destination.Port = port
+		}
 		c.logger.DebugContext(c.ctx, "open TCP connection to ", destination)
-		conn, err := c.dialer.DialContext(proxyContext, N.NetworkTCP, destination)
+		conn, err := c.dialer.DialContext(dialContext, N.NetworkTCP, destination)
 		if err != nil {
 			c.logger.ErrorContext(c.ctx, "open TCP connection to ", destination, ": ", err)
 			return toNetError(err).Code()
@@ -645,8 +666,9 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 	})
 
 	udpDialer := UDPDialer(func(address string, port uint16) (fd int, localAddress string, localPort uint16, onClose func()) {
-		if !c.beginCallback() {
-			return NetErrorConnectionFailed.Code(), "", 0, nil
+		dialContext := c.beginCallback()
+		if dialContext == nil {
+			return NetErrorAborted.Code(), "", 0, nil
 		}
 		defer c.finishOperation(&c.callbacks)
 		if address == dnsServerAddress.AddrString() && port == dnsServerAddress.Port {
@@ -673,8 +695,21 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 		}
 
 		destination := M.ParseSocksaddrHostPort(address, port)
+		isFakeServerAddress := slices.Contains(fakeServerAddresses, destination.Addr)
+		if !c.quicEnabled || (c.registry == nil && !isFakeServerAddress && destination.Addr != serverNameAddress) ||
+			(c.registry != nil && destination.Addr == naiveIPv6ProbeAddress && port == 443 && !c.registry.ownsAddress(destination.Addr)) {
+			// Chromium needs a socket for its IPv6 reachability check. No
+			// traffic from this socket belongs to a configured Naive server.
+			fd, conn, err := createPacketSocketPair(c.testForceUDPLoopback)
+			if err != nil {
+				c.logger.ErrorContext(c.ctx, "socket pair failed: ", err)
+				return NetErrorConnectionFailed.Code(), "", 0, nil
+			}
+			conn.Close()
+			return fd, "", 0, nil
+		}
 		if c.registry != nil {
-			relayContext, relayCancel, server, err := c.registry.relay(proxyContext, destination)
+			relayContext, relayCancel, server, err := c.registry.relay(dialContext, destination)
 			if err != nil {
 				c.logger.ErrorContext(c.ctx, "open UDP connection to ", destination, ": ", err)
 				return NetErrorConnectionFailed.Code(), "", 0, nil
@@ -708,8 +743,12 @@ func (c *NaiveClient) start(ctx context.Context, onDemand bool) (startResult err
 			}()
 			return fd, localAddress, localPort, relayCancel
 		}
+		if isFakeServerAddress {
+			destination = c.server.address
+			destination.Port = port
+		}
 		c.logger.DebugContext(c.ctx, "open UDP connection to ", destination)
-		conn, err := c.dialer.DialContext(proxyContext, N.NetworkUDP, destination)
+		conn, err := c.dialer.DialContext(dialContext, N.NetworkUDP, destination)
 		if err != nil {
 			c.logger.ErrorContext(c.ctx, "open UDP connection to ", destination, ": ", err)
 			return toNetError(err).Code(), "", 0, nil
@@ -875,6 +914,12 @@ func (c *NaiveClient) closeAllConnections(closeConnections func(Engine)) {
 		return
 	}
 	defer c.finishOperation(&c.pending)
+	c.lifecycle.Lock()
+	if c.dialCancel != nil {
+		c.dialCancel()
+		c.dialContext, c.dialCancel = context.WithCancel(c.proxyContext)
+	}
+	c.lifecycle.Unlock()
 	for _, engine := range c.engines {
 		closeConnections(engine)
 	}
@@ -984,6 +1029,7 @@ func (c *NaiveClient) dialEarly(ctx context.Context, server *NaiveServer, isolat
 		}
 	}
 	conn := createConn(streamEngine, ctx, c.logger, true, false)
+	conn.abortContext = c.loadDialContext()
 	c.trackConnection(conn, entry)
 	err := startConn(conn, "CONNECT", server.url, headers, 0, false)
 	if err != nil {
@@ -1075,6 +1121,12 @@ func (c *NaiveClient) doClose() error {
 	close(c.closed)
 	c.lifecycle.Unlock()
 	return closeError
+}
+
+func (c *NaiveClient) loadDialContext() context.Context {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	return c.dialContext
 }
 
 func (s *NaiveServer) getECHConfigList() []byte {

@@ -83,7 +83,7 @@ func TestAutoRedirectCloseBeforeFirewallSetupPreservesRunningInstance(t *testing
 			case "nfqueue-error":
 				failure := errors.New("injected NFQueue start failure")
 				called := false
-				err := r.startWithNFQueue(func() error { called = true; return failure })
+				err := r.startWithNFQueue(func(routeAddresses) error { called = true; return failure })
 				if !called || !errors.Is(err, failure) {
 					t.Fatalf("NFQueue failure was not reached: called=%v err=%v", called, err)
 				}
@@ -92,7 +92,7 @@ func TestAutoRedirectCloseBeforeFirewallSetupPreservesRunningInstance(t *testing
 				}
 			case "foreign-chains":
 				// The bound queue proves nothing about chains that never queue to it.
-				if err := r.startWithNFQueue(func() error { return nil }); err == nil || !strings.Contains(err.Error(), "do not queue only to NFQUEUE") {
+				if err := r.startWithNFQueue(func(routeAddresses) error { return nil }); err == nil || !strings.Contains(err.Error(), "do not queue only to NFQUEUE") {
 					t.Fatalf("chains without this instance's NFQUEUE were not refused: %v", err)
 				}
 			}
@@ -110,11 +110,8 @@ func TestAutoRedirectCloseBeforeFirewallSetupPreservesRunningInstance(t *testing
 					t.Fatalf("unexpected command before firewall setup: %q", line)
 				}
 			}
-			if stage == "nfqueue-error" && commands != "-w -t nat -S\n" {
+			if (stage == "unstarted" || stage == "initialize-error" || stage == "nfqueue-error") && commands != "-w -t nat -S\n" {
 				t.Fatalf("expected only the original read-only capability probe: %q", commands)
-			}
-			if (stage == "unstarted" || stage == "initialize-error") && commands != "" {
-				t.Fatalf("unstarted/initialization failure invoked iptables: %q", commands)
 			}
 		})
 	}
@@ -128,7 +125,7 @@ func TestAutoRedirectAttemptWithoutReceiptPreservesExistingFirewall(t *testing.T
 		t.Fatal(err)
 	}
 	first := redirectCleanupRead(t, trace)
-	if first != "" {
+	if first != "-w -t nat -S\n" {
 		t.Fatalf("attempt without receipts mutated external firewall: %q", first)
 	}
 

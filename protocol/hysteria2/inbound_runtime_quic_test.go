@@ -4,17 +4,23 @@ package hysteria2
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"testing"
 	"time"
 
+	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	nativeHysteria2 "github.com/sagernet/sing-quic/hysteria2"
 )
 
 func ingressTLSOptions(t *testing.T) *option.InboundTLSOptions {
@@ -69,5 +75,59 @@ func TestRuntimeRealmRejectsBeforeRemoteDependencies(t *testing.T) {
 	}
 	if f.graphAcquires.Load() != 0 || f.sourceAcquires.Load() != 0 {
 		t.Fatal("Realm rejection admitted traffic")
+	}
+}
+
+func TestRealmPacketQUICCarrierKeepsSelectedPeerAndObfuscation(t *testing.T) {
+	for _, spec := range []struct {
+		name  string
+		codec func() quic.PacketCodec
+	}{
+		{"salamander", func() quic.PacketCodec { return nativeHysteria2.NewSalamanderCodec([]byte("test")) }},
+		{"gecko", func() quic.PacketCodec { return nativeHysteria2.NewGeckoCodec([]byte("test"), 64, 128) }},
+	} {
+		t.Run(spec.name, func(t *testing.T) {
+			loopback := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+			receiver, err := net.ListenUDP("udp4", loopback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer receiver.Close()
+			sender, err := net.ListenUDP("udp4", loopback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sender.Close()
+			carrier, err := newOutboundRealmPacketCarrier(sender, receiver.LocalAddr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				session, err := httpclient.DialRuntimeQUIC(ctx, carrier, &tls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}, nil, spec.codec(), nil)
+				if err == nil {
+					_ = session.Close()
+				}
+			}()
+			defer func() { cancel(); <-done }()
+			deadline, _ := ctx.Deadline()
+			if err := receiver.SetReadDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			decoder := spec.codec()
+			encoded := make([]byte, 65536)
+			for {
+				n, source, err := receiver.ReadFromUDP(encoded)
+				if err != nil {
+					t.Fatal("no obfuscated QUIC Initial reached the selected peer", err)
+				}
+				packet, ok := decoder.Decode(encoded[:n], source)
+				if ok && len(packet) >= 5 && packet[0]&0xc0 == 0xc0 && source.String() == sender.LocalAddr().String() {
+					break
+				}
+			}
+		})
 	}
 }

@@ -11,13 +11,11 @@ import (
 // QUICServerTLSOptions binds private QUIC acceptance to the inbound's
 // existing listener, construction context and task owner.
 type QUICServerTLSOptions struct {
-	Listener                         *listener.Listener
-	Context                          context.Context
-	Failed                           <-chan struct{}
-	RecordFailure                    func(error)
-	RunTask                          func(context.Context, func(context.Context)) bool
-	DisableVersionNegotiationPackets bool
-	StatelessReset                   bool
+	Listener      *listener.Listener
+	Context       context.Context
+	Failed        <-chan struct{}
+	RecordFailure func(error)
+	RunTask       func(context.Context, func(context.Context)) bool
 }
 
 // QUICServerTLS connects sing-quic's server hooks to private runtime ingress.

@@ -99,29 +99,39 @@ func (s *runtimeTailcatSession) wrapOptions(o tailcatNodeOptions) tailcatNodeOpt
 	o.Context = s.ctx
 	o.Logger = outbound.WrapRuntimeLogger(o.Logger, s.callbacks)
 	o.OnConstruct = func(node *tailcatNode) { s.node = node }
-	raw := o.Hooks
-	o.Hooks.Dialer = &runtimeTailcatDialer{session: s, base: raw.Dialer}
-	if raw.Interfaces != nil {
-		o.Hooks.Interfaces = func() ([]netmon.Interface, error) {
+	raw := o.Binding
+	o.Dialer = &runtimeTailcatDialer{session: s, base: o.Dialer}
+	if raw.interfaces != nil {
+		o.Binding.interfaces = func() ([]netmon.Interface, error) {
 			leave, err := s.callbacks.Acquire()
 			if err != nil {
 				return nil, err
 			}
 			defer leave()
-			return raw.Interfaces()
+			return raw.interfaces()
 		}
 	}
-	if raw.Control != nil {
-		o.Hooks.Control = func(network, address string, conn syscall.RawConn) error {
+	if raw.defaultRoute != nil {
+		o.Binding.defaultRoute = func() (netmon.DefaultRouteDetails, error) {
+			leave, err := s.callbacks.Acquire()
+			if err != nil {
+				return netmon.DefaultRouteDetails{}, err
+			}
+			defer leave()
+			return raw.defaultRoute()
+		}
+	}
+	if raw.control != nil {
+		o.Binding.control = func(network, address string, conn syscall.RawConn) error {
 			leave, err := s.callbacks.Acquire()
 			if err != nil {
 				return err
 			}
 			defer leave()
-			return raw.Control(network, address, conn)
+			return raw.control(network, address, conn)
 		}
 	}
-	o.Hooks.PacketListener = s.packetListener
+	o.Binding.packetListener = s.packetListener
 	if lookup := o.LookupHook; lookup != nil {
 		o.LookupHook = func(ctx context.Context, host string) ([]netip.Addr, error) {
 			owned, leave, err := s.owned(ctx)

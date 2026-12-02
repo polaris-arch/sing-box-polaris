@@ -68,7 +68,8 @@ func TestDNSPacketExPreservesBorrowedAdmission(t *testing.T) {
 	})
 	t.Run("TailcatInbound", func(t *testing.T) {
 		router := &dnsContextRouter{t: t, wantLease: lease, wantValue: "packet"}
-		handler := &TailcatInbound{ctx: legacy, router: router, logger: logger, node: &tailcatNode{}}
+		handler := &TailcatInbound{ctx: legacy, router: router, logger: logger}
+		handler.node.Store(&tailcatNode{})
 		var ex tun.DNSPacketHandlerEx = handler
 		ex.NewDNSPacketEx(incoming, []byte("query"), source, destination, nil)
 		if router.calls != 1 {

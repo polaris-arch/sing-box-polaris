@@ -1,6 +1,6 @@
 --- a/conn.go
 +++ b/conn.go
-@@ -557,7 +557,16 @@
+@@ -562,7 +562,16 @@
  				}
  				padding -= len(record) + c.Overhead()
  				if padding < 0 {

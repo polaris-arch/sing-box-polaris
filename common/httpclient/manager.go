@@ -440,17 +440,20 @@ func (m *Manager) RuntimeCloseAndWait() error {
 	return err
 }
 
-func (m *Manager) References() []string {
+func (m *Manager) References() ([]string, []string) {
 	m.access.Lock()
 	transports := append([]*ManagedTransport(nil), m.managedTransports...)
 	m.access.Unlock()
-	var refs []string
+	var refs, dnsReferences []string
 	needDefault := false
-	for _, t := range transports {
-		if t.detour != "" {
-			refs = append(refs, t.detour)
-		} else if t.defaultOutbound {
+	for _, transport := range transports {
+		if transport.detour != "" {
+			refs = append(refs, transport.detour)
+		} else if transport.defaultOutbound {
 			needDefault = true
+		}
+		if transport.domainResolver != "" {
+			dnsReferences = append(dnsReferences, transport.domainResolver)
 		}
 	}
 	if needDefault {
@@ -461,7 +464,7 @@ func (m *Manager) References() []string {
 			}
 		}
 	}
-	return refs
+	return refs, dnsReferences
 }
 
 type rejectingHTTPTransport struct{ err error }

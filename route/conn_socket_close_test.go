@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -88,7 +89,7 @@ func TestTrackedSocketPhysicalCloseRetainsFirstResult(t *testing.T) {
 				name = result.Error()
 			}
 			t.Run(map[bool]string{false: "TCP", true: "packet"}[packet]+"/"+name, func(t *testing.T) {
-				m := NewConnectionManager(log.NewNOPFactory().Logger())
+				m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 				state := &socketCloseState{result: result}
 				tracked := trackSocketCloseFixture(m, packet, state)
 				if m.Count() != 1 {
@@ -113,7 +114,7 @@ func TestTrackedSocketPhysicalCloseRetainsFirstResult(t *testing.T) {
 func TestTrackedSocketConcurrentPhysicalCloseJoins(t *testing.T) {
 	for _, packet := range []bool{false, true} {
 		t.Run(map[bool]string{false: "TCP", true: "packet"}[packet], func(t *testing.T) {
-			m := NewConnectionManager(log.NewNOPFactory().Logger())
+			m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 			state := &socketCloseState{result: errors.New("physical close result"), entered: make(chan struct{}), release: make(chan struct{})}
 			unblock := sync.OnceFunc(func() { close(state.release) })
 			defer unblock()
@@ -145,7 +146,7 @@ func TestTrackedSocketConcurrentPhysicalCloseJoins(t *testing.T) {
 func TestTrackedSocketPhysicalPanicRemainsUnconfirmed(t *testing.T) {
 	for _, packet := range []bool{false, true} {
 		t.Run(map[bool]string{false: "TCP", true: "packet"}[packet], func(t *testing.T) {
-			m := NewConnectionManager(log.NewNOPFactory().Logger())
+			m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 			state := &socketCloseState{panicAt: errors.New("physical close panic")}
 			tracked := trackSocketCloseFixture(m, packet, state)
 			for range 2 {
@@ -169,7 +170,7 @@ func TestTrackedSocketPhysicalPanicRemainsUnconfirmed(t *testing.T) {
 func TestTrackedSocketCloseAllAndLateTrackingSharePhysicalResult(t *testing.T) {
 	for _, packet := range []bool{false, true} {
 		t.Run(map[bool]string{false: "TCP", true: "packet"}[packet], func(t *testing.T) {
-			m := NewConnectionManager(log.NewNOPFactory().Logger())
+			m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 			state := new(socketCloseState)
 			tracked := trackSocketCloseFixture(m, packet, state)
 			group := interrupt.NewGroup()
@@ -217,7 +218,7 @@ func TestTrackedSocketAttachDetachPreservesSpliceOwnership(t *testing.T) {
 	for _, packet := range []bool{false, true} {
 		for _, mode := range []string{"owner-then-detach", "rollback-before-close", "duplicate-original-close", "reentrant-detach"} {
 			t.Run(map[bool]string{false: "TCP", true: "packet"}[packet]+"/"+mode, func(t *testing.T) {
-				m := NewConnectionManager(log.NewNOPFactory().Logger())
+				m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 				state := &socketCloseState{result: errors.New("physical close result")}
 				tracked := trackSocketCloseFixture(m, packet, state)
 				ownerCalls := 0
@@ -274,7 +275,7 @@ func TestTrackedSocketAttachDetachPreservesSpliceOwnership(t *testing.T) {
 func TestTrackedSocketConcurrentOwnerDetachAndOriginalClose(t *testing.T) {
 	for _, packet := range []bool{false, true} {
 		t.Run(map[bool]string{false: "TCP", true: "packet"}[packet], func(t *testing.T) {
-			m := NewConnectionManager(log.NewNOPFactory().Logger())
+			m := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
 			state := &socketCloseState{result: errors.New("physical close result"), entered: make(chan struct{}), release: make(chan struct{})}
 			unblockPhysical := sync.OnceFunc(func() { close(state.release) })
 			defer unblockPhysical()

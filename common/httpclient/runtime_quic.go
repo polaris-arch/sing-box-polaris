@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	boxTLS "github.com/sagernet/sing-box/common/tls"
+	qtls "github.com/sagernet/sing-quic"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -28,12 +29,12 @@ type RuntimeQUICSession struct {
 	err       error
 }
 
-func DialRuntimeQUIC(ctx context.Context, raw net.Conn, tlsConfig *tls.Config, config *quic.Config, recordIncomplete func(error)) (*RuntimeQUICSession, error) {
+func DialRuntimeQUIC(ctx context.Context, raw net.Conn, tlsConfig *tls.Config, config *quic.Config, codec quic.PacketCodec, recordIncomplete func(error)) (*RuntimeQUICSession, error) {
 	guarded, fence := outbound.WrapRuntimeOwnedConn(raw)
 	carrier := &runtimeQUICCarrier{Conn: guarded}
 	callbacks := outbound.NewRuntimeIOFence(nil)
 	guardedTLS := guardRuntimeQUICTLS(tlsConfig, callbacks)
-	conn, err := quic.DialEarlyConn(ctx, carrier, guardedTLS, config)
+	conn, err := qtls.DialTransport(ctx, quic.WrapConnected(carrier), carrier.RemoteAddr(), guardedTLS, config, codec, true)
 	if err != nil {
 		closeErr := errors.Join(fence.RuntimeCloseAndWait(), callbacks.RuntimeCloseAndWait())
 		if closeErr != nil {

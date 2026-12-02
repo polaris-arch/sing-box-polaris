@@ -188,7 +188,7 @@ func visionProviderExchange(t *testing.T, factory visionProviderFactory, wrapped
 		if err == nil {
 			_, err = inner.Write(actual)
 		}
-		if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
+		if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite.Load() != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
 			err = errors.New("server Vision direct/record mode differs from detected TLS state")
 		}
 		serverDone <- err
@@ -233,7 +233,7 @@ func visionProviderExchange(t *testing.T, factory visionProviderFactory, wrapped
 					err = errors.New("client payload mismatch")
 				}
 			}
-			if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
+			if err == nil && (vision.directRead != (innerVersion == tls.VersionTLS13 && readLimit >= 0) || vision.directWrite.Load() != (innerVersion == tls.VersionTLS13 && readLimit >= 0)) {
 				err = errors.New("client Vision direct/record mode differs from detected TLS state")
 			}
 			if err == nil && vision.tlsOwner == nil {

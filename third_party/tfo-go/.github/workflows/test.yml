@@ -12,6 +12,9 @@ on:
       - 'README.md'
       - 'LICENSE'
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test
@@ -23,16 +26,15 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
 
       - name: Test
-        run: go test -v
+        run: go test -v ./...
 
       - name: Test with tag tfogo_checklinkname0
-        if: matrix.go-version == 'stable'
-        run: go test -v -ldflags '-checklinkname=0' -tags tfogo_checklinkname0
+        run: go test -v -ldflags '-checklinkname=0' -tags tfogo_checklinkname0 ./...

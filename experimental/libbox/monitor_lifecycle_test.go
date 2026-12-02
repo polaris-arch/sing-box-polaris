@@ -2,15 +2,13 @@ package libbox
 
 import (
 	"errors"
-	"io"
 	"net/netip"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
@@ -93,7 +91,7 @@ func createBoundMonitor(t *testing.T, w *platformInterfaceWrapper, manager *moni
 		t.Fatal(err)
 	}
 	if start {
-		if err := m.start(nil); err != nil {
+		if err := m.Start(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -258,7 +256,7 @@ func TestMonitorCallbackSelfCloseAndFirstErrors(t *testing.T) {
 	platform = &monitorTestPlatform{startError: startErr, closeError: closeErr}
 	w = &platformInterfaceWrapper{iif: platform}
 	m = createBoundMonitor(t, w, &monitorTestManager{}, false)
-	if m.start(nil) != startErr || w.activeMonitor != nil || !m.sealed || m.closeError != closeErr {
+	if m.Start() != startErr || w.activeMonitor != nil || !m.sealed || m.closeError != closeErr {
 		t.Fatal("partial Start lost original error or remained live")
 	}
 }
@@ -301,199 +299,30 @@ func TestMonitorRejectForeignAndUnbound(t *testing.T) {
 }
 
 // A joining fake mirrors dnsinfo.Watcher.Close without native DNS/network writes.
-type monitorTestDNSWatcher struct {
-	callback   func()
-	access     sync.Mutex
-	closed     bool
-	closes     atomic.Int32
-	closeError error
-}
-
-func (w *monitorTestDNSWatcher) notify() {
-	w.access.Lock()
-	defer w.access.Unlock()
-	if !w.closed {
-		w.callback()
+func TestMonitorDNSChangeOnSamePlatformInterface(t *testing.T) {
+	if C.IsDarwin {
+		t.Skip("Darwin DNS changes are owned by the system DNS source")
 	}
-}
-
-func (w *monitorTestDNSWatcher) Close() error {
-	w.access.Lock()
-	defer w.access.Unlock()
-	w.closed = true
-	w.closes.Add(1)
-	return w.closeError
-}
-
-func readTestMonitorDNS(manager adapter.NetworkManager, _ int) []string {
-	return append([]string(nil), manager.NetworkInterfaces()[0].DNSServers...)
-}
-
-func attachTestDNSWatcher(t *testing.T, m *platformDefaultInterfaceMonitor) *monitorTestDNSWatcher {
-	t.Helper()
-	watcher := &monitorTestDNSWatcher{}
-	if err := m.startDNSWatcher(func(callback func()) (io.Closer, error) {
-		watcher.callback = callback
-		return watcher, nil
-	}, func() { m.refreshDNSServers(readTestMonitorDNS) }); err != nil {
-		t.Fatal(err)
-	}
-	return watcher
-}
-
-func TestMonitorDNSChangeWithoutInterfaceEvent(t *testing.T) {
 	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
 	m, manager, expected := successorMonitor(t, w)
 	servers := []string{"192.0.2.1"}
 	manager.dnsRead = func() []string { return servers }
-	callbacks := 0
+	var callbacks int
 	m.RegisterCallback(func(value *control.Interface, _ int) {
 		if value != nil && value != expected {
 			t.Fatal("DNS update changed interface")
 		}
 		callbacks++
 	})
-	m.refreshDNSServers(readTestMonitorDNS)
-	m.refreshDNSServers(readTestMonitorDNS)
+	m.UpdateDefaultInterface(expected.Name, int32(expected.Index), false, false)
+	m.UpdateDefaultInterface(expected.Name, int32(expected.Index), false, false)
 	servers[0] = "192.0.2.2"
-	m.publishDefaultInterface(expected, readTestMonitorDNS(manager, 12))
+	m.UpdateDefaultInterface(expected.Name, int32(expected.Index), false, false)
 	if callbacks != 2 {
-		t.Fatalf("DNS-only changes delivered %d callbacks, want 2", callbacks)
+		t.Fatalf("DNS changes delivered %d callbacks, want 2", callbacks)
 	}
-	m.publishDefaultInterface(nil, nil)
+	m.UpdateDefaultInterface("", -1, false, false)
 	if m.defaultDNSServers != nil {
 		t.Fatal("lost interface retained DNS")
-	}
-}
-
-func TestMonitorDNSWatcherCallbackCanCloseItself(t *testing.T) {
-	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
-	m, manager, _ := successorMonitor(t, w)
-	manager.dnsRead = func() []string { return []string{"192.0.2.1"} }
-	watcher := attachTestDNSWatcher(t, m)
-	done := make(chan error, 1)
-	m.RegisterCallback(func(*control.Interface, int) { done <- m.Close() })
-	watcher.notify()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("DNS callback deadlocked closing its own watcher")
-	}
-	if watcher.closes.Load() != 1 {
-		t.Fatal("watcher not closed once")
-	}
-	if err := m.Close(); err != nil || watcher.closes.Load() != 1 {
-		t.Fatal("repeated close reopened watcher")
-	}
-}
-
-func TestMonitorDNSReadClosedAIsolatedFromB(t *testing.T) {
-	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
-	old, manager, _ := successorMonitor(t, w)
-	entered, resume := make(chan struct{}), make(chan struct{})
-	manager.dnsRead = func() []string { close(entered); <-resume; return []string{"192.0.2.1"} }
-	callbacks := 0
-	old.RegisterCallback(func(*control.Interface, int) { callbacks++ })
-	done := make(chan struct{})
-	go func() { old.refreshDNSServers(readTestMonitorDNS); close(done) }()
-	<-entered
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
-	current, next, expected := successorMonitor(t, w)
-	close(resume)
-	<-done
-	old.refreshDNSServers(readTestMonitorDNS)
-	assertSuccessor(t, w, current, next, expected)
-	if callbacks != 0 || old.inFlight != 0 {
-		t.Fatal("sealed DNS read published callbacks or leaked admission")
-	}
-}
-
-func TestMonitorDNSWatcherCreationRacingClose(t *testing.T) {
-	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
-	m, _, _ := successorMonitor(t, w)
-	entered, resume := make(chan struct{}), make(chan struct{})
-	watcher := &monitorTestDNSWatcher{}
-	done := make(chan error, 1)
-	go func() {
-		done <- m.startDNSWatcher(func(callback func()) (io.Closer, error) {
-			watcher.callback = callback
-			close(entered)
-			<-resume
-			return watcher, nil
-		}, func() { m.refreshDNSServers(readTestMonitorDNS) })
-	}()
-	<-entered
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
-	}
-	close(resume)
-	if err := <-done; err == nil {
-		t.Fatal("late watcher revived sealed monitor")
-	}
-	if watcher.closes.Load() != 1 || m.dnsWatcher != nil || m.dnsStop != nil {
-		t.Fatal("late watcher leaked")
-	}
-}
-
-func TestMonitorDNSWatcherCloseErrorRetained(t *testing.T) {
-	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
-	m, _, _ := successorMonitor(t, w)
-	watcher := attachTestDNSWatcher(t, m)
-	watcher.closeError = errors.New("DNS watcher close")
-	if err := m.Close(); !errors.Is(err, watcher.closeError) {
-		t.Fatal("first DNS watcher close failure lost")
-	}
-	if err := m.Close(); !errors.Is(err, watcher.closeError) {
-		t.Fatal("repeated DNS watcher close failure lost")
-	}
-	if watcher.closes.Load() != 1 {
-		t.Fatal("DNS watcher was closed more than once")
-	}
-}
-
-func TestMonitorDNSReadCannotOverwriteChangedInterface(t *testing.T) {
-	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
-	m, manager, _ := successorMonitor(t, w)
-	entered, resume := make(chan struct{}), make(chan struct{})
-	manager.dnsRead = func() []string { close(entered); <-resume; return []string{"192.0.2.1"} }
-	done := make(chan struct{})
-	go func() { m.refreshDNSServers(readTestMonitorDNS); close(done) }()
-	<-entered
-	replacement := &control.Interface{Name: "replacement", Index: 13}
-	m.publishDefaultInterface(replacement, []string{"192.0.2.2"})
-	callbacks := 0
-	m.RegisterCallback(func(*control.Interface, int) { callbacks++ })
-	close(resume)
-	<-done
-	if callbacks != 0 || m.DefaultInterface() != replacement || len(m.defaultDNSServers) != 1 || m.defaultDNSServers[0] != "192.0.2.2" {
-		t.Fatal("stale DNS read replaced current interface/DNS")
-	}
-}
-
-func TestMonitorDNSWatcherStartFailureRevokesProjection(t *testing.T) {
-	platform := &monitorTestPlatform{}
-	w := &platformInterfaceWrapper{iif: platform}
-	m := createBoundMonitor(t, w, &monitorTestManager{}, false)
-	failure := errors.New("DNS watcher registration")
-	err := m.start(func(func()) (io.Closer, error) { return nil, failure })
-	if !errors.Is(err, failure) || !m.sealed || w.activeMonitor != nil || platform.starts.Load() != 0 || platform.closes.Load() != 1 {
-		t.Fatal("watcher start failure retained active monitor or started platform")
-	}
-}
-
-func TestMonitorPlatformStartFailureClosesDNSWatcher(t *testing.T) {
-	failure := errors.New("platform start")
-	platform := &monitorTestPlatform{startError: failure}
-	w := &platformInterfaceWrapper{iif: platform}
-	m := createBoundMonitor(t, w, &monitorTestManager{}, false)
-	watcher := &monitorTestDNSWatcher{}
-	err := m.start(func(callback func()) (io.Closer, error) { watcher.callback = callback; return watcher, nil })
-	if err != failure || !m.sealed || w.activeMonitor != nil || watcher.closes.Load() != 1 || platform.closes.Load() != 1 {
-		t.Fatal("platform start failure retained watcher or lost error")
 	}
 }

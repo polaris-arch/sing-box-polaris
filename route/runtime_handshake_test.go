@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,8 @@ import (
 	"github.com/sagernet/sing-box/protocol/group"
 	R "github.com/sagernet/sing-box/route/rule"
 	proxyhttp "github.com/sagernet/sing-box/transport/http"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -290,6 +293,135 @@ func TestRuntimeRouterReportsSOCKSSuccessBeforeApplicationCopy(t *testing.T) {
 	if graphs, _ := graph.counts(); graphs != 0 || terminals != 1 {
 		t.Fatal("flow finish was not exact-once")
 	}
+}
+
+type hostFlowTestSource struct {
+	adapter.RuntimeResourceSource
+	id adapter.RuntimeResourceID
+}
+
+func (s hostFlowTestSource) ID() adapter.RuntimeResourceID { return s.id }
+
+type hostFlowTestPort struct {
+	tun.Port
+	address  netip.Addr
+	retiring chan struct{}
+}
+
+func (*hostFlowTestPort) RoutedPort() {}
+
+func (p *hostFlowTestPort) PortAddresses() (netip.Addr, netip.Addr) {
+	return p.address, netip.Addr{}
+}
+
+func (p *hostFlowTestPort) RuntimePortRetiring() <-chan struct{} { return p.retiring }
+
+type hostFlowTestView struct {
+	adapter.RuntimeView
+	port *hostFlowTestPort
+	id   adapter.RuntimeResourceID
+}
+
+func (v hostFlowTestView) HostPort() tun.RoutedPort {
+	select {
+	case <-v.port.retiring:
+		return nil
+	default:
+		return v.port
+	}
+}
+
+func (v hostFlowTestView) RuntimePortResource(port tun.Port) (adapter.RuntimeResourceID, bool) {
+	// The physical stop can happen just after the inventory has matched a port.
+	return v.id, port == v.port
+}
+
+func TestRuntimeHostFlowKeepsGraphAndPortOwnership(t *testing.T) {
+	makeView := func(revision uint64, address string) (*referenceTestGraph, *hostFlowTestPort, hostFlowTestSource, hostFlowTestView) {
+		endpoint := &referenceTestOutbound{tag: "endpoint"}
+		graph := newReferenceTestGraph(revision, []adapter.Outbound{endpoint}, nil)
+		port := &hostFlowTestPort{address: netip.MustParseAddr(address), retiring: make(chan struct{})}
+		return graph, port, hostFlowTestSource{id: graph.ids[endpoint]}, hostFlowTestView{RuntimeView: graph.view, port: port, id: graph.stable}
+	}
+	oldGraph, oldPort, oldSource, oldView := makeView(1, "192.0.2.1")
+	newGraph, newPort, newSource, newView := makeView(2, "192.0.2.2")
+	activeGraph, activeView := oldGraph, oldView
+	router := NewRuntimeRouter(routeSelectionTestAdmission(func() (adapter.RuntimeLease, error) {
+		return handshakeRouterLease{RuntimeLease: activeGraph.acquire(), view: activeView}, nil
+	}), RuntimeRouterStructure{})
+	logger := log.NewNOPFactory().Logger()
+	source := netip.MustParseAddrPort("198.51.100.1:5000")
+	destination := netip.MustParseAddrPort("198.51.100.2:443")
+	judge := func(ctx context.Context, endpoint hostFlowTestSource) tun.FlowVerdict {
+		return adapter.JudgeHostFlow(adapter.ContextWithRuntimeResourceSource(ctx, endpoint), router, nil, logger, uint8(header.TCPProtocolNumber), source, destination)
+	}
+	checkFlow := func(verdict tun.FlowVerdict, port *hostFlowTestPort) {
+		t.Helper()
+		if verdict.Action != tun.ActionFlow || verdict.Ownership == nil || verdict.Port != port ||
+			verdict.Destination != netip.AddrPortFrom(port.address, destination.Port()) {
+			t.Fatalf("unexpected host verdict: %+v", verdict)
+		}
+	}
+	checkNoPort := func(verdict tun.FlowVerdict, action tun.FlowAction) {
+		t.Helper()
+		defer verdict.Release()
+		if verdict.Action != action || verdict.Ownership != nil || verdict.Port != nil {
+			t.Fatalf("unexpected host verdict: %+v, want action %v without a port or ownership", verdict, action)
+		}
+	}
+	checkCounts := func(g *referenceTestGraph, graphs, resources int) {
+		t.Helper()
+		if gotGraphs, gotResources := g.counts(); gotGraphs != graphs || gotResources != resources {
+			t.Fatalf("revision %d retained %d graphs and %d resources, want %d and %d", g.view.Identity().Revision, gotGraphs, gotResources, graphs, resources)
+		}
+	}
+
+	old := judge(t.Context(), oldSource)
+	defer old.Release()
+	checkFlow(old, oldPort)
+	borrowed := old.Ownership.BindContext(t.Context())
+	checkCounts(oldGraph, 1, 0)
+
+	activeGraph, activeView = newGraph, newView
+	fresh := judge(t.Context(), newSource)
+	defer fresh.Release()
+	checkFlow(fresh, newPort)
+	fresh.Release()
+	continued := judge(borrowed, oldSource)
+	defer continued.Release()
+	checkFlow(continued, oldPort)
+	checkNoPort(judge(t.Context(), oldSource), tun.ActionDrop)
+	checkNoPort(judge(borrowed, newSource), tun.ActionDrop)
+	if foreign, err := continued.Ownership.RetainPort(newPort); err == nil || foreign != nil {
+		t.Fatal("the old verdict retained a port from the new graph")
+	}
+	retained, err := continued.Ownership.RetainPort(oldPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retained.Release()
+	physical := retained.(interface{ PhysicalRetiring() <-chan struct{} })
+	if physical.PhysicalRetiring() != oldPort.retiring || retained.Retiring() != oldGraph.retiring {
+		t.Fatal("port ownership lost its physical or logical retirement signal")
+	}
+	checkCounts(oldGraph, 2, 1)
+	checkCounts(newGraph, 0, 0)
+
+	close(oldPort.retiring)
+	if duplicate, err := retained.Retain(); err == nil || duplicate != nil {
+		t.Fatal("a stopped physical port forked its ownership")
+	}
+	if duplicate, err := continued.Ownership.RetainPort(oldPort); err == nil || duplicate != nil {
+		t.Fatal("a stopped physical port acquired new ownership")
+	}
+	checkNoPort(judge(borrowed, oldSource), tun.ActionAccept)
+	checkCounts(oldGraph, 2, 1)
+	retained.Release()
+	continued.Release()
+	old.Release()
+	checkNoPort(judge(borrowed, oldSource), tun.ActionDrop)
+	checkCounts(oldGraph, 0, 0)
+	checkCounts(newGraph, 0, 0)
 }
 
 type routeSelectionTestTracker struct {
@@ -651,7 +783,7 @@ func TestRouteProbeConnectProofAfterFlowAdmission(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			logger := log.NewNOPFactory().Logger()
-			manager := NewConnectionManager(logger)
+			manager := NewConnectionManager(context.Background(), logger)
 			defer func() {
 				manager.StopFinal()
 				if err := finalAwaitClose(t, manager); err != nil {

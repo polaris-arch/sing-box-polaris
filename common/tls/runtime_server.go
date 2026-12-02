@@ -92,17 +92,12 @@ func (c *STDServerConfig) RuntimeValidate() error {
 	if c.runtime == nil {
 		return errors.New("TLS server lacks staged lifecycle")
 	}
-	for _, provider := range []any{c.certificateProvider, c.acmeService} {
-		if provider == nil {
-			continue
-		}
-		runtime, ok := provider.(interface{ RuntimeValidate() error })
+	if c.certificateProvider != nil {
+		runtime, ok := c.certificateProvider.(interface{ RuntimeValidate() error })
 		if !ok {
 			return errors.New("certificate provider lacks staged validation")
 		}
-		if err := runtime.RuntimeValidate(); err != nil {
-			return err
-		}
+		return runtime.RuntimeValidate()
 	}
 	return nil
 }

@@ -53,5 +53,5 @@ func (t *RuntimeTrackers) RoutedFlow(ctx context.Context, metadata adapter.Inbou
 	if len(trackers) == 0 {
 		return nil
 	}
-	return multiFlowTracker(trackers)
+	return &multiFlowTracker{trackers: trackers}
 }

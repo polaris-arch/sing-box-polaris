@@ -1,3 +1,5 @@
+//go:build with_quic
+
 package quic
 
 import (
@@ -5,10 +7,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"sync"
 
 	"github.com/sagernet/quic-go"
@@ -67,10 +67,18 @@ func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options
 	}
 	tlsOptions := common.PtrValueOrDefault(options.TLS)
 	tlsOptions.Enabled = true
-	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, tlsOptions)
+	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
+		Context:        ctx,
+		Logger:         logger,
+		ServerAddress:  options.Server,
+		Options:        tlsOptions,
+		DomainResolver: options.DomainResolver,
+		DirectResolver: true,
+	})
 	if err != nil {
 		return nil, err
 	}
+	tlsConfig.SetNextProtos([]string{http3.NextProtoH3})
 	stdConfig, err := tlsConfig.STDConfig()
 	if err != nil {
 		return nil, err
@@ -86,15 +94,14 @@ func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options
 			host = options.Server
 		}
 	}
-	destinationURL := url.URL{
-		Scheme: "https",
-		Host:   host,
-	}
-	if destinationURL.Host == "" {
-		destinationURL.Host = options.Server
-	}
+	destinationAddress := M.ParseSocksaddrHostPort(host, options.ServerPort)
+	destinationURL := url.URL{Scheme: "https"}
 	if options.ServerPort != 0 && options.ServerPort != 443 {
-		destinationURL.Host = net.JoinHostPort(destinationURL.Host, strconv.Itoa(int(options.ServerPort)))
+		destinationURL.Host = destinationAddress.String()
+	} else if destinationAddress.IsIPv6() {
+		destinationURL.Host = "[" + destinationAddress.AddrString() + "]"
+	} else {
+		destinationURL.Host = destinationAddress.AddrString()
 	}
 	path := options.Path
 	if path == "" {
@@ -159,7 +166,7 @@ func (e *dnsHTTP3Epoch) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 func (e *dnsHTTP3Epoch) RuntimeCloseAndWait() error { return e.boundary.RuntimeCloseAndWait() }
 func (t *HTTP3Transport) newTransport() *dnsHTTP3Epoch {
-	inner := &http3.Transport{TLSClientConfig: t.tlsConfig.Clone()}
+	inner := &http3.Transport{TLSClientConfig: t.tlsConfig.Clone(), QUICConfig: &quic.Config{InitialPacketSize: 1200}}
 	e := &dnsHTTP3Epoch{transport: inner}
 	e.boundary = httpclient.NewRuntimeTransportBoundary(inner.Close)
 	inner.Dial = func(ctx context.Context, _ string, config *tls.STDConfig, quicConfig *quic.Config) (*quic.Conn, error) {
@@ -178,7 +185,7 @@ func (t *HTTP3Transport) newTransport() *dnsHTTP3Epoch {
 		if err != nil {
 			return nil, err
 		}
-		session, err := httpclient.DialRuntimeQUIC(ctx, raw, config, quicConfig, e.boundary.RecordClose)
+		session, err := httpclient.DialRuntimeQUIC(ctx, raw, config, quicConfig, nil, e.boundary.RecordClose)
 		if err != nil {
 			return nil, err
 		}

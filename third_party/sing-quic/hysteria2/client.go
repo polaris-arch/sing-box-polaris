@@ -337,6 +337,16 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 	}
 }
 
+func (c *Client) packetCodec() quic.PacketCodec {
+	if c.geckoPassword != "" {
+		return NewGeckoCodec([]byte(c.geckoPassword), c.geckoMinPacketSize, c.geckoMaxPacketSize)
+	}
+	if c.salamanderPassword != "" {
+		return NewSalamanderCodec([]byte(c.salamanderPassword))
+	}
+	return nil
+}
+
 func (c *Client) offerNew(ctx context.Context, firstDialDone func(net.Conn, error)) (*clientQUICConnection, error) {
 	hopCtx := c.ctx
 	if hopCtx == nil {
@@ -367,16 +377,7 @@ func (c *Client) offerNew(ctx context.Context, firstDialDone func(net.Conn, erro
 		} else {
 			udpConn, err = c.dialer.DialContext(hopCtx, "udp", serverAddr)
 		}
-		if err != nil {
-			return nil, err
-		}
-		if c.geckoPassword == "" && c.salamanderPassword == "" {
-			return udpConn, nil
-		}
-		if c.geckoPassword != "" {
-			return NewGeckoClientConn(udpConn, []byte(c.geckoPassword), c.geckoMinPacketSize, c.geckoMaxPacketSize), nil
-		}
-		return NewSalamanderClientConn(udpConn, []byte(c.salamanderPassword)), nil
+		return udpConn, err
 	}
 	var (
 		rawConn net.Conn
@@ -387,9 +388,6 @@ func (c *Client) offerNew(ctx context.Context, firstDialDone func(net.Conn, erro
 		if err != nil {
 			return nil, err
 		}
-		if c.geckoPassword != "" || c.salamanderPassword != "" {
-			qtls.SetDesiredBufferSizes(rawConn)
-		}
 	} else {
 		rawConn, err = hysteria.NewHopConn(dialFunc, c.serverAddr, c.serverPorts, c.hopInterval, c.hopIntervalMax)
 		if err != nil {
@@ -398,8 +396,9 @@ func (c *Client) offerNew(ctx context.Context, firstDialDone func(net.Conn, erro
 	}
 	rawConn = &clientCancelableConn{Conn: rawConn, cancel: cancelHop}
 	hopAdopted = true
+	codec := c.packetCodec()
 	return c.authenticateAndWrap(ctx, rawConn, func(quicConnPtr **quic.Conn) (http.RoundTripper, error) {
-		return qtls.CreateTransport(rawConn, quicConnPtr, c.tlsConfig, c.quicConfig)
+		return qtls.CreateTransport(rawConn, quicConnPtr, c.tlsConfig, c.quicConfig, codec)
 	})
 }
 
@@ -499,22 +498,15 @@ func (c *Client) offerNewRealm(ctx context.Context, families []*realmFamilyConn)
 		}
 	}
 	packetConn := winner.conn
-	if c.geckoPassword != "" || c.salamanderPassword != "" {
-		qtls.SetDesiredBufferSizes(packetConn)
-	}
-	if c.geckoPassword != "" {
-		packetConn = NewGeckoConn(packetConn, []byte(c.geckoPassword), c.geckoMinPacketSize, c.geckoMaxPacketSize)
-	} else if c.salamanderPassword != "" {
-		packetConn = NewSalamanderConn(packetConn, []byte(c.salamanderPassword))
-	}
 	packetConn = &realmSessionPacketConn{PacketConn: packetConn, session: session}
 	peerAddr := M.SocksaddrFromNetIP(punchResult.PeerAddr)
+	codec := c.packetCodec()
 	var conn *clientQUICConnection
 	if c.realmHooks != nil && c.realmHooks.authenticate != nil {
-		conn, err = c.realmHooks.authenticate(ctx, packetConn, peerAddr.UDPAddr())
+		conn, err = c.realmHooks.authenticate(ctx, packetConn, peerAddr.UDPAddr(), codec)
 	} else {
 		conn, err = c.authenticateAndWrap(ctx, packetConn, func(quicConnPtr **quic.Conn) (http.RoundTripper, error) {
-			return qtls.CreatePacketTransport(packetConn, peerAddr.UDPAddr(), quicConnPtr, c.tlsConfig, c.quicConfig)
+			return qtls.CreatePacketTransport(packetConn, peerAddr.UDPAddr(), quicConnPtr, c.tlsConfig, c.quicConfig, codec)
 		})
 	}
 	if err != nil {

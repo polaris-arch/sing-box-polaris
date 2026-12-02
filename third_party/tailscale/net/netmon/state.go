@@ -57,14 +57,16 @@ func isProblematicInterface(nif *net.Interface) bool {
 // it will return any IPv4 linklocal or IPv6 unique local addresses because we
 // know of environments where these are used with NAT to provide connectivity.
 func LocalAddresses() (regular, loopback []netip.Addr, err error) {
- return localAddresses(netInterfaces)
+	return localAddresses(netInterfaces)
 }
 
 // LocalAddresses uses the exact monitor owner's interface source.
 func (m *Monitor) LocalAddresses() (regular, loopback []netip.Addr, err error) {
- enumerate := m.hooks.Interfaces
- if enumerate == nil { enumerate = netInterfaces }
- return localAddresses(enumerate)
+	enumerate := m.hooks.Interfaces
+	if enumerate == nil {
+		enumerate = netInterfaces
+	}
+	return localAddresses(enumerate)
 }
 
 func localAddresses(enumerate func() ([]Interface, error)) (regular, loopback []netip.Addr, err error) {
@@ -429,7 +431,7 @@ func (s *State) HasIP(ip netip.Addr) bool {
 	}
 	for _, pv := range s.InterfaceIPs {
 		for _, p := range pv {
-			if p.Contains(ip) {
+			if p.Addr() == ip {
 				return true
 			}
 		}
@@ -599,18 +601,22 @@ var getPAC func() string
 // It does not set the returned State.IsExpensive. The caller can populate that.
 //
 // optTSInterfaceName is the name of the Tailscale interface, if known.
-func getState(optTSInterfaceName string) (*State, error) {
- return getStateWithInterfaces(optTSInterfaceName, nil)
+func getState(optTSInterfaceName string, getDefaultRoute func() (DefaultRouteDetails, error)) (*State, error) {
+	return getStateWithInterfaces(optTSInterfaceName, nil, getDefaultRoute)
 }
 
 func foreachInterfaceWith(enumerate func() ([]Interface, error), fn func(Interface, []netip.Prefix)) error {
- if enumerate == nil { return ForeachInterface(fn) }
- interfaces, err := enumerate()
- if err != nil { return err }
- return InterfaceList(interfaces).ForeachInterface(fn)
+	if enumerate == nil {
+		return ForeachInterface(fn)
+	}
+	interfaces, err := enumerate()
+	if err != nil {
+		return err
+	}
+	return InterfaceList(interfaces).ForeachInterface(fn)
 }
 
-func getStateWithInterfaces(optTSInterfaceName string, enumerate func() ([]Interface, error)) (*State, error) {
+func getStateWithInterfaces(optTSInterfaceName string, enumerate func() ([]Interface, error), getDefaultRoute func() (DefaultRouteDetails, error)) (*State, error) {
 	s := &State{
 		InterfaceIPs: make(map[string][]netip.Prefix),
 		Interface:    make(map[string]Interface),
@@ -641,7 +647,10 @@ func getStateWithInterfaces(optTSInterfaceName string, enumerate func() ([]Inter
 		return nil, err
 	}
 
-	dr, _ := DefaultRoute()
+	if getDefaultRoute == nil {
+		getDefaultRoute = DefaultRoute
+	}
+	dr, _ := getDefaultRoute()
 	s.DefaultRouteInterface = dr.InterfaceName
 
 	// Populate description (for Windows, primarily) if present.
@@ -845,6 +854,14 @@ func RegisterInterfaceGetter(getInterfaces func() ([]Interface, error)) {
 	altNetInterfaces = getInterfaces
 }
 
+// HookInterfacesFallback is a hook for the androidbin feature to
+// provide a last-resort interface list when the OS denies
+// net.Interfaces to the process, as Android does to app UIDs. It is
+// consulted only when no getter was registered with
+// RegisterInterfaceGetter and net.Interfaces failed; if it returns an
+// error, the net.Interfaces error is returned instead.
+var HookInterfacesFallback feature.Hook[func() ([]Interface, error)]
+
 // InterfaceList is a list of interfaces on the machine.
 type InterfaceList []Interface
 
@@ -864,6 +881,11 @@ func netInterfaces() ([]Interface, error) {
 	}
 	ifs, err := net.Interfaces()
 	if err != nil {
+		if f, ok := HookInterfacesFallback.GetOk(); ok {
+			if ret, err := f(); err == nil {
+				return ret, nil
+			}
+		}
 		return nil, err
 	}
 	ret := make([]Interface, len(ifs))

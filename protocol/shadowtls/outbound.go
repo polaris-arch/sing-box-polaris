@@ -41,9 +41,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Version == 0 {
 		options.Version = 1
 	}
-
-	if options.Version == 3 && options.TLS.ECH != nil && options.TLS.ECH.Enabled {
-		return nil, E.New("ShadowTLS session ID authentication cannot be combined with real ECH")
+	if options.Version != 2 && options.TLS.ECH != nil && options.TLS.ECH.Enabled {
+		return nil, E.New("ECH is only supported in ShadowTLS v2")
 	}
 
 	tlsOptions := *options.TLS
@@ -51,7 +50,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		tlsOptions.MinVersion = "1.2"
 		tlsOptions.MaxVersion = "1.2"
 	}
-	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, tlsOptions)
+	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
+		Context:        ctx,
+		Logger:         logger,
+		ServerAddress:  options.Server,
+		Options:        tlsOptions,
+		DomainResolver: options.DomainResolver,
+	})
 	if err != nil {
 		return nil, err
 	}

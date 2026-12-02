@@ -57,6 +57,8 @@ func (c *runtimeOwnedConn) Close() error {
 	return nil
 }
 
+func (*runtimeOwnedConn) SetWriteDeadline(time.Time) error { return nil }
+
 // Observe only the fixture identity through the production wrappers. All I/O
 // and Close still use the wrapped connection so cleanup ownership is exercised.
 func runtimeFixtureConn(conn net.Conn) *runtimeOwnedConn {

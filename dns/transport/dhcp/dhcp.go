@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/dns/transport/lifecycle"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
@@ -31,7 +33,6 @@ import (
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	mDNS "github.com/miekg/dns"
-	"golang.org/x/exp/slices"
 )
 
 func RegisterTransport(registry *dns.TransportRegistry) {
@@ -76,7 +77,7 @@ type Transport struct {
 	refresh           lifecycle.CoalescedRefresh
 	refreshAccess     sync.Mutex
 	savedState        atomic.Pointer[transportState]
-	ndots             int
+	bindInterface     atomic.Pointer[control.Interface]
 	attempts          int
 	optional          bool
 }
@@ -103,7 +104,6 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 		networkManager:    service.FromContext[adapter.NetworkManager](ctx),
 		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
 		interfaceName:     options.Interface,
-		ndots:             1,
 		attempts:          2,
 	}
 	t.initRuntime()
@@ -122,7 +122,6 @@ func NewRawTransport(transportAdapter dns.TransportAdapter, ctx context.Context,
 		logger:            logger,
 		networkManager:    service.FromContext[adapter.NetworkManager](ctx),
 		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
-		ndots:             1,
 		attempts:          2,
 		optional:          true,
 	}
@@ -158,6 +157,13 @@ func (t *Transport) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 			t.interfaceUpdated(t.producerCtx)
 		})
 		t.unregister = func() { interfaceMonitor.UnregisterCallback(interfaceCallback) }
+	} else {
+		interfaceFinder := t.networkManager.InterfaceFinder()
+		if bound, err := interfaceFinder.ByName(t.interfaceName); err == nil && bound.Flags&net.FlagUp != 0 {
+			t.bindInterface.Store(bound)
+		}
+		callback := interfaceFinder.RegisterInterfaceUpdateCallback(t.notifyBindInterfaceUpdate)
+		t.unregister = func() { interfaceFinder.UnregisterInterfaceUpdateCallback(callback) }
 	}
 	t.producers.Go(func() {
 		err := t.fetch(t.producerCtx)
@@ -285,15 +291,7 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 		originalCallback(response, err)
 	}
 	state := t.savedState.Load()
-	if state == nil {
-		go t.exchangeCold(ctx, message, callback)
-		return
-	}
-	if state.lastError != nil {
-		callback(nil, E.Cause(state.lastError, "dhcp: fetch DNS servers"))
-		return
-	}
-	if len(state.serverTransports) == 0 {
+	if state == nil || state.lastError != nil || len(state.serverTransports) == 0 {
 		go t.exchangeCold(ctx, message, callback)
 		return
 	}
@@ -346,9 +344,10 @@ func (t *Transport) fetch(ctx context.Context) error {
 	state := t.savedState.Load()
 	if state != nil {
 		if state.lastError != nil {
-			return state.lastError
-		}
-		if time.Since(state.updatedAt) < C.DHCPTTL {
+			if time.Since(state.updatedAt) < C.DHCPTimeout {
+				return state.lastError
+			}
+		} else if time.Since(state.updatedAt) < C.DHCPTTL {
 			return nil
 		}
 	}
@@ -357,9 +356,10 @@ func (t *Transport) fetch(ctx context.Context) error {
 	state = t.savedState.Load()
 	if state != nil {
 		if state.lastError != nil {
-			return state.lastError
-		}
-		if time.Since(state.updatedAt) < C.DHCPTTL {
+			if time.Since(state.updatedAt) < C.DHCPTimeout {
+				return state.lastError
+			}
+		} else if time.Since(state.updatedAt) < C.DHCPTTL {
 			return nil
 		}
 	}
@@ -415,7 +415,14 @@ func (t *Transport) fetchInterface() (*control.Interface, error) {
 			return defaultInterface, nil
 		}
 	} else {
-		return t.networkManager.InterfaceFinder().ByName(t.interfaceName)
+		iface, err := t.networkManager.InterfaceFinder().ByName(t.interfaceName)
+		if err != nil {
+			return nil, err
+		}
+		if iface.Flags&net.FlagUp == 0 {
+			return nil, E.New("interface ", t.interfaceName, " is down")
+		}
+		return iface, nil
 	}
 }
 
@@ -465,6 +472,19 @@ func (t *Transport) storeFailureLocked(err error) {
 		newState.serverScope = previousState.serverScope
 	}
 	t.storeState(newState)
+}
+
+func (t *Transport) notifyBindInterfaceUpdate(interfaces []control.Interface) {
+	var next *control.Interface
+	for _, candidate := range interfaces {
+		if candidate.Name == t.interfaceName && candidate.Flags&net.FlagUp != 0 {
+			next = &candidate
+			break
+		}
+	}
+	if tun.InterfaceChanged(t.bindInterface.Swap(next), next) {
+		t.requestRefresh()
+	}
 }
 
 func (t *Transport) interfaceUpdated(context.Context) {
@@ -526,10 +546,10 @@ func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface)
 		return err
 	}
 
-	return t.fetchServersResponse(iface, packetConn, discovery.TransactionID)
+	return t.fetchServersResponse(ctx, iface, packetConn, discovery.TransactionID)
 }
 
-func (t *Transport) fetchServersResponse(iface *control.Interface, packetConn net.PacketConn, transactionID dhcpv4.TransactionID) error {
+func (t *Transport) fetchServersResponse(ctx context.Context, iface *control.Interface, packetConn net.PacketConn, transactionID dhcpv4.TransactionID) error {
 	buffer := buf.NewSize(dhcpv4.MaxMessageSize)
 	defer buffer.Release()
 
@@ -559,6 +579,9 @@ func (t *Transport) fetchServersResponse(iface *control.Interface, packetConn ne
 			continue
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return t.recreateServersLocked(iface, dhcpPacket)
 	}
 }

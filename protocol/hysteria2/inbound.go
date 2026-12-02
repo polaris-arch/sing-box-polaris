@@ -217,15 +217,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 	}
 	if runtime != nil {
-		obfsEnabled := geckoPassword != "" || salamanderPassword != ""
 		inbound.protocolTLS = runtimeingress.NewQUICServerTLS(tlsConfig, runtimeingress.QUICServerTLSOptions{
-			Listener:                         inbound.listener,
-			Context:                          runtime.ctx,
-			Failed:                           runtime.failed,
-			RecordFailure:                    runtime.record,
-			RunTask:                          runtime.runTask,
-			DisableVersionNegotiationPackets: obfsEnabled,
-			StatelessReset:                   !obfsEnabled,
+			Listener:      inbound.listener,
+			Context:       runtime.ctx,
+			Failed:        runtime.failed,
+			RecordFailure: runtime.record,
+			RunTask:       runtime.runTask,
 		})
 		tlsConfig = inbound.protocolTLS
 		masqueradeHandler = runtime.wrapHTTPHandler(masqueradeHandler)

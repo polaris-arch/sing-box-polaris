@@ -38,6 +38,8 @@ type session struct {
 	reader         *std_bufio.Reader
 	handler        sessionHandler
 	packetHeadroom func() int
+	stopClose      func() bool
+	closed         chan struct{}
 	writeAccess    sync.Mutex
 }
 
@@ -53,20 +55,20 @@ func newSession(ctx context.Context, stream io.ReadWriteCloser, handler sessionH
 		handler:        handler,
 		packetHeadroom: packetHeadroom,
 	}
+	current.closed = make(chan struct{})
+	current.stopClose = context.AfterFunc(sessionCtx, func() {
+		defer close(current.closed)
+		stream.Close()
+	})
 	return current
 }
 
 func (s *session) run(setup func() error) error {
-	closed := make(chan struct{})
-	stop := context.AfterFunc(s.ctx, func() {
-		defer close(closed)
-		s.stream.Close()
-	})
-	defer stop()
+	defer s.stopClose()
 	if setup != nil {
 		if err := setup(); err != nil {
 			s.cancel(err)
-			<-closed
+			<-s.closed
 			return context.Cause(s.ctx)
 		}
 	}
@@ -76,7 +78,7 @@ func (s *session) run(setup func() error) error {
 	}
 	err := s.loopCapsule()
 	s.cancel(err)
-	<-closed
+	<-s.closed
 	loops.Wait()
 	return context.Cause(s.ctx)
 }

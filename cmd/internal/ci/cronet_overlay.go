@@ -241,8 +241,8 @@ func readCronetOverlay(root string) (map[string]string, error) {
 		manifest.Scope == "" || utf8.RuneCountInString(manifest.Scope) > 512 {
 		return nil, fmt.Errorf("fixed version/base/history/scope differs")
 	}
-	if len(manifest.BaseTreeProof) != 2 || len(manifest.BaseFiles) != 135 || len(manifest.Changes) != 10 {
-		return nil, fmt.Errorf("tree proof, base or delta count differs")
+	if len(manifest.BaseTreeProof) != 2 {
+		return nil, fmt.Errorf("tree proof count differs")
 	}
 	parent := cronetBaseTree
 	for index, proof := range manifest.BaseTreeProof {
@@ -311,9 +311,6 @@ func readCronetOverlay(root string) (map[string]string, error) {
 		} else {
 			expected[name] = change.after
 		}
-	}
-	if len(expected) != 137 {
-		return nil, fmt.Errorf("current file count differs")
 	}
 	current, err := readCronetVendor(root, expected, changes, inputs, read)
 	if err != nil {

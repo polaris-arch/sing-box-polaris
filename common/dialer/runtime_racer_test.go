@@ -167,7 +167,7 @@ func TestRuntimeAddressRaceRetainsLosingConnectionClose(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}}
-	conn, err := DialParallelNetwork(ctx, runtimeSerialInterfaceDialer{dialer}, "tcp", M.Socksaddr{Fqdn: "example.org", Port: 443}, []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}, false, nil, nil, nil, time.Nanosecond)
+	conn, err := dialParallelAddresses(ctx, nil, dialer, "tcp", M.Socksaddr{Fqdn: "example.org", Port: 443}, []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}, time.Nanosecond)
 	if err != nil || conn != winner {
 		t.Fatalf("winning result: %v %v", conn, err)
 	}

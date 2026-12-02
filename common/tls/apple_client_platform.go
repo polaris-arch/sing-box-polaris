@@ -69,7 +69,7 @@ func (c *appleClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) 
 
 	var dupFD int
 	controlErr := syscallConn.Control(func(fd uintptr) {
-		dupFD, err = unix.Dup(int(fd))
+		dupFD, err = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
 	})
 	if controlErr != nil {
 		return nil, E.Cause(controlErr, "access raw connection")

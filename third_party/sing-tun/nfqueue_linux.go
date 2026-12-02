@@ -8,28 +8,106 @@ import (
 	"sync/atomic"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/mdlayher/netlink"
+	"go4.org/netipx"
 	"golang.org/x/sys/unix"
 )
 
+type nfqueueAddressFilter struct {
+	hasInclude4 bool
+	include4    *netipx.IPSet
+	hasInclude6 bool
+	include6    *netipx.IPSet
+	exclude4    *netipx.IPSet
+	exclude6    *netipx.IPSet
+}
+
+func buildNFQueueAddressFilter(addresses routeAddresses) (*nfqueueAddressFilter, error) {
+	buildSet := func(prefixes []netip.Prefix) (*netipx.IPSet, error) {
+		if len(prefixes) == 0 {
+			return nil, nil
+		}
+		var builder netipx.IPSetBuilder
+		for _, prefix := range prefixes {
+			builder.AddPrefix(prefix)
+		}
+		return builder.IPSet()
+	}
+	include4, err := buildSet(addresses.include4)
+	if err != nil {
+		return nil, err
+	}
+	include6, err := buildSet(addresses.include6)
+	if err != nil {
+		return nil, err
+	}
+	exclude4, err := buildSet(addresses.exclude4)
+	if err != nil {
+		return nil, err
+	}
+	exclude6, err := buildSet(addresses.exclude6)
+	if err != nil {
+		return nil, err
+	}
+	return &nfqueueAddressFilter{
+		hasInclude4: len(addresses.include4) > 0,
+		include4:    include4,
+		hasInclude6: len(addresses.include6) > 0,
+		include6:    include6,
+		exclude4:    exclude4,
+		exclude6:    exclude6,
+	}, nil
+}
+
+func (f *nfqueueAddressFilter) allow(destination netip.Addr) bool {
+	destination = destination.Unmap()
+	if destination.Is4() {
+		if f.hasInclude4 && (f.include4 == nil || !f.include4.Contains(destination)) {
+			return false
+		}
+		if f.exclude4 != nil && f.exclude4.Contains(destination) {
+			return false
+		}
+		return true
+	}
+	if f.hasInclude6 && (f.include6 == nil || !f.include6.Contains(destination)) {
+		return false
+	}
+	if f.exclude6 != nil && f.exclude6.Contains(destination) {
+		return false
+	}
+	return true
+}
+
 type nfqueueHandler struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	handler        AutoRedirectHandler
-	logger         logger.Logger
-	nfq            *nfqueue.Nfqueue
-	queue          uint16
-	inputMark      uint32
-	outputMark     uint32
-	resetMark      uint32
-	tproxyMark     uint32
-	markMask       uint32
-	repeatOnAccept bool
-	closed         atomic.Bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	handler         AutoRedirectHandler
+	tunOptions      *Options
+	interfaceFinder control.InterfaceFinder
+	dnsServer4      netip.Addr
+	dnsServer6      netip.Addr
+	addressFilter   atomic.Pointer[nfqueueAddressFilter]
+	logger          logger.Logger
+	nfq             *nfqueue.Nfqueue
+	queue           uint16
+	inputMark       uint32
+	outputMark      uint32
+	resetMark       uint32
+	tproxyMark      uint32
+	markMask        func(mark uint32) uint32
+	repeatOnAccept  bool
+	closed          atomic.Bool
+}
+
+type queuedPacket struct {
+	id   uint32
+	mark uint32
 }
 
 func (h *nfqueueHandler) acceptVerdict(packet preMatchPacket) (verdict int, mark uint32) {
@@ -48,20 +126,12 @@ func (h *nfqueueHandler) acceptVerdict(packet preMatchPacket) (verdict int, mark
 	return nfqueue.NfAccept, 0
 }
 
-func (h *nfqueueHandler) setVerdict(attr nfqueue.Attribute, verdict int, mark uint32) {
-	packetID := *attr.PacketID
+func (h *nfqueueHandler) setVerdict(queued queuedPacket, verdict int, mark uint32) {
 	var err error
 	if mark != 0 {
-		if h.markMask != 0 {
-			var originalMark uint32
-			if attr.Mark != nil {
-				originalMark = *attr.Mark
-			}
-			mark = originalMark&^h.markMask | mark
-		}
-		err = h.nfq.SetVerdictWithOption(packetID, verdict, nfqueue.WithMark(mark))
+		err = h.nfq.SetVerdictWithOption(queued.id, verdict, nfqueue.WithMark(queued.mark&^h.markMask(mark)|mark))
 	} else {
-		err = h.nfq.SetVerdict(packetID, verdict)
+		err = h.nfq.SetVerdict(queued.id, verdict)
 	}
 	if err != nil && !h.closed.Load() && h.ctx.Err() == nil {
 		h.logger.Trace(E.Cause(err, "set verdict"))
@@ -91,6 +161,7 @@ func (h *nfqueueHandler) Start() error {
 		return E.Cause(err, "set nfqueue option")
 	}
 
+	h.nfq = nfq
 	err = nfq.RegisterWithErrorFunc(h.ctx, h.handlePacket, func(e error) int {
 		if h.ctx.Err() != nil {
 			return 1
@@ -100,10 +171,9 @@ func (h *nfqueueHandler) Start() error {
 	})
 	if err != nil {
 		nfq.Close()
+		h.nfq = nil
 		return E.Cause(err, "register nfqueue")
 	}
-
-	h.nfq = nfq
 	return nil
 }
 
@@ -163,10 +233,6 @@ func parsePreMatchPacket(packet []byte) (preMatchPacket, bool) {
 			return preMatchPacket{}, false
 		}
 		tcpHdr := header.TCP(transport)
-		flags := tcpHdr.Flags()
-		if !flags.Contains(header.TCPFlagSyn) || flags.Contains(header.TCPFlagAck) {
-			return preMatchPacket{}, false
-		}
 		parsed.source = netip.AddrPortFrom(source, tcpHdr.SourcePort())
 		parsed.destination = netip.AddrPortFrom(destination, tcpHdr.DestinationPort())
 	case uint8(header.UDPProtocolNumber):
@@ -265,44 +331,64 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 		return 0
 	}
 
-	payload := *attr.Payload
+	queued := queuedPacket{id: *attr.PacketID}
+	if attr.Mark != nil {
+		queued.mark = *attr.Mark
+	}
 
-	packet, loaded := parsePreMatchPacket(payload)
+	packet, loaded := parsePreMatchPacket(*attr.Payload)
 	if !loaded {
-		h.setVerdict(attr, nfqueue.NfAccept, 0)
+		h.setVerdict(queued, nfqueue.NfAccept, 0)
+		return 0
+	}
+	if filter := h.addressFilter.Load(); filter != nil && !filter.allow(packet.destination.Addr()) {
+		h.setVerdict(queued, nfqueue.NfRepeat, h.outputMark)
 		return 0
 	}
 
+	judgeDestination := packet.destination
+	if (packet.protocol == uint8(header.TCPProtocolNumber) || packet.protocol == uint8(header.UDPProtocolNumber)) && packet.destination.Port() == 53 {
+		sourceAddr := packet.source.Addr().Unmap()
+		if sourceAddr.Is4() {
+			if h.dnsServer4.IsValid() && isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
+				judgeDestination = netip.AddrPortFrom(h.dnsServer4, 53)
+			}
+		} else if h.dnsServer6.IsValid() && isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
+			judgeDestination = netip.AddrPortFrom(h.dnsServer6, 53)
+		}
+	}
 	verdict := h.handler.JudgeFlow(
 		packet.protocol,
 		packet.source,
-		packet.destination,
+		judgeDestination,
 		packet.firstPacket,
 	)
+	h.applyVerdict(queued, packet, verdict.ClassifyAndRelease())
+	return 0
+}
 
-	switch verdict.ClassifyAndRelease() {
+func (h *nfqueueHandler) applyVerdict(queued queuedPacket, packet preMatchPacket, action FlowAction) {
+	switch action {
 	case ActionBypass:
-		h.setVerdict(attr, nfqueue.NfRepeat, h.outputMark)
+		h.setVerdict(queued, nfqueue.NfRepeat, h.outputMark)
 	case ActionReject:
 		if packet.protocol == uint8(unix.IPPROTO_TCP) {
-			h.setVerdict(attr, nfqueue.NfRepeat, h.resetMark)
+			h.setVerdict(queued, nfqueue.NfRepeat, h.resetMark)
 		} else {
-			h.setVerdict(attr, nfqueue.NfRepeat, h.inputMark)
+			h.setVerdict(queued, nfqueue.NfRepeat, h.inputMark)
 		}
 	case ActionDrop:
-		h.setVerdict(attr, nfqueue.NfDrop, 0)
+		h.setVerdict(queued, nfqueue.NfDrop, 0)
 	case ActionFlow, ActionHijackDNS:
-		h.setVerdict(attr, nfqueue.NfRepeat, h.inputMark)
+		h.setVerdict(queued, nfqueue.NfRepeat, h.inputMark)
 	default:
 		if packet.protocol == uint8(unix.IPPROTO_TCP) {
 			acceptVerdict, acceptMark := h.acceptVerdict(packet)
-			h.setVerdict(attr, acceptVerdict, acceptMark)
+			h.setVerdict(queued, acceptVerdict, acceptMark)
 		} else {
-			h.setVerdict(attr, nfqueue.NfRepeat, h.inputMark)
+			h.setVerdict(queued, nfqueue.NfRepeat, h.inputMark)
 		}
 	}
-
-	return 0
 }
 
 func (h *nfqueueHandler) Close() error {

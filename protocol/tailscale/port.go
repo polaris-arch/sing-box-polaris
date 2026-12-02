@@ -93,18 +93,23 @@ func (t *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination n
 	if err != nil {
 		return tun.FlowVerdict{Action: tun.ActionDrop}
 	}
+	ctx := t.ctx
 	if b != nil {
+		ctx = adapter.ContextWithRuntimeResourceSource(owned, b.source)
 		defer func() {
 			verdict.Ownership = &runtimeBindingFlow{inner: verdict.Ownership, binding: b, owned: owned, release: release}
 		}()
 	}
-	return child.judgeFlowBound(routeRouter, inboundTag, network, source, destination, firstPacket)
+	return child.judgeFlowBound(ctx, routeRouter, inboundTag, network, source, destination, firstPacket)
 }
 
-func (t *Endpoint) judgeFlowBound(routeRouter adapter.Router, inboundTag string, network uint8, source, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+func (t *Endpoint) judgeFlowBound(ctx context.Context, routeRouter adapter.Router, inboundTag string, network uint8, source, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	inet4Address, inet6Address := t.PortAddresses()
 	if destination.Addr() == inet4Address || destination.Addr() == inet6Address {
-		return tun.FlowVerdict{Action: tun.ActionAccept}
+		if t.systemInterface {
+			return tun.FlowVerdict{Action: tun.ActionAccept}
+		}
+		return adapter.JudgeHostFlow(ctx, routeRouter, t.network, t.logger, network, source, destination)
 	}
 	if t.started.Load() {
 		tsFilter := t.wgEngine.GetFilter()

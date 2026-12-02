@@ -9,8 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
-	"syscall"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -20,6 +18,9 @@ import (
 	"github.com/sagernet/sing-box/service/powerreport"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/pipe"
 	"github.com/sagernet/sing/service"
 
 	"google.golang.org/grpc"
@@ -92,7 +93,6 @@ func newCommandServer(handler CommandServerHandler, platformInterface PlatformIn
 	service.MustRegister[*powerreport.Manager](ctx, powerManager)
 	platformWrapper := &platformInterfaceWrapper{
 		iif:                  platformInterface,
-		useProcFS:            platformInterface.UseProcFS(),
 		powerManager:         powerManager,
 		androidTailscaleHost: runtime.GOOS == "android",
 	}
@@ -215,23 +215,10 @@ func (s *CommandServer) Start() error {
 	if sCommandServerListenPort == 0 {
 		sockPath := filepath.Join(sBasePath, "command.sock")
 		os.Remove(sockPath)
-		for range 30 {
-			listener, err = net.ListenUnix("unix", &net.UnixAddr{
-				Name: sockPath,
-				Net:  "unix",
-			})
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, syscall.EROFS) {
-				break
-			}
-			select {
-			case <-s.commandClosing:
-				return os.ErrClosed
-			case <-time.After(time.Second):
-			}
-		}
+		listener, err = net.ListenUnix("unix", &net.UnixAddr{
+			Name: sockPath,
+			Net:  "unix",
+		})
 		if err != nil {
 			return E.Cause(err, "listen command server")
 		}
@@ -480,6 +467,88 @@ func (s *CommandServer) UpdateWIFIState() {
 	instance.Box().Network().UpdateWIFIState(context.Background())
 }
 
+func (s *CommandServer) NewHTTPClient() HTTPClient {
+	client := NewHTTPClient().(*httpClient)
+	client.tunneled = true
+	client.transport.DialContext = s.dialContext
+	return client
+}
+
+func (s *CommandServer) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	instance, err := s.StartedService.WaitStartedInstance(ctx)
+	if err != nil {
+		return nil, E.Cause(err, "libbox: wait for service")
+	}
+	input, output := pipe.Pipe()
+	clientConn := &routedClientConn{Conn: input}
+	go instance.Box().Router().RouteConnectionEx(log.ContextWithNewID(instance.Context()), &routedConn{Conn: output, clientConn: clientConn}, adapter.InboundContext{
+		Network:     N.NetworkTCP,
+		Destination: M.ParseSocksaddr(addr),
+	}, func(error) {})
+	return clientConn, nil
+}
+
+type routedClientConn struct {
+	net.Conn
+	access   sync.Mutex
+	routeErr error
+}
+
+func (c *routedClientConn) closeWithError(err error) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.routeErr == nil {
+		c.routeErr = err
+	}
+}
+
+func (c *routedClientConn) wrapError(err error) error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.routeErr != nil {
+		return E.Cause(c.routeErr, "libbox: route connection")
+	}
+	return err
+}
+
+func (c *routedClientConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		err = c.wrapError(err)
+	}
+	return n, err
+}
+
+func (c *routedClientConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		err = c.wrapError(err)
+	}
+	return n, err
+}
+
+type routedConn struct {
+	net.Conn
+	clientConn *routedClientConn
+}
+
+func (c *routedConn) HandshakeFailure(err error) error {
+	c.clientConn.closeWithError(err)
+	return nil
+}
+
+func (c *routedConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *routedConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *routedConn) Upstream() any {
+	return c.Conn
+}
+
 type platformHandler CommandServer
 
 func (h *platformHandler) ServiceStop() error {
@@ -528,3 +597,9 @@ func (s *CommandServer) ExportTailscaleStoreRetirement() string {
 func (s *CommandServer) ExportTailscaleDirectoryRetirement() string {
 	return s.StartedService.ExportTailscaleDirectoryRetirement()
 }
+
+var (
+	_ N.HandshakeFailure   = (*routedConn)(nil)
+	_ N.ReaderWithUpstream = (*routedConn)(nil)
+	_ N.WriterWithUpstream = (*routedConn)(nil)
+)

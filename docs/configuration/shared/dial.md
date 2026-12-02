@@ -212,7 +212,7 @@ place node domain rules before probe inbound rules that use that node as an exit
 | Outbound/Endpoints | Effected domains         |
 |--------------------|--------------------------|
 | `direct`           | Domain in request        | 
-| others             | Domain in server address |
+| others             | Domain in server address, domain of the ECH config query |
 
 #### network_strategy
 
@@ -293,8 +293,8 @@ Available values: `prefer_ipv4`, `prefer_ipv6`, `ipv4_only`, `ipv6_only`.
 
 If set, the requested domain name will be resolved to IP before connect.
 
-| Outbound | Effected domains         | Fallback Value                            |
-|----------|--------------------------|-------------------------------------------|
-| `direct` | Domain in request        | Take `inbound.domain_strategy` if not set | 
-| others   | Domain in server address | /                                         |
+| Outbound | Effected domains         |
+|----------|--------------------------|
+| `direct` | Domain in request        |
+| others   | Domain in server address |
 

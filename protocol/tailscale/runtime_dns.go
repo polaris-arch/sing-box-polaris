@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
-	"slices"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -36,9 +35,8 @@ type (
 		begin            func(context.Context) (context.Context, func(), error)
 		fence            *outbound.RuntimeIOFence
 		routes           map[string][]adapter.DNSTransport
-		hosts            map[string][]netip.Addr
+		domains          tailnetDomains
 		magicHosts       resolver.MagicDNSHosts
-		searchDomains    []string
 		routePrefixes    []netip.Prefix
 		serverAddresses  []netip.Addr
 		defaultResolvers []adapter.DNSTransport
@@ -182,7 +180,7 @@ func (t *DNSTransport) reconfigureRuntimeDNS(child *Endpoint, route *router.Conf
 		return nil
 	}
 	snapshotContext, cancel := context.WithCancel(t.ctx)
-	snapshot := &runtimeDNSSnapshot{scope: adapter.NewScope(snapshotContext, t.logger), ctx: snapshotContext, cancel: cancel, carriers: outbound.NewRuntimeIOFenceSet(), fence: outbound.NewRuntimeIOFence(nil), routes: make(map[string][]adapter.DNSTransport), hosts: make(map[string][]netip.Addr), routePrefixes: buildRoutePrefixes(route), done: make(chan struct{})}
+	snapshot := &runtimeDNSSnapshot{scope: adapter.NewScope(snapshotContext, t.logger), ctx: snapshotContext, cancel: cancel, carriers: outbound.NewRuntimeIOFenceSet(), fence: outbound.NewRuntimeIOFence(nil), routes: make(map[string][]adapter.DNSTransport), domains: newTailnetDomains(config), routePrefixes: buildRoutePrefixes(route), done: make(chan struct{})}
 	// The dialer captures this logical generation and immutable routing table.
 	// A logical endpoint may attach only once; daily compensation detaches a new
 	// candidate and never reconstructs or retargets the old logical endpoint.
@@ -226,12 +224,6 @@ func (t *DNSTransport) reconfigureRuntimeDNS(child *Endpoint, route *router.Conf
 			}
 		}
 	}
-	for domain, addresses := range config.Hosts {
-		snapshot.hosts[domain.WithTrailingDot()] = slices.Clone(addresses)
-	}
-	for _, domain := range config.SearchDomains {
-		snapshot.searchDomains = append(snapshot.searchDomains, domain.WithTrailingDot())
-	}
 	for _, entry := range config.DefaultResolvers {
 		transport, err := t.createResolver(snapshot.scope, factory, entry, t.endpoint, &runtimeDNSDialer{snapshot: snapshot, base: t.endpoint})
 		if err != nil {
@@ -249,9 +241,8 @@ func (t *DNSTransport) reconfigureRuntimeDNS(child *Endpoint, route *router.Conf
 	r.mu.Unlock()
 	t.access.Lock()
 	t.routes = snapshot.routes
-	t.hosts = snapshot.hosts
+	t.domains = snapshot.domains
 	t.magicHosts = snapshot.magicHosts
-	t.searchDomains = snapshot.searchDomains
 	t.routePrefixes = snapshot.routePrefixes
 	t.serverAddresses = snapshot.serverAddresses
 	t.defaultResolvers = snapshot.defaultResolvers

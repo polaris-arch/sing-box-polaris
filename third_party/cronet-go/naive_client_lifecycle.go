@@ -1,6 +1,7 @@
 package cronet
 
 import (
+	"context"
 	"fmt"
 	"sync"
 )
@@ -19,16 +20,16 @@ func (c *NaiveClient) beginOperation() bool {
 	return true
 }
 
-func (c *NaiveClient) beginCallback() bool {
+func (c *NaiveClient) beginCallback() context.Context {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	state := clientState(c.state.Load())
 	if state != clientStateStarting && state != clientStateRunning {
-		return false
+		return nil
 	}
 	c.nativeOperations++
 	c.callbacks.Add(1)
-	return true
+	return c.dialContext
 }
 
 func (c *NaiveClient) idleLocked() bool {

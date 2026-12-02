@@ -17,11 +17,13 @@ import (
 )
 
 const (
-	visionModule      = "github.com/sagernet/sing-vmess"
-	visionVersion     = "v0.2.9-0.20260929152519-9b95ab8c9478"
-	visionPrefix      = "third_party/sing-vmess/"
-	visionBinding     = "release/dependency-sources/sing-vmess-replacement.json"
-	refractionVersion = "v1.8.3-0.20261006222701-ff1b50fbbe9a"
+	visionModule         = "github.com/sagernet/sing-vmess"
+	visionVersion        = "v0.2.9-0.20261130040717-f97239c0f17e"
+	visionUpstreamCommit = "f97239c0f17eb5f86b032be7631c423fd543227b"
+	visionUpstreamTree   = "c669621041b97e3f876fff810a628a886410a441"
+	visionPrefix         = "third_party/sing-vmess/"
+	visionBinding        = "release/dependency-sources/sing-vmess-replacement.json"
+	refractionVersion    = "v1.8.3-0.20261006222701-ff1b50fbbe9a"
 )
 
 type sourceRow struct {
@@ -172,7 +174,8 @@ func validateVisionSource(root string, diagnostics map[string]any) (map[string]a
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return nil, err
 	}
-	if manifest.Schema != "polaris-repository-module-replacement-v1" || manifest.Module != visionModule || manifest.UpstreamVersion != visionVersion || manifest.UpstreamCommit != "9b95ab8c9478f8e8ebe5758d325ec8cda8197c5c" || manifest.UpstreamTree != "a06b7a8c92405026f307860c7172765924209470" || manifest.ReplacementPath != "./third_party/sing-vmess" {
+	if manifest.Schema != "polaris-repository-module-replacement-v1" || manifest.Module != visionModule || manifest.UpstreamVersion != visionVersion ||
+		manifest.UpstreamCommit != visionUpstreamCommit || manifest.UpstreamTree != visionUpstreamTree || manifest.ReplacementPath != "./third_party/sing-vmess" {
 		return nil, fmt.Errorf("Vision source baseline differs")
 	}
 	module, err := os.ReadFile(filepath.Join(root, "go.mod"))

@@ -4,13 +4,13 @@ import (
 	"context"
 	"net"
 	"os"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -44,23 +44,33 @@ func (d *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (d *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	metadata.Destination = M.Socksaddr{}
-	conn = NewDNSStreamConn(conn)
+	err := N.ReportConnHandshakeSuccess(conn, conn)
+	if err != nil {
+		err = E.Cause(err, "report handshake success")
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		d.logger.ErrorContext(ctx, err)
+		return
+	}
 	ctx, queryRouter := adapter.RuntimeDNSCarrierContext(ctx, d.router)
-	for {
-		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
-		err := HandleStreamDNSRequest(ctx, queryRouter, conn, metadata)
-		if err != nil {
-			conn.Close()
-			if onClose != nil {
-				onClose(err)
-			}
-			return
-		}
+	err = NewDNSConnection(ctx, queryRouter, conn, metadata)
+	conn.Close()
+	if onClose != nil {
+		onClose(err)
 	}
 }
 
 func (d *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	err := N.ReportPacketConnHandshakeSuccess(conn, nil)
+	if err != nil {
+		err = E.Cause(err, "report handshake success")
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		d.logger.ErrorContext(ctx, err)
+		return
+	}
 	ctx, queryRouter := adapter.RuntimeDNSCarrierContext(ctx, d.router)
-	NewDNSPacketConnection(ctx, queryRouter, conn, nil, metadata)
+	err = NewDNSPacketConnection(ctx, queryRouter, conn, nil, metadata)
+	conn.Close()
+	if onClose != nil {
+		onClose(err)
+	}
 }

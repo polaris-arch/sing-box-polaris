@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,7 @@ import (
 	"github.com/sagernet/tailscale/ipn"
 	"github.com/sagernet/tailscale/ipn/ipnlocal"
 	tsDNS "github.com/sagernet/tailscale/net/dns"
+	nDNSResolver "github.com/sagernet/tailscale/net/dns/resolver"
 	"github.com/sagernet/tailscale/net/tsaddr"
 	tsTUN "github.com/sagernet/tailscale/net/tstun"
 	"github.com/sagernet/tailscale/tailcfg"
@@ -61,6 +63,7 @@ var (
 	_ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
 	_ adapter.Referrer                    = (*Endpoint)(nil)
+	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
 	_ tun.Port                            = (*Endpoint)(nil)
@@ -86,6 +89,7 @@ type Endpoint struct {
 	network                adapter.NetworkManager
 	platformInterface      adapter.PlatformInterface
 	detour                 string
+	binding                systemBinding
 	stateStore             *guardedStateStore
 	directory              *directoryOwner
 	directoryStartMu       sync.Mutex
@@ -99,12 +103,10 @@ type Endpoint struct {
 	reconfigAccess         sync.Mutex
 	sshReconfigHook        wgengine.ReconfigListener
 
-	cfg           *wgcfg.Config
-	routerCfg     *router.Config
-	dnsCfg        *tsDNS.Config
-	routeDomains  common.TypedValue[map[string]bool]
-	routeSuffixes common.TypedValue[[]string]
-	searchDomains atomic.Bool
+	cfg       *wgcfg.Config
+	routerCfg *router.Config
+	dnsCfg    *tsDNS.Config
+	domains   atomic.Pointer[tailnetDomains]
 
 	acceptRoutes               bool
 	exitNode                   string
@@ -122,6 +124,7 @@ type Endpoint struct {
 	onDemand          bool
 	suspendAccess     sync.Mutex
 	idleRequested     atomic.Bool
+	suspendPending    atomic.Bool
 	resumeDone        chan struct{}
 	resumePending     atomic.Bool
 	suspended         atomic.Bool
@@ -336,11 +339,11 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	return tailscaleEndpoint, nil
 }
 
-func (t *Endpoint) References() []string {
+func (t *Endpoint) References() ([]string, []string) {
 	if t.detour == "" {
-		return nil
+		return nil, nil
 	}
-	return []string{t.detour}
+	return []string{t.detour}, nil
 }
 
 func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -401,8 +404,10 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 	if err != nil {
 		return err
 	}
+	t.binding = binding
 	t.server.ControlFunc = binding.control
 	t.server.ListenPacketFunc = binding.listenPacket
+	t.server.DefaultRouteFunc = binding.defaultRoute
 	t.server.InterfacesFunc = binding.interfaces
 	if t.runtimePhysical != nil {
 		t.server.PacketListenerHook = t.runtimePhysical.packetListener
@@ -464,6 +469,11 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 	// This bounded coordinator seals all directory IO and retains the original
 	// shutdown worker after timeout. Construction cleanup also calls it.
 	scope.Add(t.closeDirectory)
+	unwatch := t.binding.watch(t.server.Sys().NetMon.Get())
+	scope.Add(func() error {
+		unwatch()
+		return nil
+	})
 	localBackend := t.server.ExportLocalBackend()
 	t.localBackend.Store(localBackend)
 	scope.Add(func() error {
@@ -750,6 +760,10 @@ func (t *Endpoint) Logout(ctx context.Context) error {
 	return nil
 }
 
+func (t *Endpoint) MultiplexEnabled() bool {
+	return true
+}
+
 func (t *Endpoint) InterfaceUpdated(ctx context.Context) {
 	if t.runtime != nil {
 		child, leave, err := t.runtimeChild(true)
@@ -784,23 +798,25 @@ func (t *Endpoint) SetKeepIdleConnections(keep bool) {
 		// Reference reconciliation must finish its native effect before observer
 		// Pause permits another logical binding to publish on this physical owner.
 		if keep {
+			child.idleRequested.Store(false)
 			if err = child.resume(child.ctx); err != nil {
 				child.logger.Error(E.Cause(err, "resume"))
 			}
 		} else {
-			child.idleRequested.Store(true)
-			child.suspendAccess.Lock()
-			child.suspendLocked()
-			child.suspendAccess.Unlock()
+			child.SetKeepIdleConnections(false)
 		}
 		child.waitRuntimeResumeCompletion()
 		return
 	}
 
-	t.idleRequested.Store(!keep)
+	wasIdleRequested := t.idleRequested.Swap(!keep)
 	if !keep {
 		t.suspendAccess.Lock()
-		t.suspendLocked()
+		if t.resumeDone == nil {
+			t.suspendLocked()
+		} else if !wasIdleRequested {
+			t.suspendPending.Store(true)
+		}
 		t.suspendAccess.Unlock()
 		return
 	}
@@ -839,11 +855,11 @@ func (t *Endpoint) requestResume() {
 }
 
 func (t *Endpoint) suspendIfRequested() {
-	if !t.idleRequested.Load() {
+	if !t.suspendPending.Load() {
 		return
 	}
 	t.suspendAccess.Lock()
-	if t.idleRequested.Load() {
+	if t.suspendPending.Load() && t.idleRequested.Load() {
 		t.suspendLocked()
 	}
 	t.suspendAccess.Unlock()
@@ -855,8 +871,10 @@ func (t *Endpoint) suspendLocked() {
 	}
 	localBackend := t.localBackend.Load()
 	if localBackend == nil || localBackend.State() != ipn.Running {
+		t.suspendPending.Store(true)
 		return
 	}
+	t.suspendPending.Store(false)
 	_, err := localBackend.EditPrefs(&ipn.MaskedPrefs{
 		WantRunning:    false,
 		WantRunningSet: true,
@@ -869,7 +887,6 @@ func (t *Endpoint) suspendLocked() {
 }
 
 func (t *Endpoint) resume(ctx context.Context) error {
-	t.idleRequested.Store(false)
 	if !t.suspended.Load() {
 		return nil
 	}
@@ -935,7 +952,7 @@ func (t *Endpoint) awaitRunning(localBackend *ipnlocal.LocalBackend, resumeDone 
 	t.resumeDone = nil
 	if running {
 		t.suspended.Store(false)
-		if t.idleRequested.Load() {
+		if t.suspendPending.Load() && t.idleRequested.Load() {
 			t.suspendLocked()
 		}
 	} else {
@@ -1182,26 +1199,19 @@ func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain stri
 		return child.PreferredDomain(metadata, domain)
 	}
 
-	routeDomains := t.routeDomains.Load()
-	if routeDomains == nil {
+	domains := t.domains.Load()
+	if domains == nil {
 		return false
 	}
-	domain = strings.ToLower(domain)
-	if routeDomains[domain] {
+	canonicalDomain := mDNS.CanonicalName(domain)
+	if slices.Contains(domains.searchDomains, canonicalDomain) {
 		return true
 	}
+	var magicHosts nDNSResolver.MagicDNSHosts
 	if t.started.Load() {
-		magicHosts := t.server.ExportLocalBackend().ExportMagicDNSHosts()
-		if _, found := lookupHosts(nil, magicHosts, domain); found {
-			return true
-		}
+		magicHosts = t.server.ExportLocalBackend().ExportMagicDNSHosts()
 	}
-	for _, suffix := range t.routeSuffixes.Load() {
-		if matchDomainSuffix(domain, suffix) {
-			return true
-		}
-	}
-	return !strings.Contains(domain, ".") && t.searchDomains.Load()
+	return domains.match(magicHosts, canonicalDomain, !strings.Contains(domain, "."))
 }
 
 func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
@@ -1252,20 +1262,8 @@ func (t *Endpoint) onReconfig(cfg *wgcfg.Config, routerCfg *router.Config, dnsCf
 	t.routerCfg = routerCfg
 	t.dnsCfg = dnsCfg
 
-	routeDomains := make(map[string]bool)
-	for fqdn := range dnsCfg.Hosts {
-		routeDomains[fqdn.WithoutTrailingDot()] = true
-	}
-	for _, fqdn := range dnsCfg.SearchDomains {
-		routeDomains[fqdn.WithoutTrailingDot()] = true
-	}
-	routeSuffixes := make([]string, 0, len(dnsCfg.Routes))
-	for fqdn := range dnsCfg.Routes {
-		routeSuffixes = append(routeSuffixes, strings.ToLower(fqdn.WithoutTrailingDot()))
-	}
-	t.routeDomains.Store(routeDomains)
-	t.routeSuffixes.Store(routeSuffixes)
-	t.searchDomains.Store(len(dnsCfg.SearchDomains) > 0)
+	domains := newTailnetDomains(dnsCfg)
+	t.domains.Store(&domains)
 
 	if t.onReconfigHook != nil {
 		t.onReconfigHook(cfg, routerCfg, dnsCfg)
@@ -1353,5 +1351,7 @@ func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []by
 		}
 		return nil, err
 	}
-	return response.Pack()
+	compressedResponse := response.Copy()
+	compressedResponse.Compress = true
+	return compressedResponse.Pack()
 }

@@ -158,12 +158,12 @@ func (c *ClientBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint1
 	ctx := c.bindCtx
 	// Capture the exact epoch: a retiring receive routine must never reconnect
 	// against a later Open's context, socket, or done channel.
-	return []conn.ReceiveFunc{func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-		return c.receive(ctx, packets, sizes, eps)
+	return []conn.ReceiveFunc{func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
+		return c.receive(ctx, slab, packets)
 	}}, 0, nil
 }
 
-func (c *ClientBind) receive(ctx context.Context, packets [][]byte, sizes []int, eps []conn.Endpoint) (count int, err error) {
+func (c *ClientBind) receive(ctx context.Context, slab []byte, packets []conn.ReceivedPacket) (count int, err error) {
 	udpConn, err := c.connect(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -172,20 +172,28 @@ func (c *ClientBind) receive(ctx context.Context, packets [][]byte, sizes []int,
 		c.logger.Error(E.Cause(err, "connect to server"))
 		return 0, c.retry(ctx)
 	}
-	n, addr, err := udpConn.ReadFrom(packets[0])
+	n, addr, err := udpConn.ReadFrom(slab)
 	if err != nil {
 		c.record(udpConn.Close())
 		if ctx.Err() != nil {
 			return 0, net.ErrClosed
 		}
 		c.logger.Error(E.Cause(err, "read packet"))
-		return 0, nil
+		return 0, c.retry(ctx)
 	}
-	sizes[0] = n
+	source := M.SocksaddrFromNet(addr).Unwrap().AddrPort()
 	if n > 3 {
-		clear(packets[0][1:4])
+		c.reservedAccess.RLock()
+		reserved, loaded := c.reservedForEndpoint[netip.AddrPortFrom(source.Addr().Unmap(), source.Port())]
+		c.reservedAccess.RUnlock()
+		if !loaded {
+			reserved = c.reserved
+		}
+		if reserved != [3]uint8{} {
+			clear(slab[1:4])
+		}
 	}
-	eps[0] = remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort())
+	packets[0] = conn.ReceivedPacket{Size: n, Endpoint: remoteEndpoint(source)}
 	return 1, nil
 }
 
@@ -232,14 +240,16 @@ func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 		}
 		if len(buf) > 3 {
 			c.reservedAccess.RLock()
-			reserved, loaded := c.reservedForEndpoint[destination]
+			reserved, loaded := c.reservedForEndpoint[netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())]
 			c.reservedAccess.RUnlock()
 			if !loaded {
 				reserved = c.reserved
 			}
-			copy(buf[1:4], reserved[:])
+			if reserved != [3]uint8{} {
+				copy(buf[1:4], reserved[:])
+			}
 		}
-		_, err = udpConn.WriteToUDPAddrPort(buf, destination)
+		_, err = udpConn.WriteTo(buf, M.SocksaddrFromNetIP(destination).UDPAddr())
 		if err != nil {
 			c.record(udpConn.Close())
 			return err
@@ -262,24 +272,16 @@ func (c *ClientBind) BatchSize() int {
 
 func (c *ClientBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
 	c.reservedAccess.Lock()
-	c.reservedForEndpoint[destination] = reserved
+	c.reservedForEndpoint[netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())] = reserved
 	c.reservedAccess.Unlock()
 }
 
 type wireConn struct {
 	net.PacketConn
-	conn      net.Conn
 	closeWait func() error
 	closeOnce sync.Once
 	closeErr  error
 	done      chan struct{}
-}
-
-func (w *wireConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
-	if w.conn != nil {
-		return w.conn.Write(b)
-	}
-	return w.PacketConn.WriteTo(b, M.SocksaddrFromNetIP(addr).UDPAddr())
 }
 
 func (w *wireConn) Close() error {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"testing"
-	"time"
 
 	"github.com/sagernet/sing-box/log"
 
@@ -32,7 +31,7 @@ func TestMDNSNormalReturnRetainsCloseFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	transport := &Transport{operationCtx: ctx, operationCancel: cancel, logger: log.NewNOPFactory().Logger()}
-	_, _ = transport.exchangeTarget(ctx, queryTarget{}, nil, mDNS.Question{}, time.Now())
+	_, _ = transport.exchangeTarget(ctx, queryTarget{}, nil, mDNS.Question{})
 	if native.calls != 1 || transport.close() == nil {
 		t.Fatal("normal return lost socket close failure")
 	}

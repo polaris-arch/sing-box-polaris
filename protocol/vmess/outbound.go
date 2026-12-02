@@ -73,7 +73,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}()
 	if options.TLS != nil {
-		outbound.tlsConfig, err = tls.NewClient(ctx, logger, options.Server, common.PtrValueOrDefault(options.TLS))
+		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
+			Context:        ctx,
+			Logger:         logger,
+			ServerAddress:  options.Server,
+			Options:        common.PtrValueOrDefault(options.TLS),
+			DomainResolver: options.DomainResolver,
+		})
 		if err != nil {
 			return nil, err
 		}

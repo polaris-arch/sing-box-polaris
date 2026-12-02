@@ -15,7 +15,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/service"
 
 	"github.com/database64128/tfo-go/v2"
 )
@@ -47,7 +46,10 @@ func (l *Listener) listenTCPWithSpec(spec *runtimeTCPBindSpec) (net.Listener, er
 	if spec != nil {
 		bindAddr = M.SocksaddrFrom(spec.address, spec.port)
 	}
-	var listenConfig net.ListenConfig
+	var (
+		listenConfig    net.ListenConfig
+		followInterface func(conn syscall.Conn)
+	)
 	if l.exclusive {
 		if l.listenOptions.ReuseAddr {
 			return nil, E.New("exclusive control-plane listener cannot enable reuse_addr")
@@ -55,7 +57,9 @@ func (l *Listener) listenTCPWithSpec(spec *runtimeTCPBindSpec) (net.Listener, er
 		listenConfig.Control = apiExclusiveControl
 	}
 	if l.listenOptions.BindInterface != "" {
-		listenConfig.Control = control.Append(listenConfig.Control, control.BindToInterface(service.FromContext[adapter.NetworkManager](l.ctx).InterfaceFinder(), l.listenOptions.BindInterface, -1))
+		var bindFunc control.Func
+		bindFunc, followInterface = l.followBindInterface()
+		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
 	}
 	if l.listenOptions.RoutingMark != 0 {
 		listenConfig.Control = control.Append(listenConfig.Control, control.RoutingMark(uint32(l.listenOptions.RoutingMark)))
@@ -109,6 +113,9 @@ func (l *Listener) listenTCPWithSpec(spec *runtimeTCPBindSpec) (net.Listener, er
 	})
 	if err != nil {
 		return nil, err
+	}
+	if followInterface != nil {
+		followInterface(tcpListener.(syscall.Conn))
 	}
 	return tcpListener, nil
 }

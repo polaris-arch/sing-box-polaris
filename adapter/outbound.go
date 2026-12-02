@@ -140,5 +140,5 @@ type RuntimeSharedConnectionOwner interface {
 }
 
 type Referrer interface {
-	References() []string
+	References() (outbounds []string, dnsServers []string)
 }

@@ -24,9 +24,7 @@ func init() {
 		return pointer, &Methods{
 			readRecord:                 upstreamReadRecord,
 			handlePostHandshakeMessage: upstreamHandlePostHandshakeMessage,
-			writeRecordLocked: func(c unsafe.Pointer, typ uint16, data []byte) (int, error) {
-				return upstreamWriteRecordLocked(c, uint8(typ), data)
-			},
+			writeRecordLocked:          upstreamWriteRecordLocked,
 
 			setErrorLocked:       upstreamSetErrorLocked,
 			decrypt:              upstreamDecrypt,

@@ -58,7 +58,7 @@ func TestACMEFileStorageKeepsResourceDirectoryAndDefaultStorage(t *testing.T) {
 	certmagic.Default.Storage = defaultStorage
 	configStorage := func(ctx context.Context, directory string) certmagic.Storage {
 		t.Helper()
-		_, lifecycle, err := startACME(ctx, log.NewNOPFactory().Logger(), option.InboundACMEOptions{DataDirectory: directory, Domain: []string{"fixture.invalid"}})
+		lifecycle, err := startACME(ctx, log.NewNOPFactory().Logger(), option.InboundACMEOptions{DataDirectory: directory, Domain: []string{"fixture.invalid"}})
 		if err != nil {
 			t.Fatal(err)
 		}

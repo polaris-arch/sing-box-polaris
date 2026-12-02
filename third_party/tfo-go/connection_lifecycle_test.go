@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -91,9 +92,9 @@ func (s *tcpTestSession) start(serve func(*net.TCPConn)) {
 	}()
 }
 
-func (s *tcpTestSession) dial(d Dialer, data []byte) *net.TCPConn {
+func (s *tcpTestSession) dial(dial func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error), d Dialer, data []byte) *net.TCPConn {
 	s.t.Helper()
-	c, err := d.DialContext(s.ctx, "tcp", s.ln.Addr().String(), data)
+	c, err := dial(&d, s.ctx, "tcp", s.ln.Addr().(*net.TCPAddr).AddrPort(), data)
 	if err != nil {
 		s.t.Fatalf("client dial: %v", err)
 	}
@@ -102,6 +103,10 @@ func (s *tcpTestSession) dial(d Dialer, data []byte) *net.TCPConn {
 		s.t.Fatal("client connected after fixture closed")
 	}
 	return tc
+}
+
+func dialTCPViaContext(d *Dialer, ctx context.Context, network string, address netip.AddrPort, data []byte) (net.Conn, error) {
+	return d.DialContext(ctx, network, address.String(), data)
 }
 
 func (s *tcpTestSession) wait() {
@@ -185,7 +190,7 @@ func TestTCPFixtureCleanupJoinsBlockedRead(t *testing.T) {
 		_, err := c.Read(b[:])
 		readErr <- err
 	})
-	c := s.dial(Dialer{DisableTFO: true}, nil)
+	c := s.dial(dialTCPViaContext, Dialer{DisableTFO: true}, nil)
 	<-entered
 	s.close()
 	if err := <-readErr; err == nil {
@@ -236,7 +241,7 @@ func TestTCPFixtureFailureDiagnostics(t *testing.T) {
 			// is not, exactly the failure shape the original unbounded fixture hid.
 			readUntilEOF(c, helloworld, t)
 		})
-		c := s.dial(Dialer{DisableTFO: true}, nil)
+		c := s.dial(dialTCPViaContext, Dialer{DisableTFO: true}, nil)
 		if mode == "half-close" {
 			c.Close()
 			if closeTCPTestWrite(t, c) {
@@ -289,13 +294,12 @@ func TestTCPFixtureFailureDiagnostics(t *testing.T) {
 }
 
 func TestDiscardTCPServerCloseJoinsHandlers(t *testing.T) {
-	s, err := newDiscardTCPServer(context.Background())
+	s, err := newDiscardTCPServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Start(t)
 	defer s.Close()
-	c, err := net.DialTimeout("tcp", s.Addr().String(), time.Second)
+	c, err := net.DialTimeout("tcp", s.AddrPort().String(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

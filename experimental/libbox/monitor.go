@@ -1,9 +1,7 @@
 package libbox
 
 import (
-	"io"
 	"math"
-	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
@@ -13,7 +11,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/service/powerreport"
 	tun "github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing-tun/dnsinfo"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -70,8 +67,6 @@ type platformDefaultInterfaceMonitor struct {
 	isConstrained               bool
 	defaultInterfaceInitialized bool
 	defaultDNSServers           []string
-	dnsWatcher                  io.Closer
-	dnsStop                     chan struct{}
 	lastNetworkPath             string
 }
 
@@ -98,16 +93,6 @@ func (w *platformInterfaceWrapper) monitorSnapshot() (*control.Interface, bool, 
 }
 
 func (m *platformDefaultInterfaceMonitor) Start() error {
-	var create func(func()) (io.Closer, error)
-	if C.IsDarwin {
-		create = func(callback func()) (io.Closer, error) {
-			return dnsinfo.NewWatcher(callback, m.logger)
-		}
-	}
-	return m.start(create)
-}
-
-func (m *platformDefaultInterfaceMonitor) start(create func(func()) (io.Closer, error)) error {
 	w := m.platform
 	// Publish and seal use the same lock order. A Close racing Start cannot
 	// leave a sealed monitor as the active projection. No platform call is locked.
@@ -127,53 +112,12 @@ func (m *platformDefaultInterfaceMonitor) start(create func(func()) (io.Closer, 
 	w.activeMonitor = m
 	m.defaultInterfaceAccess.Unlock()
 	w.monitorAccess.Unlock()
-	if create != nil {
-		if err := m.startDNSWatcher(create, m.updateDNSServers); err != nil {
-			_ = m.Close()
-			return E.Cause(err, "watch DNS configuration")
-		}
-	}
 	err := w.iif.StartDefaultInterfaceMonitor(m)
 	if err != nil {
 		// Revoke partial platform publication; preserve the original start error.
 		_ = m.Close()
 	}
 	return err
-}
-
-// The native watcher joins its notification loop on Close. Its callback must
-// only enqueue: a consumer callback may close this monitor from the worker.
-func (m *platformDefaultInterfaceMonitor) startDNSWatcher(create func(func()) (io.Closer, error), update func()) error {
-	updates := make(chan struct{}, 1)
-	watcher, err := create(func() {
-		select {
-		case updates <- struct{}{}:
-		default:
-		}
-	})
-	if err != nil {
-		return err
-	}
-	m.defaultInterfaceAccess.Lock()
-	if m.sealed {
-		m.defaultInterfaceAccess.Unlock()
-		return E.Errors(E.New("platform: interface monitor closed while starting DNS watcher"), watcher.Close())
-	}
-	stop := make(chan struct{})
-	m.dnsWatcher = watcher
-	m.dnsStop = stop
-	m.defaultInterfaceAccess.Unlock()
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			case <-updates:
-				update()
-			}
-		}
-	}()
-	return nil
 }
 
 func (m *platformDefaultInterfaceMonitor) Close() error {
@@ -187,12 +131,6 @@ func (m *platformDefaultInterfaceMonitor) Close() error {
 		return err
 	}
 	m.sealed = true
-	watcher := m.dnsWatcher
-	m.dnsWatcher = nil
-	if m.dnsStop != nil {
-		close(m.dnsStop)
-		m.dnsStop = nil
-	}
 	if w.activeMonitor == m {
 		w.activeMonitor = nil
 	}
@@ -201,9 +139,6 @@ func (m *platformDefaultInterfaceMonitor) Close() error {
 	// Even an unstarted monitor must publish its native revocation to Kotlin.
 	// Do not join: a delivery callback can call Close itself.
 	err := w.iif.CloseDefaultInterfaceMonitor(m)
-	if watcher != nil {
-		err = E.Errors(err, watcher.Close())
-	}
 	m.defaultInterfaceAccess.Lock()
 	if m.closeError == nil {
 		m.closeError = err
@@ -338,8 +273,12 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(manager adapter
 		}
 	}
 	var dnsServers []string
-	if newInterface != nil {
-		dnsServers = m.readDNSServers(manager, newInterface.Index)
+	// Darwin's local DNS source owns DNS-only watching and resolver selection.
+	// Android still feeds resolver changes through its platform interface updates.
+	if newInterface != nil && !C.IsDarwin {
+		dnsServers = append([]string(nil), common.Find(manager.NetworkInterfaces(), func(it adapter.NetworkInterface) bool {
+			return it.Index == newInterface.Index
+		}).DNSServers...)
 	}
 	m.publishDefaultInterface(newInterface, dnsServers)
 }
@@ -360,53 +299,6 @@ func (m *platformDefaultInterfaceMonitor) publishDefaultInterface(newInterface *
 	for _, callback := range callbacks {
 		callback(newInterface, 0)
 	}
-}
-
-func (m *platformDefaultInterfaceMonitor) updateDNSServers() {
-	m.refreshDNSServers(m.readDNSServers)
-}
-
-func (m *platformDefaultInterfaceMonitor) refreshDNSServers(read func(adapter.NetworkManager, int) []string) {
-	manager := m.beginUpdate()
-	if manager == nil {
-		return
-	}
-	defer m.finishUpdate()
-	m.defaultInterfaceAccess.Lock()
-	defaultInterface := m.defaultInterface
-	m.defaultInterfaceAccess.Unlock()
-	if defaultInterface == nil {
-		return
-	}
-	dnsServers := read(manager, defaultInterface.Index)
-	m.defaultInterfaceAccess.Lock()
-	// A read admitted before Close or an interface replacement belongs to the
-	// captured instance/interface; it cannot publish into its successor.
-	if m.sealed || m.defaultInterface != defaultInterface || slices.Equal(m.defaultDNSServers, dnsServers) {
-		m.defaultInterfaceAccess.Unlock()
-		return
-	}
-	m.defaultDNSServers = dnsServers
-	callbacks := m.callbacks.Array()
-	m.defaultInterfaceAccess.Unlock()
-	for _, callback := range callbacks {
-		callback(defaultInterface, 0)
-	}
-}
-
-func (m *platformDefaultInterfaceMonitor) readDNSServers(manager adapter.NetworkManager, interfaceIndex int) []string {
-	if C.IsDarwin {
-		dnsConfiguration := dnsinfo.Copy()
-		if dnsConfiguration == nil {
-			return nil
-		}
-		return common.Map(dnsConfiguration.Select(interfaceIndex).Servers, func(it netip.AddrPort) string {
-			return it.Addr().String()
-		})
-	}
-	return append([]string(nil), common.Find(manager.NetworkInterfaces(), func(it adapter.NetworkInterface) bool {
-		return it.Index == interfaceIndex
-	}).DNSServers...)
 }
 
 func (m *platformDefaultInterfaceMonitor) RegisterMyInterface(interfaceName string) {

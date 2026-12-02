@@ -164,12 +164,23 @@ func (r *portReturn) retainUse() (*attachmentUse, error) {
 	return &attachmentUse{returnPath: r, owner: owner}, nil
 }
 
+// Host ports may outlive a graph and retire independently when their
+// physical TUN stops. Other owners retain the existing graph-only contract.
+func physicalRetiring(owner PortOwnership) <-chan struct{} {
+	if physical, ok := owner.(interface{ PhysicalRetiring() <-chan struct{} }); ok {
+		return physical.PhysicalRetiring()
+	}
+	return nil
+}
+
 func (d *ForwardDispatcher) detachIdle(r *portReturn) {
 	d.portsAccess.Lock()
 	retiring := d.closed.Load() || r.failed
 	if !retiring && r.ownership != nil {
 		select {
 		case <-r.ownership.Retiring():
+			retiring = true
+		case <-physicalRetiring(r.ownership):
 			retiring = true
 		default:
 		}

@@ -979,9 +979,63 @@
       "after": {
         "path": "bidirectional_conn.go",
         "mode": "100644",
-        "bytes": 8361,
-        "sha256": "20bf54e29f32d6e9d462300a768f49172489d52e04bbcf20c9ef4fefbbe75830",
-        "gitBlob": "362fe802ebb67181a7df9a3940bb046581c6ccd8"
+        "bytes": 8621,
+        "sha256": "7ce6fcd6c6586e80a2e08915debb00e332e2f1feaaaf46b8915bceeae4336581",
+        "gitBlob": "2cff7d8884b8dfd34b6985cee5034e49041bd0cb"
+      }
+    },
+    {
+      "path": "bidirectional_stream_cgo.go",
+      "operation": "modify",
+      "before": {
+        "path": "bidirectional_stream_cgo.go",
+        "mode": "100644",
+        "bytes": 7093,
+        "sha256": "2f18e45615ecdf6960917fcd27988b3cfeb14c32277757df2cb58f1ff9b4d4e9",
+        "gitBlob": "82b1072d105523f06e40370db1e7e9d47fd2e194"
+      },
+      "after": {
+        "path": "bidirectional_stream_cgo.go",
+        "mode": "100644",
+        "bytes": 7087,
+        "sha256": "3cd5840822ed47c54b103311b63fd6cdcd59dfee818198ee16cd64f586ecdf0a",
+        "gitBlob": "4e671c5b6322666e02a000cb697227bc8552bf4e"
+      }
+    },
+    {
+      "path": "cmd/build-naive/cmd_package.go",
+      "operation": "modify",
+      "before": {
+        "path": "cmd/build-naive/cmd_package.go",
+        "mode": "100644",
+        "bytes": 12873,
+        "sha256": "035e56a0687c5473cbeed645b1168b6ebefdca7ba244e92d2a59d682933890bb",
+        "gitBlob": "9c269bd5e993ec94b2f117679837ea07150d2d9b"
+      },
+      "after": {
+        "path": "cmd/build-naive/cmd_package.go",
+        "mode": "100644",
+        "bytes": 12592,
+        "sha256": "7c4ece4074e1238b3ec7235fd1ec180419794ac5b2a0888e647119611713a3b8",
+        "gitBlob": "610e582f98d813431a315b4027f02b1dcff5933b"
+      }
+    },
+    {
+      "path": "include/cronet_c.h",
+      "operation": "modify",
+      "before": {
+        "path": "include/cronet_c.h",
+        "mode": "100644",
+        "bytes": 5264,
+        "sha256": "959c681d7e046e0c49200d1e7b9116d5a2565b73f0f4761efe6c90ee47fdbdd3",
+        "gitBlob": "6bdec585fdceb60276414496bdaf0d82c164f9b9"
+      },
+      "after": {
+        "path": "include/cronet_c.h",
+        "mode": "100644",
+        "bytes": 5602,
+        "sha256": "b551ce9e2493b80d3d110c923f2951d7aa4302eae52b4f13b5f5206ef07f7200",
+        "gitBlob": "3c5414868760064f6c1d56d531a624422d843685"
       }
     },
     {
@@ -1093,9 +1147,9 @@
       "after": {
         "path": "naive_client.go",
         "mode": "100644",
-        "bytes": 33614,
-        "sha256": "d23d7ff738943f38ec5d1b7406cb6e9bceec1216704dfc26713186eceef64391",
-        "gitBlob": "871517229d1d971661a196fe51e3df0886e27473"
+        "bytes": 35459,
+        "sha256": "c2c025526f438ca8760672d2931fa8a510e897ed17fb8537f90dfd836ca4e962",
+        "gitBlob": "13fec366f7f393d90a912aea2dbd5050196beec3"
       }
     },
     {
@@ -1111,9 +1165,9 @@
       "after": {
         "path": "naive_client_lifecycle.go",
         "mode": "100644",
-        "bytes": 2747,
-        "sha256": "deea75a65375b62af51305bb1b1ff0d9ea8a8eb4f5184eff6bfefbfecac165c1",
-        "gitBlob": "6be647bdeb6e841807c69fdaf8bd46a599aa9a5d"
+        "bytes": 2776,
+        "sha256": "dc739593a38edc36d6ef790ea3df64dcd0b3ac73852cac8ca43cb5dff696c62d",
+        "gitBlob": "1cb029d0db0e6faa2a81634b5697d07bee9e59de"
       }
     },
     {
@@ -1129,14 +1183,50 @@
       "after": {
         "path": "naive_client_lifecycle_test.go",
         "mode": "100644",
-        "bytes": 23457,
-        "sha256": "06b156ec71f9ea5f9d3cf488c0a8064d45356bbc26d1cc804868de558cd66e21",
-        "gitBlob": "84e642976cdc4cfe2154dda93206f78a4982e80d"
+        "bytes": 24029,
+        "sha256": "3f46338663ba9d25f4c4c0097d596110b480f0b0773f4102915d0d3142bd01b6",
+        "gitBlob": "b6fd476231ec99f3d0878d68c4b58456b90032c8"
+      }
+    },
+    {
+      "path": "naive_dns.go",
+      "operation": "modify",
+      "before": {
+        "path": "naive_dns.go",
+        "mode": "100644",
+        "bytes": 12537,
+        "sha256": "d55ee1a05fbd259993a0ccd70697b3529679ee718c44c45f8db729ceb659b035",
+        "gitBlob": "29bf2e04bfd36a5763fb34ffb9e13d9acc83da49"
+      },
+      "after": {
+        "path": "naive_dns.go",
+        "mode": "100644",
+        "bytes": 12276,
+        "sha256": "0e2fa85de78ba771382f87c5f33695203d54f5b0cf220f0bb668cfb8b21c0bca",
+        "gitBlob": "62a267353f2a9ecc8a4341af8f05d0cffd757660"
+      }
+    },
+    {
+      "path": "types.go",
+      "operation": "modify",
+      "before": {
+        "path": "types.go",
+        "mode": "100644",
+        "bytes": 11604,
+        "sha256": "b796ece0a31853dcc851f42e91409a44d61224daaf0c73ab2a66f2d1bf08538c",
+        "gitBlob": "e9f5fcfbd3dcb243142ad8138651e54d1327bf01"
+      },
+      "after": {
+        "path": "types.go",
+        "mode": "100644",
+        "bytes": 11867,
+        "sha256": "decbcfbfe7cf06fac2335c172a63adb658ab617842fc4d51665ed7dc7c6dcad1",
+        "gitBlob": "7ec58a3cd6030454f283510c80be6779e4383d43"
       }
     }
   ],
   "patch": "release/dependency-sources/cronet-go-windows-native-observation.patch",
-  "patchSHA256": "0c192626094bf4f8545dfe760ab9cca1425b96a5ff39c4df66066dc13543e758",
+  "patchSHA256": "15a03288cd240c0c4183d94e913fc9ea6eaf68475dace03dc3ed7fc69ce99145",
   "historicalMaterials": {
     "release/dependency-sources/cronet-go-replacement.json": {
       "bytes": 54745,
@@ -1148,6 +1238,6 @@
     }
   },
   "nativeBinaryValidated": false,
-  "scope": "P2 source base to Windows retained-object and loaded-module observation plus Naive demand startup, idle retirement, and probe lifecycle, native engine reservations, and registry-shared engines. Historical receipts and native binary validation are outside this source proof.",
+  "scope": "Source overlay from the proven Polaris base to Cronet Go v0.0.0-20261126083600-ccefd17767e7 (ccefd17767e7b91299e0d54a6b1bb0468cf9173f, Go module ZIP SHA-256 b3c13bca88ae8f1b518c7a30f37412f111a5fd237cdb31609a5e562e8c1e9122), with retained native loader observation, client admission, and registry-owned demand-started engines. Native libraries are verified separately.",
   "patchContextLines": 0
 }

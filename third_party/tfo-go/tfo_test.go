@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"sync"
@@ -418,6 +419,22 @@ var dialerCases = []dialerTestCase{
 	},
 }
 
+var dialTCPFuncCases = [...]struct {
+	name string
+	dial func(d *Dialer, ctx context.Context, network string, raddr netip.AddrPort, b []byte) (net.Conn, error)
+}{
+	{
+		name: "DialContext",
+		dial: dialTCPViaContext,
+	},
+	{
+		name: "DialTCP",
+		dial: func(d *Dialer, ctx context.Context, network string, raddr netip.AddrPort, b []byte) (net.Conn, error) {
+			return d.DialTCP(ctx, network, netip.AddrPort{}, raddr, b)
+		},
+	},
+}
+
 type testCase struct {
 	name                     string
 	listenConfig             ListenConfig
@@ -500,28 +517,15 @@ type discardTCPServer struct {
 }
 
 // newDiscardTCPServer creates a new [discardTCPServer] that listens on a random port.
-func newDiscardTCPServer(ctx context.Context) (*discardTCPServer, error) {
+func newDiscardTCPServer(t *testing.T) (*discardTCPServer, error) {
 	lc := ListenConfig{DisableTFO: comptimeListenNoTFO}
-	ln, err := lc.Listen(ctx, "tcp", "[::1]:")
+	ln, err := lc.Listen(t.Context(), "tcp", "[::1]:")
 	if err != nil {
 		return nil, err
 	}
-	return &discardTCPServer{ln: ln.(*net.TCPListener), conns: make(map[*net.TCPConn]struct{})}, nil
-}
 
-// Addr returns the server's address.
-func (s *discardTCPServer) Addr() *net.TCPAddr {
-	return s.ln.Addr().(*net.TCPAddr)
-}
-
-// Start spins up a new goroutine that accepts and drains incoming connections
-// until [discardTCPServer.Close] is called.
-func (s *discardTCPServer) Start(t *testing.T) {
-	s.wg.Add(1)
-
-	go func() {
-		defer s.wg.Done()
-
+	s := &discardTCPServer{ln: ln.(*net.TCPListener), conns: make(map[*net.TCPConn]struct{})}
+	s.wg.Go(func() {
 		for {
 			c, err := s.ln.AcceptTCP()
 			if err != nil {
@@ -557,7 +561,13 @@ func (s *discardTCPServer) Start(t *testing.T) {
 				t.Logf("Discarded %d bytes from %s", n, c.RemoteAddr())
 			}()
 		}
-	}()
+	})
+	return s, nil
+}
+
+// AddrPort returns the server's listen address.
+func (s *discardTCPServer) AddrPort() netip.AddrPort {
+	return s.ln.Addr().(*net.TCPAddr).AddrPort()
 }
 
 // Close interrupts and joins both accept and drain goroutines. No handler may
@@ -587,14 +597,14 @@ var (
 )
 
 func testListenDialUDP(t *testing.T, lc ListenConfig, d Dialer) {
-	pc, err := lc.ListenPacket(context.Background(), "udp", "[::1]:")
+	pc, err := lc.ListenPacket(t.Context(), "udp", "[::1]:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	uc := pc.(*net.UDPConn)
 	defer uc.Close()
 
-	c, err := d.Dial("udp", uc.LocalAddr().String(), hello)
+	c, err := d.DialContext(t.Context(), "udp", uc.LocalAddr().String(), hello)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,23 +646,86 @@ func TestListenCtrlFn(t *testing.T) {
 // TestDialCtrlFn ensures that [Dialer]'s user-provided control functions
 // are used in the same way as [net.Dialer].
 func TestDialCtrlFn(t *testing.T) {
-	s, err := newDiscardTCPServer(context.Background())
+	s, err := newDiscardTCPServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Start(t)
 	defer s.Close()
 
-	address := s.Addr().String()
+	raddr := s.AddrPort()
 
 	for _, c := range dialerCases {
 		t.Run(c.name, func(t *testing.T) {
 			c.checkSkip(t)
 			c.setRuntimeFallback(t)
-			testDialCtrlFn(t, c.dialer, address)
-			testDialCtrlCtxFn(t, c.dialer, address)
-			testDialCtrlCtxFnSupersedesCtrlFn(t, c.dialer, address)
+			for _, dialTCPFuncCase := range dialTCPFuncCases {
+				t.Run(dialTCPFuncCase.name, func(t *testing.T) {
+					testDialCtrlFn(t, c.dialer, dialTCPFuncCase.dial, raddr)
+					testDialCtrlCtxFn(t, c.dialer, dialTCPFuncCase.dial, raddr)
+					testDialCtrlCtxFnSupersedesCtrlFn(t, c.dialer, dialTCPFuncCase.dial, raddr)
+				})
+			}
 		})
+	}
+}
+
+func TestDialWrongNetworkError(t *testing.T) {
+	for _, c := range dialerCases {
+		t.Run(c.name, func(t *testing.T) {
+			c.checkSkip(t)
+			c.setRuntimeFallback(t)
+			for _, wrongNetworkCase := range [...]struct {
+				dialNetwork   string
+				listenAddress string
+			}{
+				{"tcp4", "[::1]:"},
+				{"tcp6", "127.0.0.1:"},
+			} {
+				t.Run(wrongNetworkCase.dialNetwork, func(t *testing.T) {
+					testDialWrongNetworkError(t, c.dialer, wrongNetworkCase.dialNetwork, wrongNetworkCase.listenAddress)
+				})
+			}
+		})
+	}
+}
+
+func testDialWrongNetworkError(t *testing.T, d Dialer, dialNetwork, listenAddress string) {
+	lc := ListenConfig{DisableTFO: comptimeListenNoTFO}
+	ln, err := lc.Listen(t.Context(), "tcp", listenAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().(*net.TCPAddr).AddrPort()
+	t.Log("Started listener on", addr)
+
+	var wg sync.WaitGroup
+	defer func() {
+		ln.Close()
+		wg.Wait()
+	}()
+	wg.Go(func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
+			return
+		}
+		t.Errorf("Accepted %v, want no connection", conn.RemoteAddr())
+		conn.Close()
+	})
+
+	// We only test DialContext's network filtering.
+	// DialTCP does not really do filtering, so it's not really worth testing.
+	// On macOS, DialTCP("tcp6", "127.0.0.1:") succeeds when MPTCP is enabled,
+	// because AF_MULTIPATH sockets ignore IPV6_V6ONLY.
+	c, err := d.DialContext(t.Context(), dialNetwork, addr.String(), hello)
+	if err == nil {
+		c.Close()
+		t.Fatal("dialTCP did not fail")
+	}
+	if e, ok := errors.AsType[*net.AddrError](err); !ok {
+		t.Errorf("DialContext() err = %#v, want %T", err, e)
 	}
 }
 
@@ -684,7 +757,13 @@ func TestDialTFOStatus(t *testing.T) {
 // [*net.TCPConn] return the correct values.
 func TestAddrFunctions(t *testing.T) {
 	for _, c := range cases {
-		c.Run(t, testAddrFunctions)
+		c.Run(t, func(t *testing.T, lc ListenConfig, d Dialer) {
+			for _, dialTCPFuncCase := range dialTCPFuncCases {
+				t.Run(dialTCPFuncCase.name, func(t *testing.T) {
+					testAddrFunctions(t, lc, d, dialTCPFuncCase.dial)
+				})
+			}
+		})
 	}
 }
 
@@ -692,7 +771,13 @@ func TestAddrFunctions(t *testing.T) {
 // the server can read from the client, and the server can write to the client.
 func TestClientWriteReadServerReadWrite(t *testing.T) {
 	for _, c := range cases {
-		c.Run(t, testClientWriteReadServerReadWrite)
+		c.Run(t, func(t *testing.T, lc ListenConfig, d Dialer) {
+			for _, dialTCPFuncCase := range dialTCPFuncCases {
+				t.Run(dialTCPFuncCase.name, func(t *testing.T) {
+					testClientWriteReadServerReadWrite(t, lc, d, dialTCPFuncCase.dial)
+				})
+			}
+		})
 	}
 }
 
@@ -700,7 +785,13 @@ func TestClientWriteReadServerReadWrite(t *testing.T) {
 // the client can read from the server, and the client can write to the server.
 func TestServerWriteReadClientReadWrite(t *testing.T) {
 	for _, c := range cases {
-		c.Run(t, testServerWriteReadClientReadWrite)
+		c.Run(t, func(t *testing.T, lc ListenConfig, d Dialer) {
+			for _, dialTCPFuncCase := range dialTCPFuncCases {
+				t.Run(dialTCPFuncCase.name, func(t *testing.T) {
+					testServerWriteReadClientReadWrite(t, lc, d, dialTCPFuncCase.dial)
+				})
+			}
+		})
 	}
 }
 
@@ -708,7 +799,13 @@ func TestServerWriteReadClientReadWrite(t *testing.T) {
 // on accepted and dialed connections works as expected.
 func TestClientServerReadFrom(t *testing.T) {
 	for _, c := range cases {
-		c.Run(t, testClientServerReadFrom)
+		c.Run(t, func(t *testing.T, lc ListenConfig, d Dialer) {
+			for _, dialTCPFuncCase := range dialTCPFuncCases {
+				t.Run(dialTCPFuncCase.name, func(t *testing.T) {
+					testClientServerReadFrom(t, lc, d, dialTCPFuncCase.dial)
+				})
+			}
+		})
 	}
 }
 
@@ -716,7 +813,13 @@ func TestClientServerReadFrom(t *testing.T) {
 // SetWriteDeadline methods on accepted and dialed connections work as expected.
 func TestSetDeadline(t *testing.T) {
 	for _, c := range cases {
-		c.Run(t, testSetDeadline)
+		c.Run(t, func(t *testing.T, lc ListenConfig, d Dialer) {
+			for _, dialTCPFuncCase := range dialTCPFuncCases {
+				t.Run(dialTCPFuncCase.name, func(t *testing.T) {
+					testSetDeadline(t, lc, d, dialTCPFuncCase.dial)
+				})
+			}
+		})
 	}
 }
 
@@ -748,7 +851,7 @@ func testListenCtrlFn(t *testing.T, lc ListenConfig) {
 		})
 	}
 
-	ln, err := lc.Listen(context.Background(), "tcp", "")
+	ln, err := lc.Listen(t.Context(), "tcp", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +864,7 @@ func testListenCtrlFn(t *testing.T, lc ListenConfig) {
 	testRawConnControl(t, ln.(syscall.Conn))
 }
 
-func testDialCtrlFn(t *testing.T, d Dialer, address string) {
+func testDialCtrlFn(t *testing.T, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error), raddr netip.AddrPort) {
 	var success bool
 
 	d.Control = func(network, address string, c syscall.RawConn) error {
@@ -770,20 +873,20 @@ func testDialCtrlFn(t *testing.T, d Dialer, address string) {
 		})
 	}
 
-	c, err := d.Dial("tcp", address, hello)
+	c, err := dialTCP(&d, t.Context(), "tcp", raddr, hello)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 
 	if !success {
-		t.Error("Dialer ctrlFn failed")
+		t.Error("Dialer.Control not called")
 	}
 
 	testRawConnControl(t, c.(syscall.Conn))
 }
 
-func testDialCtrlCtxFn(t *testing.T, d Dialer, address string) {
+func testDialCtrlCtxFn(t *testing.T, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error), raddr netip.AddrPort) {
 	type contextKey int
 
 	const (
@@ -799,21 +902,21 @@ func testDialCtrlCtxFn(t *testing.T, d Dialer, address string) {
 		})
 	}
 
-	ctx := context.WithValue(context.Background(), ctxKey, ctxVal)
-	c, err := d.DialContext(ctx, "tcp", address, hello)
+	ctx := context.WithValue(t.Context(), ctxKey, ctxVal)
+	c, err := dialTCP(&d, ctx, "tcp", raddr, hello)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 
 	if !success {
-		t.Error("Dialer ctrlCtxFn failed")
+		t.Error("Dialer.ControlContext not called")
 	}
 
 	testRawConnControl(t, c.(syscall.Conn))
 }
 
-func testDialCtrlCtxFnSupersedesCtrlFn(t *testing.T, d Dialer, address string) {
+func testDialCtrlCtxFnSupersedesCtrlFn(t *testing.T, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error), raddr netip.AddrPort) {
 	var ctrlCtxFnCalled bool
 
 	d.Control = func(network, address string, c syscall.RawConn) error {
@@ -826,7 +929,7 @@ func testDialCtrlCtxFnSupersedesCtrlFn(t *testing.T, d Dialer, address string) {
 		return nil
 	}
 
-	c, err := d.Dial("tcp", address, hello)
+	c, err := dialTCP(&d, t.Context(), "tcp", raddr, hello)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -837,8 +940,8 @@ func testDialCtrlCtxFnSupersedesCtrlFn(t *testing.T, d Dialer, address string) {
 	}
 }
 
-func testAddrFunctions(t *testing.T, lc ListenConfig, d Dialer) {
-	ln, err := lc.Listen(context.Background(), "tcp", "[::1]:")
+func testAddrFunctions(t *testing.T, lc ListenConfig, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error)) {
+	ln, err := lc.Listen(t.Context(), "tcp", "[::1]:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -853,7 +956,7 @@ func testAddrFunctions(t *testing.T, lc ListenConfig, d Dialer) {
 		t.Fatalf("expected non-zero port, got %d", addr.Port)
 	}
 
-	c, err := d.Dial("tcp", addr.String(), hello)
+	c, err := dialTCP(&d, t.Context(), "tcp", addr.AddrPort(), hello)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -921,17 +1024,18 @@ func readUntilEOF(r io.Reader, expectedData []byte, t *testing.T) {
 	}
 }
 
-func testClientWriteReadServerReadWrite(t *testing.T, lc ListenConfig, d Dialer) {
+func testClientWriteReadServerReadWrite(t *testing.T, lc ListenConfig, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error)) {
 	t.Logf("c->s payload: %v", helloworld)
 	t.Logf("s->c payload: %v", worldhello)
 
-	ln, err := lc.Listen(context.Background(), "tcp", "[::1]:")
+	ln, err := lc.Listen(t.Context(), "tcp", "[::1]:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	lntcp := ln.(*net.TCPListener)
 	defer lntcp.Close()
-	t.Log("Started listener on", lntcp.Addr())
+	addr := lntcp.Addr().(*net.TCPAddr).AddrPort()
+	t.Log("Started listener on", addr)
 
 	session := newTCPTestSession(t, lntcp)
 	session.start(func(conn *net.TCPConn) {
@@ -945,7 +1049,7 @@ func testClientWriteReadServerReadWrite(t *testing.T, lc ListenConfig, d Dialer)
 		}
 	})
 
-	tc := session.dial(d, hello)
+	tc := session.dial(dialTCP, d, hello)
 	defer tc.Close()
 
 	write(tc, world, t)
@@ -956,17 +1060,18 @@ func testClientWriteReadServerReadWrite(t *testing.T, lc ListenConfig, d Dialer)
 	session.wait()
 }
 
-func testServerWriteReadClientReadWrite(t *testing.T, lc ListenConfig, d Dialer) {
+func testServerWriteReadClientReadWrite(t *testing.T, lc ListenConfig, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error)) {
 	t.Logf("c->s payload: %v", helloworld)
 	t.Logf("s->c payload: %v", worldhello)
 
-	ln, err := lc.Listen(context.Background(), "tcp", "[::1]:")
+	ln, err := lc.Listen(t.Context(), "tcp", "[::1]:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	lntcp := ln.(*net.TCPListener)
 	defer lntcp.Close()
-	t.Log("Started listener on", lntcp.Addr())
+	addr := lntcp.Addr().(*net.TCPAddr).AddrPort()
+	t.Log("Started listener on", addr)
 
 	session := newTCPTestSession(t, lntcp)
 	session.start(func(conn *net.TCPConn) {
@@ -980,7 +1085,7 @@ func testServerWriteReadClientReadWrite(t *testing.T, lc ListenConfig, d Dialer)
 		readUntilEOF(conn, helloworld, t)
 	})
 
-	tc := session.dial(d, nil)
+	tc := session.dial(dialTCP, d, nil)
 	defer tc.Close()
 
 	readUntilEOF(tc, worldhello, t)
@@ -992,17 +1097,18 @@ func testServerWriteReadClientReadWrite(t *testing.T, lc ListenConfig, d Dialer)
 	session.wait()
 }
 
-func testClientServerReadFrom(t *testing.T, lc ListenConfig, d Dialer) {
+func testClientServerReadFrom(t *testing.T, lc ListenConfig, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error)) {
 	t.Logf("c->s payload: %v", helloworld)
 	t.Logf("s->c payload: %v", worldhello)
 
-	ln, err := lc.Listen(context.Background(), "tcp", "[::1]:")
+	ln, err := lc.Listen(t.Context(), "tcp", "[::1]:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	lntcp := ln.(*net.TCPListener)
 	defer lntcp.Close()
-	t.Log("Started listener on", lntcp.Addr())
+	addr := lntcp.Addr().(*net.TCPAddr).AddrPort()
+	t.Log("Started listener on", addr)
 
 	session := newTCPTestSession(t, lntcp)
 	session.start(func(conn *net.TCPConn) {
@@ -1016,7 +1122,7 @@ func testClientServerReadFrom(t *testing.T, lc ListenConfig, d Dialer) {
 		}
 	})
 
-	tc := session.dial(d, hello)
+	tc := session.dial(dialTCP, d, hello)
 	defer tc.Close()
 
 	writeWithReadFrom(tc, world, t)
@@ -1027,16 +1133,17 @@ func testClientServerReadFrom(t *testing.T, lc ListenConfig, d Dialer) {
 	session.wait()
 }
 
-func testSetDeadline(t *testing.T, lc ListenConfig, d Dialer) {
+func testSetDeadline(t *testing.T, lc ListenConfig, d Dialer, dialTCP func(*Dialer, context.Context, string, netip.AddrPort, []byte) (net.Conn, error)) {
 	t.Logf("payload: %v", helloWorldSentence)
 
-	ln, err := lc.Listen(context.Background(), "tcp", "[::1]:")
+	ln, err := lc.Listen(t.Context(), "tcp", "[::1]:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	lntcp := ln.(*net.TCPListener)
 	defer lntcp.Close()
-	t.Log("Started listener on", lntcp.Addr())
+	addr := lntcp.Addr().(*net.TCPAddr).AddrPort()
+	t.Log("Started listener on", addr)
 
 	session := newTCPTestSession(t, lntcp)
 	session.start(func(conn *net.TCPConn) {
@@ -1046,7 +1153,7 @@ func testSetDeadline(t *testing.T, lc ListenConfig, d Dialer) {
 		readUntilEOF(conn, []byte{'h', 'l', 'l', ','}, t)
 	})
 
-	tc := session.dial(d, helloWorldSentence[:1])
+	tc := session.dial(dialTCP, d, helloWorldSentence[:1])
 	defer tc.Close()
 
 	b := make([]byte, 1)

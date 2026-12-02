@@ -20,6 +20,7 @@ type ownershipFixture struct {
 	refs int
 	retired bool
 	retiring chan struct{}
+	physicalRetiring <-chan struct{}
 	closed chan struct{}
 	port Port
 }
@@ -62,6 +63,10 @@ func (h *portFixtureHandle) Retain() (PortOwnership, error) {
 	f.refs++; return &portFixtureHandle{fixture:f}, nil
 }
 func (h *portFixtureHandle) Retiring() <-chan struct{} { return h.fixture.retiring }
+
+func (h *portFixtureHandle) PhysicalRetiring() <-chan struct{} {
+	return h.fixture.physicalRetiring
+}
 func (h *portFixtureHandle) Release() {
 	f:=h.fixture; f.access.Lock(); defer f.access.Unlock()
 	if h.released { return }; h.released=true; f.refs--

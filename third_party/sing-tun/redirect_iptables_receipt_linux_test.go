@@ -112,11 +112,12 @@ func TestIPTablesLocalUpdateRollback(t *testing.T) {
 	if err := r.iptablesFillLocalChain(chain, old); err != nil {
 		t.Fatal(err)
 	}
+	baselineReceiptCount := len(r.iptablesReceipts)
 	os.WriteFile(failure, []byte("-A own -d 198.51.100.0/24"), 0600)
 	if err := r.updateIPTablesLocalAddresses(); err == nil {
 		t.Fatal("expected update failure")
 	}
-	if r.localAddresses[0] != old[0] || len(r.iptablesReceipts) != 2 {
+	if r.localAddresses[0] != old[0] || len(r.iptablesReceipts) != baselineReceiptCount {
 		t.Fatal("old configuration not restored")
 	}
 	got, _ := os.ReadFile(trace)

@@ -2,18 +2,18 @@
   "schema": "polaris-repository-module-replacement-v1",
   "module": "github.com/sagernet/sing-vmess",
   "upstreamRepository": "https://github.com/SagerNet/sing-vmess",
-  "upstreamCommit": "9b95ab8c9478f8e8ebe5758d325ec8cda8197c5c",
-  "upstreamTree": "a06b7a8c92405026f307860c7172765924209470",
-  "upstreamVersion": "v0.2.9-0.20260929152519-9b95ab8c9478",
-  "upstreamH1": "h1:q2eQn4nq8oWGxRm9zXesXSlPr9GEgPrOGzf4iPtzG9A=",
+  "upstreamCommit": "f97239c0f17eb5f86b032be7631c423fd543227b",
+  "upstreamTree": "c669621041b97e3f876fff810a628a886410a441",
+  "upstreamVersion": "v0.2.9-0.20261130040717-f97239c0f17e",
+  "upstreamH1": "h1:jrWUeEsBpvIs3fSVfXUfLy3UbN0jPfgEqZbpptaLTiA=",
   "upstreamGoModH1": "h1:P11scgTxMxVVQ8dlM27yNm3Cro40mD0+gHbnqrNGDuY=",
-  "upstreamModuleZipSHA256": "f315ae8ee5af110d0b9f45de542be3d9bef4cb9f43a368e1adfc69a9ce09cdc5",
+  "upstreamModuleZipSHA256": "e34ad303b502f6b23ec5cc231469e6144d14e1bea76f0788f39bb2920a089b68",
   "upstreamFileCount": 33,
   "replacementPath": "./third_party/sing-vmess",
-  "replacementTree": "c06c20c35da9997e56b5f6169143e3c0261da672",
+  "replacementTree": "ccc710a1b4a226ed46c435c35ebf4bc56b55f2b1",
   "replacementFileCount": 36,
   "patch": "release/dependency-sources/sing-vmess-vision.patch",
-  "patchSHA256": "7d5ac651c31ba8d2cf7bbae58df46cc3a75fa91684d288c0f7f30bc47836a4f6",
+  "patchSHA256": "334555325495ef35319a2e18618ff8d417208f29165ead6c97741105b74e9db3",
   "files": {
     ".github/renovate.json": {
       "beforeSHA256": "93a1651c9727c22d2301f0934605a2235bc9a4126038a4585cfdf923e121d4ea",
@@ -86,18 +86,18 @@
       "bytes": 3265
     },
     "chunk_length_aead.go": {
-      "beforeSHA256": "bf218390c3c1f5be6bde46e14639552e3ae12d5c5e2d33b1d7ced7b9ec0316a4",
-      "afterSHA256": "bf218390c3c1f5be6bde46e14639552e3ae12d5c5e2d33b1d7ced7b9ec0316a4",
-      "gitBlob": "c1f827f02719e0e396ccba6bc3cd98b4be72f7ab",
+      "beforeSHA256": "5438164526308d61ebbd336f316a38857c6ebce3814da692d586f5fa1af001f8",
+      "afterSHA256": "5438164526308d61ebbd336f316a38857c6ebce3814da692d586f5fa1af001f8",
+      "gitBlob": "6ef58956267e4747a0bdb051fcd4a94bb6620bcf",
       "mode": "100644",
-      "bytes": 5921
+      "bytes": 4866
     },
     "chunk_length_stream.go": {
-      "beforeSHA256": "f599bc7375e7c37650e4823c1b7ac712931866ccbdf9307497d0c69c93d19161",
-      "afterSHA256": "f599bc7375e7c37650e4823c1b7ac712931866ccbdf9307497d0c69c93d19161",
-      "gitBlob": "71535531b489b158fab630bea572b6803c75deee",
+      "beforeSHA256": "f11e6601b64f9fcbd92230a89de50794bdcf68e4e480596881c0de44845bdbb8",
+      "afterSHA256": "f11e6601b64f9fcbd92230a89de50794bdcf68e4e480596881c0de44845bdbb8",
+      "gitBlob": "155b7a4ff081464ad4528c8ecb30c1b4903bdfdd",
       "mode": "100644",
-      "bytes": 5407
+      "bytes": 3386
     },
     "chunk_stream.go": {
       "beforeSHA256": "1bd41234e826e7d55cd175e6da0a3010e5d3f0118fcf5e39e31aebb76ba31223",
@@ -107,18 +107,18 @@
       "bytes": 1539
     },
     "chunk_stream_checksum.go": {
-      "beforeSHA256": "866930be880547f3eea3d953908c1e9c4b72a836e127e3fc7d91b02ca90183e0",
-      "afterSHA256": "866930be880547f3eea3d953908c1e9c4b72a836e127e3fc7d91b02ca90183e0",
-      "gitBlob": "a245398fa9213cca0fe56dbcd8bd07499fcce7fc",
+      "beforeSHA256": "da4b91526191ea2f800b679707a0decbfbd59f6c411f8839033f72beb4cd9b6a",
+      "afterSHA256": "da4b91526191ea2f800b679707a0decbfbd59f6c411f8839033f72beb4cd9b6a",
+      "gitBlob": "e1ecc9252ed45aa42d83747c2c021bd11fc93170",
       "mode": "100644",
-      "bytes": 1981
+      "bytes": 1876
     },
     "client.go": {
-      "beforeSHA256": "5faad873130c009c19b46c8b8bfec2ddc0703332d70d417f343b2f5b542d01bd",
-      "afterSHA256": "5faad873130c009c19b46c8b8bfec2ddc0703332d70d417f343b2f5b542d01bd",
-      "gitBlob": "f2ecad538fbe9995d1f17f3c23f92a3a8589cbd2",
+      "beforeSHA256": "00601a4eea39f7632e681bbfa6feec4df089d4b35a1c0655d660a70cd40940d7",
+      "afterSHA256": "00601a4eea39f7632e681bbfa6feec4df089d4b35a1c0655d660a70cd40940d7",
+      "gitBlob": "1b9500840ca14ebc957c5796cf935ceb745f6795",
       "mode": "100644",
-      "bytes": 14567
+      "bytes": 14668
     },
     "client_option.go": {
       "beforeSHA256": "628ead967d72de587034a7129c9b38bfdb1940a1b240f905ba754758bfeb5033",
@@ -149,25 +149,25 @@
       "bytes": 647
     },
     "mux.go": {
-      "beforeSHA256": "7061ce5af54ea04c212fb9184733a0f80d7bbcd541d25d097df2611bd02d4e9c",
-      "afterSHA256": "7061ce5af54ea04c212fb9184733a0f80d7bbcd541d25d097df2611bd02d4e9c",
-      "gitBlob": "6e72c2048967f1c0a5ff5aba27b48d869bdcb06a",
+      "beforeSHA256": "8f4ae61629be95d1e00038340d273391258a94e0381557d5a836e25a7d28670b",
+      "afterSHA256": "8f4ae61629be95d1e00038340d273391258a94e0381557d5a836e25a7d28670b",
+      "gitBlob": "cb0b8f9eb41c39080789ee8600f38f54acb5301c",
       "mode": "100644",
-      "bytes": 13093
+      "bytes": 10481
     },
     "mux_wrapper.go": {
-      "beforeSHA256": "c569927296dc5cdf191e0e8345d8e7457ff80a7bb65f0ecbb8b33bb28223081d",
-      "afterSHA256": "c569927296dc5cdf191e0e8345d8e7457ff80a7bb65f0ecbb8b33bb28223081d",
-      "gitBlob": "a1cf2f6850907133271ad934cc769820546eec07",
+      "beforeSHA256": "2c5c6bcb8b136301035546540fb8b77236d4859d236e9cb1934be97c24949ec3",
+      "afterSHA256": "2c5c6bcb8b136301035546540fb8b77236d4859d236e9cb1934be97c24949ec3",
+      "gitBlob": "b38a5a033e2375cd16f96df7840bd4f017216129",
       "mode": "100644",
-      "bytes": 3557
+      "bytes": 3286
     },
     "packetaddr/conn.go": {
-      "beforeSHA256": "e0f200f63b29d0a3cda6b4f9fb69087fbd77b031835938f40739de9da2a5b706",
-      "afterSHA256": "e0f200f63b29d0a3cda6b4f9fb69087fbd77b031835938f40739de9da2a5b706",
-      "gitBlob": "9590dcbc1df636ad33c6ae5f1c6e15f32a846ca4",
+      "beforeSHA256": "9b997f7055c200cbc79969a35209544b78601ae861674fd03043b2ad7f4ce0fd",
+      "afterSHA256": "9b997f7055c200cbc79969a35209544b78601ae861674fd03043b2ad7f4ce0fd",
+      "gitBlob": "d5fdb837ecf4bd6af8343c3d16a8fc3b86b9e9c4",
       "mode": "100644",
-      "bytes": 2542
+      "bytes": 2252
     },
     "packetaddr/packetaddr.go": {
       "beforeSHA256": "8f0b7b31c692a1a257e607785b50b1191c3b6fd8211ad946805aa3136d3b770c",
@@ -184,11 +184,11 @@
       "bytes": 11664
     },
     "service.go": {
-      "beforeSHA256": "a980891a8b434423d3f3ada560ea7b739a3503dbc3938a00004f4e26cdf6f64e",
-      "afterSHA256": "a980891a8b434423d3f3ada560ea7b739a3503dbc3938a00004f4e26cdf6f64e",
-      "gitBlob": "df5f66a684ecaaf70f22af9fbadd553843b0e486",
+      "beforeSHA256": "3984152033acbca693fa9d62a52a05542e1a329f0ee37a169abae356dfac0cf6",
+      "afterSHA256": "3984152033acbca693fa9d62a52a05542e1a329f0ee37a169abae356dfac0cf6",
+      "gitBlob": "1ebaed9e469fc9a86c3cdb488dd26fc67a7fe587",
       "mode": "100644",
-      "bytes": 15142
+      "bytes": 15154
     },
     "service_option.go": {
       "beforeSHA256": "4f4508e8f50842c9df55c95a76dc4bdbf11f0014ae59cdb2f43ff59a61b72b59",
@@ -198,11 +198,11 @@
       "bytes": 341
     },
     "vless/client.go": {
-      "beforeSHA256": "51a99417d9d93f58e66f7b79eca3cb3f3242cd68b35ca86efc14a3c10f40c5ea",
-      "afterSHA256": "51a99417d9d93f58e66f7b79eca3cb3f3242cd68b35ca86efc14a3c10f40c5ea",
-      "gitBlob": "a7d1a82def50482c38cac14f6a0cfa0abc6c75da",
+      "beforeSHA256": "ab6561c0093df8476d3fe32b651a48df671d737523aabef3bf5d8baedda2daa9",
+      "afterSHA256": "ab6561c0093df8476d3fe32b651a48df671d737523aabef3bf5d8baedda2daa9",
+      "gitBlob": "c705f7d315476a0e51325e73ec9ca90aeab47d8a",
       "mode": "100644",
-      "bytes": 6794
+      "bytes": 6864
     },
     "vless/constant.go": {
       "beforeSHA256": "9e3bbc91b1044dce44b1601cda6e59f8383cbae51e3ac5dbd171893db5d4610f",
@@ -226,11 +226,11 @@
       "bytes": 5835
     },
     "vless/vision.go": {
-      "beforeSHA256": "f8856ae87df2204a40fa11707cf38f447b9b3eb4c4f439a8a00ea0b51226cbdd",
-      "afterSHA256": "8792efeb3b033ce5e3b7a3d3ef5f1b22b932456cfdfaf95fe0aa91110c35c7d8",
-      "gitBlob": "7a252b215fb310be5f205663896049d38b6e7bbc",
+      "beforeSHA256": "2e3dd96b5f521b16692a175c4d994c2b0aae700a7a21758d21a2c434132cc014",
+      "afterSHA256": "ad67365387cb579ce42c0fbafde9ea5fb5446a267834a09b9243361a2c844d55",
+      "gitBlob": "f4b6c26ea297f11f8762440b538c229379415017",
       "mode": "100644",
-      "bytes": 13351
+      "bytes": 13512
     },
     "vless/vision_buffers_test.go": {
       "beforeSHA256": null,
@@ -241,17 +241,17 @@
     },
     "vless/vision_concurrent_test.go": {
       "beforeSHA256": null,
-      "afterSHA256": "56e5f7fc336007cecb04bac9aa71b1e693a786a01b1a006b0b011a92dc5db678",
-      "gitBlob": "1646cd78c4591a62527fb7a50663365621e839e9",
+      "afterSHA256": "ae7f1a79a222edd46e97f0b9a62286a1c6c30a25855e5aae35a600444f28078e",
+      "gitBlob": "d7df1a539bcd2fe8a49c4aa221f6dbaa3f7ee917",
       "mode": "100644",
-      "bytes": 2722
+      "bytes": 2729
     },
     "vless/vision_providers_test.go": {
       "beforeSHA256": null,
-      "afterSHA256": "9feb9ea399d1dbecd1e34eafe52dcaadcfcf011044acbe4497d449b2fd1b75f2",
-      "gitBlob": "d687b530c0121d7df9fb724a92f946a3c7784f18",
+      "afterSHA256": "910bf98f97fe7ad399db5120fc1a18adaffb2bf95073f7ac0a0054bb935d6768",
+      "gitBlob": "674c7e828543b0e5522904cd7e7c24e16fb622fd",
       "mode": "100644",
-      "bytes": 8731
+      "bytes": 8745
     },
     "vless/vision_utls.go": {
       "beforeSHA256": "23747cbe4fb6887a20d32f23bd7d4768a12d8d6a2bc4165a50885e3351d35545",
@@ -261,11 +261,11 @@
       "bytes": 1114
     },
     "xudp.go": {
-      "beforeSHA256": "67b1eede4fa9f3a31ba30dc04b303defe46faf6193023523b772444533ac523b",
-      "afterSHA256": "67b1eede4fa9f3a31ba30dc04b303defe46faf6193023523b772444533ac523b",
-      "gitBlob": "be2f2054481fc0bfc77d42d8fbb60449685abf03",
+      "beforeSHA256": "ebd7c0909065e1981e1afbd484918a7eac700b792cf6133adcb99fdd41c15a6e",
+      "afterSHA256": "ebd7c0909065e1981e1afbd484918a7eac700b792cf6133adcb99fdd41c15a6e",
+      "gitBlob": "d31f54271cd2e09901df49fc4627c59a71c05553",
       "mode": "100644",
-      "bytes": 4559
+      "bytes": 5165
     }
   },
   "notice": {

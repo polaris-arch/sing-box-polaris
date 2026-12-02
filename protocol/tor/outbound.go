@@ -171,7 +171,6 @@ func (t *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 var torLogEvents = []control.EventCode{
-	control.EventCodeLogDebug,
 	control.EventCodeLogErr,
 	control.EventCodeLogInfo,
 	control.EventCodeLogNotice,
@@ -181,7 +180,7 @@ var torLogEvents = []control.EventCode{
 func (t *Outbound) start(scope *adapter.Scope) error {
 	t.events = make(chan control.Event, 8)
 	t.eventsDone = make(chan struct{})
-	go func() { defer close(t.eventsDone); t.recvLoop() }()
+	go func() { defer close(t.eventsDone); t.recvLoop(t.events) }()
 	// Keep temporary data through upstream error cleanup. The actual process
 	// owner removes it only after its sole Wait has really completed.
 	t.startConf.RetainTempDataDir = true
@@ -247,13 +246,13 @@ func (t *Outbound) start(scope *adapter.Scope) error {
 	return nil
 }
 
-func (t *Outbound) recvLoop() {
-	for rawEvent := range t.events {
+func (t *Outbound) recvLoop(events <-chan control.Event) {
+	for rawEvent := range events {
 		switch event := rawEvent.(type) {
 		case *control.LogEvent:
 			event.Raw = strings.ToLower(event.Raw)
 			switch event.Severity {
-			case control.EventCodeLogDebug, control.EventCodeLogInfo:
+			case control.EventCodeLogInfo:
 				t.logger.Trace(event.Raw)
 			case control.EventCodeLogNotice:
 				if strings.Contains(event.Raw, "disablenetwork") || strings.Contains(event.Raw, "socks listener") {

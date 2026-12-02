@@ -171,7 +171,7 @@ func (c *Client) offerNew(ctx context.Context) (*clientConnection, error) {
 	if err != nil {
 		return nil, err
 	}
-	session, err := httpclient.DialRuntimeQUIC(ctx, raw, config, c.quicConfig, c.boundary.RecordClose)
+	session, err := httpclient.DialRuntimeQUIC(ctx, raw, config, c.quicConfig, nil, c.boundary.RecordClose)
 	if err != nil {
 		return nil, err
 	}

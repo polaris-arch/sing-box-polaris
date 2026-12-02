@@ -52,7 +52,7 @@ func init() {
 		if staged {
 			quicListener, err = runtimeingress.ListenQUIC(ctx, listener, tlsConfig, quicConfig, true)
 		} else {
-			quicListener, err = qtls.ListenEarly(udpConn, tlsConfig, quicConfig)
+			quicListener, err = qtls.ListenEarly(udpConn, tlsConfig, quicConfig, qtls.ListenOptions{})
 		}
 		if err != nil {
 			if udpConn != nil {

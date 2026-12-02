@@ -202,7 +202,7 @@ func (s *Outbound) openClient(ctx context.Context, opening chan struct{}) (*ssh.
 			return nil, err
 		}
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	cancelDone := make(chan struct{})
 	stopOwner := context.AfterFunc(s.runtimeStop, func() { defer close(cancelDone); cancel() })
 	defer func() {
@@ -211,7 +211,7 @@ func (s *Outbound) openClient(ctx context.Context, opening chan struct{}) (*ssh.
 		}
 		cancel()
 	}()
-	raw, err := s.dialer.DialContext(ctx, N.NetworkTCP, s.serverAddr)
+	raw, err := s.dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkTCP, s.serverAddr)
 	if err != nil {
 		if raw != nil {
 			_, fence := outbound.WrapRuntimeOwnedConn(raw)

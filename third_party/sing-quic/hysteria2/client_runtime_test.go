@@ -432,19 +432,19 @@ func TestRealmActualOfferPreservesFamiliesAndObfuscation(t *testing.T) {
 						}
 						return realm.PunchResult{PeerAddr: peers[0]}, nil
 					},
-					authenticate: func(_ context.Context, p net.PacketConn, peer net.Addr) (*clientQUICConnection, error) {
-						owned, ok := p.(*realmSessionPacketConn)
+					authenticate: func(_ context.Context, p net.PacketConn, peer net.Addr, codec quic.PacketCodec) (*clientQUICConnection, error) {
+						_, ok := p.(*realmSessionPacketConn)
 						if !ok {
 							t.Error("session did not own carrier")
 							return nil, stopAtAuth
 						}
 						switch obfs {
 						case "gecko":
-							if _, ok := owned.PacketConn.(*GeckoPacketConn); !ok {
+							if _, ok := codec.(*GeckoCodec); !ok {
 								t.Error("Gecko bypassed")
 							}
 						case "salamander":
-							if _, ok := owned.PacketConn.(*SalamanderPacketConn); !ok {
+							if _, ok := codec.(*SalamanderCodec); !ok {
 								t.Error("Salamander bypassed")
 							}
 						}
@@ -975,7 +975,7 @@ func TestRealmResetDiscardsLateAuthenticationAndRetainsItsCloseFailure(t *testin
 		punch: func(context.Context, net.PacketConn, []netip.AddrPort, realm.PunchMetadata) (realm.PunchResult, error) {
 			return realm.PunchResult{PeerAddr: netip.MustParseAddrPort("192.0.2.2:443")}, nil
 		},
-		authenticate: func(_ context.Context, p net.PacketConn, _ net.Addr) (*clientQUICConnection, error) {
+		authenticate: func(_ context.Context, p net.PacketConn, _ net.Addr, _ quic.PacketCodec) (*clientQUICConnection, error) {
 			close(entered)
 			<-release
 			conn := &clientQUICConnection{rawConn: p, connDone: make(chan struct{}), udpConnMap: make(map[uint32]*udpPacketConn)}

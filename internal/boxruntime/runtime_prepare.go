@@ -27,6 +27,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/naive"
+	protocolTun "github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/route"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing-tun"
@@ -572,11 +573,6 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	if err := transportManager.Freeze(); err != nil {
 		return prepared, err
 	}
-	if owned[bindings["dns-router"]] {
-		if err := dnsLeaf.Initialize(dnsOptions.Rules); err != nil {
-			return prepared, err
-		}
-	}
 	for _, node := range nodes {
 		config := configs[node.Name]
 		if config.endpoint == nil {
@@ -687,6 +683,16 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	}
 	if err := outboundManager.Freeze(); err != nil {
 		return prepared, err
+	}
+	if owned[bindings["dns-router"]] {
+		if err := dnsLeaf.Initialize(dnsOptions.Rules); err != nil {
+			return prepared, err
+		}
+	}
+	if owned[bindings["route-router"]] {
+		if err := leaf.ValidateRuleActions(); err != nil {
+			return prepared, err
+		}
 	}
 	if owned[bindings["http-manager"]] {
 		httpContext := contexts["http-manager"]
@@ -854,6 +860,21 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			if port, ok := component.outbound.(tun.Port); ok {
 				view.ports[port] = resource.id
 			}
+		}
+	}
+	// Preserve the TUN preference order even when a handover reopens a
+	// different physical stack under the same logical resource.
+	for i, inbound := range options.Inbounds {
+		if inbound.Type != C.TypeTun {
+			continue
+		}
+		tag := inbound.Tag
+		if tag == "" {
+			tag = fmt.Sprint(i)
+		}
+		name := "inbound:" + tag
+		if tunInbound, ok := getComponent(name).inbound.(*protocolTun.Inbound); ok {
+			view.hostPorts = append(view.hostPorts, runtimeHostPort{inbound: tunInbound, id: bindings[name].id})
 		}
 	}
 	view.referenceOptions, err = route.NewRuntimeReferenceOptions(c.ctx, options)

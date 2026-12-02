@@ -67,6 +67,14 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if len(outbound.tags) == 0 {
 		return nil, E.New("missing tags")
 	}
+	tagSet := make(map[string]struct{}, len(outbound.tags))
+	for _, tag := range outbound.tags {
+		_, loaded := tagSet[tag]
+		if loaded {
+			return nil, E.New("duplicate tag: ", tag)
+		}
+		tagSet[tag] = struct{}{}
+	}
 	return outbound, nil
 }
 
@@ -121,10 +129,10 @@ func (s *URLTest) AttachConnection(closer io.Closer) func() {
 	return s.group.interruptGroup.Add(closer, true)
 }
 
-func (s *URLTest) References() []string {
+func (s *URLTest) References() ([]string, []string) {
 	group := s.group
 	if group == nil {
-		return nil
+		return nil, nil
 	}
 	selection := group.selected()
 	var references []string
@@ -134,7 +142,7 @@ func (s *URLTest) References() []string {
 	if selection.udp != nil && selection.udp != selection.tcp {
 		references = append(references, selection.udp.Tag())
 	}
-	return references
+	return references, nil
 }
 
 func (s *URLTest) URLTest(ctx context.Context) (map[string]uint16, error) {
@@ -193,7 +201,9 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 		return outbound.NewRuntimeInterruptConn(s.group.interruptGroup, conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.deleteHistory(epoch, historyTag)
+	if !E.IsClosedOrCanceled(err) && s.group.deleteHistory(epoch, historyTag) {
+		s.group.performUpdateCheckEpoch(epoch)
+	}
 	return nil, err
 }
 
@@ -213,7 +223,9 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 		return outbound.NewRuntimeInterruptPacketConn(s.group.interruptGroup, conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.deleteHistory(epoch, historyTag)
+	if !E.IsClosedOrCanceled(err) && s.group.deleteHistory(epoch, historyTag) {
+		s.group.performUpdateCheckEpoch(epoch)
+	}
 	return nil, err
 }
 

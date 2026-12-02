@@ -20,6 +20,11 @@
       "scope": "11 current source ZIPs full GET + h1/SHA256 and 33 extracted notice texts; 11 additional Cronet modules only metadata/availability checked."
     },
     {
+      "id": "go-module-source-updates",
+      "evidence": "release/dependency-sources/go-modules.json",
+      "scope": "Additional external Go module ZIPs verified against their Go h1 and archive SHA256. Each license and notice member is bound to identical historical bundle bytes or an original tracked file."
+    },
+    {
       "id": "windivert-driver-source",
       "evidence": "release/dependency-sources/windivert/",
       "scope": "Official v2.2.2 release drivers exactly match in-tree .sys; fixed source archive full GET with47 Git blob checks;10 build/license inputs retained."

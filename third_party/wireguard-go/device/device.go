@@ -24,9 +24,11 @@ import (
 
 // Nonzero size gives each live generation token distinct pointer identity.
 // Peers retain their last token, preventing address reuse until it is irrelevant.
-type endpointSourceGeneration struct { value byte }
+type endpointSourceGeneration struct{ value byte }
 
 type Device struct {
+	config config
+
 	state struct {
 		// state holds the device's state. It is accessed atomically.
 		// Use the device.deviceState method to read it.
@@ -47,34 +49,35 @@ type Device struct {
 	}
 
 	net struct {
-		stopping sync.WaitGroup
+		stopping      sync.WaitGroup
 		routeStopping sync.WaitGroup
 		sync.RWMutex
-		bind          conn.Bind // bind interface
-		netlinkCancel *rwcancel.RWCancel
-		port          uint16 // listening port
-		fwmark        uint32 // mark value (0 = disabled)
+		bind             conn.Bind // bind interface
+		sendTo           func(flow int, bufs [][]byte, ep conn.Endpoint, offset int) error
+		netlinkCancel    *rwcancel.RWCancel
+		port             uint16                    // listening port
+		fwmark           uint32                    // mark value (0 = disabled)
 		sourceGeneration *endpointSourceGeneration // guarded by net lock
-		brokenRoaming bool
-		rebindPending atomic.Bool
+		brokenRoaming    bool
+		rebindPending    atomic.Bool
 	}
 
 	// Seal admission before Close waits; Add and sealing share this mutex.
 	runtimeWorkers struct {
 		sync.Mutex
-		closed bool
-		stop chan struct{}
+		closed  bool
+		stop    chan struct{}
 		workers sync.WaitGroup
 	}
 
-	nativeWorkers sync.WaitGroup
-	completionOnce sync.Once
+	nativeWorkers    sync.WaitGroup
+	completionOnce   sync.Once
 	runtimeRouteMark atomic.Uint32
 
 	asyncClose struct {
 		sync.Mutex
 		sealed bool
-		done chan struct{}
+		done   chan struct{}
 	}
 
 	staticIdentity struct {
@@ -105,26 +108,252 @@ type Device struct {
 	pool struct {
 		inboundElementsContainer  *sync.Pool
 		outboundElementsContainer *sync.Pool
-		messageBuffers            *WaitPool
 		inboundElements           *sync.Pool
 		outboundElements          *sync.Pool
+		packetBufs                *sync.Pool
+		inputPacketBufs           *sync.Pool
+
+		// smallPacketBufs aliases packetBufs when no distinct small packet pool
+		// is used. See [Device.PopulatePools].
+		smallPacketBufs *sync.Pool
 	}
 
 	queue struct {
 		encryption *outboundQueue
 		decryption *inboundQueue
 		handshake  *handshakeQueue
+		// stagedCount is the count of packet containers outstanding across all
+		// [Peer.queue.staged]. Only relevant when [Device.config.queueStagedGlobalLimit]
+		// is nonzero. This count is updated only after enqueuing packets for
+		// staging, so its value is eventually (not immediately) consistent.
+		stagedCount atomic.Int64
 	}
 
 	tun struct {
-		device tun.Device
-		mtu    atomic.Int32
+		// Fields in this block are read-only after instantiation.
+		device  tun.Device
+		queues  []tun.Queue // device's read queues, at least one, see [tun.QueuesOf]
+		writeTo func(flow int, bufs [][]byte, offset int) (int, error)
+
+		mtu atomic.Int32
 	}
 
 	ipcMutex     sync.RWMutex
 	closed       chan struct{}
 	log          *Logger
 	pauseManager pause.Manager
+}
+
+type config struct {
+	queueStagedSize        int
+	queueOutboundSize      int
+	queueInboundSize       int
+	peerQueueOutboundSize  int // zero inherits queueOutboundSize
+	peerQueueInboundSize   int // zero inherits queueInboundSize
+	queueHandshakeSize     int
+	queueStagedGlobalLimit int64
+	metrics                Metrics
+}
+
+func (c *config) resolve() {
+	if c.peerQueueOutboundSize == 0 {
+		c.peerQueueOutboundSize = c.queueOutboundSize
+	}
+	if c.peerQueueInboundSize == 0 {
+		c.peerQueueInboundSize = c.queueInboundSize
+	}
+}
+
+func defaultConfig() config {
+	return config{
+		queueStagedSize:        DefaultQueueStagedSize,
+		queueOutboundSize:      DefaultQueueOutboundSize,
+		queueInboundSize:       DefaultQueueInboundSize,
+		queueHandshakeSize:     DefaultQueueHandshakeSize,
+		queueStagedGlobalLimit: DefaultQueueStagedGlobalLimit,
+	}
+}
+
+// An Option configures a [Device].
+type Option interface {
+	apply(*config)
+}
+
+type optionFunc func(*config)
+
+func (f optionFunc) apply(config *config) {
+	f(config)
+}
+
+// WithQueueStagedSize sets the capacity of each peer's staged packet queue.
+// Staged packet queues must be buffered, so max(tun readers, size) is applied
+// to the user-supplied value. [DefaultQueueStagedSize] is the default.
+func WithQueueStagedSize(size int) Option {
+	return optionFunc(func(config *config) {
+		config.queueStagedSize = max(1, size)
+	})
+}
+
+// WithQueueOutboundSize sets the capacity of the device-wide outbound packet
+// queue, defaulting to [DefaultQueueOutboundSize].
+//
+// This also limits the per-peer outbound packet queue, unless overridden by
+// [WithPeerQueueOutboundSize].
+func WithQueueOutboundSize(size int) Option {
+	return optionFunc(func(config *config) {
+		config.queueOutboundSize = size
+	})
+}
+
+// WithQueueInboundSize sets the capacity of the device-wide outbound packet
+// queue, defaulting to [DefaultQueueInboundSize].
+//
+// This also limits the per-peer outbound packet queue, unless overridden by
+// [WithPeerQueueInboundSize].
+func WithQueueInboundSize(size int) Option {
+	return optionFunc(func(config *config) {
+		config.queueInboundSize = size
+	})
+}
+
+// WithPeerQueueOutboundSize sets the capacity of each peer's outbound packet
+// queue, overriding [WithQueueOutboundSize].
+func WithPeerQueueOutboundSize(size int) Option {
+	return optionFunc(func(config *config) {
+		config.peerQueueOutboundSize = size
+	})
+}
+
+// WithPeerQueueInboundSize sets the capacity of each peer's inbound packet
+// queue, overriding [WithQueueInboundSize].
+func WithPeerQueueInboundSize(size int) Option {
+	return optionFunc(func(config *config) {
+		config.peerQueueInboundSize = size
+	})
+}
+
+// WithQueueHandshakeSize sets the capacity of the device's handshake queue.
+// [DefaultQueueHandshakeSize] is the default.
+func WithQueueHandshakeSize(size int) Option {
+	return optionFunc(func(config *config) {
+		config.queueHandshakeSize = size
+	})
+}
+
+// WithQueueStagedGlobalLimit sets the maximum number of packet container objects
+// outstanding across all staged queues. [DefaultQueueStagedGlobalLimit] is the
+// default. Non-positive values disable it. It counts objects which are
+// long-lived, i.e. objects sitting in queues awaiting handshake. It is not an
+// exact limit, it may temporarily over or undercount. It exists to limit the
+// amount of memory consumed by packets. Packets awaiting handshake will be
+// dropped if limit is exceeded. If limit is greater than zero, and less than
+// the size of an individual peer's staged queue ([WithQueueStagedSize]), it
+// will be silently raised to match.
+func WithQueueStagedGlobalLimit(limit int) Option {
+	return optionFunc(func(config *config) {
+		config.queueStagedGlobalLimit = int64(limit)
+	})
+}
+
+// Counter is a monotonically increasing counter used in [Metrics].
+type Counter interface {
+	// Add increments the Counter's value by n. n must not be negative. Add is
+	// called in performance-sensitive contexts, therefore it must be cheap. Add
+	// may be called concurrently.
+	Add(n int64)
+}
+
+// Metrics contains metrics that can be exported via [WithMetrics].
+type Metrics struct {
+	// MessageInitiationTXAttemptInitial counts non-retry handshake
+	// initiation messages passed to the network send path.
+	MessageInitiationTXAttemptInitial Counter
+	// MessageHybridInitiationTXAttemptInitial counts non-retry hybrid
+	// handshake initiation messages passed to the network send path.
+	MessageHybridInitiationTXAttemptInitial Counter
+	// MessageInitiationTXAttemptRetry counts retry handshake initiation
+	// messages passed to the network send path.
+	MessageInitiationTXAttemptRetry Counter
+	// MessageHybridInitiationTXAttemptRetry counts retry hybrid handshake
+	// initiation messages passed to the network send path.
+	MessageHybridInitiationTXAttemptRetry Counter
+	// MessageResponseTXAttempt counts handshake response messages passed to the
+	// network send path.
+	MessageResponseTXAttempt Counter
+	// MessageHybridResponseTXAttempt counts hybrid handshake response messages passed
+	// to the network send path.
+	MessageHybridResponseTXAttempt Counter
+	// MessageCookieReplyTXAttempt counts cookie reply messages passed to the
+	// network send path.
+	MessageCookieReplyTXAttempt Counter
+	// HandshakeInitiatorCompleted counts symmetric session establishment on the
+	// initiator side.
+	HandshakeInitiatorCompleted Counter
+	// HandshakeHybridInitiatorCompleted counts hybrid symmetric session establishment
+	// on the initiator side.
+	HandshakeHybridInitiatorCompleted Counter
+	// HandshakeResponderCompleted counts responder-side handshake completions,
+	// observed when an authenticated transport packet confirms the new keypair.
+	HandshakeResponderCompleted Counter
+	// HandshakeHybridResponderCompleted counts responder-side hybrid handshake
+	// completions, observed when an authenticated transport packet confirms the
+	// new keypair.
+	HandshakeHybridResponderCompleted Counter
+	// MessageTransportRXDroppedReplay counts inbound transport packets rejected by the
+	// replay filter.
+	MessageTransportRXDroppedReplay Counter
+}
+
+// noopCounter is a noop implementation of [Counter].
+type noopCounter struct {
+}
+
+func (noopCounter) Add(int64) {}
+
+func (m *Metrics) fillNils() {
+	if m.MessageInitiationTXAttemptInitial == nil {
+		m.MessageInitiationTXAttemptInitial = noopCounter{}
+	}
+	if m.MessageHybridInitiationTXAttemptInitial == nil {
+		m.MessageHybridInitiationTXAttemptInitial = noopCounter{}
+	}
+	if m.MessageInitiationTXAttemptRetry == nil {
+		m.MessageInitiationTXAttemptRetry = noopCounter{}
+	}
+	if m.MessageHybridInitiationTXAttemptRetry == nil {
+		m.MessageHybridInitiationTXAttemptRetry = noopCounter{}
+	}
+	if m.MessageResponseTXAttempt == nil {
+		m.MessageResponseTXAttempt = noopCounter{}
+	}
+	if m.MessageHybridResponseTXAttempt == nil {
+		m.MessageHybridResponseTXAttempt = noopCounter{}
+	}
+	if m.MessageCookieReplyTXAttempt == nil {
+		m.MessageCookieReplyTXAttempt = noopCounter{}
+	}
+	if m.HandshakeInitiatorCompleted == nil {
+		m.HandshakeInitiatorCompleted = noopCounter{}
+	}
+	if m.HandshakeHybridInitiatorCompleted == nil {
+		m.HandshakeHybridInitiatorCompleted = noopCounter{}
+	}
+	if m.HandshakeResponderCompleted == nil {
+		m.HandshakeResponderCompleted = noopCounter{}
+	}
+	if m.HandshakeHybridResponderCompleted == nil {
+		m.HandshakeHybridResponderCompleted = noopCounter{}
+	}
+	if m.MessageTransportRXDroppedReplay == nil {
+		m.MessageTransportRXDroppedReplay = noopCounter{}
+	}
+}
+
+// WithMetrics sets the provided [Metrics] to be used at instrumentation points.
+func WithMetrics(metrics Metrics) Option {
+	return optionFunc(func(config *config) {
+		config.metrics = metrics
+	})
 }
 
 // deviceState represents the state of a Device.
@@ -261,7 +490,9 @@ func (device *Device) Down() error {
 func (device *Device) IsUnderLoad() bool {
 	// check if currently under load
 	now := time.Now()
-	underLoad := len(device.queue.handshake.c) >= QueueHandshakeSize/8
+	// max(1, ...) is required on the right hand side, otherwise underLoad would
+	// always be true when queueHandshakeSize < 8.
+	underLoad := len(device.queue.handshake.c) >= max(1, device.config.queueHandshakeSize/8)
 	if underLoad {
 		device.rate.underLoadUntil.Store(now.Add(UnderLoadAfterTime).UnixNano())
 		return true
@@ -285,7 +516,7 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 
 	lockedPeers := make([]*Peer, 0, len(device.peers.keyMap))
 	for _, peer := range device.peers.keyMap {
-		peer.handshake.mutex.RLock()
+		peer.handshake.mutex.Lock()
 		lockedPeers = append(lockedPeers, peer)
 	}
 
@@ -294,9 +525,9 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 	publicKey := sk.publicKey()
 	for key, peer := range device.peers.keyMap {
 		if peer.handshake.remoteStatic.Equals(publicKey) {
-			peer.handshake.mutex.RUnlock()
+			peer.handshake.mutex.Unlock()
 			removePeerLocked(device, peer, key)
-			peer.handshake.mutex.RLock()
+			peer.handshake.mutex.Lock()
 		}
 	}
 
@@ -316,7 +547,7 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 	}
 
 	for _, peer := range lockedPeers {
-		peer.handshake.mutex.RUnlock()
+		peer.handshake.mutex.Unlock()
 	}
 	for _, peer := range expiredPeers {
 		peer.ExpireCurrentKeypairs()
@@ -325,14 +556,20 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 	return nil
 }
 
-func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger *Logger, workers int) *Device {
-	device := new(Device)
+func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger *Logger, workers int, opts ...Option) *Device {
+	device := &Device{config: defaultConfig()}
+	for _, opt := range opts {
+		opt.apply(&device.config)
+	}
+	device.config.resolve()
+	device.config.metrics.fillNils()
 	device.pauseManager = service.FromContext[pause.Manager](ctx)
 	device.state.state.Store(uint32(deviceStateDown))
 	device.closed = make(chan struct{})
 	device.runtimeWorkers.stop = make(chan struct{})
 	device.log = logger
 	device.net.bind = bind
+	device.net.sendTo = conn.SendToOf(bind)
 	device.tun.device = tunDevice
 	mtu, err := device.tun.device.MTU()
 	if err != nil {
@@ -340,17 +577,30 @@ func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger
 		mtu = DefaultMTU
 	}
 	device.tun.mtu.Store(int32(mtu))
+	device.tun.queues = tun.QueuesOf(tunDevice)
+	device.tun.writeTo = tun.WriteToOf(tunDevice)
 	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
 	device.rate.limiter.Init()
 	device.indexTable.Init()
 
+	if want := len(device.tun.queues); want > device.config.queueStagedSize {
+		device.log.Errorf(
+			"Raising staged queue size to fit concurrent tun readers: %d -> %d",
+			device.config.queueStagedSize,
+			want,
+		)
+		device.config.queueStagedSize = want
+	}
+
 	device.PopulatePools()
 
 	// create queues
-
-	device.queue.handshake = newHandshakeQueue()
-	device.queue.encryption = newOutboundQueue()
-	device.queue.decryption = newInboundQueue()
+	device.queue.handshake = newHandshakeQueue(device.config.queueHandshakeSize)
+	device.queue.encryption = newOutboundQueue(device.config.queueOutboundSize)
+	device.queue.decryption = newInboundQueue(device.config.queueInboundSize)
+	if device.config.queueStagedGlobalLimit > 0 {
+		device.config.queueStagedGlobalLimit = max(0, int64(device.config.queueStagedSize), device.config.queueStagedGlobalLimit)
+	}
 
 	// Keep constructor admission nonzero until every original worker is published.
 	// The TUN reader can request asynchronous Close before NewDevice returns.
@@ -360,7 +610,7 @@ func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger
 	// start workers
 
 	if workers == 0 {
-		workers = runtime.NumCPU()
+		workers = runtime.GOMAXPROCS(0)
 	}
 	device.state.stopping.Wait()
 	device.queue.encryption.wg.Add(workers) // One for each RoutineHandshake
@@ -370,9 +620,11 @@ func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger
 		device.startNativeWorker(func() { device.RoutineHandshake(i + 1) })
 	}
 
-	device.state.stopping.Add(1)      // RoutineReadFromTUN
-	device.queue.encryption.wg.Add(1) // RoutineReadFromTUN
-	device.startNativeWorker(device.RoutineReadFromTUN)
+	device.state.stopping.Add(len(device.tun.queues))      // RoutineReadFromTUN
+	device.queue.encryption.wg.Add(len(device.tun.queues)) // RoutineReadFromTUN
+	for i, q := range device.tun.queues {
+		device.startNativeWorker(func() { device.RoutineReadFromTUN(i, q) })
+	}
 	device.startNativeWorker(device.RoutineTUNEventReader)
 
 	return device
@@ -421,7 +673,7 @@ func (device *Device) LookupPeer(pk NoisePublicKey) *Peer {
 		return nil
 	}
 
-	p, err := device.NewPeer(pk)
+	p, err := device.newPeer(pk, conf, true /* deleteOnIdle */)
 	if err != nil {
 		if errors.Is(err, errAddExistingPeer) {
 			device.peers.RLock()
@@ -430,12 +682,6 @@ func (device *Device) LookupPeer(pk NoisePublicKey) *Peer {
 		}
 		device.log.Errorf("Failed to create peer: %v", err)
 		return nil
-	}
-	p.SetAllowedIPs(conf.AllowedIPs)
-	p.SetPresharedKey(conf.PresharedKey)
-	p.deleteOnIdle = true
-	if conf.Endpoint != nil {
-		p.SetEndpointFromPacket(conf.Endpoint)
 	}
 	p.Start()
 	return p
@@ -504,6 +750,16 @@ type NewPeerConfig struct {
 	// PresharedKey is the initial pre-shared key for the new peer. The zero
 	// value disables the optional WireGuard pre-shared-key layer.
 	PresharedKey NoisePresharedKey
+
+	// Hybrid is whether to use a hybrid post-quantum handshake with this peer.
+	//
+	// The hybrid handshake grants forward secrecy to session traffic in the face of a
+	// quantum attacker. That is, an attacker who records traffic today and acquires a quantum
+	// computer in the future will not be able to decrypt the recorded traffic.
+	//
+	// Both peers must agree on this setting to communicate, there is no fallback between
+	// handshake types.
+	Hybrid bool
 
 	// Endpoint, if non-nil, sets the initial endpoint for newly
 	// created peers.
@@ -657,24 +913,48 @@ func (device *Device) SetEndpointResolverFunc(f PeerEndpointResolverFunc) {
 	device.endpointResolverFn.Store(&f)
 }
 
+// ScheduleHandshakeOnUserSend marks the peer for handshake initiation immediately
+// following its next outbound transport message. It is a no-op if the peer is
+// unknown or currently holds no key material.
+//
+// The initiation remains subject to [RekeyTimeout] elapsing since the last
+// handshake message was sent. A request blocked by that window stays armed for
+// a later transport message rather than being dropped.
+func (device *Device) ScheduleHandshakeOnUserSend(peer NoisePublicKey) {
+	device.peers.RLock()
+	defer device.peers.RUnlock()
+	p, ok := device.peers.keyMap[peer]
+	if !ok {
+		return
+	}
+	if !p.hasKeyMaterial() {
+		return
+	}
+	p.handshakeOnUserSend.Store(true)
+}
+
 // Close joins both native shutdown and an original asynchronous close request.
 // The request worker calls closeNative directly, so it never waits for itself.
 func (device *Device) Close() {
- device.asyncClose.Lock()
- device.asyncClose.sealed=true
- done:=device.asyncClose.done
- device.asyncClose.Unlock()
- device.closeNative()
- device.waitNativeCompletion()
- if done!=nil { <-done }
+	device.asyncClose.Lock()
+	device.asyncClose.sealed = true
+	done := device.asyncClose.done
+	device.asyncClose.Unlock()
+	device.closeNative()
+	device.waitNativeCompletion()
+	if done != nil {
+		<-done
+	}
 }
 func (device *Device) requestClose() {
- device.asyncClose.Lock()
- defer device.asyncClose.Unlock()
- if device.asyncClose.sealed || device.asyncClose.done!=nil { return }
- done:=make(chan struct{})
- device.asyncClose.done=done
- go func(){defer close(done);device.closeNative();device.waitNativeCompletion()}()
+	device.asyncClose.Lock()
+	defer device.asyncClose.Unlock()
+	if device.asyncClose.sealed || device.asyncClose.done != nil {
+		return
+	}
+	done := make(chan struct{})
+	device.asyncClose.done = done
+	go func() { defer close(done); device.closeNative(); device.waitNativeCompletion() }()
 }
 func (device *Device) closeNative() {
 	device.state.Lock()
@@ -686,13 +966,14 @@ func (device *Device) closeNative() {
 	}
 	device.runtimeWorkers.Lock()
 	device.runtimeWorkers.closed = true
-	if device.runtimeWorkers.stop == nil { device.runtimeWorkers.stop = make(chan struct{}) }
+	if device.runtimeWorkers.stop == nil {
+		device.runtimeWorkers.stop = make(chan struct{})
+	}
 	close(device.runtimeWorkers.stop)
 	device.runtimeWorkers.Unlock()
 	device.state.state.Store(uint32(deviceStateClosed))
 	device.log.Verbosef("Device closing")
 
-	device.pool.messageBuffers.Close()
 	device.tun.device.Close()
 	device.downLocked()
 
@@ -734,7 +1015,7 @@ func (device *Device) SendKeepalivesToPeersWithCurrentKeypair() {
 	device.peers.RLock()
 	for _, peer := range device.peers.keyMap {
 		peer.keypairs.RLock()
-		sendKeepalive := peer.keypairs.current != nil && !peer.keypairs.current.created.Add(RejectAfterTime).Before(time.Now())
+		sendKeepalive := peer.keypairs.current != nil && sinceIncludingSleep(peer.keypairs.current.created) <= RejectAfterTime
 		peer.keypairs.RUnlock()
 		if sendKeepalive {
 			peers = append(peers, peer)
@@ -863,8 +1144,9 @@ func (device *Device) BindUpdate() error {
 	device.queue.decryption.wg.Add(len(recvFns)) // each RoutineReceiveIncoming goroutine writes to device.queue.decryption
 	device.queue.handshake.wg.Add(len(recvFns))  // each RoutineReceiveIncoming goroutine writes to device.queue.handshake
 	batchSize := netc.bind.BatchSize()
-	for _, fn := range recvFns {
-		go device.RoutineReceiveIncoming(batchSize, fn)
+	names := conn.NamesOf(netc.bind, recvFns)
+	for i, fn := range recvFns {
+		go device.RoutineReceiveIncoming(names[i], batchSize, fn)
 	}
 
 	device.log.Verbosef("UDP bind has been updated")
@@ -881,36 +1163,42 @@ func (device *Device) BindClose() error {
 // beginRuntimeTask reserves an original asynchronous worker before publication.
 // Close seals this gate before waiting; no callback can add behind the wait.
 func (device *Device) beginRuntimeTask() bool {
- device.runtimeWorkers.Lock()
- defer device.runtimeWorkers.Unlock()
- if device.runtimeWorkers.closed { return false }
- if device.runtimeWorkers.stop == nil { device.runtimeWorkers.stop = make(chan struct{}) }
- device.runtimeWorkers.workers.Add(1)
- return true
+	device.runtimeWorkers.Lock()
+	defer device.runtimeWorkers.Unlock()
+	if device.runtimeWorkers.closed {
+		return false
+	}
+	if device.runtimeWorkers.stop == nil {
+		device.runtimeWorkers.stop = make(chan struct{})
+	}
+	device.runtimeWorkers.workers.Add(1)
+	return true
 }
 func (device *Device) scheduleRuntimeTask(task func()) {
- if !device.beginRuntimeTask() { return }
- go func() { defer device.runtimeWorkers.workers.Done(); task() }()
+	if !device.beginRuntimeTask() {
+		return
+	}
+	go func() { defer device.runtimeWorkers.workers.Done(); task() }()
 }
 
 // startNativeWorker owns the original invocation, including its deferred cleanup.
 // Constructor admission stays reserved until every worker is published, even
 // if the TUN reader requests terminal shutdown during NewDevice.
 func (device *Device) startNativeWorker(worker func()) {
- device.nativeWorkers.Add(1)
- go func() { defer device.nativeWorkers.Done(); worker() }()
+	device.nativeWorkers.Add(1)
+	go func() { defer device.nativeWorkers.Done(); worker() }()
 }
 
 // waitNativeCompletion is called only after closeNative releases state and ipc.
 // Its admitted rebind workers have returned, so no route listener can be added.
 // Event workers may enter Up/Down; none of their required locks are held here.
 func (device *Device) waitNativeCompletion() {
- device.net.routeStopping.Wait()
- device.nativeWorkers.Wait()
- <-device.queue.encryption.done
- <-device.queue.decryption.done
- <-device.queue.handshake.done
- device.completionOnce.Do(func() { close(device.closed) })
+	device.net.routeStopping.Wait()
+	device.nativeWorkers.Wait()
+	<-device.queue.encryption.done
+	<-device.queue.decryption.done
+	<-device.queue.handshake.done
+	device.completionOnce.Do(func() { close(device.closed) })
 }
 
 // RuntimeEndpointCompletion identifies Close's graph-facing and native-handle
@@ -920,4 +1208,3 @@ func (device *Device) waitNativeCompletion() {
 // assumes sing buf.DefaultAllocator remains the standard memory-only allocator;
 // replacing it with a graph-facing allocator requires a new lifetime audit.
 func (*Device) RuntimeEndpointCompletion() {}
-

@@ -2,6 +2,7 @@ package tun
 
 import (
 	"encoding/binary"
+	"net/netip"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -19,7 +20,10 @@ func (s *ForwardStage) resegmentTCP(flow *forwardFlow, packet *forwardPacket, ra
 	}
 	headerLength := len(raw) - len(packet.transport)
 	if packet.ipVersion == 6 && headerLength != header.IPv6MinimumSize {
-		reply := buildICMPError(packet, ICMPErrorPacketTooBig, effectiveMTU, s.writeback.ReturnHeadroom())
+		reply, ok := BuildICMPError(raw, ICMPErrorPacketTooBig, netip.Addr{}, effectiveMTU, s.writeback.ReturnHeadroom())
+		if !ok {
+			return
+		}
 		s.access.Lock()
 		s.writebackBatch = append(s.writebackBatch, reply)
 		s.access.Unlock()
@@ -46,7 +50,7 @@ func (s *ForwardStage) resegmentTCP(flow *forwardFlow, packet *forwardPacket, ra
 		CsumStart:  uint16(headerLength),
 		CsumOffset: header.TCPChecksumOffset,
 		GSOSize:    uint16(segmentSize),
-	}, bufs, sizes, 0)
+	}, 0, bufs, sizes, 0)
 	if err != nil {
 		s.dispatcher.logger.Trace(E.Cause(err, "resegment packet"))
 		return
@@ -60,7 +64,9 @@ func (s *ForwardStage) resegmentTCP(flow *forwardFlow, packet *forwardPacket, ra
 // Flush runs outside the stage lock would race a concurrent dispatch/Close.
 func (s *ForwardStage) reserveSegments(count, size int) ([][]byte, []int) {
 	buffers := make([][]byte, count)
-	for index := range buffers { buffers[index] = make([]byte, size) }
+	for index := range buffers {
+		buffers[index] = make([]byte, size)
+	}
 	return buffers, make([]int, count)
 }
 

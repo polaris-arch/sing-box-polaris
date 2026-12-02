@@ -23,11 +23,11 @@ func TestMDNSIdleControlPreservesActiveSocket(t *testing.T) {
 	unblock := func() { once.Do(func() { close(conn.readMayReturn) }) }
 	defer unblock()
 	transport := &Transport{logger: log.NewNOPFactory().Logger()}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		_, _ = transport.exchangeTarget(ctx, queryTarget{}, []byte{0}, mDNS.Question{Name: "host.local.", Qtype: mDNS.TypeA}, time.Now().Add(time.Minute))
+		_, _ = transport.exchangeTarget(ctx, queryTarget{}, []byte{0}, mDNS.Question{Name: "host.local.", Qtype: mDNS.TypeA})
 		close(done)
 	}()
 	select {

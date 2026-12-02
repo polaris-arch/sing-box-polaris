@@ -27,7 +27,8 @@ import (
 )
 
 func lifecycleTestClient(state clientState) *NaiveClient {
-	c := &NaiveClient{ctx: context.Background(), server: &NaiveServer{}, started: make(chan struct{}), closed: make(chan struct{}), connections: make(map[*BidirectionalConn]struct{})}
+	ctx := context.Background()
+	c := &NaiveClient{ctx: ctx, dialContext: ctx, server: &NaiveServer{}, started: make(chan struct{}), closed: make(chan struct{}), connections: make(map[*BidirectionalConn]struct{})}
 	c.state.Store(uint32(state))
 	if state == clientStateRunning {
 		close(c.started)
@@ -234,14 +235,14 @@ func TestNaiveEngineReservations(t *testing.T) {
 
 func TestNaiveAdmissionSealsBeforeJoin(t *testing.T) {
 	c := lifecycleTestClient(clientStateRunning)
-	if !c.beginOperation() || !c.beginCallback() {
+	if !c.beginOperation() || c.beginCallback() == nil {
 		t.Fatal("running admission rejected")
 	}
 	// The close authority seals both gates before starting any join.
 	c.lifecycle.Lock()
 	c.state.Store(uint32(clientStateClosing))
 	c.lifecycle.Unlock()
-	if c.beginOperation() || c.beginCallback() {
+	if c.beginOperation() || c.beginCallback() != nil {
 		t.Fatal("admission reopened after seal")
 	}
 	finished := make(chan struct{})
@@ -263,7 +264,7 @@ func TestNaiveIdleSealWaitsForNativeWorkAndStreams(t *testing.T) {
 	c := lifecycleTestClient(clientStateRunning)
 	idle := make(chan struct{}, 1)
 	c.onIdle = func() { idle <- struct{}{} }
-	if !c.beginOperation() || !c.beginCallback() {
+	if !c.beginOperation() || c.beginCallback() == nil {
 		t.Fatal("running admission rejected")
 	}
 	if c.TrySealIdle() {
@@ -286,7 +287,7 @@ func TestNaiveIdleSealWaitsForNativeWorkAndStreams(t *testing.T) {
 	}
 	conn.onTerminate()
 	awaitLifecycle(t, idle)
-	if !c.TrySealIdle() || c.TrySealIdle() || c.beginOperation() || c.beginCallback() {
+	if !c.TrySealIdle() || c.TrySealIdle() || c.beginOperation() || c.beginCallback() != nil {
 		t.Fatal("idle seal did not close both gates exactly once")
 	}
 	if _, err := c.DialEarly(t.Context(), M.Socksaddr{}); !errors.Is(err, net.ErrClosed) {
@@ -478,12 +479,25 @@ func TestNaiveDialStartFailureAndInlineTerminal(t *testing.T) {
 func TestNaiveControlOperationJoinsBeforeDestruction(t *testing.T) {
 	c := lifecycleTestClient(clientStateRunning)
 	c.engines = []Engine{{}}
+	c.proxyContext, c.proxyCancel = context.WithCancel(t.Context())
+	defer c.proxyCancel()
+	c.dialContext, c.dialCancel = context.WithCancel(c.proxyContext)
+	previous := c.beginCallback()
+	if previous == nil {
+		t.Fatal("running callback rejected")
+	}
 	entered, release, controlDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		c.closeAllConnections(func(Engine) { close(entered); <-release })
 		close(controlDone)
 	}()
 	awaitLifecycle(t, entered)
+	rebased := c.beginCallback()
+	if rebased == nil || rebased.Err() != nil || !errors.Is(previous.Err(), context.Canceled) {
+		t.Fatal("reset did not cancel the old dial context and admit a new one")
+	}
+	c.finishOperation(&c.callbacks)
+	c.finishOperation(&c.callbacks)
 	c.lifecycle.Lock()
 	c.state.Store(uint32(clientStateClosing))
 	c.lifecycle.Unlock()

@@ -10,6 +10,19 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// operation contains superset of data necessary to perform all async IO.
+//
+// Copied from src/internal/poll/fd_windows.go
+type operation struct {
+	// Used by IOCP interface, it must be first field
+	// of the struct, as our code relies on it.
+	o windows.Overlapped
+
+	// fields used by runtime.netpoll
+	runtimeCtx uintptr
+	mode       int32
+}
+
 // Network file descriptor.
 //
 // Copied from src/net/fd_posix.go
@@ -25,17 +38,11 @@ type netFD struct {
 	raddr       net.Addr
 }
 
-//go:linkname newFD net.newFD
-func newFD(sysfd windows.Handle, family, sotype int, net string) (*netFD, error)
-
 //go:linkname netFDInit net.(*netFD).init
 func netFDInit(fd *netFD) error
 
 //go:linkname netFDClose net.(*netFD).Close
 func netFDClose(fd *netFD) error
-
-//go:linkname netFDCtrlNetwork net.(*netFD).ctrlNetwork
-func netFDCtrlNetwork(fd *netFD) string
 
 //go:linkname netFDWrite net.(*netFD).Write
 func netFDWrite(fd *netFD, p []byte) (int, error)
@@ -49,10 +56,6 @@ func (fd *netFD) init() error {
 
 func (fd *netFD) Close() error {
 	return netFDClose(fd)
-}
-
-func (fd *netFD) ctrlNetwork() string {
-	return netFDCtrlNetwork(fd)
 }
 
 func (fd *netFD) Write(p []byte) (int, error) {

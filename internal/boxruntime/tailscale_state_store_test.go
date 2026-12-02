@@ -29,8 +29,9 @@ type retirementEndpoint struct {
 	events  *[]string
 }
 
-func (*retirementEndpoint) Type() string  { return C.TypeTailscale }
-func (e *retirementEndpoint) Tag() string { return e.tag }
+func (*retirementEndpoint) Type() string           { return C.TypeTailscale }
+func (e *retirementEndpoint) Tag() string          { return e.tag }
+func (*retirementEndpoint) Dependencies() []string { return nil }
 
 func (e *retirementEndpoint) TailscaleStateStoreScope() adapter.TailscaleStoreNode {
 	return adapter.TailscaleStoreNode{Tag: e.tag, StateFile: "/original/" + e.tag + "/tailscaled.state", WriterState: "Unknown"}

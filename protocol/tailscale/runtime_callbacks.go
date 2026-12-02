@@ -89,6 +89,16 @@ func (p *runtimeEndpointPhysical) wrapSystemBinding(binding systemBinding) syste
 			return callback()
 		}
 	}
+	if callback := binding.defaultRoute; callback != nil {
+		result.defaultRoute = func() (netmon.DefaultRouteDetails, error) {
+			leave, err := p.callbacks.Acquire()
+			if err != nil {
+				return netmon.DefaultRouteDetails{}, err
+			}
+			defer leave()
+			return callback()
+		}
+	}
 	if callback := binding.control; callback != nil {
 		result.control = func(network, address string, raw syscall.RawConn) error {
 			leave, err := p.callbacks.Acquire()

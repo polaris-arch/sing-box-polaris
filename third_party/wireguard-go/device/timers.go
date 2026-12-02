@@ -19,105 +19,142 @@ func fastrandn(n uint32) uint32
 // A Timer manages time-based aspects of the WireGuard protocol.
 // Timer roughly copies the interface of the Linux kernel's struct timer_list.
 type Timer struct {
- modifyingLock sync.RWMutex
- runningLock sync.Mutex
- stopLock sync.Mutex
- pending sync.WaitGroup
- stopping bool
- current *timerRun
- runs map[*timerRun]struct{}
- peer *Peer
- expiration func(*Peer)
+	modifyingLock sync.RWMutex
+	runningLock   sync.Mutex
+	stopLock      sync.Mutex
+	pending       sync.WaitGroup
+	stopping      bool
+	current       *timerRun
+	runs          map[*timerRun]struct{}
+	peer          *Peer
+	expiration    func(*Peer)
 }
 
 type timerRun struct {
- timer *time.Timer
- cancel chan struct{}
- cancelled bool // guarded by Timer.modifyingLock
+	timer     *time.Timer
+	cancel    chan struct{}
+	cancelled bool // guarded by Timer.modifyingLock
 }
 
 func (peer *Peer) NewTimer(expirationFunction func(*Peer)) *Timer {
- return &Timer{peer:peer,expiration:expirationFunction,runs:make(map[*timerRun]struct{})}
+	return &Timer{peer: peer, expiration: expirationFunction, runs: make(map[*timerRun]struct{})}
 }
 
 // Each scheduling has a distinct original callback reservation. A successful
 // Stop proves that scheduling cannot run; otherwise only its actual return
 // releases the reservation, including a callback queued behind runningLock.
 func (timer *Timer) finishLocked(run *timerRun) {
- delete(timer.runs,run)
- timer.pending.Done()
- timer.peer.device.runtimeWorkers.workers.Done()
+	delete(timer.runs, run)
+	timer.pending.Done()
+	timer.peer.device.runtimeWorkers.workers.Done()
 }
 func (timer *Timer) cancelLocked(run *timerRun) bool {
- if run==nil || run.cancelled { return false }
- run.cancelled=true
- close(run.cancel)
- if timer.current==run { timer.current=nil }
- if run.timer.Stop() { timer.finishLocked(run); return true }
- return false
+	if run == nil || run.cancelled {
+		return false
+	}
+	run.cancelled = true
+	close(run.cancel)
+	if timer.current == run {
+		timer.current = nil
+	}
+	if run.timer.Stop() {
+		timer.finishLocked(run)
+		return true
+	}
+	return false
 }
 func (timer *Timer) run(run *timerRun) {
- defer func(){timer.modifyingLock.Lock();timer.finishLocked(run);timer.modifyingLock.Unlock()}()
- timer.runningLock.Lock()
- defer timer.runningLock.Unlock()
- timer.modifyingLock.Lock()
- if run.cancelled { timer.modifyingLock.Unlock();return }
- if timer.current==run { timer.current=nil }
- timer.modifyingLock.Unlock()
- // A paused Box must not prevent original callback retirement. Cancellation
- // belongs to this timer scheduling and the exact Device, not a global resume.
- if manager:=timer.peer.device.pauseManager;manager!=nil {
-  ticker:=time.NewTicker(50*time.Millisecond)
-  defer ticker.Stop()
-  for manager.IsPaused(){select{
-  case <-run.cancel:return
-  case <-timer.peer.device.runtimeWorkers.stop:return
-  case <-ticker.C:
-  }}
- }
- select{case <-run.cancel:return;case <-timer.peer.device.runtimeWorkers.stop:return;default:}
- timer.expiration(timer.peer)
+	defer func() { timer.modifyingLock.Lock(); timer.finishLocked(run); timer.modifyingLock.Unlock() }()
+	timer.runningLock.Lock()
+	defer timer.runningLock.Unlock()
+	timer.modifyingLock.Lock()
+	if run.cancelled {
+		timer.modifyingLock.Unlock()
+		return
+	}
+	timer.modifyingLock.Unlock()
+	// A paused Box must not prevent original callback retirement. Cancellation
+	// belongs to this timer scheduling and the exact Device, not a global resume.
+	if manager := timer.peer.device.pauseManager; manager != nil {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for manager.IsPaused() {
+			select {
+			case <-run.cancel:
+				return
+			case <-timer.peer.device.runtimeWorkers.stop:
+				return
+			case <-ticker.C:
+			}
+		}
+	}
+	select {
+	case <-run.cancel:
+		return
+	case <-timer.peer.device.runtimeWorkers.stop:
+		return
+	default:
+	}
+	timer.modifyingLock.Lock()
+	if timer.current != run || run.cancelled || !timer.peer.runningState.isRunning.Load() {
+		timer.modifyingLock.Unlock()
+		return
+	}
+	timer.current = nil
+	timer.modifyingLock.Unlock()
+	timer.expiration(timer.peer)
 }
 func (timer *Timer) Mod(d time.Duration) { timer.Reset(d) }
 func (timer *Timer) Reset(d time.Duration) bool {
- timer.modifyingLock.Lock()
- defer timer.modifyingLock.Unlock()
- if timer.stopping || !timer.peer.isRunning.Load() { return false }
- active:=timer.cancelLocked(timer.current)
- if !timer.peer.device.beginRuntimeTask(){return active}
- run:=&timerRun{cancel:make(chan struct{})}
- timer.current=run
- timer.runs[run]=struct{}{}
- timer.pending.Add(1)
- run.timer=time.AfterFunc(d,func(){timer.run(run)})
- return active
+	timer.modifyingLock.Lock()
+	defer timer.modifyingLock.Unlock()
+	if timer.stopping || !timer.peer.runningState.isRunning.Load() {
+		return false
+	}
+	active := timer.cancelLocked(timer.current)
+	if !timer.peer.device.beginRuntimeTask() {
+		return active
+	}
+	run := &timerRun{cancel: make(chan struct{})}
+	timer.current = run
+	timer.runs[run] = struct{}{}
+	timer.pending.Add(1)
+	run.timer = time.AfterFunc(d, func() { timer.run(run) })
+	return active
 }
 func (timer *Timer) Stop() bool {
- timer.modifyingLock.Lock()
- defer timer.modifyingLock.Unlock()
- return timer.cancelLocked(timer.current)
+	timer.modifyingLock.Lock()
+	defer timer.modifyingLock.Unlock()
+	return timer.cancelLocked(timer.current)
 }
 func (timer *Timer) Del() { timer.Stop() }
 func (timer *Timer) DelSync() {
- timer.stopLock.Lock()
- defer timer.stopLock.Unlock()
- timer.modifyingLock.Lock()
- timer.stopping=true
- for run:=range timer.runs {timer.cancelLocked(run)}
- timer.modifyingLock.Unlock()
- timer.pending.Wait()
- timer.modifyingLock.Lock()
- timer.stopping=false
- timer.modifyingLock.Unlock()
+	timer.stopLock.Lock()
+	defer timer.stopLock.Unlock()
+	timer.modifyingLock.Lock()
+	timer.stopping = true
+	for run := range timer.runs {
+		timer.cancelLocked(run)
+	}
+	timer.modifyingLock.Unlock()
+	timer.pending.Wait()
+	timer.modifyingLock.Lock()
+	timer.stopping = false
+	timer.modifyingLock.Unlock()
 }
 func (timer *Timer) IsPending() bool {
- timer.modifyingLock.RLock()
- defer timer.modifyingLock.RUnlock()
- return timer.current!=nil
+	timer.modifyingLock.RLock()
+	defer timer.modifyingLock.RUnlock()
+	return timer.current != nil
+}
+
+func sinceIncludingSleep(t time.Time) time.Duration {
+	now := time.Now()
+	return max(now.Sub(t), now.Round(0).Sub(t))
 }
 
 func (peer *Peer) timersActive() bool {
-	return peer.isRunning.Load() && peer.device != nil && peer.device.isUp()
+	return peer.runningState.isRunning.Load() && peer.device != nil && peer.device.isUp()
 }
 
 func expiredRetransmitHandshake(peer *Peer) {
@@ -131,7 +168,7 @@ func expiredRetransmitHandshake(peer *Peer) {
 		/* We drop all packets without a keypair and don't try again,
 		 * if we try unsuccessfully for too long to make a handshake.
 		 */
-		peer.FlushStagedPackets()
+		peer.FlushStagedPackets(0)
 
 		/* We set a timer for destroying any residue that might be left
 		 * of a partial exchange.
@@ -177,7 +214,7 @@ func expiredZeroKeyMaterial(peer *Peer) {
 		// holding timer locks which RemovePeer also needs. This is TOCTOU, but
 		// acceptable since the worst case is we remove the peer and the lazy
 		// peerfunc created it again after. We might lose some packets.
-		peer.device.scheduleRuntimeTask(func(){peer.device.RemovePeer(peer.handshake.remoteStatic)})
+		peer.device.scheduleRuntimeTask(func() { peer.device.RemovePeer(peer.handshake.remoteStatic) })
 	}
 }
 

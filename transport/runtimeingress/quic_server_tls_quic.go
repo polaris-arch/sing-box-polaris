@@ -22,21 +22,16 @@ var (
 
 func (c *QUICServerTLS) RuntimeValidate() error { return tls.ValidateRuntimeServer(c.ServerConfig) }
 
-func (c *QUICServerTLS) Listen(packet net.PacketConn, config *quic.Config) (qtls.Listener, error) {
-	return c.listen(packet, config, false)
+func (c *QUICServerTLS) Listen(packet net.PacketConn, config *quic.Config, options qtls.ListenOptions) (qtls.Listener, error) {
+	return c.listen(packet, config, false, options)
 }
 
-func (c *QUICServerTLS) ListenEarly(packet net.PacketConn, config *quic.Config) (qtls.EarlyListener, error) {
-	return c.listen(packet, config, true)
+func (c *QUICServerTLS) ListenEarly(packet net.PacketConn, config *quic.Config, options qtls.ListenOptions) (qtls.EarlyListener, error) {
+	return c.listen(packet, config, true, options)
 }
 
-func (c *QUICServerTLS) listen(packet net.PacketConn, config *quic.Config, early bool) (qtls.Listener, error) {
-	// Packet is precisely the XPlus/Salamander/Gecko wrapper supplied by Start.
-	transportOptions := QUICTransportOptions{
-		DisableVersionNegotiationPackets: c.options.DisableVersionNegotiationPackets,
-		StatelessReset:                   c.options.StatelessReset,
-	}
-	endpoint, err := ListenQUICPacket(c.options.Context, c.options.Listener, packet, c.ServerConfig, config, early, transportOptions)
+func (c *QUICServerTLS) listen(packet net.PacketConn, config *quic.Config, early bool, options qtls.ListenOptions) (qtls.Listener, error) {
+	endpoint, err := ListenQUICPacket(c.options.Context, c.options.Listener, packet, c.ServerConfig, config, early, options)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +41,7 @@ func (c *QUICServerTLS) listen(packet net.PacketConn, config *quic.Config, early
 
 func (c *QUICServerTLS) ConfigureHTTP3() {
 	// Match qtls.ConfigureHTTP3's standard-config branch, without discarding the
-	// optional server lifecycle hook used by ListenWithOptions.
+	// optional server lifecycle hook used by Listen.
 	standard, err := c.ServerConfig.STDConfig()
 	if err != nil {
 		c.options.RecordFailure(err)

@@ -220,7 +220,7 @@ func parseEmbedded(inner []byte) (embeddedPacket, bool) {
 		}
 		ipHdr := header.IPv4(inner)
 		headerLength := int(ipHdr.HeaderLength())
-		if headerLength < header.IPv4MinimumSize || headerLength > len(inner) {
+		if headerLength < header.IPv4MinimumSize || headerLength > len(inner) || ipHdr.FragmentOffset() != 0 {
 			return embeddedPacket{}, false
 		}
 		return parseEmbeddedTransport(ipHdr, inner[headerLength:], uint8(ipHdr.TransportProtocol()), ipHdr.SourceAddr(), ipHdr.DestinationAddr())
@@ -229,8 +229,14 @@ func parseEmbedded(inner []byte) (embeddedPacket, bool) {
 			return embeddedPacket{}, false
 		}
 		ipHdr := header.IPv6(inner)
-		protocol, payload, _, transportPresent := skipIPv6ExtensionHeaders(uint8(ipHdr.TransportProtocol()), inner[header.IPv6MinimumSize:])
-		if !transportPresent {
+		protocol, payload, fragment, transportPresent := skipIPv6ExtensionHeaders(uint8(ipHdr.TransportProtocol()), inner[header.IPv6MinimumSize:])
+		if fragment {
+			fragmentHeader := header.IPv6Fragment(payload)
+			if !fragmentHeader.IsValid() || fragmentHeader.FragmentOffset() != 0 {
+				return embeddedPacket{}, false
+			}
+			protocol, payload = fragmentHeader.NextHeader(), fragmentHeader.Payload()
+		} else if !transportPresent {
 			return embeddedPacket{}, false
 		}
 		return parseEmbeddedTransport(ipHdr, payload, protocol, ipHdr.SourceAddr(), ipHdr.DestinationAddr())

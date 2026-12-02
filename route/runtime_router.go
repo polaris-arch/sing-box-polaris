@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	outbound "github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -44,6 +46,31 @@ func (r *RuntimeRouter) BindInitialStructure(structure RuntimeRouterStructure) {
 }
 
 func (*RuntimeRouter) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+
+// AcquireHostPort binds a fresh endpoint callback or a continued flow to the
+// same graph as its real endpoint allocation. The caller owns the returned lease.
+func (r *RuntimeRouter) AcquireHostPort(ctx context.Context) (tun.RoutedPort, adapter.RuntimeLease, error) {
+	source, ok := adapter.RuntimeResourceSourceFromContext(ctx)
+	if !ok {
+		return nil, nil, errors.New("runtime host flow has no endpoint source")
+	}
+	lease, err := r.admit(ctx, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	endpoint, err := lease.RetainResource(source.ID())
+	if err != nil {
+		lease.Release()
+		return nil, nil, err
+	}
+	endpoint.Release()
+	view, ok := lease.View().(interface{ HostPort() tun.RoutedPort })
+	if !ok {
+		lease.Release()
+		return nil, nil, errors.New("runtime view has no host port inventory")
+	}
+	return view.HostPort(), lease, nil
+}
 
 func (r *RuntimeRouter) admit(ctx context.Context, routeFlow bool) (adapter.RuntimeLease, error) {
 	if previous, ok := adapter.RuntimeLeaseFromContext(ctx); ok {

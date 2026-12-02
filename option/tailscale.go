@@ -167,23 +167,29 @@ type _DERPSTUNListenOptions struct {
 type DERPSTUNListenOptions _DERPSTUNListenOptions
 
 func (d DERPSTUNListenOptions) MarshalJSON() ([]byte, error) {
-	// Project only enabled and port; any other listen option requires object form.
-	var portOptions _DERPSTUNListenOptions
-	portOptions.Enabled = d.Enabled
-	portOptions.ListenPort = d.ListenPort
-	if _DERPSTUNListenOptions(d) == portOptions {
-		return json.Marshal(d.Enabled)
-	} else {
-		return json.Marshal(_DERPSTUNListenOptions(d))
+	listen := d.ListenOptions
+	listen.ListenPort = 0
+	if reflect.ValueOf(listen).IsZero() {
+		if d.ListenPort == 0 {
+			return json.Marshal(d.Enabled)
+		}
+		if d.Enabled {
+			return json.Marshal(d.ListenPort)
+		}
 	}
+	return json.Marshal(_DERPSTUNListenOptions(d))
 }
 
 func (d *DERPSTUNListenOptions) UnmarshalJSON(bytes []byte) error {
 	var portValue uint16
-	err := json.Unmarshal(bytes, &portValue)
-	if err == nil {
+	if err := json.Unmarshal(bytes, &portValue); err == nil {
 		d.Enabled = true
 		d.ListenPort = portValue
+		return nil
+	}
+	var enabled bool
+	if err := json.Unmarshal(bytes, &enabled); err == nil {
+		*d = DERPSTUNListenOptions{Enabled: enabled}
 		return nil
 	}
 	return json.Unmarshal(bytes, (*_DERPSTUNListenOptions)(d))
@@ -195,5 +201,5 @@ func (d DERPSTUNListenOptions) DescribeSchema(builder schema.Builder) (*schema.N
 	if err != nil {
 		return nil, err
 	}
-	return schema.AnyOf(schema.UnsignedNode(16), objectForm), nil
+	return schema.AnyOf(schema.BooleanNode(), schema.UnsignedNode(16), objectForm), nil
 }

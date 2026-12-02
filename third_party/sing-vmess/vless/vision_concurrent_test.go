@@ -99,7 +99,7 @@ func visionConcurrentExchange(conn *VisionConn, send, receive byte) error {
 	if !bytes.Equal(actual, bytes.Repeat([]byte{receive}, len(actual))) {
 		return errors.New("concurrent payload changed")
 	}
-	if conn.directRead || conn.directWrite {
+	if conn.directRead || conn.directWrite.Load() {
 		return errors.New("plain payload incorrectly entered direct mode")
 	}
 	return nil

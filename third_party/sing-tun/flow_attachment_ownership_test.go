@@ -109,12 +109,56 @@ func TestReentrantPortAttachCanCloseDispatcher(t *testing.T) {
 }
 
 func TestIdleRetiredAttachmentsDoNotRequireTUNClose(t *testing.T) {
-	d,_:=ownershipDispatcher(&ownershipHandler{},&ownershipWriteback{});t.Cleanup(d.Close)
-	for range 8 {
-		f:=newOwnershipFixture();port:=&ownershipPort{fixture:f,address:netip.MustParseAddr("192.0.2.1")};f.port=port;root:=f.flow();use:=d.natFor(port,root)
-		f.retire();root.Release();use.release();waitOwnership(t,use.returnPath.completion);waitOwnership(t,f.closed)
+	d, _ := ownershipDispatcher(&ownershipHandler{}, &ownershipWriteback{})
+	t.Cleanup(d.Close)
+	for _, test := range []struct {
+		name          string
+		physical     bool
+		releaseBefore bool
+	}{
+		{name: "graph"},
+		{name: "physical_with_active_use", physical: true},
+		{name: "physical_after_last_use", physical: true, releaseBefore: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for range 8 {
+				f := newOwnershipFixture()
+				physical := make(chan struct{})
+				f.physicalRetiring = physical
+				port := &ownershipPort{fixture: f, address: netip.MustParseAddr("192.0.2.1")}
+				f.port = port
+				root := f.flow()
+				use := d.natFor(port, root)
+				if test.releaseBefore {
+					use.release()
+				}
+				if test.physical {
+					close(physical)
+				} else {
+					f.retire()
+				}
+				if !test.releaseBefore {
+					use.release()
+				}
+				waitOwnership(t, use.returnPath.completion)
+				if f.count() != 1 {
+					t.Fatal("port retirement retained the attachment lease")
+				}
+				if test.physical {
+					// The graph was still live while the attachment detached.
+					f.retire()
+				}
+				root.Release()
+				waitOwnership(t, f.closed)
+			}
+		})
 	}
-	d.portsAccess.Lock();count:=len(d.ports);d.portsAccess.Unlock();if count!=0{t.Fatalf("idle obsolete attachments: %d",count)}
+	d.portsAccess.Lock()
+	count := len(d.ports)
+	d.portsAccess.Unlock()
+	if count != 0 {
+		t.Fatalf("idle obsolete attachments: %d", count)
+	}
 }
 
 // This wrapper blocks only the attachment's final Release, after NAT cleanup.
@@ -200,4 +244,77 @@ func TestRetainPortPanicPublishesStickyReadiness(t *testing.T) {
 	d.Close()
 	if err := d.WaitDetached(context.Background()); !errors.Is(err, errAttachmentPanic) { t.Fatalf("uncertain acquisition certified: %v", err) }
 	if err := d.WaitDetached(context.Background()); !errors.Is(err, errAttachmentPanic) { t.Fatalf("lost sticky uncertainty: %v", err) }
+}
+
+type routedOwnershipPort struct {
+	*ownershipPort
+}
+
+func (*routedOwnershipPort) RoutedPort() {}
+
+func TestRoutedReturnRetainsOriginalAttachment(t *testing.T) {
+	fixture := newOwnershipFixture()
+	receiver, receiverStage := ownershipDispatcher(&ownershipHandler{}, &ownershipWriteback{})
+	t.Cleanup(receiver.Close)
+	protocol := uint8(header.UDPProtocolNumber)
+	request, parsed := ownershipPacket(protocol)
+	client := parsed.source
+	destination := parsed.destination
+	host := netip.MustParseAddrPort("192.0.2.1:9953")
+	var forwarded forwardPacket
+	port := &routedOwnershipPort{&ownershipPort{
+		fixture: fixture,
+		address: host.Addr(),
+		attach:  receiver.attachReturn,
+		detach: func(path Return) error {
+			receiver.detachReturn(path)
+			return nil
+		},
+		write: func(packets [][]byte) error {
+			if len(packets) != 1 {
+				t.Fatalf("forwarded packets: %d", len(packets))
+			}
+			forwarded, _ = parseForwardPacket(packets[0])
+			return nil
+		},
+	}}
+	fixture.port = port
+	returns := 0
+	source, sourceStage := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+		return FlowVerdict{Action: ActionFlow, Port: port, Destination: host, Ownership: fixture.flow()}
+	}}, &ownershipWriteback{
+		headroom: func() int { return 4 },
+		write: func(packets [][]byte) error {
+			assertStillOwned(t, fixture)
+			returned, valid := parseForwardPacket(packets[0][4:])
+			if !valid || returned.source != destination || returned.destination != client {
+				t.Fatalf("returned tuple: %v to %v", returned.source, returned.destination)
+			}
+			returns++
+			return nil
+		},
+	})
+	t.Cleanup(source.Close)
+	if !sourceStage.DispatchParsed(request, ForwardFrameMeta{}, &parsed) {
+		t.Fatal("routed port rejected its existing callback lease")
+	}
+	sourceStage.Flush()
+	if forwarded.source != client || forwarded.destination != host {
+		t.Fatalf("routed forward tuple: %v to %v", forwarded.source, forwarded.destination)
+	}
+	reply := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+1)
+	goEncodeUDPPacket(reply, 4, host, client, []byte{1}, 1)
+	returned, _ := parseForwardPacket(reply)
+	if !receiverStage.returnParsed(reply, ForwardFrameMeta{}, &returned) || returns != 1 {
+		t.Fatal("routed return did not reach its owner")
+	}
+
+	fixture.retire()
+	source.Close()
+	waitOwnership(t, fixture.closed)
+	goEncodeUDPPacket(reply, 4, host, client, []byte{1}, 1)
+	returned, _ = parseForwardPacket(reply)
+	if receiverStage.returnParsed(reply, ForwardFrameMeta{}, &returned) {
+		t.Fatal("routed return consumed by a retired attachment")
+	}
 }

@@ -6,20 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"net"
+	"net/netip"
 	"os"
+	"sync"
 	"syscall"
 	"time"
-	_ "unsafe"
 )
 
 const comptimeDialNoTFO = false
-
-const (
-	defaultTCPKeepAlive  = 15 * time.Second
-	defaultFallbackDelay = 300 * time.Millisecond
-)
 
 // Boolean to int.
 func boolint(b bool) int {
@@ -39,7 +34,7 @@ func wrapSyscallError(name string, err error) error {
 }
 
 // Modified from favoriteAddrFamily in src/net/ipsock_posix.go
-func favoriteDialAddrFamily(network string, laddr, raddr *net.TCPAddr) (family int, ipv6only bool) {
+func favoriteDialAddrFamily(network string, laddr, raddr netip.AddrPort) (family int, ipv6only bool) {
 	switch network {
 	case "tcp4":
 		return syscall.AF_INET, false
@@ -47,34 +42,40 @@ func favoriteDialAddrFamily(network string, laddr, raddr *net.TCPAddr) (family i
 		return syscall.AF_INET6, true
 	}
 
-	if tcpAddrIs4(laddr) || tcpAddrIs4(raddr) {
+	if laddr.Addr().Is4() || laddr.Addr().Is4In6() || raddr.Addr().Is4() || raddr.Addr().Is4In6() {
 		return syscall.AF_INET, false
 	}
 	return syscall.AF_INET6, false
 }
 
-func tcpAddrIs4(a *net.TCPAddr) bool {
-	return a != nil && a.IP.To4() != nil
+func ctrlNetwork(network string, family int) string {
+	if network == "tcp4" || family == syscall.AF_INET {
+		return "tcp4"
+	}
+	return "tcp6"
 }
 
-func (d *Dialer) dialTFOFromSocket(ctx context.Context, network, address string, b []byte) (*net.TCPConn, error) {
+func (d *Dialer) dialCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		panic("nil context")
 	}
 	deadline := d.deadline(ctx, time.Now())
+	var cancel1, cancel2 context.CancelFunc
+	var relayDone <-chan struct{}
 	if !deadline.IsZero() {
 		if d, ok := ctx.Deadline(); !ok || deadline.Before(d) {
-			subCtx, cancel := context.WithDeadline(ctx, deadline)
-			defer cancel()
+			var subCtx context.Context
+			subCtx, cancel1 = context.WithDeadline(ctx, deadline)
 			ctx = subCtx
 		}
 	}
 	if oldCancel := d.Cancel; oldCancel != nil {
 		subCtx, cancel := context.WithCancel(ctx)
-		relayDone := make(chan struct{})
-		defer func() { cancel(); <-relayDone }()
+		cancel2 = cancel
+		done := make(chan struct{})
+		relayDone = done
 		go func() {
-			defer close(relayDone)
+			defer close(done)
 			select {
 			case <-oldCancel:
 				cancel()
@@ -83,8 +84,33 @@ func (d *Dialer) dialTFOFromSocket(ctx context.Context, network, address string,
 		}()
 		ctx = subCtx
 	}
+	return ctx, func() {
+		if cancel1 != nil {
+			cancel1()
+		}
+		if cancel2 != nil {
+			cancel2()
+			<-relayDone
+		}
+	}
+}
 
-	var laddr *net.TCPAddr
+func (d *Dialer) dialTCPFromSocket(ctx context.Context, network string, laddr, raddr netip.AddrPort, b []byte) (*net.TCPConn, error) {
+	ctx, cancel := d.dialCtx(ctx)
+	defer cancel()
+
+	c, err := d.dialSingle(ctx, network, laddr, raddr, b)
+	if err != nil {
+		return nil, &net.OpError{Op: "dial", Net: network, Source: opAddrPort(laddr), Addr: opAddrPort(raddr), Err: err}
+	}
+	return c, nil
+}
+
+func (d *Dialer) dialFromSocket(ctx context.Context, network, address string, b []byte) (net.Conn, error) {
+	ctx, cancel := d.dialCtx(ctx)
+	defer cancel()
+
+	var laddr netip.AddrPort
 	if d.LocalAddr != nil {
 		la, ok := d.LocalAddr.(*net.TCPAddr)
 		if !ok {
@@ -99,7 +125,28 @@ func (d *Dialer) dialTFOFromSocket(ctx context.Context, network, address string,
 				},
 			}
 		}
-		laddr = la
+		laddr = la.AddrPort()
+
+		laddrIs4 := laddr.Addr().Is4() || laddr.Addr().Is4In6()
+		switch {
+		case network == "tcp":
+			if laddrIs4 {
+				network = "tcp4"
+			} else {
+				network = "tcp6"
+			}
+		case network == "tcp4" && !laddrIs4 || network == "tcp6" && laddrIs4:
+			return nil, &net.OpError{
+				Op:     "dial",
+				Net:    network,
+				Source: nil,
+				Addr:   nil,
+				Err: &net.AddrError{
+					Err:  "no suitable address found",
+					Addr: laddr.String(),
+				},
+			}
+		}
 	}
 
 	host, port, err := net.SplitHostPort(address)
@@ -110,59 +157,39 @@ func (d *Dialer) dialTFOFromSocket(ctx context.Context, network, address string,
 	if err != nil {
 		return nil, &net.OpError{Op: "dial", Net: network, Source: nil, Addr: nil, Err: err}
 	}
-	ipaddrs, err := d.Resolver.LookupIPAddr(ctx, host)
+	ips, err := d.Resolver.LookupNetIP(ctx, ipNetwork(network), host)
 	if err != nil {
 		return nil, &net.OpError{Op: "dial", Net: network, Source: nil, Addr: nil, Err: err}
 	}
 
-	var addrs []*net.TCPAddr
-
-	for _, ipaddr := range ipaddrs {
-		if laddr != nil && !laddr.IP.IsUnspecified() && !matchAddrFamily(laddr.IP, ipaddr.IP) {
-			continue
-		}
-		addrs = append(addrs, &net.TCPAddr{
-			IP:   ipaddr.IP,
-			Port: portNum,
-			Zone: ipaddr.Zone,
-		})
-	}
-
-	var primaries, fallbacks []*net.TCPAddr
+	var primaries, fallbacks []netip.AddrPort
 	if d.FallbackDelay >= 0 && network == "tcp" {
-		primaries, fallbacks = partition(addrs, func(a *net.TCPAddr) bool {
-			return a.IP.To4() != nil
-		})
-	} else {
-		primaries = addrs
-	}
-
-	var c *net.TCPConn
-	if len(fallbacks) > 0 {
-		c, err = d.dialParallel(ctx, network, laddr, primaries, fallbacks, b)
-	} else {
-		c, err = d.dialSerial(ctx, network, laddr, primaries, b)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	if d.KeepAlive >= 0 {
-		c.SetKeepAlive(true)
-		ka := d.KeepAlive
-		if d.KeepAlive == 0 {
-			ka = defaultTCPKeepAlive
+		var primaryLabel bool
+		for i, ip := range ips {
+			label := ip.Is4() || ip.Is4In6()
+			addr := netip.AddrPortFrom(ip, uint16(portNum))
+			if i == 0 || label == primaryLabel {
+				primaryLabel = label
+				primaries = append(primaries, addr)
+			} else {
+				fallbacks = append(fallbacks, addr)
+			}
 		}
-		c.SetKeepAlivePeriod(ka)
+	} else {
+		primaries = make([]netip.AddrPort, len(ips))
+		for i, ip := range ips {
+			primaries[i] = netip.AddrPortFrom(ip, uint16(portNum))
+		}
 	}
-	return c, nil
+
+	return d.dialParallel(ctx, network, laddr, primaries, fallbacks, b)
 }
 
 // dialParallel races two copies of dialSerial, giving the first a
 // head start. It returns the first established connection and
 // closes the others. Otherwise it returns an error from the first
 // primary address.
-func (d *Dialer) dialParallel(ctx context.Context, network string, laddr *net.TCPAddr, primaries, fallbacks []*net.TCPAddr, b []byte) (winner *net.TCPConn, resultErr error) {
+func (d *Dialer) dialParallel(ctx context.Context, network string, laddr netip.AddrPort, primaries, fallbacks []netip.AddrPort, b []byte) (winner net.Conn, resultErr error) {
 	if len(fallbacks) == 0 {
 		return d.dialSerial(ctx, network, laddr, primaries, b)
 	}
@@ -178,7 +205,9 @@ func (d *Dialer) dialParallel(ctx context.Context, network string, laddr *net.TC
 		racers.Wait()
 		if cleanupErr != nil {
 			if winner != nil {
-				if err := winner.Close(); err != nil { cleanupErr = errors.Join(cleanupErr, fmt.Errorf("TFO winner cleanup incomplete: %v", err)) }
+				if err := winner.Close(); err != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("TFO winner cleanup incomplete: %v", err))
+				}
 				winner = nil
 			}
 			resultErr = errors.Join(resultErr, &runtimeCleanupFailure{cleanupErr})
@@ -186,7 +215,7 @@ func (d *Dialer) dialParallel(ctx context.Context, network string, laddr *net.TC
 	}()
 
 	type dialResult struct {
-		*net.TCPConn
+		net.Conn
 		error
 		primary bool
 		done    bool
@@ -201,7 +230,7 @@ func (d *Dialer) dialParallel(ctx context.Context, network string, laddr *net.TC
 		}
 		c, err := d.dialSerial(ctx, network, laddr, ras, b)
 		select {
-		case results <- dialResult{TCPConn: c, error: err, primary: primary, done: true}:
+		case results <- dialResult{Conn: c, error: err, primary: primary, done: true}:
 		case <-returned:
 			if c != nil {
 				if err := c.Close(); err != nil {
@@ -224,6 +253,7 @@ func (d *Dialer) dialParallel(ctx context.Context, network string, laddr *net.TC
 	// Start the timer for the fallback racer.
 	fallbackDelay := d.FallbackDelay
 	if fallbackDelay == 0 {
+		const defaultFallbackDelay = 300 * time.Millisecond
 		fallbackDelay = defaultFallbackDelay
 	}
 	fallbackTimer := time.NewTimer(fallbackDelay)
@@ -239,7 +269,7 @@ func (d *Dialer) dialParallel(ctx context.Context, network string, laddr *net.TC
 
 		case res := <-results:
 			if res.error == nil {
-				return res.TCPConn, nil
+				return res.Conn, nil
 			}
 			if res.primary {
 				primary = res
@@ -262,13 +292,13 @@ func (d *Dialer) dialParallel(ctx context.Context, network string, laddr *net.TC
 
 // dialSerial connects to a list of addresses in sequence, returning
 // either the first successful connection, or the first error.
-func (d *Dialer) dialSerial(ctx context.Context, network string, laddr *net.TCPAddr, ras []*net.TCPAddr, b []byte) (*net.TCPConn, error) {
+func (d *Dialer) dialSerial(ctx context.Context, network string, laddr netip.AddrPort, ras []netip.AddrPort, b []byte) (net.Conn, error) {
 	var firstErr error // The error from the first address is most relevant.
 
 	for i, ra := range ras {
 		select {
 		case <-ctx.Done():
-			return nil, &net.OpError{Op: "dial", Net: network, Source: d.LocalAddr, Addr: ra, Err: ctx.Err()}
+			return nil, &net.OpError{Op: "dial", Net: network, Source: opAddrPort(laddr), Addr: opAddrPort(ra), Err: ctx.Err()}
 		default:
 		}
 
@@ -278,7 +308,7 @@ func (d *Dialer) dialSerial(ctx context.Context, network string, laddr *net.TCPA
 			if err != nil {
 				// Ran out of time.
 				if firstErr == nil {
-					firstErr = &net.OpError{Op: "dial", Net: network, Source: d.LocalAddr, Addr: ra, Err: err}
+					firstErr = &net.OpError{Op: "dial", Net: network, Source: opAddrPort(laddr), Addr: opAddrPort(ra), Err: err}
 				}
 				break
 			}
@@ -289,19 +319,17 @@ func (d *Dialer) dialSerial(ctx context.Context, network string, laddr *net.TCPA
 			}
 		}
 
-		ctrlCtxFn := d.ControlContext
-		if ctrlCtxFn == nil && d.Control != nil {
-			ctrlCtxFn = func(ctx context.Context, network, address string, c syscall.RawConn) error {
-				return d.Control(network, address, c)
-			}
-		}
-
-		c, err := d.dialSingle(dialCtx, network, laddr, ra, b, ctrlCtxFn)
+		c, err := d.dialSingle(dialCtx, network, laddr, ra, b)
 		if err == nil {
 			return c, nil
 		}
 		if firstErr == nil {
-			firstErr = &net.OpError{Op: "dial", Net: network, Source: d.LocalAddr, Addr: ra, Err: err}
+			// err is *net.OpError when TFO fallback happens.
+			var ok bool
+			firstErr, ok = err.(*net.OpError)
+			if !ok {
+				firstErr = &net.OpError{Op: "dial", Net: network, Source: opAddrPort(laddr), Addr: opAddrPort(ra), Err: err}
+			}
 		}
 	}
 
@@ -311,28 +339,15 @@ func (d *Dialer) dialSerial(ctx context.Context, network string, laddr *net.TCPA
 	return nil, firstErr
 }
 
-func matchAddrFamily(x, y net.IP) bool {
-	return x.To4() != nil && y.To4() != nil || x.To16() != nil && x.To4() == nil && y.To16() != nil && y.To4() == nil
-}
-
-// partition divides an address list into two categories, using a
-// strategy function to assign a boolean label to each address.
-// The first address, and any with a matching label, are returned as
-// primaries, while addresses with the opposite label are returned
-// as fallbacks. For non-empty inputs, primaries is guaranteed to be
-// non-empty.
-func partition(addrs []*net.TCPAddr, strategy func(*net.TCPAddr) bool) (primaries, fallbacks []*net.TCPAddr) {
-	var primaryLabel bool
-	for i, addr := range addrs {
-		label := strategy(addr)
-		if i == 0 || label == primaryLabel {
-			primaryLabel = label
-			primaries = append(primaries, addr)
-		} else {
-			fallbacks = append(fallbacks, addr)
-		}
+func ipNetwork(network string) string {
+	switch network {
+	case "tcp4":
+		return "ip4"
+	case "tcp6":
+		return "ip6"
+	default:
+		return "ip"
 	}
-	return
 }
 
 func minNonzeroTime(a, b time.Time) time.Time {

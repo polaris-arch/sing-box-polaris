@@ -309,7 +309,8 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy bool) {
 	registry := service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry)
 	direct.RegisterInbound(registry)
 	mixed.RegisterInbound(registry)
-	clientShapeUseDirect(&options)
+	options.Outbounds = append(options.Outbounds, option.Outbound{Type: C.TypeDirect, Tag: "direct", Options: &option.DirectOutboundOptions{}})
+	options.Route.Final = "direct"
 	mixedPort := runtimeClientFreePort(t)
 	options.Inbounds = []option.Inbound{{Type: C.TypeMixed, Tag: "mixed-in", Options: clientShapeMixedOptions(t, "127.0.0.1", mixedPort)}}
 	routeHead, dnsHead := 0, 0
