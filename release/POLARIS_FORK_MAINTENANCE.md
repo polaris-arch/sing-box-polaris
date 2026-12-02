@@ -22,6 +22,8 @@ Preserve upstream source paths, including `box.go`. Keep newly added diagnostics
 
 Extend an existing test or fixture when it covers the same contract. Add a file or case when it covers a distinct behavior or requires a different build constraint. Use Go for fork-owned checks and keep CI tooling and its tests in `cmd/internal/ci`. Preserve upstream and vendored fixture ownership. Verify the affected packages and their regular CI entry points when moving code or tests.
 
+At sing-tun `f1dd9d4d8bb9`, the Linux `TestGoKernelSACKReneging` fixture withholds partial SACKs until the receiver acknowledges the full out-of-order block. This lets all eight segments reach the wire before fast recovery. The test then shrinks the receive buffer and verifies reneging, data integrity and EOF. The opted-in Linux CI runs the six `TestGoKernelSequenceWrap` transfers serially to give each transfer the original 60-second deadline on the shared runner.
+
 Reserve root Go files for the public module entry and upstream-owned paths. Keep fork-owned implementation, regressions, and fixtures with their existing package owners, and keep acceptance scripts with the existing tooling. Update CI package selections, acceptance commands, and their artifact receipts when moving a test owner.
 
 ## Authorized baseline migration
