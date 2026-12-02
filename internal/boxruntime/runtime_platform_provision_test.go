@@ -15,6 +15,8 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/service"
+
+	mdns "github.com/miekg/dns"
 )
 
 type runtimeProvisionWIFIPlatform struct {
@@ -56,9 +58,12 @@ func runtimeProvisionCandidate(t *testing.T, routeFields map[string]stdjson.RawM
 	return content
 }
 
-func runtimeProvisionWIFIFixture(t *testing.T) (*runtimeTestFixture, *runtimeProvisionWIFIPlatform) {
+func runtimeProvisionWIFIFixture(t *testing.T, content []byte) (*runtimeTestFixture, *runtimeProvisionWIFIPlatform) {
 	t.Helper()
-	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "provision.test"), nil)
+	if content == nil {
+		content = runtimeTestConfig(1080, "provision.test")
+	}
+	f, options := newRuntimeTestConstruction(t, content, nil)
 	platform := &runtimeProvisionWIFIPlatform{state: adapter.WIFIState{SSID: "fresh-ssid", BSSID: "02:00:00:00:00:01"}}
 	f.ctx = service.ContextWith[adapter.PlatformInterface](f.ctx, platform)
 	options.Context = f.ctx
@@ -83,9 +88,21 @@ func runtimeProvisionWIFIFixture(t *testing.T) (*runtimeTestFixture, *runtimePro
 }
 
 func TestRuntimeFirstWIFIPublicPlanApplyUsesFreshPlatformReader(t *testing.T) {
-	f, platform := runtimeProvisionWIFIFixture(t)
-	content := runtimeProvisionCandidate(t, map[string]stdjson.RawMessage{"rules": []byte("[{\"wifi_ssid\":[\"fresh-ssid\"],\"action\":\"route\",\"outbound\":\"select\"}]")})
+	f, platform := runtimeProvisionWIFIFixture(t, nil)
+	content := runtimeProvisionCandidate(t, map[string]stdjson.RawMessage{"rules": []byte(`[{"wifi_ssid":[""],"action":"reject"},{"wifi_ssid":[" Side "],"action":"reject"}]`)})
+	var root, dnsConfig map[string]stdjson.RawMessage
+	if err := stdjson.Unmarshal(content, &root); err != nil {
+		t.Fatal(err)
+	}
+	if err := stdjson.Unmarshal(root["dns"], &dnsConfig); err != nil {
+		t.Fatal(err)
+	}
+	dnsConfig["rules"] = []byte(`[{"wifi_ssid":[" Side "],"action":"predefined","answer":["sample.test. IN A 192.0.2.1"]},{"query_type":["A"],"action":"predefined","answer":["sample.test. IN A 192.0.2.2"]}]`)
+	root["dns"], _ = stdjson.Marshal(dnsConfig)
+	content, _ = stdjson.Marshal(root)
 	_, reads := platform.snapshot()
+	f.box.network.UpdateWIFIState(context.Background())
+	_ = f.box.network.NetworkEnvironment()
 	legacy, err := f.box.PlanRuntimeConfig(context.Background(), "actor-a", f.identity(), content)
 	if err != nil || legacy.Applicable {
 		t.Fatal("legacy first WIFI guard changed", legacy, err)
@@ -113,13 +130,43 @@ func TestRuntimeFirstWIFIPublicPlanApplyUsesFreshPlatformReader(t *testing.T) {
 	if old.platform.NeedWIFIState() {
 		t.Fatal("private first WIFI changed retained graph demand")
 	}
+	activeLease, activeView := f.acquire(t)
+	checkNewRequests := func(connected bool) {
+		t.Helper()
+		metadata := adapter.InboundContext{Network: "tcp"}
+		result := f.box.Router().PreMatch(metadata, nil)
+		defer result.Ownership.Release()
+		query := new(mdns.Msg).SetQuestion("sample.test.", mdns.TypeA)
+		reply, err := activeView.DNSRouter().Exchange(runtimeTestContext(t), query, adapter.DNSQueryOptions{})
+		if err != nil || len(reply.Answer) != 1 {
+			t.Fatal(reply, err)
+		}
+		wantIP := "192.0.2.2"
+		wantRoute := adapter.PreMatchContinue
+		if connected {
+			wantIP = "192.0.2.1"
+			wantRoute = adapter.PreMatchReject
+		}
+		if got := reply.Answer[0].(*mdns.A).A.String(); got != wantIP || result.Action != wantRoute || f.identity() != op.Active {
+			t.Fatal("new route and DNS requests did not agree within the same generation", got, result, f.identity())
+		}
+	}
+	checkNewRequests(false)
+	environment := f.box.network.NetworkEnvironment()
 	platform.access.Lock()
-	platform.state.SSID = "updated-ssid"
+	platform.state = platform.state.WithSSID(" Side ").WithSSID(" Side ")
 	platform.access.Unlock()
 	f.box.network.UpdateWIFIState(context.Background())
-	if f.box.network.WIFIState().SSID != "updated-ssid" {
-		t.Fatal("explicit refresh did not execute the platform getter")
+	checkNewRequests(true)
+	if f.box.network.NetworkEnvironment() == environment || f.box.network.WIFIState().SSID != state.SSID {
+		t.Fatal("secondary association did not update the cache environment immediately or changed the legacy primary")
 	}
+	platform.access.Lock()
+	platform.state = adapter.WIFIState{}
+	platform.access.Unlock()
+	f.box.network.UpdateWIFIState(context.Background())
+	checkNewRequests(false)
+	activeLease.Release()
 	// Removal retires the reader's graph owner; the original stable demand stays
 	// false and the selected graph ceases to report a WIFI requirement.
 	_, remove := runtimeClientPlan(t, f, runtimeTestConfig(1080, "provision.test"))
@@ -127,10 +174,42 @@ func TestRuntimeFirstWIFIPublicPlanApplyUsesFreshPlatformReader(t *testing.T) {
 	if err != nil || removed.Active.Revision != op.Active.Revision+1 || f.box.network.NeedWIFIState() {
 		t.Fatal("WIFI removal did not publish", removed, err)
 	}
+	_, afterRemoval := platform.snapshot()
+	f.box.network.UpdateWIFIState(context.Background())
+	_ = f.box.network.NetworkEnvironment()
+	if _, readsNow := platform.snapshot(); readsNow != afterRemoval {
+		t.Fatal("ordinary networking still read the WLAN provider after removal")
+	}
+
+	t.Run("retire_bootstrap_association", func(t *testing.T) {
+		f, platform := runtimeProvisionWIFIFixture(t, content)
+		if !f.box.network.WIFIState().HasSSID() {
+			t.Fatal("the configured bootstrap did not read an association")
+		}
+		_, remove := runtimeClientPlan(t, f, runtimeTestConfig(1080, "provision.test"))
+		if op, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", remove); err != nil || op.Active == remove.Expected {
+			t.Fatal("remove the last initial Wi-Fi rule", op, err)
+		}
+		platform.access.Lock()
+		platform.state = adapter.WIFIState{}
+		platform.access.Unlock()
+		_, before := platform.snapshot()
+		f.box.network.UpdateWIFIState(context.Background())
+		if _, now := platform.snapshot(); now != before || f.box.network.WIFIState().HasSSID() {
+			t.Fatal("the retired stable association was read or remained visible")
+		}
+		_, restore := runtimeClientPlan(t, f, content)
+		if op, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", restore); err != nil || op.Active == restore.Expected {
+			t.Fatal("restore the Wi-Fi rule", op, err)
+		}
+		if f.box.network.WIFIState().HasSSID() {
+			t.Fatal("the next graph recovered a retired association")
+		}
+	})
 }
 
 func TestRuntimeFirstWIFIAbortLeavesPublishedGraphAndReaderUnchanged(t *testing.T) {
-	f, platform := runtimeProvisionWIFIFixture(t)
+	f, platform := runtimeProvisionWIFIFixture(t, nil)
 	content := runtimeProvisionCandidate(t, map[string]stdjson.RawMessage{"rules": []byte("[{\"wifi_ssid\":[\"fresh-ssid\"],\"action\":\"route\",\"outbound\":\"select\"}]")})
 	var root map[string]stdjson.RawMessage
 	_ = stdjson.Unmarshal(content, &root)

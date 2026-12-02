@@ -1096,6 +1096,7 @@ func withLookupQueryMetadata(ctx context.Context, qType uint16) context.Context 
 	metadata.QueryType = qType
 	metadata.NetworkCanary = false
 	metadata.NetworkCanaryDNSUnconfirmed = false
+	metadata.NetworkCanarySSIDConfirmed = false
 	metadata.QueryClientSubnet = netip.Prefix{}
 	metadata.QueryDNSSEC = false
 	metadata.IPVersion = 0
@@ -1220,6 +1221,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 	metadata.QueryType = message.Question[0].Qtype
 	metadata.NetworkCanary = metadata.NetworkCanary && metadata.QueryType == mDNS.TypeA && message.Question[0].Qclass == mDNS.ClassINET
 	metadata.NetworkCanaryDNSUnconfirmed = false
+	metadata.NetworkCanarySSIDConfirmed = false
 	metadata.DNSResponse = nil
 	metadata.NamedDNSResponses = nil
 	metadata.DestinationAddressMatchFromResponse = false
@@ -1331,6 +1333,9 @@ func predefinedDNSResponse(action *R.RuleActionPredefined, message *mDNS.Msg, me
 	response := action.Response(message)
 	if action.NetworkCanaryFallback && metadata.NetworkCanaryDNSUnconfirmed {
 		response.Rcode = mDNS.RcodeServerFailure
+	}
+	if action.NetworkCanarySSIDFallback && metadata.NetworkCanary && metadata.NetworkCanarySSIDConfirmed {
+		response.Rcode = mDNS.RcodeNameError
 	}
 	return response
 }

@@ -277,7 +277,11 @@ func (w *platformInterfaceWrapper) ReadWIFIState(ctx context.Context) adapter.WI
 	if wifiState == nil {
 		return adapter.WIFIState{}
 	}
-	return adapter.WIFIState(*wifiState)
+	state := adapter.WIFIState{SSID: wifiState.SSID, BSSID: wifiState.BSSID, SSIDComplete: wifiState.ssidComplete}
+	for _, ssid := range wifiState.ssids {
+		state = state.WithSSID(ssid)
+	}
+	return state
 }
 
 func (w *platformInterfaceWrapper) UsePlatformConnectionOwnerFinder() bool {

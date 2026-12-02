@@ -20,6 +20,8 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
+
+	mdns "github.com/miekg/dns"
 )
 
 func runtimeResourceListeners(resources []*runtimeResource) []*listener.Listener {
@@ -535,7 +537,9 @@ func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring b
 	if len(route) == 0 || len(route[0]) != 2 || !tags(route[0]["inbound"]) || runtimeResourceString(route[0]["action"]) != "hijack-dns" {
 		return false
 	}
-	for _, rule := range dns {
+	wifiDomains := make(map[string]bool)
+	for index := 0; index < len(dns); index++ {
+		rule := dns[index]
 		if !tags(rule["inbound"]) || runtimeResourceString(rule["action"]) != "predefined" {
 			return false
 		}
@@ -543,8 +547,17 @@ func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring b
 			return true
 		}
 		domains, ok := runtimeResourceList(rule["domain"])
-		if !ok || len(domains) != 1 || !strings.HasSuffix(domains[0], ".np-canary.polaris.invalid") {
+		if !ok || len(domains) != 1 || !strings.HasSuffix(domains[0], C.NetworkCanaryDomainSuffix) {
 			return false
+		}
+		if len(rule["wifi_ssid"]) != 0 {
+			domain := domains[0]
+			if wifiDomains[domain] || index+1 == len(dns) || !runtimeClientCanarySSIDPair(rule, dns[index+1], domain) {
+				return false
+			}
+			wifiDomains[domain] = true
+			index++
+			continue
 		}
 		if retiring {
 			// Eligibility of existing files stays unchanged. Automatic
@@ -564,6 +577,35 @@ func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring b
 		}
 	}
 	return false
+}
+
+func runtimeClientCanarySSIDPair(positive, fallback map[string]stdjson.RawMessage, domain string) bool {
+	probe, _ := strings.CutSuffix(domain, C.NetworkCanaryDomainSuffix)
+	if len(probe) < 2 || probe[0] != 'p' || strings.IndexFunc(probe[1:], func(c rune) bool { return c < '0' || c > '9' }) >= 0 {
+		return false
+	}
+	queryTypes, _ := runtimeResourceList(positive["query_type"])
+	ssids, _ := runtimeResourceList(positive["wifi_ssid"])
+	answers, _ := runtimeResourceList(positive["answer"])
+	if len(positive) != 7 || len(fallback) != 5 || len(queryTypes) != 1 || queryTypes[0] != "A" ||
+		len(ssids) == 0 || slices.Contains(ssids, "") || len(answers) != 1 ||
+		runtimeResourceString(positive["rcode"]) != "NOERROR" || runtimeResourceString(fallback["rcode"]) != "SERVFAIL" {
+		return false
+	}
+	for _, key := range []string{"inbound", "domain", "query_type"} {
+		a, _ := runtimeResourceList(positive[key])
+		b, _ := runtimeResourceList(fallback[key])
+		if !slices.Equal(a, b) {
+			return false
+		}
+	}
+	if runtimeResourceString(fallback["action"]) != "predefined" {
+		return false
+	}
+	record, _ := mdns.NewRR(answers[0])
+	answer, ok := record.(*mdns.A)
+	return ok && answer.Hdr.Name == mdns.Fqdn(domain) && answer.Hdr.Class == mdns.ClassINET &&
+		answer.A.Equal(net.IPv4(127, 0, 0, 1))
 }
 
 // The App puts userspace mesh policy first. A supported rule's positive

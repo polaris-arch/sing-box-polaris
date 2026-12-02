@@ -161,13 +161,22 @@ func (t *canaryMetadataTransport) CanarySearchDomains() ([]string, bool) {
 	return t.search, !t.searchKnown
 }
 
+type canaryWIFINetwork struct {
+	adapter.NetworkManager
+	state adapter.WIFIState
+}
+
+func (n *canaryWIFINetwork) WIFIState() adapter.WIFIState { return n.state }
+
 func TestNetworkCanaryRequiresEvidenceForEveryUnmatchedCondition(t *testing.T) {
 	physical := &canaryMetadataTransport{}
+	wifi := &canaryWIFINetwork{}
 	router := raceTestRouter(t, &fakeDNSTransport{tag: "final", rcode: mDNS.RcodeNameError})
 	manager := router.transport.(*fakeDNSTransportManager)
 	manager.transports["dns-local"] = physical
 	manager.transports["dns-custom"] = physical
 	ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), manager)
+	ctx = service.ContextWith[adapter.NetworkManager](ctx, wifi)
 	var rules []option.DNSRule
 	require.NoError(t, json.UnmarshalContext(ctx, []byte(`[
 		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","dns_server_address":{"dns-local":"192.0.2.0/24"},"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},
@@ -177,6 +186,8 @@ func TestNetworkCanaryRequiresEvidenceForEveryUnmatchedCondition(t *testing.T) {
 		{"inbound":"np-probe-in","domain":"p1.np-canary.polaris.invalid","action":"predefined","rcode":"NXDOMAIN"},
 		{"inbound":"np-probe-in","domain":"p2.np-canary.polaris.invalid","dns_search_domain":{"dns-custom":"corp.example"},"action":"predefined","rcode":"NOERROR","answer":["p2.np-canary.polaris.invalid. IN A 127.0.0.1"]},
 		{"inbound":"np-probe-in","domain":"p2.np-canary.polaris.invalid","action":"predefined","rcode":"NXDOMAIN"},
+		{"inbound":"np-probe-in","domain":"p3.np-canary.polaris.invalid","query_type":["A"],"wifi_ssid":[" Side "],"action":"predefined","rcode":"NOERROR","answer":["p3.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p3.np-canary.polaris.invalid","query_type":["A"],"action":"predefined","rcode":"SERVFAIL"},
 		{"inbound":"np-probe-in","action":"predefined","rcode":"REFUSED"}
 	]`), &rules))
 	for _, raw := range rules {
@@ -199,6 +210,7 @@ func TestNetworkCanaryRequiresEvidenceForEveryUnmatchedCondition(t *testing.T) {
 					require.Len(t, reply.Answer, 1)
 				}
 				require.False(t, metadata.NetworkCanaryDNSUnconfirmed, "must be scoped to the exchange")
+				require.False(t, metadata.NetworkCanarySSIDConfirmed, "must be scoped to the exchange")
 			}
 			first := "p0.np-canary.polaris.invalid."
 			physical.addressesKnown = true
@@ -220,6 +232,20 @@ func TestNetworkCanaryRequiresEvidenceForEveryUnmatchedCondition(t *testing.T) {
 			physical.search = nil
 			physical.addressesKnown = true
 			check(first, true, mDNS.TypeA, mDNS.RcodeNameError)
+
+			wifiProbe := "p3.np-canary.polaris.invalid."
+			wifi.state = adapter.WIFIState{SSID: "different"}
+			check(wifiProbe, true, mDNS.TypeA, mDNS.RcodeServerFailure)
+			wifi.state = wifi.state.WithSSID(" Side ")
+			check(wifiProbe, true, mDNS.TypeA, mDNS.RcodeSuccess)
+			wifi.state = adapter.WIFIState{SSID: "different", SSIDComplete: true}.WithSSID("Side").WithSSID(" side ")
+			check(wifiProbe, true, mDNS.TypeA, mDNS.RcodeNameError)
+			check(wifiProbe, false, mDNS.TypeA, mDNS.RcodeServerFailure)
+			check(wifiProbe, true, mDNS.TypeAAAA, mDNS.RcodeRefused)
+			wifi.state = adapter.WIFIState{SSIDComplete: true}
+			check(wifiProbe, true, mDNS.TypeA, mDNS.RcodeNameError)
+			wifi.state = adapter.WIFIState{}
+			check(wifiProbe, true, mDNS.TypeA, mDNS.RcodeServerFailure)
 		})
 	}
 }

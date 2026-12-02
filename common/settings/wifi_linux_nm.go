@@ -4,6 +4,8 @@ package settings
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,24 +15,14 @@ import (
 )
 
 type networkManagerMonitor struct {
-	conn       *dbus.Conn
-	callback   func(adapter.WIFIState)
-	cancel     context.CancelFunc
-	signalChan chan *dbus.Signal
+	conn     *dbus.Conn
+	callback func(context.Context)
+	cancel   context.CancelFunc
 }
 
-func newNetworkManagerMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
+func newNetworkManagerMonitor(callback func(context.Context)) (WIFIMonitor, error) {
 	conn, err := dbus.ConnectSystemBus()
 	if err != nil {
-		return nil, err
-	}
-	nmObj := conn.Object("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager")
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	defer cancel()
-	var state uint32
-	err = nmObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.NetworkManager", "State").Store(&state)
-	if err != nil {
-		conn.Close()
 		return nil, err
 	}
 	return &networkManagerMonitor{conn: conn, callback: callback}, nil
@@ -40,126 +32,116 @@ func (m *networkManagerMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIS
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	nmObj := m.conn.Object("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager")
-
-	var activeConnectionPaths []dbus.ObjectPath
-	err := nmObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.NetworkManager", "ActiveConnections").Store(&activeConnectionPaths)
-	if err != nil || len(activeConnectionPaths) == 0 {
+	const (
+		nmService  = "org.freedesktop.NetworkManager"
+		properties = "org.freedesktop.DBus.Properties"
+		device     = nmService + ".Device"
+		wireless   = device + ".Wireless"
+		wifiType   = 2 // NM_DEVICE_TYPE_WIFI
+		station    = 2 // NM_802_11_MODE_INFRA
+	)
+	nmObj := m.conn.Object(nmService, "/org/freedesktop/NetworkManager")
+	var devices []dbus.ObjectPath
+	if err := nmObj.CallWithContext(ctx, nmService+".GetDevices", dbus.FlagNoAutoStart).Store(&devices); err != nil {
 		return adapter.WIFIState{}
 	}
 
-	for _, connectionPath := range activeConnectionPaths {
-		connObj := m.conn.Object("org.freedesktop.NetworkManager", connectionPath)
-
-		var devicePaths []dbus.ObjectPath
-		err = connObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.NetworkManager.Connection.Active", "Devices").Store(&devicePaths)
-		if err != nil || len(devicePaths) == 0 {
+	state := adapter.WIFIState{SSIDComplete: true}
+	managedWIFI := make(map[string]bool)
+	for _, path := range devices {
+		obj := m.conn.Object(nmService, path)
+		var deviceProps map[string]dbus.Variant
+		if err := obj.CallWithContext(ctx, properties+".GetAll", dbus.FlagNoAutoStart, device).Store(&deviceProps); err != nil {
+			state.SSIDComplete = false
+			continue
+		}
+		deviceType, known := deviceProps["DeviceType"].Value().(uint32)
+		if !known || deviceType == 0 {
+			state.SSIDComplete = false
+			continue
+		}
+		if deviceType != wifiType {
+			continue
+		}
+		managed, _ := deviceProps["Managed"].Value().(bool)
+		if !managed {
+			// Another supplicant may own an unmanaged interface.
+			state.SSIDComplete = false
 			continue
 		}
 
-		for _, devicePath := range devicePaths {
-			deviceObj := m.conn.Object("org.freedesktop.NetworkManager", devicePath)
+		name, _ := deviceProps["Interface"].Value().(string)
+		managedWIFI[name] = true
 
-			var deviceType uint32
-			err = deviceObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.NetworkManager.Device", "DeviceType").Store(&deviceType)
-			if err != nil || deviceType != 2 {
-				continue
-			}
+		var wirelessProps map[string]dbus.Variant
+		if err := obj.CallWithContext(ctx, properties+".GetAll", dbus.FlagNoAutoStart, wireless).Store(&wirelessProps); err != nil {
+			state.SSIDComplete = false
+			continue
+		}
+		apPath, _ := wirelessProps["ActiveAccessPoint"].Value().(dbus.ObjectPath)
+		if apPath == "/" {
+			continue
+		}
+		mode, _ := wirelessProps["Mode"].Value().(uint32)
+		if apPath == "" || mode == 0 {
+			state.SSIDComplete = false
+			continue
+		}
+		if mode != station {
+			continue
+		}
 
-			var accessPointPath dbus.ObjectPath
-			err = deviceObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.NetworkManager.Device.Wireless", "ActiveAccessPoint").Store(&accessPointPath)
-			if err != nil || accessPointPath == "/" {
-				continue
-			}
+		var apProps map[string]dbus.Variant
+		ap := m.conn.Object(nmService, apPath)
+		if err := ap.CallWithContext(ctx, properties+".GetAll", dbus.FlagNoAutoStart, nmService+".AccessPoint").Store(&apProps); err != nil {
+			state.SSIDComplete = false
+			continue
+		}
+		ssid, _ := apProps["Ssid"].Value().([]byte)
+		if len(ssid) == 0 {
+			state.SSIDComplete = false
+			continue
+		}
+		bssid, _ := apProps["HwAddress"].Value().(string)
+		addWIFIAssociation(&state, string(ssid), strings.ToUpper(strings.ReplaceAll(bssid, ":", "")))
+	}
+	state.SSIDComplete = state.SSIDComplete && coversLinuxWIFIDevices(managedWIFI)
+	return state
+}
 
-			apObj := m.conn.Object("org.freedesktop.NetworkManager", accessPointPath)
-
-			var ssidBytes []byte
-			err = apObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.NetworkManager.AccessPoint", "Ssid").Store(&ssidBytes)
-			if err != nil {
-				continue
-			}
-
-			var hwAddress string
-			err = apObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.NetworkManager.AccessPoint", "HwAddress").Store(&hwAddress)
-			if err != nil {
-				continue
-			}
-
-			ssid := strings.TrimSpace(string(ssidBytes))
-			if ssid == "" {
-				continue
-			}
-
-			return adapter.WIFIState{
-				SSID:  ssid,
-				BSSID: strings.ToUpper(strings.ReplaceAll(hwAddress, ":", "")),
+// NetworkManager can omit a wireless interface it does not support. The
+// kernel inventory is only a completeness check, never an SSID source.
+func coversLinuxWIFIDevices(managed map[string]bool) bool {
+	const directory = "/sys/class/net"
+	interfaces, err := os.ReadDir(directory)
+	if err != nil {
+		return false
+	}
+	for _, iface := range interfaces {
+		if managed[iface.Name()] {
+			continue
+		}
+		for _, attribute := range []string{"phy80211", "wireless"} {
+			if _, err := os.Lstat(filepath.Join(directory, iface.Name(), attribute)); !os.IsNotExist(err) {
+				return false
 			}
 		}
 	}
-
-	return adapter.WIFIState{}
+	return true
 }
 
 func (m *networkManagerMonitor) Start() error {
-	if m.callback == nil {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
-
-	m.signalChan = make(chan *dbus.Signal, 10)
-	m.conn.Signal(m.signalChan)
-
-	err := m.conn.AddMatchSignal(
-		dbus.WithMatchSender("org.freedesktop.NetworkManager"),
-		dbus.WithMatchInterface("org.freedesktop.DBus.Properties"),
-	)
-	if err != nil {
-		return err
-	}
-
-	state := m.ReadWIFIState(ctx)
-	go m.monitorSignals(ctx, m.signalChan, state)
-	m.callback(state)
-
-	return nil
-}
-
-func (m *networkManagerMonitor) monitorSignals(ctx context.Context, signalChan chan *dbus.Signal, lastState adapter.WIFIState) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case signal, ok := <-signalChan:
-			if !ok {
-				return
-			}
-			if signal.Name == "org.freedesktop.DBus.Properties.PropertiesChanged" {
-				state := m.ReadWIFIState(ctx)
-				if state != lastState {
-					lastState = state
-					m.callback(state)
-				}
-			}
-		}
-	}
+	var err error
+	m.cancel, err = watchWIFIDBus(m.conn, "org.freedesktop.NetworkManager", m.callback, func(name string) bool {
+		return name == "org.freedesktop.DBus.Properties.PropertiesChanged" ||
+			name == "org.freedesktop.NetworkManager.DeviceAdded" || name == "org.freedesktop.NetworkManager.DeviceRemoved"
+	})
+	return err
 }
 
 func (m *networkManagerMonitor) Close() error {
 	if m.cancel != nil {
 		m.cancel()
 	}
-	if m.signalChan != nil {
-		m.conn.RemoveSignal(m.signalChan)
-		close(m.signalChan)
-	}
-	if m.conn != nil {
-		m.conn.RemoveMatchSignal(
-			dbus.WithMatchSender("org.freedesktop.NetworkManager"),
-			dbus.WithMatchInterface("org.freedesktop.DBus.Properties"),
-		)
-		return m.conn.Close()
-	}
-	return nil
+	return m.conn.Close()
 }

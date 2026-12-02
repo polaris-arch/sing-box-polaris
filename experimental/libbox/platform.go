@@ -137,12 +137,24 @@ type NetworkInterface struct {
 }
 
 type WIFIState struct {
-	SSID  string
-	BSSID string
+	SSID         string
+	BSSID        string
+	ssids        []string
+	ssidComplete bool
 }
 
 func NewWIFIState(wifiSSID string, wifiBSSID string) *WIFIState {
-	return &WIFIState{wifiSSID, wifiBSSID}
+	return &WIFIState{SSID: wifiSSID, BSSID: wifiBSSID}
+}
+
+// AddSSID supplements the legacy association with another currently associated name.
+func (s *WIFIState) AddSSID(ssid string) {
+	s.ssids = append(s.ssids, ssid)
+}
+
+// SetSSIDComplete reports whether the platform observed every current association.
+func (s *WIFIState) SetSSIDComplete(complete bool) {
+	s.ssidComplete = complete
 }
 
 type NetworkInterfaceIterator interface {

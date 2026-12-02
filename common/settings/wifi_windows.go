@@ -5,8 +5,6 @@ package settings
 import (
 	"context"
 	"fmt"
-	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -15,28 +13,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// WLAN_NOTIFICATION_ACM interface arrival/removal.
+const (
+	notificationACMInterfaceArrival = 13
+	notificationACMInterfaceRemoval = 14
+)
+
 type windowsWIFIMonitor struct {
-	handle    windows.Handle
-	callback  func(adapter.WIFIState)
-	cancel    context.CancelFunc
-	lastState adapter.WIFIState
-	mutex     sync.Mutex
+	handle   windows.Handle
+	callback func(context.Context)
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
-func NewWIFIMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
+func NewWIFIMonitor(callback func(context.Context)) (WIFIMonitor, error) {
 	handle, err := winwlanapi.OpenHandle()
 	if err != nil {
 		return nil, err
-	}
-
-	interfaces, err := winwlanapi.EnumInterfaces(handle)
-	if err != nil {
-		winwlanapi.CloseHandle(handle)
-		return nil, err
-	}
-	if len(interfaces) == 0 {
-		winwlanapi.CloseHandle(handle)
-		return nil, fmt.Errorf("no wireless interfaces found")
 	}
 
 	return &windowsWIFIMonitor{
@@ -47,36 +40,43 @@ func NewWIFIMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
 
 func (m *windowsWIFIMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIState {
 	interfaces, err := winwlanapi.EnumInterfaces(m.handle)
-	if err != nil || len(interfaces) == 0 {
+	if err != nil {
 		return adapter.WIFIState{}
 	}
 
+	state := adapter.WIFIState{SSIDComplete: true}
 	for _, iface := range interfaces {
-		if iface.InterfaceState != winwlanapi.InterfaceStateConnected {
+		switch iface.InterfaceState {
+		case winwlanapi.InterfaceStateConnected:
+		case winwlanapi.InterfaceStateDisconnected, winwlanapi.InterfaceStateAdHocNetworkFormed:
+			continue
+		default:
+			state.SSIDComplete = false
 			continue
 		}
 
 		guid := iface.InterfaceGUID
 		attrs, err := winwlanapi.QueryCurrentConnection(m.handle, &guid)
-		if err != nil {
+		if err != nil || attrs.InterfaceState != winwlanapi.InterfaceStateConnected {
+			// Windows can deny the current association when location consent is
+			// unavailable. Do not fall back to a saved network or profile name.
+			state.SSIDComplete = false
 			continue
 		}
 
 		ssidLength := attrs.AssociationAttributes.SSID.Length
 		if ssidLength == 0 || ssidLength > winwlanapi.Dot11SSIDMaxLength {
+			state.SSIDComplete = false
 			continue
 		}
 
 		ssid := string(attrs.AssociationAttributes.SSID.SSID[:ssidLength])
 		bssid := formatBSSID(attrs.AssociationAttributes.BSSID)
 
-		return adapter.WIFIState{
-			SSID:  strings.TrimSpace(ssid),
-			BSSID: bssid,
-		}
+		addWIFIAssociation(&state, ssid, bssid)
 	}
 
-	return adapter.WIFIState{}
+	return state
 }
 
 func formatBSSID(mac winwlanapi.Dot11MacAddress) string {
@@ -89,19 +89,22 @@ func (m *windowsWIFIMonitor) Start() error {
 		return nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
-
-	m.lastState = m.ReadWIFIState(ctx)
-
+	changes := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case changes <- struct{}{}:
+		default:
+		}
+	}
 	callbackFunc := func(data *winwlanapi.NotificationData, callbackContext uintptr) uintptr {
 		if data.NotificationSource != winwlanapi.NotificationSourceACM {
 			return 0
 		}
 		switch data.NotificationCode {
 		case winwlanapi.NotificationACMConnectionComplete,
-			winwlanapi.NotificationACMDisconnected:
-			m.checkAndNotify()
+			winwlanapi.NotificationACMDisconnected,
+			notificationACMInterfaceArrival, notificationACMInterfaceRemoval:
+			notify()
 		}
 		return 0
 	}
@@ -110,35 +113,31 @@ func (m *windowsWIFIMonitor) Start() error {
 
 	err := winwlanapi.RegisterNotification(m.handle, winwlanapi.NotificationSourceACM, callbackPointer, 0)
 	if err != nil {
-		cancel()
 		return err
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	m.done = make(chan struct{})
 	go func() {
-		<-ctx.Done()
-	}()
-
-	m.callback(m.lastState)
-	return nil
-}
-
-func (m *windowsWIFIMonitor) checkAndNotify() {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-
-	state := m.ReadWIFIState(context.Background())
-	if state != m.lastState {
-		m.lastState = state
-		if m.callback != nil {
-			m.callback(state)
+		defer close(m.done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-changes:
+				m.callback(ctx)
+			}
 		}
-	}
+	}()
+	return nil
 }
 
 func (m *windowsWIFIMonitor) Close() error {
 	if m.cancel != nil {
+		winwlanapi.UnregisterNotification(m.handle)
 		m.cancel()
+		<-m.done
 	}
-	winwlanapi.UnregisterNotification(m.handle)
 	return winwlanapi.CloseHandle(m.handle)
 }

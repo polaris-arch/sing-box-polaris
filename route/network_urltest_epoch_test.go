@@ -84,7 +84,7 @@ func TestNetworkReadinessFollowsEnvironmentPreparation(t *testing.T) {
 	iface := &control.Interface{Index: 1, Name: "test"}
 	monitor := &readyEpochMonitor{current: iface}
 	wifi := &heldEpochWIFI{make(chan struct{}), make(chan struct{})}
-	r := &NetworkManager{urlTestHistory: history, pauseManager: pm, interfaceMonitor: monitor, wifiMonitor: wifi, wifiState: adapter.WIFIState{SSID: "test"}, logger: log.NewNOPFactory().Logger()}
+	r := &NetworkManager{ctx: ctx, urlTestHistory: history, pauseManager: pm, interfaceMonitor: monitor, needWIFIState: true, wifiMonitor: wifi, wifiState: adapter.WIFIState{SSID: "test"}, logger: log.NewNOPFactory().Logger()}
 	// Explicit gateway plus SSID prevents system gateway/neighbor discovery.
 	r.networkInterfaces.Store([]adapter.NetworkInterface{{Interface: *iface, Gateways: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}})
 	woke := make(chan bool, 1)

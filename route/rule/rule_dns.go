@@ -444,14 +444,23 @@ func (r *DefaultDNSRule) markNetworkCanary(options option.DefaultDNSRule) {
 		strings.IndexFunc(probe[1:], func(c rune) bool { return c < '0' || c > '9' }) >= 0 {
 		return
 	}
+	wifiProbe := len(options.QueryType) == 1 && uint16(options.QueryType[0]) == dns.TypeA
 	switch {
+	case action.Rcode == dns.RcodeServerFailure && wifiProbe && len(r.allItems) == 3 && len(action.Answer) == 0:
+		action.NetworkCanarySSIDFallback = true
 	case action.Rcode == dns.RcodeNameError && len(r.allItems) == 2 && len(action.Answer) == 0:
 		action.NetworkCanaryFallback = true
-	case action.Rcode == dns.RcodeSuccess && len(r.allItems) == 3 && len(action.Answer) == 1:
+	case action.Rcode == dns.RcodeSuccess && len(action.Answer) == 1 && (len(r.allItems) == 3 || wifiProbe && len(r.allItems) == 4):
 		response, ok := action.Answer[0].(*dns.A)
 		domain := options.Domain[0]
 		if !ok || response.Hdr.Name != dns.Fqdn(domain) || response.Hdr.Class != dns.ClassINET ||
 			!response.A.Equal(net.IPv4(127, 0, 0, 1)) {
+			return
+		}
+		if len(r.allItems) == 4 {
+			if item, ok := r.allItems[3].(*WIFISSIDItem); ok && len(item.ssidMap) != 0 {
+				item.canaryDomain = domain
+			}
 			return
 		}
 		const systemDNSTag = "dns-local"

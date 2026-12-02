@@ -101,6 +101,7 @@ type InboundContext struct {
 	SourceHostname                      string
 	NetworkCanary                       bool
 	NetworkCanaryDNSUnconfirmed         bool
+	NetworkCanarySSIDConfirmed          bool
 	QueryType                           uint16
 	QueryClientSubnet                   netip.Prefix
 	QueryDNSSEC                         bool

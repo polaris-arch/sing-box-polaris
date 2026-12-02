@@ -33,7 +33,7 @@ func RuntimePlatformPreparationAvailable(ctx context.Context, have, need Runtime
 		// prove an independent candidate owner or rollback of a new subscription.
 		return false
 	}
-	if need.WIFI && !have.WIFI && !(platform != nil && platform.UsePlatformWIFIMonitor()) && !(C.IsLinux && !C.IsAndroid || C.IsWindows) {
+	if need.WIFI && !have.WIFI && !(platform != nil && platform.UsePlatformWIFIMonitor()) && !(C.IsLinux && !C.IsAndroid || C.IsWindows || C.IsDarwin && !C.IsIos) {
 		return false
 	}
 	if !needsNeighborOwner {
@@ -49,6 +49,8 @@ func RuntimePlatformPreparationAvailable(ctx context.Context, have, need Runtime
 	}
 	return true
 }
+
+const wifiRefreshInterval = time.Second
 
 // RuntimePlatform is one ordinary graph resource. Initial stable providers
 // remain borrowed; new demand owns fresh native readers and one joined poller.
@@ -111,10 +113,7 @@ func (p *RuntimePlatform) Start(request context.Context) error {
 		} else {
 			// nil deliberately disables backend notification workers. This graph owns
 			// the only polling worker, cancellation and native-reader close order.
-			p.wifi, err = settings.NewWIFIMonitor(nil)
-			if err != nil {
-				return err
-			}
+			p.wifi = &runtimeSettingsWIFIReader{open: settings.NewWIFIMonitor}
 		}
 		if err = p.wifi.Start(); err != nil {
 			return err
@@ -149,6 +148,9 @@ func (p *RuntimePlatform) NeedWIFIState() bool {
 }
 
 func (p *RuntimePlatform) WIFIState() adapter.WIFIState {
+	if !p.requested.WIFI {
+		return adapter.WIFIState{}
+	}
 	if p.wifi == nil {
 		if p.network != nil {
 			return p.network.runtimeStableWIFIState()
@@ -163,10 +165,10 @@ func (p *RuntimePlatform) WIFIState() adapter.WIFIState {
 func (p *RuntimePlatform) Refresh(ctx context.Context) {
 	p.readAccess.Lock()
 	defer p.readAccess.Unlock()
-	if p.ctx.Err() != nil {
+	if p.ctx.Err() != nil || ctx.Err() != nil {
 		return
 	}
-	if p.wifi == nil && p.borrowWIFI() && (p.bootstrap || p.published.Load()) {
+	if p.requested.WIFI && p.wifi == nil && p.borrowWIFI() && (p.bootstrap || p.published.Load()) {
 		p.network.runtimeUpdateStableWIFI(ctx)
 	}
 	if neighbor, ok := p.neighbor.(*runtimeNeighbor); ok {
@@ -174,9 +176,12 @@ func (p *RuntimePlatform) Refresh(ctx context.Context) {
 	}
 	if p.wifi != nil {
 		next := p.wifi.ReadWIFIState(ctx)
+		if ctx.Err() != nil || p.ctx.Err() != nil {
+			return
+		}
 		next.BSSID = adapter.NormalizeWIFIBSSID(next.BSSID)
 		p.access.Lock()
-		changed := p.wifiState != next
+		changed := !p.wifiState.Equal(next)
 		p.wifiState = next
 		p.access.Unlock()
 		if changed && p.published.Load() {
@@ -187,7 +192,7 @@ func (p *RuntimePlatform) Refresh(ctx context.Context) {
 
 func (p *RuntimePlatform) poll() {
 	defer close(p.done)
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(wifiRefreshInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -201,7 +206,10 @@ func (p *RuntimePlatform) poll() {
 
 func (p *RuntimePlatform) Activate() {
 	p.published.Store(true)
-	if p.network != nil && p.requested.WIFI {
+	if p.network != nil && (p.requested.WIFI || p.network.needWIFIState) {
+		if !p.requested.WIFI {
+			p.network.clearStableWIFI()
+		}
 		p.network.postUpdateNetworkEnvironment()
 	}
 }
@@ -234,6 +242,13 @@ func (v *runtimePlatformNetworkView) NeedWIFIState() bool { return v.platform.Ne
 
 func (v *runtimePlatformNetworkView) WIFIState() adapter.WIFIState { return v.platform.WIFIState() }
 
+func (v *runtimePlatformNetworkView) NetworkEnvironment() uint64 {
+	if v.platform.network != nil {
+		return v.platform.network.networkEnvironmentFor(v.WIFIState())
+	}
+	return v.NetworkManager.NetworkEnvironment()
+}
+
 func (v *runtimePlatformNetworkView) UpdateWIFIState(ctx context.Context) { v.platform.Refresh(ctx) }
 
 type runtimePlatformWIFIReader struct{ adapter.PlatformInterface }
@@ -243,3 +258,34 @@ func (p *runtimePlatformWIFIReader) ReadWIFIState(ctx context.Context) adapter.W
 }
 func (*runtimePlatformWIFIReader) Start() error { return nil }
 func (*runtimePlatformWIFIReader) Close() error { return nil }
+
+type runtimeSettingsWIFIReader struct {
+	open    func(func(context.Context)) (settings.WIFIMonitor, error)
+	monitor settings.WIFIMonitor
+}
+
+func (*runtimeSettingsWIFIReader) Start() error { return nil }
+
+func (r *runtimeSettingsWIFIReader) ReadWIFIState(ctx context.Context) adapter.WIFIState {
+	if r.monitor == nil {
+		monitor, err := r.open(nil)
+		if err != nil {
+			// An absent or inaccessible source gives no positive evidence. The
+			// existing poll (or stable demand refresh) can try again.
+			return adapter.WIFIState{}
+		}
+		if err := monitor.Start(); err != nil {
+			_ = monitor.Close()
+			return adapter.WIFIState{}
+		}
+		r.monitor = monitor
+	}
+	return r.monitor.ReadWIFIState(ctx)
+}
+
+func (r *runtimeSettingsWIFIReader) Close() error {
+	if r.monitor != nil {
+		return r.monitor.Close()
+	}
+	return nil
+}

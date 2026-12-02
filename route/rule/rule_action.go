@@ -567,7 +567,8 @@ type RuleActionPredefined struct {
 	Ns     []dns.RR
 	Extra  []dns.RR
 
-	NetworkCanaryFallback bool
+	NetworkCanaryFallback     bool
+	NetworkCanarySSIDFallback bool
 }
 
 func (r *RuleActionPredefined) Type() string {

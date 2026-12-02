@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/settings"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/service"
 )
@@ -93,7 +94,20 @@ func (r *runtimeBlockingWIFIReader) Close() error { r.closes.Add(1); return nil 
 func TestRuntimePlatformCloseJoinsUncancellableNativeRead(t *testing.T) {
 	reader := &runtimeBlockingWIFIReader{entered: make(chan struct{}), release: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &RuntimePlatform{ctx: ctx, cancel: cancel, wifi: reader}
+	attempts := 0
+	p := &RuntimePlatform{ctx: ctx, cancel: cancel, requested: RuntimeRequirements{WIFI: true}, wifi: &runtimeSettingsWIFIReader{
+		open: func(func(context.Context)) (settings.WIFIMonitor, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("native WIFI service unavailable")
+			}
+			return reader, nil
+		},
+	}}
+	p.Refresh(ctx)
+	if p.WIFIState().HasSSID() || p.WIFIState().SSIDComplete {
+		t.Fatal("an unavailable source supplied a definite result")
+	}
 	refreshDone := make(chan struct{})
 	go func() { p.Refresh(ctx); close(refreshDone) }()
 	select {
@@ -119,6 +133,9 @@ func TestRuntimePlatformCloseJoinsUncancellableNativeRead(t *testing.T) {
 		t.Fatal("read completion was not joined")
 	}
 	<-refreshDone
+	if p.WIFIState().HasSSID() {
+		t.Fatal("a native read from the closing graph published a fresh SSID")
+	}
 	if reader.closes.Load() != 1 {
 		t.Fatal("reader owner not closed exactly once")
 	}

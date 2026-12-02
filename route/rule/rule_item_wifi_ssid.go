@@ -10,6 +10,7 @@ import (
 var _ RuleItem = (*WIFISSIDItem)(nil)
 
 type WIFISSIDItem struct {
+	canaryDomain   string
 	ssidList       []string
 	ssidMap        map[string]bool
 	networkManager adapter.NetworkManager
@@ -18,17 +19,28 @@ type WIFISSIDItem struct {
 func NewWIFISSIDItem(networkManager adapter.NetworkManager, ssidList []string) *WIFISSIDItem {
 	ssidMap := make(map[string]bool)
 	for _, ssid := range ssidList {
-		ssidMap[ssid] = true
+		if ssid != "" {
+			ssidMap[ssid] = true
+		}
 	}
 	return &WIFISSIDItem{
-		ssidList,
-		ssidMap,
-		networkManager,
+		ssidList:       ssidList,
+		ssidMap:        ssidMap,
+		networkManager: networkManager,
 	}
 }
 
 func (r *WIFISSIDItem) Match(metadata *adapter.InboundContext) bool {
-	return r.ssidMap[r.networkManager.WIFIState().SSID]
+	state := r.networkManager.WIFIState()
+	for ssid := range state.SSIDs() {
+		if r.ssidMap[ssid] {
+			return true
+		}
+	}
+	if r.canaryDomain != "" && metadata.NetworkCanary && metadata.Domain == r.canaryDomain {
+		metadata.NetworkCanarySSIDConfirmed = state.SSIDComplete
+	}
+	return false
 }
 
 func (r *WIFISSIDItem) String() string {

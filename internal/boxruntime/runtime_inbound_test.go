@@ -265,6 +265,9 @@ func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T
 	direct.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
 	wireguard.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](f.ctx).(*endpoint.Registry))
 	valid := `{"inbounds":[{"type":"direct","tag":"np-probe-in","listen":"127.0.0.1","listen_port":12345,"network":"udp"}],"route":{"rules":[{"inbound":["np-probe-in"],"action":"hijack-dns"}]},"dns":{"rules":[{"inbound":["np-probe-in"],"domain":["p0.np-canary.polaris.invalid"],"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},{"inbound":["np-probe-in"],"action":"predefined","rcode":"REFUSED"}]}}`
+	wifiPrefix := strings.Replace(valid, `"action":"predefined","rcode":"NOERROR"`, `"query_type":["A"],"wifi_ssid":["Hospital"," Cafe "],"action":"predefined","rcode":"NOERROR"`, 1)
+	wifiFallback := `{"inbound":["np-probe-in"],"domain":["p0.np-canary.polaris.invalid"],"query_type":["A"],"action":"predefined","rcode":"SERVFAIL"}`
+	wifi := strings.Replace(wifiPrefix, `{"inbound":["np-probe-in"],"action":"predefined","rcode":"REFUSED"}`, wifiFallback+`,{"inbound":["np-probe-in"],"action":"predefined","rcode":"REFUSED"}`, 1)
 	withMeshPrefix := func(section, rule string) string {
 		content := strings.Replace(valid, `"inbounds":`, `"endpoints":[{"type":"wireguard","tag":"mesh-endpoint"}],"inbounds":`, 1)
 		head := `"` + section + `":{"rules":[`
@@ -275,6 +278,12 @@ func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T
 		valid         bool
 	}{
 		{"generator", valid, true},
+		{"SSID generator", wifi, true},
+		{"SSID missing fallback", wifiPrefix, false},
+		{"SSID unconfirmed as negative", strings.Replace(wifi, `"SERVFAIL"`, `"NXDOMAIN"`, 1), false},
+		{"SSID wrong answer", strings.Replace(wifi, `A 127.0.0.1`, `A 127.0.0.2`, 1), false},
+		{"SSID empty value", strings.Replace(wifi, `"Hospital"`, `""`, 1), false},
+		{"SSID inverted condition", strings.Replace(wifi, `"wifi_ssid":`, `"invert":true,"wifi_ssid":`, 1), false},
 		{"missing refused", strings.Replace(valid, `,"rcode":"REFUSED"`, "", 1), false},
 		{"wrong route", strings.Replace(valid, "hijack-dns", "reject", 1), false},
 		{"foreign domain", strings.ReplaceAll(valid, "p0.np-canary.polaris.invalid", "external.example"), false},
@@ -300,12 +309,19 @@ func TestRuntimeClientCanaryUsesCanonicalListableAndClosedDNSPrefix(t *testing.T
 // Exercise the real direct UDP listener, graph route hijack and DNS prefix
 // when adding and retiring the only canary.
 func TestRuntimeFirstClientCanaryPublicPlanPublishesClosedDNSIngress(t *testing.T) {
-	t.Run("standalone", func(t *testing.T) { runRuntimeClientCanaryPublicPlan(t, false) })
-	t.Run("behind_mesh_ingress_policy", func(t *testing.T) { runRuntimeClientCanaryPublicPlan(t, true) })
+	t.Run("standalone", func(t *testing.T) { runRuntimeClientCanaryPublicPlan(t, false, false) })
+	t.Run("behind_mesh_ingress_policy", func(t *testing.T) { runRuntimeClientCanaryPublicPlan(t, true, false) })
+	t.Run("ssid_add_migrate_and_remove", func(t *testing.T) { runRuntimeClientCanaryPublicPlan(t, false, true) })
 }
 
-func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy bool) {
+func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy, wifiCanary bool) {
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "canary.test"), nil)
+	known := adapter.WIFIState{SSID: "other"}.WithSSID(" Side ")
+	wifi := &runtimeProvisionWIFIPlatform{state: known}
+	if wifiCanary {
+		f.ctx = service.ContextWith[adapter.PlatformInterface](f.ctx, wifi)
+		options.Context = f.ctx
+	}
 	registry := service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry)
 	direct.RegisterInbound(registry)
 	mixed.RegisterInbound(registry)
@@ -379,10 +395,20 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy bool) {
 		root[key], _ = stdjson.Marshal(object)
 	}
 	prepend("route", routeHead, []stdjson.RawMessage{stdjson.RawMessage(`{"inbound":["np-probe-in"],"action":"hijack-dns"}`)})
+	baseDNS := root["dns"]
 	prepend("dns", dnsHead, []stdjson.RawMessage{
 		stdjson.RawMessage(`{"inbound":["np-probe-in"],"domain":["p0.np-canary.polaris.invalid"],"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]}`),
 		stdjson.RawMessage(`{"inbound":["np-probe-in"],"action":"predefined","rcode":"REFUSED"}`),
 	})
+	legacyDNS := root["dns"]
+	if wifiCanary {
+		root["dns"] = baseDNS
+		prepend("dns", dnsHead, []stdjson.RawMessage{
+			stdjson.RawMessage(`{"inbound":["np-probe-in"],"domain":["p0.np-canary.polaris.invalid"],"query_type":["A"],"wifi_ssid":[" Side "],"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]}`),
+			stdjson.RawMessage(`{"inbound":["np-probe-in"],"domain":["p0.np-canary.polaris.invalid"],"query_type":["A"],"action":"predefined","rcode":"SERVFAIL"}`),
+			stdjson.RawMessage(`{"inbound":["np-probe-in"],"action":"predefined","rcode":"REFUSED"}`),
+		})
+	}
 	content, err := stdjson.Marshal(root)
 	if err != nil {
 		t.Fatal(err)
@@ -436,12 +462,13 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy bool) {
 	}
 	originalSocket := originalCanary.(inbound.RuntimePreparedInbound).RuntimeListeners()[0]
 	client := &mdns.Client{Net: "udp", Timeout: time.Second}
+	canaryRcode := mdns.RcodeSuccess
 	checkCanary := func() {
 		t.Helper()
 		for _, row := range []struct {
 			name  string
 			rcode int
-		}{{"p0.np-canary.polaris.invalid.", mdns.RcodeSuccess}, {"foreign.example.", mdns.RcodeRefused}} {
+		}{{"p0.np-canary.polaris.invalid.", canaryRcode}, {"foreign.example.", mdns.RcodeRefused}} {
 			message := new(mdns.Msg)
 			message.SetQuestion(row.name, mdns.TypeA)
 			answer, _, err := client.Exchange(message, fmt.Sprintf("127.0.0.1:%d", port))
@@ -451,6 +478,39 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy bool) {
 		}
 	}
 	checkCanary()
+	if wifiCanary {
+		wifiDNS := root["dns"]
+		for _, section := range []stdjson.RawMessage{legacyDNS, wifiDNS} {
+			root["dns"] = section
+			config, _ := stdjson.Marshal(root)
+			plan := planFor(config, false)
+			if op := apply(plan); op.Active.Revision != plan.Expected.Revision+1 {
+				t.Fatal("legacy/SSID canary migration did not publish", op)
+			}
+			lease, view := f.acquire(t)
+			after, _ := view.inbounds.Get("np-probe-in")
+			lease.Release()
+			if after != originalCanary {
+				t.Fatal("changing the canary matcher replaced its listener")
+			}
+			checkCanary()
+		}
+		identity := f.identity()
+		for _, row := range []struct {
+			state adapter.WIFIState
+			rcode int
+		}{{adapter.WIFIState{}, mdns.RcodeServerFailure}, {adapter.WIFIState{SSIDComplete: true}, mdns.RcodeNameError}, {known, mdns.RcodeSuccess}} {
+			wifi.access.Lock()
+			wifi.state = row.state
+			wifi.access.Unlock()
+			instance.Network().UpdateWIFIState(context.Background())
+			canaryRcode = row.rcode
+			checkCanary()
+			if f.identity() != identity {
+				t.Fatal("Wi-Fi observation changed the active config generation")
+			}
+		}
+	}
 	root["inbounds"], _ = stdjson.Marshal(append(inbounds, canary(port%65535+1)))
 	replacement, err := stdjson.Marshal(root)
 	if err != nil {

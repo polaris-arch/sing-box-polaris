@@ -3,8 +3,10 @@ package adapter
 import (
 	"context"
 	"encoding/hex"
+	"iter"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,8 +65,44 @@ type SystemDNSCacheFlusher interface {
 }
 
 type WIFIState struct {
-	SSID  string
-	BSSID string
+	SSID         string
+	BSSID        string
+	SSIDComplete bool // The platform could observe every current association.
+	ssids        []string
+}
+
+// WithSSID adds a known association name without changing the legacy SSID/BSSID pair.
+func (s WIFIState) WithSSID(ssid string) WIFIState {
+	if ssid == "" || ssid == s.SSID {
+		return s
+	}
+	index, exists := slices.BinarySearch(s.ssids, ssid)
+	if !exists {
+		// A previously published state may still share the original slice.
+		s.ssids = slices.Insert(slices.Clip(s.ssids), index, ssid)
+	}
+	return s
+}
+
+func (s WIFIState) HasSSID() bool {
+	return s.SSID != "" || len(s.ssids) != 0
+}
+
+func (s WIFIState) SSIDs() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if s.SSID != "" && !yield(s.SSID) {
+			return
+		}
+		for _, ssid := range s.ssids {
+			if !yield(ssid) {
+				return
+			}
+		}
+	}
+}
+
+func (s WIFIState) Equal(other WIFIState) bool {
+	return s.SSID == other.SSID && s.BSSID == other.BSSID && s.SSIDComplete == other.SSIDComplete && slices.Equal(s.ssids, other.ssids)
 }
 
 func NormalizeWIFIBSSID(bssid string) string {

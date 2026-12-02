@@ -12,7 +12,7 @@ import (
 
 type stubWIFIMonitor struct{}
 
-func NewWIFIMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
+func NewWIFIMonitor(callback func(context.Context)) (WIFIMonitor, error) {
 	return nil, os.ErrInvalid
 }
 

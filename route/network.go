@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -59,10 +60,16 @@ type NetworkManager struct {
 	inbound                 adapter.InboundManager
 	outbound                adapter.OutboundManager
 	needWIFIState           bool
-	wifiMonitorStarted      bool
+	wifiMonitorStarted      atomic.Bool
 	wifiMonitor             settings.WIFIMonitor
 	wifiState               adapter.WIFIState
 	networkEnvironment      uint64
+	environmentGateway      string
+	environmentGatewayMAC   string
+	wifiReadAccess          sync.Mutex
+	wifiReadClosed          bool
+	wifiObservedAt          time.Time
+	wifiObservationEpoch    uint64
 	stateAccess             sync.RWMutex
 	environmentUpdateAccess sync.Mutex
 	environmentUpdateTimer  *time.Timer
@@ -193,21 +200,37 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		}
 	case adapter.StartStatePostStart:
 		if r.needWIFIState && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
-			wifiMonitor, err := settings.NewWIFIMonitor(r.onWIFIStateChanged)
+			wifiMonitor, err := settings.NewWIFIMonitor(r.UpdateWIFIState)
 			if err != nil {
 				if err != os.ErrInvalid {
 					r.logger.Warn(E.Cause(err, "create WIFI monitor"))
 				}
-			} else {
+				if C.IsLinux && !C.IsAndroid || C.IsWindows || C.IsDarwin && !C.IsIos {
+					wifiMonitor = &runtimeSettingsWIFIReader{open: settings.NewWIFIMonitor}
+				}
+			}
+			if wifiMonitor != nil {
+				r.wifiReadAccess.Lock()
 				r.wifiMonitor = wifiMonitor
-				scope.Add(wifiMonitor.Close)
-				err = r.wifiMonitor.Start()
+				r.wifiReadAccess.Unlock()
+				scope.Add(func() error {
+					r.wifiReadAccess.Lock()
+					r.wifiReadClosed = true
+					r.wifiReadAccess.Unlock()
+					return wifiMonitor.Close()
+				})
+			}
+			if err == nil {
+				err = wifiMonitor.Start()
 				if err != nil {
 					r.logger.Warn(E.Cause(err, "start WIFI monitor"))
 				} else {
-					r.wifiMonitorStarted = true
+					r.wifiMonitorStarted.Store(true)
 				}
 			}
+		}
+		if r.needWIFIState {
+			r.runtimeUpdateStableWIFI(scope.Context())
 		}
 		scope.Add(func() error {
 			r.resetRunAccess.Lock()
@@ -455,26 +478,36 @@ func (r *NetworkManager) WIFIState() adapter.WIFIState {
 }
 
 func (r *NetworkManager) runtimeStableWIFIState() adapter.WIFIState {
-	r.stateAccess.RLock()
-	defer r.stateAccess.RUnlock()
-	return r.wifiState
+	state, observedAt := r.wifiSnapshot()
+	needsFreshness := C.IsDarwin || C.IsWindows || C.IsLinux && !C.IsAndroid && !state.SSIDComplete
+	if !r.needWIFIState || !needsFreshness || time.Since(observedAt) < wifiRefreshInterval {
+		return state
+	}
+	// Location permission, iOS same-interface roams and unmanaged Linux
+	// adapters can change without an observed event. Refresh while in use;
+	// concurrent requests must not use an expired positive.
+	if !r.wifiReadAccess.TryLock() {
+		return adapter.WIFIState{}
+	}
+	defer r.wifiReadAccess.Unlock()
+	state, observedAt = r.wifiSnapshot()
+	if time.Since(observedAt) < wifiRefreshInterval {
+		return state
+	}
+	return r.readStableWIFI(r.ctx)
 }
 
-func (r *NetworkManager) onWIFIStateChanged(state adapter.WIFIState) {
-	state.BSSID = adapter.NormalizeWIFIBSSID(state.BSSID)
+func (r *NetworkManager) wifiSnapshot() (adapter.WIFIState, time.Time) {
+	r.stateAccess.RLock()
+	defer r.stateAccess.RUnlock()
+	return r.wifiState, r.wifiObservedAt
+}
+
+func (r *NetworkManager) clearStableWIFI() {
 	r.stateAccess.Lock()
-	if state != r.wifiState {
-		r.wifiState = state
-		r.stateAccess.Unlock()
-		r.postUpdateNetworkEnvironment()
-		if state.SSID != "" {
-			r.logger.Info("WIFI state changed: SSID=", state.SSID, ", BSSID=", state.BSSID)
-		} else {
-			r.logger.Info("WIFI disconnected")
-		}
-	} else {
-		r.stateAccess.Unlock()
-	}
+	r.wifiState, r.wifiObservedAt = adapter.WIFIState{}, time.Time{}
+	r.wifiObservationEpoch++
+	r.stateAccess.Unlock()
 }
 
 func (r *NetworkManager) UpdateWIFIState(ctx context.Context) {
@@ -485,15 +518,44 @@ func (r *NetworkManager) UpdateWIFIState(ctx context.Context) {
 }
 
 func (r *NetworkManager) runtimeUpdateStableWIFI(ctx context.Context) {
+	if !r.needWIFIState {
+		return
+	}
+	r.wifiReadAccess.Lock()
+	defer r.wifiReadAccess.Unlock()
+	r.readStableWIFI(ctx)
+}
+
+func (r *NetworkManager) readStableWIFI(ctx context.Context) adapter.WIFIState {
+	if r.wifiReadClosed || ctx.Err() != nil {
+		return adapter.WIFIState{}
+	}
+	r.stateAccess.RLock()
+	epoch := r.wifiObservationEpoch
+	r.stateAccess.RUnlock()
 	var state adapter.WIFIState
 	if r.wifiMonitor != nil {
 		state = r.wifiMonitor.ReadWIFIState(ctx)
 	} else if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
 		state = r.platformInterface.ReadWIFIState(ctx)
-	} else {
-		return
 	}
-	r.onWIFIStateChanged(state)
+	if ctx.Err() != nil {
+		return adapter.WIFIState{}
+	}
+	state.BSSID = adapter.NormalizeWIFIBSSID(state.BSSID)
+	r.stateAccess.Lock()
+	if epoch != r.wifiObservationEpoch {
+		r.stateAccess.Unlock()
+		return adapter.WIFIState{}
+	}
+	changed := !state.Equal(r.wifiState)
+	r.wifiState, r.wifiObservedAt = state, time.Now()
+	r.stateAccess.Unlock()
+	if changed {
+		r.postUpdateNetworkEnvironment()
+		r.logger.Info("WIFI state changed")
+	}
+	return state
 }
 
 func (r *NetworkManager) ResetNetwork(ctx context.Context) {
@@ -747,5 +809,5 @@ func (r *NetworkManager) OnPackagesUpdated(packages int, sharedUsers int) {
 }
 
 func (r *NetworkManager) runtimeStableWIFIAvailable() bool {
-	return r.needWIFIState && (r.wifiMonitorStarted && r.wifiMonitor != nil || r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor())
+	return r.needWIFIState && (r.wifiMonitorStarted.Load() || r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor())
 }
