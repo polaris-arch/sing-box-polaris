@@ -257,7 +257,7 @@ jobs:
         - arch: amd64
           runner: macos-26-intel
         - arch: arm64
-          runner: macos-26
+          runner: macos-15
     steps:
     - name: Checkout
       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -417,7 +417,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON('{"include":[{"id":"linux-amd64-purego","runner":"ubuntu-24.04","artifact":"binary-linux_amd64-purego"},{"id":"linux-arm64-purego","runner":"ubuntu-24.04-arm","artifact":"binary-linux_arm64-purego"},{"id":"windows-amd64","runner":"windows-2025","artifact":"binary-windows_amd64"},{"id":"darwin-amd64","runner":"macos-15-intel","artifact":"binary-darwin_amd64"},{"id":"darwin-arm64","runner":"macos-26","artifact":"binary-darwin_arm64"}]}') }}
+      matrix: ${{ fromJSON('{"include":[{"id":"linux-amd64-purego","runner":"ubuntu-24.04","artifact":"binary-linux_amd64-purego"},{"id":"linux-arm64-purego","runner":"ubuntu-24.04-arm","artifact":"binary-linux_arm64-purego"},{"id":"windows-amd64","runner":"windows-2025","artifact":"binary-windows_amd64"},{"id":"darwin-amd64","runner":"macos-15-intel","artifact":"binary-darwin_amd64"},{"id":"darwin-arm64","runner":"macos-15","artifact":"binary-darwin_arm64"}]}') }}
     steps:
     - name: Checkout
       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
