@@ -333,6 +333,14 @@ func TestResolverPolicyValidationAndSerialization(t *testing.T) {
 	var decoded []option.DNSRule
 	require.NoError(t, json.UnmarshalContext(context.Background(), encoded, &decoded))
 	require.Equal(t, valid, decoded)
+
+	// Dialers can validate policy references before Initialize compiles the rules.
+	router, err := NewRouter(context.Background(), log.NewNOPFactory(), option.DNSOptions{Rules: decoded})
+	require.NoError(t, err)
+	require.True(t, router.HasResolverPolicy(testPolicyID))
+	require.False(t, router.HasResolverPolicy("unknown"))
+	require.Empty(t, router.rules)
+	require.NoError(t, router.ValidateRuleSetMetadataUpdate("not-yet-registered", adapter.RuleSetMetadata{}))
 	for _, mutate := range []func([]option.DNSRule){
 		func(r []option.DNSRule) { r[0].DefaultOptions.Inbound = []string{"caller-dependent"} },
 		func(r []option.DNSRule) { r[0].DefaultOptions.EvaluateOptions.DisableCache = false },

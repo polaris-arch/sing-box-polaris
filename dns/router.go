@@ -48,6 +48,7 @@ type Router struct {
 	outbound              adapter.OutboundManager
 	powerManager          *powerreport.Manager
 	client                adapter.DNSClient
+	declaredRules         []option.DNSRule // Visible to dialers before rule-set registration.
 	rawRules              []option.DNSRule
 	rules                 []adapter.DNSRule
 	defaultDomainStrategy C.DomainStrategy
@@ -74,7 +75,7 @@ func newRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 		transport:             service.FromContext[adapter.DNSTransportManager](ctx),
 		outbound:              service.FromContext[adapter.OutboundManager](ctx),
 		powerManager:          service.FromContext[*powerreport.Manager](ctx),
-		rawRules:              make([]option.DNSRule, 0, len(options.Rules)),
+		declaredRules:         slices.Clone(options.Rules),
 		rules:                 make([]adapter.DNSRule, 0, len(options.Rules)),
 		defaultDomainStrategy: C.DomainStrategy(options.Strategy),
 	}
@@ -163,6 +164,10 @@ func newRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 }
 
 func (r *Router) Initialize(rules []option.DNSRule) error {
+	if r.declaredRules != nil {
+		r.rawRules = r.declaredRules
+		r.declaredRules = nil
+	}
 	r.rawRules = append(r.rawRules[:0], rules...)
 	newRules, _, _, err := r.buildRules(false)
 	if err != nil {

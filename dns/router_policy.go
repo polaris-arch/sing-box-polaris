@@ -167,7 +167,11 @@ func (r *Router) validateDNSPolicies() error {
 
 // HasResolverPolicy is used by dialer config validation; it does not start DNS.
 func (r *Router) HasResolverPolicy(id string) bool {
-	for _, raw := range r.rawRules {
+	rules := r.rawRules
+	if r.declaredRules != nil {
+		rules = r.declaredRules
+	}
+	for _, raw := range rules {
 		if dnsPolicyID(raw) == id && id != "" {
 			return true
 		}

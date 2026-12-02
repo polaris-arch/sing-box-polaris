@@ -205,8 +205,8 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 	return adapter.DNSQueryOptions{DisableReverseMapping: true}, nil
 }
 
-// Policy existence is checked when constructing a dialer, after DNS router
-// initialization, rather than while projecting early network defaults.
+// Policy existence is checked when constructing a dialer, once the DNS router
+// has the rule declarations. DNS rule actions are initialized later.
 func validateResolverPolicy(ctx context.Context, policy string) error {
 	if policy == "" {
 		return nil
