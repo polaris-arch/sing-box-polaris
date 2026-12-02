@@ -183,11 +183,10 @@ func NewDefaultHeadlessRule(ctx context.Context, options option.DefaultHeadlessR
 			rule.allItems = append(rule.allItems, item)
 		}
 		if len(options.WIFISSID) > 0 {
-			item := NewWIFISSIDItem(networkManager, options.WIFISSID)
+			item := NewWIFISSIDItem(networkManager, options.WIFISSID).withBSSIDs(options.WIFIBSSID)
 			rule.items = append(rule.items, item)
 			rule.allItems = append(rule.allItems, item)
-		}
-		if len(options.WIFIBSSID) > 0 {
+		} else if len(options.WIFIBSSID) > 0 {
 			item := NewWIFIBSSIDItem(networkManager, options.WIFIBSSID)
 			rule.items = append(rule.items, item)
 			rule.allItems = append(rule.allItems, item)

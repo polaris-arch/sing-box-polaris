@@ -480,21 +480,25 @@ func (r *NetworkManager) WIFIState() adapter.WIFIState {
 func (r *NetworkManager) runtimeStableWIFIState() adapter.WIFIState {
 	state, observedAt := r.wifiSnapshot()
 	needsFreshness := C.IsDarwin || C.IsWindows || C.IsLinux && !C.IsAndroid && !state.SSIDComplete
-	if !r.needWIFIState || !needsFreshness || time.Since(observedAt) < wifiRefreshInterval {
+	if !r.needWIFIState || wifiObservationFresh(observedAt, needsFreshness) {
 		return state
 	}
-	// Location permission, iOS same-interface roams and unmanaged Linux
-	// adapters can change without an observed event. Refresh while in use;
-	// concurrent requests must not use an expired positive.
+	// A newly active graph needs a first observation even with a reliable
+	// event source. Location permission, iOS same-interface roams and
+	// unmanaged Linux adapters can also change without an observed event.
 	if !r.wifiReadAccess.TryLock() {
 		return adapter.WIFIState{}
 	}
 	defer r.wifiReadAccess.Unlock()
 	state, observedAt = r.wifiSnapshot()
-	if time.Since(observedAt) < wifiRefreshInterval {
+	if wifiObservationFresh(observedAt, needsFreshness) {
 		return state
 	}
 	return r.readStableWIFI(r.ctx)
+}
+
+func wifiObservationFresh(observedAt time.Time, expiring bool) bool {
+	return !observedAt.IsZero() && (!expiring || time.Since(observedAt) < wifiRefreshInterval)
 }
 
 func (r *NetworkManager) wifiSnapshot() (adapter.WIFIState, time.Time) {

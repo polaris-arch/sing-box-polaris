@@ -357,11 +357,10 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 		rule.allItems = append(rule.allItems, item)
 	}
 	if len(options.WIFISSID) > 0 {
-		item := NewWIFISSIDItem(networkManager, options.WIFISSID)
+		item := NewWIFISSIDItem(networkManager, options.WIFISSID).withBSSIDs(options.WIFIBSSID)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
-	}
-	if len(options.WIFIBSSID) > 0 {
+	} else if len(options.WIFIBSSID) > 0 {
 		item := NewWIFIBSSIDItem(networkManager, options.WIFIBSSID)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
@@ -458,7 +457,7 @@ func (r *DefaultDNSRule) markNetworkCanary(options option.DefaultDNSRule) {
 			return
 		}
 		if len(r.allItems) == 4 {
-			if item, ok := r.allItems[3].(*WIFISSIDItem); ok && len(item.ssidMap) != 0 {
+			if item, ok := r.allItems[3].(*WIFISSIDItem); ok && item.bssid == nil && len(item.ssidMap) != 0 {
 				item.canaryDomain = domain
 			}
 			return

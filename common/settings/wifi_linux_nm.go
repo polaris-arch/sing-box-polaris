@@ -39,6 +39,12 @@ func (m *networkManagerMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIS
 		wireless   = device + ".Wireless"
 		wifiType   = 2 // NM_DEVICE_TYPE_WIFI
 		station    = 2 // NM_802_11_MODE_INFRA
+
+		disconnected = 30 // NM_DEVICE_STATE_*
+		ipConfig     = 70
+		ipCheck      = 80
+		secondaries  = 90
+		activated    = 100
 	)
 	nmObj := m.conn.Object(nmService, "/org/freedesktop/NetworkManager")
 	var devices []dbus.ObjectPath
@@ -72,6 +78,19 @@ func (m *networkManagerMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIS
 
 		name, _ := deviceProps["Interface"].Value().(string)
 		managedWIFI[name] = true
+		deviceState, _ := deviceProps["State"].Value().(uint32)
+		switch deviceState {
+		case disconnected:
+			continue
+		case ipConfig, ipCheck, secondaries, activated:
+			// NetworkManager can expose a profile-derived AP while preparing
+			// or authenticating. IP_CONFIG follows completed association and
+			// does not require IP addresses or the default route.
+		default:
+			// UNAVAILABLE can also mean NetworkManager lacks a supplicant.
+			state.SSIDComplete = false
+			continue
+		}
 
 		var wirelessProps map[string]dbus.Variant
 		if err := obj.CallWithContext(ctx, properties+".GetAll", dbus.FlagNoAutoStart, wireless).Store(&wirelessProps); err != nil {
@@ -79,15 +98,16 @@ func (m *networkManagerMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIS
 			continue
 		}
 		apPath, _ := wirelessProps["ActiveAccessPoint"].Value().(dbus.ObjectPath)
-		if apPath == "/" {
-			continue
-		}
 		mode, _ := wirelessProps["Mode"].Value().(uint32)
-		if apPath == "" || mode == 0 {
+		if mode == 0 {
 			state.SSIDComplete = false
 			continue
 		}
 		if mode != station {
+			continue
+		}
+		if apPath == "" || apPath == "/" {
+			state.SSIDComplete = false
 			continue
 		}
 
