@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -46,6 +47,7 @@ type Endpoint struct {
 	stateAccess    sync.Mutex
 	suspended      atomic.Bool
 	networkPaused  bool
+	probeReopenAt  time.Time // protected by stateAccess
 	probe          atomic.Pointer[probeActivation]
 	returnAttached bool // protected by stateAccess
 	closeOnce      sync.Once
@@ -246,6 +248,14 @@ func (e *Endpoint) Start(postStart bool) error {
 		},
 	}
 	wgDevice := device.NewDevice(e.options.Context, e.returnDevice, bind, logger, e.options.Workers)
+	if e.options.StartSuspended {
+		wgDevice.SetSessionStateFunc(func(_ device.NoisePublicKey, state device.PeerSessionState) {
+			if probe := e.probe.Load(); state == device.PeerSessionEstablished && probe != nil &&
+				probe.device == wgDevice && probe.path.phase.Load() <= probeBorrowed {
+				probe.recordHandshake()
+			}
+		})
+	}
 	domainPeers := make(map[device.NoisePublicKey]*peerConfig)
 	for peerIndex, peer := range e.peers {
 		if peer.destination.IsDomain() {
@@ -357,7 +367,7 @@ func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (e *Endpoint) SetIdle(idle bool) {
-	if err := e.lockState(e.options.Context, false); err != nil {
+	if err := e.lockState(e.options.Context, false, !idle); err != nil {
 		return
 	}
 	wgDevice := e.device.Load()
@@ -394,7 +404,7 @@ func (e *Endpoint) resume(ctx context.Context) error {
 	if !e.suspended.Load() && e.probe.Load() == nil && !e.suspended.Load() {
 		return nil
 	}
-	if err := e.lockState(ctx, false); err != nil {
+	if err := e.lockState(ctx, false, true); err != nil {
 		return err
 	}
 	defer e.stateAccess.Unlock()

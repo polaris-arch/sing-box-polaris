@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/wireguard-go/device"
@@ -108,6 +109,16 @@ type probeActivation struct {
 	path      *probeDialPath
 	borrowers int   // protected by Endpoint.stateAccess
 	openErr   error // published by closing ready
+	handshake atomic.Pointer[time.Time]
+}
+
+func (probe *probeActivation) recordHandshake() {
+	now := time.Now()
+	for previous := probe.handshake.Load(); previous == nil || now.After(*previous); previous = probe.handshake.Load() {
+		if probe.handshake.CompareAndSwap(previous, &now) {
+			return
+		}
+	}
 }
 
 func (e *Endpoint) activationContext() context.Context {
@@ -136,13 +147,19 @@ func (probe *probeActivation) promote() bool {
 	return probe.path.phase.CompareAndSwap(probeBorrowed, probePromoted) || probe.path.phase.Load() == probePromoted
 }
 
-func (e *Endpoint) lockState(ctx context.Context, borrowOpening bool) error {
+func (e *Endpoint) lockState(ctx context.Context, borrowOpening, reopening bool) error {
 	parent, _ := ctx.Value(probeDialPathKey{}).(*probeDialPath)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		e.stateAccess.Lock()
+		if reopening {
+			if err := e.lockForProbeReopen(ctx); err != nil {
+				return err
+			}
+		} else {
+			e.stateAccess.Lock()
+		}
 		probe := e.probe.Load()
 		if probe == nil || e.device.Load() == nil {
 			return nil
@@ -174,6 +191,42 @@ func (e *Endpoint) lockState(ctx context.Context, borrowOpening bool) error {
 	}
 }
 
+// Wait only on reuse of a stopped probe's device. Down has already released
+// the native bind. Do not hold stateAccess while waiting for the same peer's
+// timestamp and initiation-rate window to pass.
+func (e *Endpoint) lockForProbeReopen(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		e.stateAccess.Lock()
+		if e.probeReopenAt.IsZero() || e.probe.Load() != nil || e.device.Load() == nil || !e.suspended.Load() {
+			return nil
+		}
+		remaining := time.Until(e.probeReopenAt)
+		if remaining <= 0 {
+			e.probeReopenAt = time.Time{}
+			// The pause worker can still be queued. The device is already
+			// down, so record the pause before resumeLocked admits demand.
+			if e.pause != nil && e.pause.IsNetworkPaused() {
+				e.networkPaused = true
+			}
+			return nil
+		}
+		e.stateAccess.Unlock()
+		timer := time.NewTimer(remaining)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-e.closeDone:
+			timer.Stop()
+			return net.ErrClosed
+		}
+	}
+}
+
 // HoldProbe bridges the destination lookup and the flow's own carrier borrow.
 func (e *Endpoint) HoldProbe(ctx context.Context) (func(), error) {
 	return e.acquireFlow(ctx, true)
@@ -195,7 +248,7 @@ func (e *Endpoint) acquireFlow(ctx context.Context, probeOnly bool) (_ func(), r
 		return nil, e.resume(ctx)
 	}
 	manual := scope && !background
-	if err := e.lockState(ctx, manual || (inherited && !persistent)); err != nil {
+	if err := e.lockState(ctx, manual || (inherited && !persistent), true); err != nil {
 		return nil, err
 	}
 	wgDevice := e.device.Load()
@@ -347,6 +400,9 @@ func (e *Endpoint) releaseProbe(probe *probeActivation, foreground bool, source 
 			if probe.path.phase.Load() == probeOpening {
 				probe.cancel()
 			} else if probe.path.phase.CompareAndSwap(probeBorrowed, probeRetiring) {
+				if handshake := probe.handshake.Load(); handshake != nil {
+					e.probeReopenAt = handshake.Add(device.HandshakeInitationRate)
+				}
 				e.retireProbeLocked(probe, true)
 				return
 			}

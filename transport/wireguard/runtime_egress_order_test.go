@@ -27,6 +27,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/wireguard-go/conn"
+	"github.com/sagernet/wireguard-go/device"
 )
 
 type wireguardIdleTestDialer struct {
@@ -715,6 +716,52 @@ func (probeBindTestCarrier) Write(p []byte) (int, error)  { return len(p), nil }
 func TestBackgroundWireGuardProbeCoolingWaitsForNativeBind(t *testing.T) {
 	t.Run("cooling", func(t *testing.T) { testWireGuardProbeStopsNativeBind(t, false) })
 	t.Run("terminal", func(t *testing.T) { testWireGuardProbeStopsNativeBind(t, true) })
+	t.Run("reopen after handshake", func(t *testing.T) {
+		var bindOpens atomic.Int32
+		endpoint, peer := newIdleTestEndpoint(t, wireguardIdleTestDialer{control: func(_, _ string, _ syscall.RawConn) error {
+			bindOpens.Add(1)
+			return nil
+		}}, nil)
+		destination := M.ParseSocksaddr("192.0.2.2:443")
+		carrier, err := endpoint.ListenPacket(urltest.ContextWithBackgroundProbe(t.Context()), destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = carrier.Close() })
+		readIdleHandshake(t, peer)
+		activation := endpoint.probe.Load()
+		activation.recordHandshake()
+		wantReopen := activation.handshake.Load().Add(device.HandshakeInitationRate)
+		if err = carrier.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if endpoint.probe.Load() != nil || !endpoint.suspended.Load() || !endpoint.probeReopenAt.Equal(wantReopen) {
+			t.Fatal("the stopped probe did not leave just its handshake deadline")
+		}
+
+		// Widen only the fixture's deadline so the cancellation is deterministic.
+		endpoint.probeReopenAt = time.Now().Add(time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		if err = endpoint.resume(ctx); !errors.Is(err, context.DeadlineExceeded) || !endpoint.suspended.Load() {
+			t.Fatalf("a cancelled wait reopened the device: %v", err)
+		}
+		endpoint.probeReopenAt = time.Now().Add(-time.Second)
+		if err = endpoint.resumeRaw(activation.device); err != nil || endpoint.suspended.Load() {
+			t.Fatalf("raw traffic could not reopen the same device after the deadline: %v", err)
+		}
+		readIdleHandshake(t, peer)
+		endpoint.SetIdle(true)
+		endpoint.probeReopenAt = time.Now().Add(-time.Second)
+		endpoint.setNetworkPaused(true)
+		opens := bindOpens.Load()
+		endpoint.SetIdle(false)
+		if endpoint.suspended.Load() || bindOpens.Load() != opens {
+			t.Fatal("a paused route must register demand with no native reopen")
+		}
+		endpoint.setNetworkPaused(false)
+		readIdleHandshake(t, peer)
+	})
 }
 
 func testWireGuardProbeStopsNativeBind(t *testing.T, terminal bool) {

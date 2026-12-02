@@ -95,7 +95,9 @@ func (e *Endpoint) resumeRaw(wgDevice *device.Device) error {
 	if !e.suspended.Load() && e.probe.Load() == nil && !e.suspended.Load() {
 		return nil
 	}
-	e.stateAccess.Lock()
+	if err := e.lockForProbeReopen(e.options.Context); err != nil {
+		return err
+	}
 	defer e.stateAccess.Unlock()
 	if e.device.Load() != wgDevice {
 		return net.ErrClosed
