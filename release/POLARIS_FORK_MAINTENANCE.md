@@ -1,6 +1,14 @@
 # Polaris fork maintenance and scope
 
-The source-owned production plan pins upstream `v1.15.0-alpha.16` / `21ce047e1941eddc15f3bb99e77f99f3163a1f05`. `polaris-main` carries the full reviewed runtime and producer history, and the work branch accumulates the current implementation. The pinned upstream release is the production baseline. Self-check fetches it into `refs/polaris/upstream-baseline` and compares the exact peeled commit. Polaris releases have their own product tags, such as `v1.15.0-polaris-alpha.12.42`.
+The source-owned production plan pins upstream `v1.15.0-alpha.16` / `21ce047e1941eddc15f3bb99e77f99f3163a1f05`. The pinned upstream release is the production baseline. Self-check fetches it into `refs/polaris/upstream-baseline` and compares the exact peeled commit.
+
+## Core release versions
+
+Publish integration candidates from the work branch. Keep the Polaris product tag and append a dot and an iteration number to the upstream version suffix. For example, candidates for an upstream `v1.15.0-alpha.17` would use `v1.15.0-polaris-alpha.17.1`, `v1.15.0-polaris-alpha.17.2`, and so on.
+
+After the candidate passes all acceptance for that release, merge the accepted revision into `polaris-main`. Publish the formal Core release from that revision on `polaris-main` with the upstream version suffix, `v1.15.0-polaris-alpha.17` in this example. Keep existing tags and their artifacts at their original revisions.
+
+The existing `v1.15.0-polaris-alpha.16` tag identifies an earlier revision. For this release only, keep the actual Polaris patch number in the formal tag. The series has already used `.16.1` through `.16.4`, so reserve `v1.15.0-polaris-alpha.16.5` for the accepted release.
 
 ## Original functionality and later additions
 
@@ -33,7 +41,7 @@ Reserve root Go files for the public module entry and upstream-owned paths. Keep
 3. Update the source-owned baseline/version/tag and self-check defaults together. Keep Go/gomobile/NDK/SDK pins explicit; do not upgrade global tools. Historical manual self-check inputs must supply the matching full `base_commit` and `base_ref`.
 4. Complete the entire implementation and related revisions before unified independent review and accurate-source remote gates. Compiler/interface errors join the aggregate repair; no per-item CI exception. Record the actual conflict count (zero only after an actual conflict-free migration), observed newer releases and security-adoption timing from real events, never invent an SLA or infer security acceptance from the count.
 5. Reacquire every invalidated receipt listed in the catalog: source/module/replacement, native byte/signature, guest lifecycle/runtime, corresponding source/license, immutable publication and actual consumer identities. Old greens or old byte hashes remain historical. App/mobile owners reacquire their own carrier/ABI/load/network evidence; producer receipts do not replace it.
-6. Only after required same-input gates and parent review close, integrate/publish under existing authorization. Preserve immutable active tags/assets until actual consumers migrate; deletion/ref replacement requires the precise authorized cleanup plan. The read-only audit does not grant remote writes, deployment or device-network actions.
+6. Follow the branch and tag sequence in [Core release versions](#core-release-versions) under the existing release authorization. Preserve immutable active tags/assets until actual consumers migrate; deletion/ref replacement requires the precise authorized cleanup plan. The read-only audit does not grant remote writes, deployment or device-network actions.
 
 ## Pending boundaries
 
