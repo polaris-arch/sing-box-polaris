@@ -20,7 +20,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -442,7 +441,7 @@ func TestShadowTLSV3RejectsRealECH(t *testing.T) {
 		Version: 3,
 		TLS:     &option.OutboundTLSOptions{Enabled: true, ECH: &option.OutboundECHOptions{Enabled: true}, UTLS: &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome_155"}},
 	})
-	if err == nil || !strings.Contains(err.Error(), "real ECH") {
+	if err == nil || err.Error() != "ECH is only supported in ShadowTLS v2" {
 		t.Fatalf("actual v3 outbound did not reject real ECH: %v", err)
 	}
 }

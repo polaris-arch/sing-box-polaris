@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,7 +84,8 @@ func realityVisionWasDirect(vision *vless.VisionConn) bool {
 	// Test-only observation of the actual pinned algorithm, not a replacement
 	// constructor/mocked success. Both network directions must have switched.
 	value := reflect.ValueOf(vision).Elem()
-	return value.FieldByName("directRead").Bool() && value.FieldByName("directWrite").Bool()
+	directWrite := (*atomic.Bool)(value.FieldByName("directWrite").Addr().UnsafePointer())
+	return value.FieldByName("directRead").Bool() && directWrite.Load()
 }
 
 // Controlled TLS1.3 camouflage plus the actual Meta REALITY server and the real

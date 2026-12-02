@@ -36,8 +36,9 @@ type retirementTestEndpoint struct {
 	retired  int
 }
 
-func (*retirementTestEndpoint) Type() string  { return C.TypeTailscale }
-func (e *retirementTestEndpoint) Tag() string { return e.node.Tag }
+func (*retirementTestEndpoint) Type() string           { return C.TypeTailscale }
+func (e *retirementTestEndpoint) Tag() string          { return e.node.Tag }
+func (*retirementTestEndpoint) Dependencies() []string { return nil }
 
 func (*retirementTestEndpoint) Start(adapter.StartStage, *adapter.Scope) error {
 	panic("pure constructor test must not start runtime")

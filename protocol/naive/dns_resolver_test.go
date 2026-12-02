@@ -109,6 +109,8 @@ func TestNaiveCallbackUsesActualNativePolicyForHTTPS(t *testing.T) {
 				}
 				ordinary := &callbackTransport{tag: "ordinary", scenario: "https-hit"}
 				manager.entries[ordinary.tag] = ordinary
+				mdns := &callbackTransport{tag: "dns-mdns", scenario: "https-hit"}
+				manager.entries[mdns.tag] = mdns
 				rules = append(rules, option.DNSRule{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultDNSRule{DNSRuleAction: option.DNSRuleAction{Action: C.RuleActionTypeRoute, RouteOptions: option.DNSRouteActionOptions{Server: "ordinary"}}}})
 				ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), manager)
 				factory := log.NewNOPFactory()
@@ -149,6 +151,7 @@ func TestNaiveCallbackUsesActualNativePolicyForHTTPS(t *testing.T) {
 				}
 				require.Positive(t, calls)
 				require.Zero(t, ordinary.calls.Load())
+				require.Zero(t, mdns.calls.Load())
 				callback(ctx, request)
 				again := int32(0)
 				for _, transport := range candidates {

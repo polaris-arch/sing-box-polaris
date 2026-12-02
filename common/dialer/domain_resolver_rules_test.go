@@ -174,7 +174,9 @@ func TestInheritedDomainResolverPolicy(t *testing.T) {
 	ctx = service.ContextWith[adapter.NetworkManager](ctx, resolverTestNetwork{options: adapter.NetworkOptions{DomainResolveOptions: defaults}})
 	inherited, err := NewDNSQueryOptions(ctx, nil, true)
 	require.NoError(t, err)
-	require.Equal(t, defaults, inherited)
+	want := defaults
+	want.DisableReverseMapping = true
+	require.Equal(t, want, inherited)
 	require.Zero(t, manager.lookups)
 
 	// The inherited policy survives lazy resolver initialization and reaches Lookup.
@@ -184,6 +186,7 @@ func TestInheritedDomainResolverPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, policy, router.options.Policy)
 	require.True(t, router.options.UseRules)
+	require.True(t, router.options.DisableReverseMapping)
 
 	// Unknown inherited policies fail at dialer construction, without fallback.
 	delete(router.policies, policy)
@@ -204,7 +207,8 @@ func TestInheritedDomainResolverPolicy(t *testing.T) {
 	ctx = service.ContextWith[adapter.NetworkManager](ctx, resolverTestNetwork{options: adapter.NetworkOptions{DomainResolveOptions: defaults}})
 	ordinary, err := NewDNSQueryOptions(ctx, nil, true)
 	require.NoError(t, err)
-	require.Equal(t, defaults, ordinary)
+	want.Policy = ""
+	require.Equal(t, want, ordinary)
 
 	// A missing router cannot silently accept an inherited named policy.
 	defaults.Policy = policy
