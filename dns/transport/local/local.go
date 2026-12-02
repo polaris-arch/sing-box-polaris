@@ -294,7 +294,7 @@ func (t *Transport) CanaryServerAddresses() ([]netip.Addr, bool) {
 	t.initRuntime()
 	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
 	if err != nil {
-		return nil, false
+		return nil, t.useSystemResolver()
 	}
 	defer done()
 	systemConfig, _, native := t.ruleConfiguration()
@@ -316,7 +316,7 @@ func (t *Transport) CanarySearchDomains() ([]string, bool) {
 	t.initRuntime()
 	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
 	if err != nil {
-		return nil, false
+		return nil, t.useSystemResolver()
 	}
 	defer done()
 	systemConfig, _, native := t.ruleConfiguration()
@@ -333,8 +333,8 @@ func (t *Transport) Environment() []string {
 		return nil
 	}
 	defer done()
-	systemConfig, defaultInterface, _ := t.ruleConfiguration()
-	if systemConfig == unknownRuleConfiguration {
+	systemConfig, defaultInterface, native := t.ruleConfiguration()
+	if native && len(systemConfig.Servers) == 0 && len(systemConfig.Search) == 0 {
 		if defaultInterface == nil {
 			return nil
 		}

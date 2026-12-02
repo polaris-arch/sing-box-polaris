@@ -124,11 +124,21 @@ func TestSystemRuleMetadata(t *testing.T) {
 	if nativeReads != readsBeforeHost+1 {
 		t.Fatal("missing interface did not use native unscoped metadata")
 	}
+	config = &systemconfig.Config{RuleServersKnown: true, RuleSearchKnown: true}
+	if environment := transport.Environment(); len(environment) != 0 {
+		t.Fatalf("attested empty DNS metadata changed the unscoped environment: %v", environment)
+	}
 	if err := transport.close(); err != nil {
 		t.Fatal(err)
 	}
 	if len(transport.Environment()) != 0 || len(transport.ServerAddresses()) != 0 || len(transport.SearchDomains()) != 0 {
 		t.Fatal("closed transport still exposed DNS rule metadata")
+	}
+	if addresses, incomplete := transport.CanaryServerAddresses(); len(addresses) != 0 || !incomplete {
+		t.Fatalf("closed native server addresses = %v, incomplete = %t", addresses, incomplete)
+	}
+	if search, incomplete := transport.CanarySearchDomains(); len(search) != 0 || !incomplete {
+		t.Fatalf("closed native search domains = %v, incomplete = %t", search, incomplete)
 	}
 }
 
@@ -159,11 +169,14 @@ func TestPublishedDarwinDNS(t *testing.T) {
 		setupService + "/Interface":  interfaceSetup,
 	}
 	differentSearch := darwinServiceState{ServerAddresses: []string{server}, SearchDomains: []string{"other.example"}}
+	explicitEmpty := darwinServiceState{ServerAddresses: []string{}, SearchDomains: []string{}}
 	for _, testCase := range []struct {
-		name        string
-		changes     map[string]darwinServiceState
-		wantServers []M.Socksaddr
-		wantSearch  []string
+		name             string
+		changes          map[string]darwinServiceState
+		wantServers      []M.Socksaddr
+		wantSearch       []string
+		wantEmptyServers bool
+		wantEmptySearch  bool
 	}{
 		{
 			name:        "same physical service",
@@ -205,6 +218,41 @@ func TestPublishedDarwinDNS(t *testing.T) {
 			},
 			wantServers: wantServers,
 		},
+		{
+			name: "both publications explicitly empty",
+			changes: map[string]darwinServiceState{
+				"State:/Network/Global/DNS": explicitEmpty,
+				stateService + "/DNS":       explicitEmpty,
+				setupService + "/DNS":       {},
+			},
+			wantEmptyServers: true,
+			wantEmptySearch:  true,
+		},
+		{
+			name: "omitted fields do not corroborate empty fields",
+			changes: map[string]darwinServiceState{
+				"State:/Network/Global/DNS": {ServerAddresses: []string{}},
+				stateService + "/DNS":       {SearchDomains: []string{}},
+				setupService + "/DNS":       {},
+			},
+		},
+		{
+			name: "service search domain fallback remains relevant",
+			changes: map[string]darwinServiceState{
+				"State:/Network/Global/DNS": explicitEmpty,
+				stateService + "/DNS":       {ServerAddresses: []string{}, SearchDomains: []string{}, DomainName: search},
+				setupService + "/DNS":       {},
+			},
+			wantEmptyServers: true,
+		},
+		{
+			name: "global search domain fallback remains relevant",
+			changes: map[string]darwinServiceState{
+				"State:/Network/Global/DNS": {SearchDomains: []string{}, DomainName: search},
+				stateService + "/DNS":       explicitEmpty,
+				setupService + "/DNS":       {},
+			},
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			testRecords := maps.Clone(records)
@@ -218,6 +266,10 @@ func TestPublishedDarwinDNS(t *testing.T) {
 			}
 			if !slices.Equal(config.Search, testCase.wantSearch) {
 				t.Errorf("search domains = %v, want %v", config.Search, testCase.wantSearch)
+			}
+			if config.RuleServersKnown != (len(testCase.wantServers) > 0 || testCase.wantEmptyServers) ||
+				config.RuleSearchKnown != (len(testCase.wantSearch) > 0 || testCase.wantEmptySearch) {
+				t.Errorf("unexpected completeness: servers=%t search=%t", config.RuleServersKnown, config.RuleSearchKnown)
 			}
 		})
 	}

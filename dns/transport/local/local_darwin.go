@@ -77,18 +77,30 @@ func publishedDNS(records map[string]darwinServiceState, physicalName string) *s
 		if len(service.SupplementalMatchDomains) > 0 {
 			continue
 		}
-		if slices.Equal(global.ServerAddresses, service.ServerAddresses) {
+		if service.ServerAddresses != nil && slices.Equal(global.ServerAddresses, service.ServerAddresses) {
 			servers = global.ServerAddresses
 		}
 		domains := service.SearchDomains
 		if len(domains) == 0 && service.DomainName != "" {
 			domains = []string{service.DomainName}
 		}
-		if slices.Equal(global.SearchDomains, domains) {
+		if domains != nil && slices.Equal(global.SearchDomains, domains) {
 			search = global.SearchDomains
 		}
 	}
-	return interfaceDNSConfig(servers, search, name)
+	config := interfaceDNSConfig(servers, search, name)
+	// Only both explicit lists certify absence. Host snapshots that omit a
+	// field do not have this same publication evidence.
+	serversEmpty := servers != nil && len(servers) == 0
+	searchEmpty := search != nil && len(search) == 0 && global.DomainName == ""
+	if serversEmpty || searchEmpty {
+		if config == unknownRuleConfiguration {
+			config = new(systemconfig.Config)
+		}
+		config.RuleServersKnown = config.RuleServersKnown || serversEmpty
+		config.RuleSearchKnown = config.RuleSearchKnown || searchEmpty
+	}
+	return config
 }
 
 func (t *Transport) systemExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {

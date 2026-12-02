@@ -165,15 +165,18 @@ func TestNetworkCanaryRequiresEvidenceForEveryUnmatchedCondition(t *testing.T) {
 	physical := &canaryMetadataTransport{}
 	router := raceTestRouter(t, &fakeDNSTransport{tag: "final", rcode: mDNS.RcodeNameError})
 	manager := router.transport.(*fakeDNSTransportManager)
-	manager.transports["physical"] = physical
+	manager.transports["dns-local"] = physical
+	manager.transports["dns-custom"] = physical
 	ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), manager)
 	var rules []option.DNSRule
 	require.NoError(t, json.UnmarshalContext(ctx, []byte(`[
-		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","dns_server_address":{"physical":"192.0.2.0/24"},"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},
-		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","dns_search_domain":{"physical":"corp.example"},"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","dns_server_address":{"dns-local":"192.0.2.0/24"},"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","dns_search_domain":{"dns-local":"corp.example"},"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},
 		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","action":"predefined","rcode":"NXDOMAIN"},
-		{"inbound":"np-probe-in","domain":"p1.np-canary.polaris.invalid","dns_server_address":{"physical":"198.51.100.0/24"},"action":"predefined","rcode":"NOERROR","answer":["p1.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p1.np-canary.polaris.invalid","dns_server_address":{"dns-local":"198.51.100.0/24"},"action":"predefined","rcode":"NOERROR","answer":["p1.np-canary.polaris.invalid. IN A 127.0.0.1"]},
 		{"inbound":"np-probe-in","domain":"p1.np-canary.polaris.invalid","action":"predefined","rcode":"NXDOMAIN"},
+		{"inbound":"np-probe-in","domain":"p2.np-canary.polaris.invalid","dns_search_domain":{"dns-custom":"corp.example"},"action":"predefined","rcode":"NOERROR","answer":["p2.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p2.np-canary.polaris.invalid","action":"predefined","rcode":"NXDOMAIN"},
 		{"inbound":"np-probe-in","action":"predefined","rcode":"REFUSED"}
 	]`), &rules))
 	for _, raw := range rules {
@@ -202,6 +205,7 @@ func TestNetworkCanaryRequiresEvidenceForEveryUnmatchedCondition(t *testing.T) {
 			physical.searchKnown = false
 			check(first, true, mDNS.TypeA, mDNS.RcodeServerFailure)
 			check("p1.np-canary.polaris.invalid.", true, mDNS.TypeA, mDNS.RcodeNameError)
+			check("p2.np-canary.polaris.invalid.", true, mDNS.TypeA, mDNS.RcodeNameError)
 			check("unrelated.example.", true, mDNS.TypeA, mDNS.RcodeRefused)
 			check(first, false, mDNS.TypeA, mDNS.RcodeNameError)
 			check(first, true, mDNS.TypeAAAA, mDNS.RcodeNameError)

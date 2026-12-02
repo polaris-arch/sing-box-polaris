@@ -454,13 +454,14 @@ func (r *DefaultDNSRule) markNetworkCanary(options option.DefaultDNSRule) {
 			!response.A.Equal(net.IPv4(127, 0, 0, 1)) {
 			return
 		}
+		const systemDNSTag = "dns-local"
 		switch item := r.allItems[2].(type) {
 		case *DNSServerAddressItem:
-			if len(item.transportTags) == 1 {
+			if len(item.transportTags) == 1 && item.transportTags[0] == systemDNSTag {
 				item.canaryDomain = domain
 			}
 		case *DNSSearchDomainItem:
-			if len(item.transportTags) == 1 {
+			if len(item.transportTags) == 1 && item.transportTags[0] == systemDNSTag {
 				item.canaryDomain = domain
 			}
 		}
