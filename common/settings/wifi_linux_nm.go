@@ -40,11 +40,7 @@ func (m *networkManagerMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIS
 		wifiType   = 2 // NM_DEVICE_TYPE_WIFI
 		station    = 2 // NM_802_11_MODE_INFRA
 
-		disconnected = 30 // NM_DEVICE_STATE_*
-		ipConfig     = 70
-		ipCheck      = 80
-		secondaries  = 90
-		activated    = 100
+		disconnected = 30 // NM_DEVICE_STATE_DISCONNECTED
 	)
 	nmObj := m.conn.Object(nmService, "/org/freedesktop/NetworkManager")
 	var devices []dbus.ObjectPath
@@ -79,15 +75,10 @@ func (m *networkManagerMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIS
 		name, _ := deviceProps["Interface"].Value().(string)
 		managedWIFI[name] = true
 		deviceState, _ := deviceProps["State"].Value().(uint32)
-		switch deviceState {
-		case disconnected:
+		if deviceState == disconnected {
 			continue
-		case ipConfig, ipCheck, secondaries, activated:
-			// NetworkManager can expose a profile-derived AP while preparing
-			// or authenticating. IP_CONFIG follows completed association and
-			// does not require IP addresses or the default route.
-		default:
-			// UNAVAILABLE can also mean NetworkManager lacks a supplicant.
+		}
+		if !networkManagerAssociated(deviceState) {
 			state.SSIDComplete = false
 			continue
 		}
@@ -122,11 +113,49 @@ func (m *networkManagerMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIS
 			state.SSIDComplete = false
 			continue
 		}
+		// The AP belongs to a separate D-Bus object. Make sure it is still
+		// the active AP and NetworkManager still reports an association.
+		var currentAP, currentState dbus.Variant
+		if err := obj.CallWithContext(ctx, properties+".Get", dbus.FlagNoAutoStart, wireless, "ActiveAccessPoint").Store(&currentAP); err != nil {
+			state.SSIDComplete = false
+			continue
+		}
+		currentPath, _ := currentAP.Value().(dbus.ObjectPath)
+		if currentPath != apPath {
+			state.SSIDComplete = false
+			continue
+		}
+		if err := obj.CallWithContext(ctx, properties+".Get", dbus.FlagNoAutoStart, device, "State").Store(&currentState); err != nil {
+			state.SSIDComplete = false
+			continue
+		}
+		currentPhase, _ := currentState.Value().(uint32)
+		if !networkManagerAssociated(currentPhase) {
+			state.SSIDComplete = false
+			continue
+		}
 		bssid, _ := apProps["HwAddress"].Value().(string)
 		addWIFIAssociation(&state, string(ssid), strings.ToUpper(strings.ReplaceAll(bssid, ":", "")))
 	}
 	state.SSIDComplete = state.SSIDComplete && coversLinuxWIFIDevices(managedWIFI)
 	return state
+}
+
+func networkManagerAssociated(state uint32) bool {
+	const (
+		ipConfig    = 70 // NM_DEVICE_STATE_*
+		ipCheck     = 80
+		secondaries = 90
+		activated   = 100
+	)
+	// NetworkManager can expose a profile-derived AP while preparing or
+	// authenticating. IP_CONFIG follows association, even without IP addresses.
+	switch state {
+	case ipConfig, ipCheck, secondaries, activated:
+		return true
+	default:
+		return false
+	}
 }
 
 // NetworkManager can omit a wireless interface it does not support. The
