@@ -101,6 +101,22 @@ func TestSystemRuleMetadata(t *testing.T) {
 	if nativeReads != readsBeforeHost {
 		t.Fatal("native metadata was read while an owned interface was active")
 	}
+	monitor.owned = []string{"utun9"}
+	platform.device.DNSSearchDomains = nil
+	if _, incomplete := transport.CanaryServerAddresses(); incomplete {
+		t.Fatal("verified servers require no search domain evidence")
+	}
+	if _, incomplete := transport.CanarySearchDomains(); !incomplete {
+		t.Fatal("host server evidence cannot prove an empty search field")
+	}
+	platform.device.DNSServers = []string{"192.0.2.1", "not-an-address"}
+	platform.device.DNSSearchDomains = []string{"host.example"}
+	if addresses, incomplete := transport.CanaryServerAddresses(); !incomplete || len(addresses) != 1 {
+		t.Fatalf("partial address sample = %v, incomplete = %t", addresses, incomplete)
+	}
+	if _, incomplete := transport.CanarySearchDomains(); incomplete {
+		t.Fatal("verified search domains require no server address evidence")
+	}
 
 	transport.interfaceMonitor = nil
 	name, scope = "", 0

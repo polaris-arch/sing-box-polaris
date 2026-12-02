@@ -3,6 +3,7 @@ package direct
 import (
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -31,19 +32,21 @@ type Inbound struct {
 	logger              log.ContextLogger
 	listener            *listener.Listener
 	udpNat              *udpnat.Service
+	networkCanary       bool
 	overrideOption      int
 	overrideDestination M.Socksaddr
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectInboundOptions) (adapter.Inbound, error) {
-	options.UDPFragmentDefault = true
 	inbound := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeDirect, tag),
-		ctx:     ctx,
-		router:  router,
-		logger:  logger,
+		networkCanary: isNetworkCanary(tag, options),
+		Adapter:       inbound.NewAdapter(C.TypeDirect, tag),
+		ctx:           ctx,
+		router:        router,
+		logger:        logger,
 	}
 
+	options.UDPFragmentDefault = true
 	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, func() error { return inbound.closeRuntimeProtocol() })
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
@@ -80,6 +83,17 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		PacketHandler:     inbound,
 	})
 	return inbound, nil
+}
+
+// A reused tag alone does not identify the App's UDP loopback canary.
+func isNetworkCanary(tag string, options option.DirectInboundOptions) bool {
+	if tag != C.NetworkCanaryInbound || options.Network != N.NetworkUDP ||
+		options.Listen == nil || netip.Addr(*options.Listen) != netip.AddrFrom4([4]byte{127, 0, 0, 1}) ||
+		options.ListenPort == 0 {
+		return false
+	}
+	options.Network, options.Listen, options.ListenPort = "", nil, 0
+	return options == (option.DirectInboundOptions{})
 }
 
 func (i *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -161,6 +175,7 @@ func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	defer release()
 	i.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	var metadata adapter.InboundContext
+	metadata.NetworkCanary = i.networkCanary && source.Addr.IsLoopback()
 	metadata.Inbound = i.Tag()
 	metadata.InboundType = i.Type()
 	//nolint:staticcheck

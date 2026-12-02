@@ -31,6 +31,10 @@ type Config struct {
 	UseTCP          bool
 	TrustAD         bool
 	SystemdResolved bool
+
+	// Completeness of each field from Apple's physical resolver evidence.
+	RuleServersKnown bool
+	RuleSearchKnown  bool
 }
 
 func (c *Config) Equal(other *Config) bool {

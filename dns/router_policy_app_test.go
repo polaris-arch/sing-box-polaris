@@ -12,7 +12,9 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
@@ -138,5 +140,82 @@ func TestAppGeneratedNodePolicyDialAndListen(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type canaryMetadataTransport struct {
+	fakeDNSTransport
+	addresses      []netip.Addr
+	search         []string
+	addressesKnown bool
+	searchKnown    bool
+}
+
+func (t *canaryMetadataTransport) ServerAddresses() []netip.Addr { return t.addresses }
+func (t *canaryMetadataTransport) SearchDomains() []string       { return t.search }
+func (t *canaryMetadataTransport) CanaryServerAddresses() ([]netip.Addr, bool) {
+	return t.addresses, !t.addressesKnown
+}
+
+func (t *canaryMetadataTransport) CanarySearchDomains() ([]string, bool) {
+	return t.search, !t.searchKnown
+}
+
+func TestNetworkCanaryRequiresEvidenceForEveryUnmatchedCondition(t *testing.T) {
+	physical := &canaryMetadataTransport{}
+	router := raceTestRouter(t, &fakeDNSTransport{tag: "final", rcode: mDNS.RcodeNameError})
+	manager := router.transport.(*fakeDNSTransportManager)
+	manager.transports["physical"] = physical
+	ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), manager)
+	var rules []option.DNSRule
+	require.NoError(t, json.UnmarshalContext(ctx, []byte(`[
+		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","dns_server_address":{"physical":"192.0.2.0/24"},"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","dns_search_domain":{"physical":"corp.example"},"action":"predefined","rcode":"NOERROR","answer":["p0.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p0.np-canary.polaris.invalid","action":"predefined","rcode":"NXDOMAIN"},
+		{"inbound":"np-probe-in","domain":"p1.np-canary.polaris.invalid","dns_server_address":{"physical":"198.51.100.0/24"},"action":"predefined","rcode":"NOERROR","answer":["p1.np-canary.polaris.invalid. IN A 127.0.0.1"]},
+		{"inbound":"np-probe-in","domain":"p1.np-canary.polaris.invalid","action":"predefined","rcode":"NXDOMAIN"},
+		{"inbound":"np-probe-in","action":"predefined","rcode":"REFUSED"}
+	]`), &rules))
+	for _, raw := range rules {
+		r, err := R.NewDNSRule(ctx, router.logger, raw, true, false)
+		require.NoError(t, err)
+		require.NoError(t, r.Start())
+		router.rules = append(router.rules, r)
+	}
+	for _, legacy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "rules", true: "legacy"}[legacy], func(t *testing.T) {
+			router.legacyDNSMode = legacy
+			check := func(domain string, canary bool, qtype uint16, rcode int) {
+				t.Helper()
+				query := new(mDNS.Msg).SetQuestion(domain, qtype)
+				metadata := &adapter.InboundContext{Inbound: C.NetworkCanaryInbound, NetworkCanary: canary}
+				reply, err := router.Exchange(adapter.WithContext(ctx, metadata), query, adapter.DNSQueryOptions{})
+				require.NoError(t, err)
+				require.Equal(t, rcode, reply.Rcode, domain)
+				if rcode == mDNS.RcodeSuccess {
+					require.Len(t, reply.Answer, 1)
+				}
+				require.False(t, metadata.NetworkCanaryDNSUnconfirmed, "must be scoped to the exchange")
+			}
+			first := "p0.np-canary.polaris.invalid."
+			physical.addressesKnown = true
+			physical.searchKnown = false
+			check(first, true, mDNS.TypeA, mDNS.RcodeServerFailure)
+			check("p1.np-canary.polaris.invalid.", true, mDNS.TypeA, mDNS.RcodeNameError)
+			check("unrelated.example.", true, mDNS.TypeA, mDNS.RcodeRefused)
+			check(first, false, mDNS.TypeA, mDNS.RcodeNameError)
+			check(first, true, mDNS.TypeAAAA, mDNS.RcodeNameError)
+			physical.addresses = []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+			check(first, true, mDNS.TypeA, mDNS.RcodeSuccess)
+			physical.addresses = nil
+			physical.addressesKnown = false
+			physical.searchKnown = true
+			check(first, true, mDNS.TypeA, mDNS.RcodeServerFailure)
+			physical.search = []string{"corp.example."}
+			check(first, true, mDNS.TypeA, mDNS.RcodeSuccess)
+			physical.search = nil
+			physical.addressesKnown = true
+			check(first, true, mDNS.TypeA, mDNS.RcodeNameError)
+		})
 	}
 }

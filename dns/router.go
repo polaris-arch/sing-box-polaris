@@ -837,7 +837,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 				return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
 			}
 			return exchangeWithRulesResult{
-				response: action.Response(message),
+				response: predefinedDNSResponse(action, message, metadata),
 			}, nil
 		}
 	}
@@ -1094,6 +1094,8 @@ func (r *Router) resolveLookupStrategy(options adapter.DNSQueryOptions) C.Domain
 func withLookupQueryMetadata(ctx context.Context, qType uint16) context.Context {
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.QueryType = qType
+	metadata.NetworkCanary = false
+	metadata.NetworkCanaryDNSUnconfirmed = false
 	metadata.QueryClientSubnet = netip.Prefix{}
 	metadata.QueryDNSSEC = false
 	metadata.IPVersion = 0
@@ -1216,6 +1218,8 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 	metadata.RuleSetRouter = r.ruleSetRouter(ctx)
 	metadata.Destination = M.Socksaddr{}
 	metadata.QueryType = message.Question[0].Qtype
+	metadata.NetworkCanary = metadata.NetworkCanary && metadata.QueryType == mDNS.TypeA && message.Question[0].Qclass == mDNS.ClassINET
+	metadata.NetworkCanaryDNSUnconfirmed = false
 	metadata.DNSResponse = nil
 	metadata.NamedDNSResponses = nil
 	metadata.DestinationAddressMatchFromResponse = false
@@ -1323,6 +1327,14 @@ func echPublicName(record *mDNS.HTTPS) string {
 	return ""
 }
 
+func predefinedDNSResponse(action *R.RuleActionPredefined, message *mDNS.Msg, metadata *adapter.InboundContext) *mDNS.Msg {
+	response := action.Response(message)
+	if action.NetworkCanaryFallback && metadata.NetworkCanaryDNSUnconfirmed {
+		response.Rcode = mDNS.RcodeServerFailure
+	}
+	return response
+}
+
 func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeContext, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, adapter.DNSTransport, error) {
 	var (
 		transport adapter.DNSTransport
@@ -1349,7 +1361,7 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 					return nil, nil, R.ErrDrop
 				}
 			case *R.RuleActionPredefined:
-				return action.Response(message), nil, nil
+				return predefinedDNSResponse(action, message, exchangeCtx.metadata), nil, nil
 			}
 		}
 		responseCheck := addressLimitResponseCheck(rule, exchangeCtx.metadata)

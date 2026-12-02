@@ -99,6 +99,8 @@ type InboundContext struct {
 	ProcessInfo                         *ConnectionOwner
 	SourceMACAddress                    net.HardwareAddr
 	SourceHostname                      string
+	NetworkCanary                       bool
+	NetworkCanaryDNSUnconfirmed         bool
 	QueryType                           uint16
 	QueryClientSubnet                   netip.Prefix
 	QueryDNSSEC                         bool

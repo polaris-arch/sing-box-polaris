@@ -2,6 +2,8 @@ package rule
 
 import (
 	"context"
+	"net"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -424,7 +426,45 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 		rule.ruleSetItem = item
 		rule.allItems = append(rule.allItems, item)
 	}
+	rule.markNetworkCanary(options)
 	return rule, nil
+}
+
+// Bind evidence to the exact App probe domain even when the rule walker
+// checks an environment item after the domain item missed.
+func (r *DefaultDNSRule) markNetworkCanary(options option.DefaultDNSRule) {
+	action, predefined := r.action.(*RuleActionPredefined)
+	if !predefined || r.invert || r.matchResponse || len(options.Inbound) != 1 ||
+		options.Inbound[0] != C.NetworkCanaryInbound || len(options.Domain) != 1 || len(options.DomainSuffix) != 0 ||
+		len(action.Ns) != 0 || len(action.Extra) != 0 {
+		return
+	}
+	probe, reserved := strings.CutSuffix(options.Domain[0], C.NetworkCanaryDomainSuffix)
+	if !reserved || len(probe) < 2 || probe[0] != 'p' ||
+		strings.IndexFunc(probe[1:], func(c rune) bool { return c < '0' || c > '9' }) >= 0 {
+		return
+	}
+	switch {
+	case action.Rcode == dns.RcodeNameError && len(r.allItems) == 2 && len(action.Answer) == 0:
+		action.NetworkCanaryFallback = true
+	case action.Rcode == dns.RcodeSuccess && len(r.allItems) == 3 && len(action.Answer) == 1:
+		response, ok := action.Answer[0].(*dns.A)
+		domain := options.Domain[0]
+		if !ok || response.Hdr.Name != dns.Fqdn(domain) || response.Hdr.Class != dns.ClassINET ||
+			!response.A.Equal(net.IPv4(127, 0, 0, 1)) {
+			return
+		}
+		switch item := r.allItems[2].(type) {
+		case *DNSServerAddressItem:
+			if len(item.transportTags) == 1 {
+				item.canaryDomain = domain
+			}
+		case *DNSSearchDomainItem:
+			if len(item.transportTags) == 1 {
+				item.canaryDomain = domain
+			}
+		}
+	}
 }
 
 func (r *DefaultDNSRule) Action() adapter.RuleAction {

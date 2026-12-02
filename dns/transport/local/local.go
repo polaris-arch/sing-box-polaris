@@ -213,30 +213,30 @@ func (t *Transport) useSystemResolver() bool {
 
 // The native query follows Apple's split DNS policy. Its rule metadata describes
 // the selected physical interface, or the unscoped default when none is selected.
-func (t *Transport) ruleConfiguration() (*systemconfig.Config, *control.Interface) {
+func (t *Transport) ruleConfiguration() (*systemconfig.Config, *control.Interface, bool) {
 	if !t.useSystemResolver() {
-		return t.configSource.Configuration(), nil
+		return t.configSource.Configuration(), nil, false
 	}
 	defaultInterface, scope := t.systemInterface()
 	name := ""
 	if defaultInterface != nil {
 		if scope == 0 {
-			return unknownRuleConfiguration, defaultInterface
+			return unknownRuleConfiguration, defaultInterface, true
 		}
 		name = defaultInterface.Name
 		if t.networkManager != nil {
 			iif := t.networkManager.DefaultNetworkInterface()
 			if iif != nil && iif.Index == scope && iif.Name == name && (len(iif.DNSServers) > 0 || len(iif.DNSSearchDomains) > 0) {
-				return interfaceDNSConfig(iif.DNSServers, iif.DNSSearchDomains, name), defaultInterface
+				return interfaceDNSConfig(iif.DNSServers, iif.DNSSearchDomains, name), defaultInterface, true
 			}
 		}
 	}
 	// The App may install tunnel DNS on a physical service while a managed
 	// TUN is active. Only an explicit host-supplied physical snapshot is usable then.
 	if t.interfaceMonitor != nil && len(t.interfaceMonitor.MyInterfaces()) > 0 {
-		return unknownRuleConfiguration, defaultInterface
+		return unknownRuleConfiguration, defaultInterface, true
 	}
-	return loadRuleMetadata(&t.ruleMetadata, name, scope, t.logger), defaultInterface
+	return loadRuleMetadata(&t.ruleMetadata, name, scope, t.logger), defaultInterface, true
 }
 
 func interfaceDNSConfig(servers, search []string, name string) *systemconfig.Config {
@@ -257,8 +257,13 @@ func interfaceDNSConfig(servers, search []string, name string) *systemconfig.Con
 		}
 		config.Servers = append(config.Servers, M.SocksaddrFrom(addr, 53))
 	}
+	config.RuleServersKnown = len(servers) != 0 && len(config.Servers) == len(servers)
+	config.RuleSearchKnown = len(search) != 0
 	for _, domain := range search {
-		if fqdn := mDNS.Fqdn(domain); fqdn != "." {
+		fqdn := mDNS.Fqdn(domain)
+		_, valid := mDNS.IsDomainName(fqdn)
+		config.RuleSearchKnown = config.RuleSearchKnown && valid && fqdn != "."
+		if fqdn != "." {
 			config.Search = append(config.Search, fqdn)
 		}
 	}
@@ -280,33 +285,45 @@ func (t *Transport) systemInterface() (*control.Interface, int) {
 }
 
 func (t *Transport) ServerAddresses() []netip.Addr {
+	addresses, _ := t.CanaryServerAddresses()
+	return addresses
+}
+
+// CanaryServerAddresses reports whether native physical address evidence is incomplete.
+func (t *Transport) CanaryServerAddresses() ([]netip.Addr, bool) {
 	t.initRuntime()
 	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer done()
-	systemConfig, _ := t.ruleConfiguration()
+	systemConfig, _, native := t.ruleConfiguration()
 	if t.resolved != nil && systemConfig.SystemdResolved {
-		return t.resolved.ServerAddresses()
+		return t.resolved.ServerAddresses(), false
 	}
 	return common.Map(systemConfig.Servers, func(it M.Socksaddr) netip.Addr {
 		return it.Addr
-	})
+	}), native && !systemConfig.RuleServersKnown
 }
 
 func (t *Transport) SearchDomains() []string {
+	domains, _ := t.CanarySearchDomains()
+	return domains
+}
+
+// CanarySearchDomains reports whether native physical search evidence is incomplete.
+func (t *Transport) CanarySearchDomains() ([]string, bool) {
 	t.initRuntime()
 	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer done()
-	systemConfig, _ := t.ruleConfiguration()
+	systemConfig, _, native := t.ruleConfiguration()
 	if t.resolved != nil && systemConfig.SystemdResolved {
-		return t.resolved.SearchDomains()
+		return t.resolved.SearchDomains(), false
 	}
-	return systemConfig.Search
+	return systemConfig.Search, native && !systemConfig.RuleSearchKnown
 }
 
 func (t *Transport) Environment() []string {
@@ -316,7 +333,7 @@ func (t *Transport) Environment() []string {
 		return nil
 	}
 	defer done()
-	systemConfig, defaultInterface := t.ruleConfiguration()
+	systemConfig, defaultInterface, _ := t.ruleConfiguration()
 	if systemConfig == unknownRuleConfiguration {
 		if defaultInterface == nil {
 			return nil
