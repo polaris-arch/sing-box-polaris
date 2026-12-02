@@ -65,6 +65,15 @@ func RuntimeResourceLeaseFromContext(ctx context.Context, id RuntimeResourceID) 
 	return nil, false
 }
 
+// HasRuntimeOwnership reports whether the context carries graph or receiver leases.
+func HasRuntimeOwnership(ctx context.Context) bool {
+	if _, ok := RuntimeLeaseFromContext(ctx); ok {
+		return true
+	}
+	leases, _ := ctx.Value(runtimeResourceLeasesKey{}).(*runtimeResourceLeases)
+	return leases != nil
+}
+
 // ContextWithRuntimeOwnership copies only borrowed lifetime capabilities. It
 // preserves the receiver's registry, stores, cancellation and ordinary values.
 func ContextWithRuntimeOwnership(receiver, caller context.Context) context.Context {

@@ -50,10 +50,8 @@ func dialParallelAddresses(ctx context.Context, source adapter.RuntimeResourceSo
 	}
 
 	preferIPv6 := destinationAddresses[0].Is6() && !destinationAddresses[0].Is4In6()
-	if source == nil {
-		if _, bound := adapter.RuntimeLeaseFromContext(ctx); !bound {
-			return N.DialParallel(ctx, dialer, network, destination, destinationAddresses, preferIPv6, fallbackDelay)
-		}
+	if source == nil && !adapter.HasRuntimeOwnership(ctx) {
+		return N.DialParallel(ctx, dialer, network, destination, destinationAddresses, preferIPv6, fallbackDelay)
 	}
 	if fallbackDelay == 0 {
 		fallbackDelay = N.DefaultFallbackDelay

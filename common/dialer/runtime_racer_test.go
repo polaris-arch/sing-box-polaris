@@ -154,8 +154,10 @@ func TestRuntimeAddressRaceRetainsLosingConnectionClose(t *testing.T) {
 	t.Cleanup(openPrimary)
 	winner := &runtimeRacerConn{}
 	loser := &runtimeRacerConn{closeFn: func() error { close(closeEntered); <-closeRelease; return nil }}
+	var losingLease adapter.RuntimeResourceLease
 	dialer := runtimeRacerDialer{dial: func(ctx context.Context, address M.Socksaddr) (net.Conn, error) {
 		if address.Addr.Is4() {
+			losingLease, _ = adapter.RuntimeResourceLeaseFromContext(ctx, owner.ID())
 			close(primaryEntered)
 			<-primaryRelease
 			return loser, nil
@@ -175,11 +177,16 @@ func TestRuntimeAddressRaceRetainsLosingConnectionClose(t *testing.T) {
 	owner.Seal()
 	openPrimary()
 	runtimeRacerWait(t, ctx, closeEntered)
-	select {
-	case <-owner.Closed():
-		t.Fatal("losing Close tail freed receiver")
-	default:
+	if losingLease == nil {
+		t.Fatal("losing dial had no receiver lease")
 	}
+	// Fork checks the actual continuation while Close is blocked, before the
+	// asynchronous owner finalizer can obscure a premature release.
+	held, err := losingLease.Fork()
+	if err != nil {
+		t.Fatalf("losing Close tail released receiver: %v", err)
+	}
+	held.Release()
 	openClose()
 	if err := owner.WaitClosed(ctx); err != nil {
 		t.Fatal(err)
