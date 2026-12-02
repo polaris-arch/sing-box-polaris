@@ -27,6 +27,8 @@ type stackDevice struct {
 	closeOnce    sync.Once
 	closeDone    chan struct{}
 	closeErr     error
+	stackClose   sync.Once
+	stackErr     error
 	inet4Address netip.Addr
 	inet6Address netip.Addr
 }
@@ -169,9 +171,17 @@ func (w *stackDevice) Close() error {
 		defer close(w.closeDone)
 		close(w.events)
 		close(w.closed)
-		w.closeErr = E.Errors(w.stack.Close(), w.router.close())
+		w.closeErr = E.Errors(w.closeStack(), w.router.close())
 	})
 	return w.closeErr
+}
+
+func (w *stackDevice) closeStack() error {
+	w.stackClose.Do(func() {
+		w.stackErr = E.New("WireGuard stack shutdown did not complete")
+		w.stackErr = w.stack.Close()
+	})
+	return w.stackErr
 }
 
 func (w *stackDevice) BatchSize() int {

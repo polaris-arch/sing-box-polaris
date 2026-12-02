@@ -431,6 +431,15 @@ func (e *Endpoint) resumeLocked(wgDevice *device.Device) error {
 	return nil
 }
 
+// ShutdownRuntimeStack drains a managed userspace stack while keeping its
+// native wireguard-go device and its incoming return path intact.
+func (e *Endpoint) ShutdownRuntimeStack() error {
+	if device, ok := e.tunDevice.(*stackDevice); ok {
+		return device.closeStack()
+	}
+	return nil
+}
+
 func (e *Endpoint) Close() error {
 	e.closeOnce.Do(func() {
 		e.closeErr = E.New("device shutdown did not complete")

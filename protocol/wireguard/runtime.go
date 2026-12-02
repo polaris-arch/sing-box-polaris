@@ -144,6 +144,22 @@ func (w *Endpoint) RuntimeStop() {
 	}
 }
 
+// RuntimeShutdownIngress is used only on final box shutdown after ingress
+// admission is sealed. The stack's flows can hold leases on this owner and
+// other endpoints. Keep their native return paths available for detachment.
+func (w *Endpoint) RuntimeShutdownIngress() error {
+	if w.runtime == nil {
+		return nil
+	}
+	child, leave, err := w.runtimeChild()
+	if err != nil {
+		// An unpublished child or one already closing remains with its owner.
+		return nil
+	}
+	defer leave()
+	return child.endpoint.ShutdownRuntimeStack()
+}
+
 func (w *Endpoint) RuntimeCloseAndWait() error {
 	r := w.runtime
 	if r == nil {

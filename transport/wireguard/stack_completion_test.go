@@ -72,6 +72,27 @@ func TestDeviceWaitDetachedUsesActualStackAndStickyErrors(t *testing.T) {
 			var workers sync.WaitGroup
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(func() { finish(); cancel(); workers.Wait(); _ = device.Close() })
+			if userspace, ok := device.(*stackDevice); ok {
+				endpoint := &Endpoint{tunDevice: device, returnDevice: &returnDeviceWrapper{Device: device}}
+				path := new(wireguardTestReturn)
+				if err := endpoint.AttachReturn(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := endpoint.ShutdownRuntimeStack(); !errors.Is(err, closeFailure) {
+					t.Fatalf("lost stack shutdown failure: %v", err)
+				}
+				select {
+				case <-userspace.closed:
+					t.Fatal("stack shutdown closed the native device")
+				default:
+				}
+				if endpoint.returnDevice.state.Load() == nil {
+					t.Fatal("stack shutdown erased the attached return path")
+				}
+				if err := endpoint.DetachReturn(path); err != nil || endpoint.returnDevice.state.Load() != nil {
+					t.Fatalf("return path did not detach after stack shutdown: %v", err)
+				}
+			}
 			if err := device.Close(); !errors.Is(err, closeFailure) {
 				t.Fatalf("lost Close failure: %v", err)
 			}
