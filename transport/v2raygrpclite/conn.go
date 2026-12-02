@@ -58,21 +58,16 @@ func newLateGunConn(writer io.Writer, cancel context.CancelFunc) *GunConn {
 
 func (c *GunConn) setup(reader io.Reader, err error) {
 	c.access.Lock()
-	closed := c.closed
-	if closed {
-		c.err = net.ErrClosed
-	} else {
-		if reader != nil {
-			c.rawReader = reader
-			c.reader = std_bufio.NewReader(reader)
-		}
-		c.err = err
+	// Publish the raw reader even after cancellation so Close joins its cleanup.
+	c.rawReader = reader
+	if c.closed {
+		err = net.ErrClosed
+	} else if reader != nil {
+		c.reader = std_bufio.NewReader(reader)
 	}
+	c.err = err
 	close(c.create)
 	c.access.Unlock()
-	if closed {
-		common.Close(reader)
-	}
 }
 
 func (c *GunConn) Read(b []byte) (n int, err error) {
