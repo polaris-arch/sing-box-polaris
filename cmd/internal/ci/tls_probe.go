@@ -310,7 +310,7 @@ func tlsConfigurationCases(document tlsCapabilities) []tlsConfigurationCase {
 			errorText := ""
 			if ech {
 				outbound["tls"].(map[string]any)["ech"] = map[string]any{"enabled": true}
-				errorText = "cannot be combined with real ECH"
+				errorText = "only supported in ShadowTLS v2"
 			}
 			cases = append(cases, tlsConfigurationCase{map[string]any{"outbound": "shadowtls", "version": 3, "realECH": ech, "expectedPass": !ech}, config, errorText})
 		}
