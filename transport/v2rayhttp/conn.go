@@ -162,18 +162,14 @@ func NewLateHTTPConn(writer io.Writer, cancel context.CancelFunc) *HTTP2Conn {
 
 func (c *HTTP2Conn) Setup(reader io.Reader, err error) {
 	c.access.Lock()
-	closed := c.closed
-	if closed {
-		c.err = net.ErrClosed
-	} else {
-		c.reader = reader
-		c.err = err
+	// Publish the reader even after cancellation so Close can join its cleanup.
+	c.reader = reader
+	if c.closed {
+		err = net.ErrClosed
 	}
+	c.err = err
 	close(c.create)
 	c.access.Unlock()
-	if closed {
-		common.Close(reader)
-	}
 }
 
 func (c *HTTP2Conn) Read(b []byte) (n int, err error) {
