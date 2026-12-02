@@ -13,7 +13,8 @@ extern void box_wifi_changed(uintptr_t handle);
 @property(nonatomic, readonly) CWWiFiClient *client;
 - (BOOL)isInvalidated;
 - (BOOL)startWithHandle:(uintptr_t)handle;
-- (BOOL)stop;
+- (BOOL)stopWatching;
+- (BOOL)close;
 @end
 
 @implementation BoxWiFiMonitor
@@ -25,29 +26,32 @@ extern void box_wifi_changed(uintptr_t handle);
 		if (!_client) {
 			return nil;
 		}
+		_client.delegate = self;
 	}
 	return self;
 }
 
 - (BOOL)startWithHandle:(uintptr_t)handle {
 	@synchronized (self) {
+		if (_invalidated) {
+			return NO;
+		}
 		_handle = handle;
 	}
-	_client.delegate = self;
 	const CWEventType events[] = {
 		CWEventTypeSSIDDidChange, CWEventTypeBSSIDDidChange,
 		CWEventTypeLinkDidChange, CWEventTypePowerDidChange, CWEventTypeModeDidChange,
 	};
 	for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
 		if (![_client startMonitoringEventWithType:events[i] error:NULL]) {
-			[self stop];
+			[self stopWatching];
 			return NO;
 		}
 	}
 	return YES;
 }
 
-- (BOOL)stop {
+- (BOOL)stopWatching {
 	BOOL invalidated;
 	@synchronized (self) {
 		if (!_handle) {
@@ -56,8 +60,13 @@ extern void box_wifi_changed(uintptr_t handle);
 		_handle = 0;
 		invalidated = _invalidated;
 	}
-	_client.delegate = nil;
 	return invalidated || [_client stopMonitoringAllEventsAndReturnError:NULL];
+}
+
+- (BOOL)close {
+	BOOL stopped = [self stopWatching];
+	_client.delegate = nil;
+	return stopped;
 }
 
 - (BOOL)isInvalidated {
@@ -69,9 +78,11 @@ extern void box_wifi_changed(uintptr_t handle);
 - (void)changed:(BOOL)invalidated {
 	// Keep the handle alive until any in-flight call into Go has returned.
 	@synchronized (self) {
-		if (_handle && !_invalidated) {
+		if (!_invalidated) {
 			_invalidated = invalidated;
-			box_wifi_changed(_handle);
+			if (_handle) {
+				box_wifi_changed(_handle);
+			}
 		}
 	}
 }
@@ -142,6 +153,6 @@ bool box_wifi_watch(void *client, uintptr_t handle) {
 bool box_wifi_close(void *client) {
 	@autoreleasepool {
 		BoxWiFiMonitor *monitor = (__bridge_transfer BoxWiFiMonitor *)client;
-		return [monitor stop];
+		return [monitor close];
 	}
 }
