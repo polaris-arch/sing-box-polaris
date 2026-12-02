@@ -12,6 +12,10 @@ Source inventory plus per-file upstream differences supports the periodic semant
 
 Use the last released Polaris Core as the behavior baseline when updating upstream. Preserve protocol registration, options, dialing and cleanup, and hot reload including rejection, rollback, repeated reloads and TUN ownership. When upstream removes an implementation, check its replacement against the existing consumers and regressions. Retire the fork delta once the replacement covers its behavior or the capability has explicitly been retired. Keep unresolved changes on the integration branch and record the upstream commit, remaining gap and affected platforms.
 
+### Moving raw configurations from alpha.12 to alpha.16
+
+Polaris already generates direct routing rules with `action: "route"` and a named direct outbound. For hand-written sing-box JSON, replace the removed [`action: "direct"`](https://github.com/SagerNet/sing-box/commit/b6fc3a486355f4298dabd9b99083848c00db081b) with that form and put any required dial options on the direct outbound. Upstream also [removed `auto_redirect_tproxy_mark`](https://github.com/SagerNet/sing-box/commit/ad81bb3776bc8686110343508d905d2564c3a8a2). Review any external firewall rules that depended on the old mark before removing the field. The current TUN implementation chooses the mark internally.
+
 ## Go source and test ownership
 
 Preserve upstream source paths, including `box.go`. Keep newly added diagnostics with the component that reports them, and test-only helpers with the tests they support. Keep Box assembly, lifecycle, and runtime coordinator tests in `internal/boxruntime`. Put reusable graph algorithms and their tests in `internal/runtimegraph`, and keep platform or protocol behavior with its existing owner. The separate `test` module covers end-to-end scenarios through the public API and runs through its own test entry point.

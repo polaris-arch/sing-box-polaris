@@ -69,34 +69,11 @@ each CLI archive. The release page provides the public archive digests.
 
 ## Cronet source, ABI and operating-system limits
 
-Wrapper `github.com/sagernet/cronet-go` / `all` is pinned to
-`4d18a60dc3a8d327065b058f92fbbfc9391b84bc`; `lib/<target>` modules to
-`a1cafd93eb1f748f354378309f84de3e2d4a71e4`. Their library version is
-`154.0.8037.49`. Use the exact source go.mod and go.sum, never a latest Release or
-an unrelated core's tag. Record module path, pseudo-version, checksum, upstream
-commit/blob identity, raw library SHA-256 and final packaged SHA-256 separately.
-The wrapper commit's library blobs match the pinned module bytes; its Naiveproxy
-submodule is `be1be963131154ba82761a7ed85ba426b2027319`.
+The [current native source manifest](dependency-sources/cronet-native.json) records the wrapper, library modules, build source, Naiveproxy commit and raw member digests for the published targets. The alpha.16 libraries report `154.0.8037.49`. Use the exact module versions and checksums from go.mod and go.sum. Verify the raw library and the final package separately.
 
-CGO files call the Cronet C ABI and link `.a`; purego files register the C functions
-through Dlopen/Dlsym (Unix) or LoadLibrary/GetProcAddress (Windows). The pinned
-Unix loader requires 255 symbols. On Windows amd64/arm64, loader_windows.go
-registers 253 C exports and loader_windows_float.go registers two additional
-network-thread-priority C exports, for the same total of 255. Both include custom
-engine and dialer interfaces; a version string or string count alone is not ABI proof.
-The Windows imports are OS DLLs, not evidence of a bundled Visual C++ runtime.
-Validate all imports on the actual supported OS; ELF DT_NEEDED, libc symbol
-versions, ELF/PE machine/class and Mach-O CPU/platform/deployment commands must be
-recorded from the final bytes. No arbitrary same-size or ELF BuildID exception is
-allowed for a byte-hash discrepancy.
+CGO builds link the Cronet C ABI from a static archive. Purego builds resolve symbols with Dlopen/Dlsym on Unix or LoadLibrary/GetProcAddress on Windows. Check the exports used by the current wrapper, including the custom engine and dialer interfaces. Record ELF dependencies, libc symbol versions, PE imports, and Mach-O CPU, platform and deployment targets from the actual package.
 
-Current Darwin `.a` objects declare macOS 13, even though the dependency README
-says 12. Final native link/deployment checks must use the actual objects and cannot
-claim macOS 12 support. iOS objects declare iOS 15 with separate device/simulator
-platforms. The libbox helper already requests macOS 13 and iOS 15. Linux glibc
-builds require the actual DT_NEEDED libraries and symbol versions. The published
-Windows archive requires validation on an amd64 Windows host. Any future arm64
-archive would require separate validation.
+The alpha.16 static archives declare macOS 13.0 on amd64 and arm64, and iOS 15.0 on the arm64 device and both simulator architectures. These match the libbox helper's deployment settings. Verify the final linked slices on their respective platforms. The Windows archive targets amd64.
 
 ## Load and package verification
 
