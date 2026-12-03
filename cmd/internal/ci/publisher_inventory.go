@@ -164,6 +164,10 @@ func (p *publisher) publication(artifact, member string) (*string, string, error
 		return nil, "producer-evidence", nil
 	}
 	if artifact == publisherIndexArtifact {
+		if member == publisherIndexFile {
+			name := publisherIndexFile
+			return &name, "upstream-public-index", nil
+		}
 		return nil, "audited-source-and-index", nil
 	}
 	if !strings.HasPrefix(artifact, "binary-") {

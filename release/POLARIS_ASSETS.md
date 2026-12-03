@@ -113,8 +113,10 @@ and effective SDK/NDK version, architecture, raw/member/final archive hashes,
 Cronet module/blob identity, native ABI/dependencies and load result. Downloaded
 NDK archive revision is not proof of the compiler selected by the helper.
 The publisher verifies the native index and inventory before attaching the
-desktop archives. GitHub records each archive digest under the unsigned
-prerelease policy in [the publication settings](ci/github-release.json).
+desktop archives and `polaris-upstream-native-assets.json`. GitHub records the
+digest of each asset under the unsigned prerelease policy in
+[the publication settings](ci/github-release.json). The audit copy remains
+available for older importers.
 Mobile receipts additionally record all JNI or framework slice binaries and
 final native link evidence. Obtain digests from built artifacts.
 

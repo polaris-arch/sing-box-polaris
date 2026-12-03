@@ -95,17 +95,17 @@ func (p *publisher) assemble(actual, review *publisherInventory) (*publisherRece
 			if disposition != file.Disposition || disposition != reviewed.Disposition {
 				return nil, fmt.Errorf("publication disposition differs from source-owned mapping: %s", relative)
 			}
-			if name == nil {
-				if disposition == "audited-source-and-index" {
-					if err := p.storage.copy(p.retainedNative(relative), filepath.Join(p.audit, path.Base(relative))); err != nil {
-						return nil, err
-					}
+			if artifactName == publisherIndexArtifact {
+				if err := p.storage.copy(p.retainedNative(relative), filepath.Join(p.audit, path.Base(relative))); err != nil {
+					return nil, err
 				}
+			}
+			if name == nil {
 				continue
 			}
 			portable, err := portableArtifactPath(*name)
 			key := strings.ToLower(*name)
-			if err != nil || path.Base(portable) != portable || destinations[key] || !strings.Contains(*name, p.publicVersion) || *name == p.receiptFile {
+			if err != nil || path.Base(portable) != portable || destinations[key] || (*name != publisherIndexFile && !strings.Contains(*name, p.publicVersion)) || *name == p.receiptFile {
 				return nil, fmt.Errorf("invalid or duplicate release filename: %s", *name)
 			}
 			destinations[key] = true
@@ -271,6 +271,23 @@ func (p *publisher) uploadAssets(actual *publisherInventory, send func(string, s
 		if !hasPublic {
 			continue
 		}
+		// The final index was already measured and retained outside the public payload.
+		// Do not download its ZIP (which also contains the source archive) again.
+		if name == publisherIndexArtifact {
+			file := expected.Files[publisherIndexFile]
+			filename := filepath.Join(p.audit, publisherIndexFile)
+			info, err := os.Lstat(filename)
+			if err != nil || !info.Mode().IsRegular() || info.Size() != file.Bytes {
+				return fmt.Errorf("retained native index size or type differs")
+			}
+			if sha, err := fileSHA256(filename); err != nil || sha != file.SHA256 {
+				return fmt.Errorf("retained native index bytes differ")
+			}
+			if err := send(publisherIndexFile, filename); err != nil {
+				return err
+			}
+			continue
+		}
 		var metadata publisherArtifactMetadata
 		if err := p.get(publisherRepositoryPath+"/actions/artifacts/"+strconv.FormatInt(expected.ID, 10), &metadata); err != nil {
 			return err
@@ -359,6 +376,9 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 			return fmt.Errorf("empty or duplicate public receipt")
 		}
 		expected[*asset.ReleaseName] = asset
+		if asset.Artifact == publisherIndexArtifact {
+			continue // Already retained and accounted for.
+		}
 		archiveSize := actual.Runs["all"].Artifacts[asset.Artifact].ArchiveBytes
 		if asset.Bytes > p.storage.limit-archiveSize {
 			return fmt.Errorf("scratch budget exceeded: maximum single ZIP plus public member before draft creation")
@@ -373,7 +393,7 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 	}
 	p.storage.live -= stagingPeak
 	notes := "GitHub-only unsigned native core prerelease from " + p.source + ".\n\n" +
-		"sing-box-polaris is a derivative of the fixed SagerNet upstream, not an official SagerNet release. Original authors and license texts are retained. The validated producer inventory, source index and publication mapping are retained in the publisher Actions audit artifact.\n\n" +
+		"sing-box-polaris is a derivative of the fixed SagerNet upstream, not an official SagerNet release. Original authors and license texts are retained. The validated native asset index is attached to this release. The producer inventory, corresponding source bundle and publication mapping remain in the publisher Actions audit artifact.\n\n" +
 		"Audit: https://github.com/" + repository + "/actions/runs/" + os.Getenv("GITHUB_RUN_ID")
 	p.storage.record(map[string]any{"phase": "draft", "remoteWriteState": "draft-create-outcome-unknown"})
 	var release publisherRelease

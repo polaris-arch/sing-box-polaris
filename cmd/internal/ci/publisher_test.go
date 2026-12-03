@@ -128,7 +128,11 @@ func publisherFixtureGitHub() int {
 			return 15
 		}
 		data, err := os.ReadFile(args[7])
-		if err != nil || string(data) != "fixture public bytes" {
+		want := "fixture public bytes"
+		if strings.HasSuffix(endpoint, "?name="+publisherIndexFile) {
+			want = routes["native-index-upload"]
+		}
+		if err != nil || string(data) != want {
 			return 16
 		}
 		return 0
@@ -241,11 +245,6 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	routes["POST graphql-before"] = releasePage("")
 	routes["POST graphql-draft"] = releasePage("next", releaseNode(3, "v.other", false))
 	routes["POST graphql-draft/next"] = releasePage("", releaseNode(9, tag, true))
-	routes["GET "+releases+"/9/assets?per_page=100&page=1"] = encode([]map[string]any{{
-		"name": publicName, "state": "uploaded",
-		"size": len("fixture public bytes"), "digest": "sha256:" + sha256Hex([]byte("fixture public bytes")),
-	}})
-
 	artifact := func(id int64, name string, entries [][2]string) publisherArtifactMetadata {
 		t.Helper()
 		var data bytes.Buffer
@@ -285,6 +284,15 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 		}}},
 		"distributionMaterials": map[string]any{"publicationEligible": true},
 	})
+	routes["native-index-upload"] = index
+	uploadedAssets := []map[string]any{{
+		"name": publicName, "state": "uploaded",
+		"size": len("fixture public bytes"), "digest": "sha256:" + sha256Hex([]byte("fixture public bytes")),
+	}, {
+		"name": publisherIndexFile, "state": "uploaded",
+		"size": len(index), "digest": "sha256:" + sha256Hex([]byte(index)),
+	}}
+	routes["GET "+releases+"/9/assets?per_page=100&page=1"] = encode(uploadedAssets)
 	producerReceipt := encode(map[string]any{
 		"repository": repository, "repositoryId": 1421657509, "sourceCommit": source,
 		"runId": runID, "attempt": 1, "version": version, "build": "All", "role": "all",
@@ -362,15 +370,42 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	if strings.Contains(string(read("calls")), "POST ") {
 		t.Fatal("read-only phase wrote remotely")
 	}
+	publicationStart := len(read("calls"))
 	if err := run("publish", "publish", sha256Hex(proposal)); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(read("calls")), "GET "+releases+"?") {
 		t.Fatal("publication relied on the REST release listing")
 	}
-	upload := "https://uploads.github.com/" + releases + "/9/assets?name=" + publicName
-	if string(read("uploaded")) != upload {
-		t.Fatal("upload used an unexpected release or asset name")
+	upload := "POST https://uploads.github.com/" + releases + "/9/assets?name="
+	publicationCalls := string(read("calls")[publicationStart:])
+	if strings.Count(publicationCalls, "POST https://uploads.github.com/") != 2 ||
+		!strings.Contains(publicationCalls, upload+publicName+"\n") ||
+		!strings.Contains(publicationCalls, upload+publisherIndexFile+"\n") ||
+		strings.Count(publicationCalls, "GET "+api+"/actions/artifacts/32/zip\n") != 1 {
+		t.Fatalf("only the core and the retained index should be uploaded: %s", publicationCalls)
+	}
+	publication := publisherReceiptDocument{publisherInventory: &publisherInventory{}}
+	if err := uniqueJSON(bytes.NewReader(read("publish-audit/polaris-github-release-receipt-"+version+".json")), &publication); err != nil {
+		t.Fatal(err)
+	}
+	audited := publication.Runs["all"].Artifacts[publisherIndexArtifact]
+	if audited.ID != 32 || audited.ArchiveSHA256 != "sha256:"+sha256Hex(read("32.zip")) {
+		t.Fatalf("private audit archive identity differs: %+v", audited)
+	}
+	for _, name := range []string{publisherIndexFile, sourceFile} {
+		data := read(filepath.Join("publish-audit", name))
+		member := audited.Files[name]
+		if member == nil || member.Bytes != int64(len(data)) || member.SHA256 != sha256Hex(data) {
+			t.Fatalf("audit member %s does not match its retained bytes: %+v", name, member)
+		}
+		if name == publisherIndexFile {
+			if member.ReleaseName == nil || *member.ReleaseName != publisherIndexFile || member.Disposition != "upstream-public-index" {
+				t.Fatalf("index not included in the release: %+v", member)
+			}
+		} else if member.ReleaseName != nil || member.Disposition != "audited-source-and-index" {
+			t.Fatalf("source bundle unexpectedly included in the release: %+v", member)
+		}
 	}
 	status := string(read("publish-audit/storage-status.json"))
 	if !strings.Contains(status, `"remoteWriteState": "published"`) {
@@ -440,6 +475,9 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 		{"competing-published-later-page", "competing release", "", map[string]string{
 			"POST graphql-draft":      releasePage("next", releaseNode(9, tag, true)),
 			"POST graphql-draft/next": releasePage("", releaseNode(90, tag, false)),
+		}, false},
+		{"missing-public-index", "remote asset scope mismatch", "", map[string]string{
+			"GET " + releases + "/9/assets?per_page=100&page=1": encode(uploadedAssets[:1]),
 		}, false},
 		{"own-draft-missing", "expected draft missing", "", map[string]string{
 			"POST graphql-draft/next": releasePage(""),
