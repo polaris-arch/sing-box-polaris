@@ -440,7 +440,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: >-
-        ${{ inputs.build == 'DarwinArmSmoke' && fromJSON('{"include":[{"id":"darwin-arm64","runner":"macos-26","artifact":"binary-darwin_arm64"}]}') ||
+        ${{ inputs.build == 'DarwinArmSmoke' && fromJSON('{"include":[{"id":"darwin-arm64","runner":"xcode-27","artifact":"binary-darwin_arm64"}]}') ||
           fromJSON('{"include":[{"id":"linux-amd64-purego","runner":"ubuntu-24.04","artifact":"binary-linux_amd64-purego"},{"id":"linux-arm64-purego","runner":"ubuntu-24.04-arm","artifact":"binary-linux_arm64-purego"},{"id":"windows-amd64","runner":"windows-2025","artifact":"binary-windows_amd64"},{"id":"darwin-amd64","runner":"macos-15-intel","artifact":"binary-darwin_amd64"},{"id":"darwin-arm64","runner":"macos-15","artifact":"binary-darwin_arm64"}]}') }}
     steps:
     - name: Checkout
