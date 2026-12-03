@@ -168,7 +168,7 @@ type nativeAttemptArtifacts struct {
 	succeeded bool
 }
 
-func readNativeAttempt(read githubReader, source, tag, controller string, runID int64, attempt int) (*nativeAttemptArtifacts, error) {
+func readNativeAttempt(read githubReader, source, tag, controller string, runID int64, attempt int, previousDarwinPair bool) (*nativeAttemptArtifacts, error) {
 	base := fmt.Sprintf("%s/actions/runs/%d", publisherRepositoryPath, runID)
 	endpoint := fmt.Sprintf("%s/attempts/%d", base, attempt)
 	var run struct {
@@ -181,11 +181,21 @@ func readNativeAttempt(read githubReader, source, tag, controller string, runID 
 	}
 	start, err := time.Parse(time.RFC3339, run.RunStartedAt)
 	frozen := run.HeadSHA == source && run.Branch == tag
-	standalone := controller != "" && controller != source && run.HeadSHA == controller && run.Branch != "" &&
+	standalone := controller != "" && controller != source && run.Branch != "" &&
 		run.Branch != tag && run.Status == "completed" && run.Conclusion != ""
 	if err != nil || run.ID != runID || run.Attempt != attempt || run.Repository.ID != run.HeadRepository.ID || strconv.FormatInt(run.Repository.ID, 10) != repositoryID ||
 		run.Path != nativeBuildWorkflow || run.Event != "workflow_dispatch" || (!frozen && !standalone) {
 		return nil, fmt.Errorf("native attempt %d/%d does not identify the requested frozen source or reviewed smoke controller", runID, attempt)
+	}
+	if !frozen && run.HeadSHA != controller {
+		// Only Reuse may select an older build and its successful same-attempt
+		// smoke together. The smoke executes the Core with the frozen source's tools.
+		if !previousDarwinPair || run.HeadSHA == source || run.Conclusion != "success" || os.Getenv("GITHUB_REF") != "refs/heads/"+run.Branch {
+			return nil, fmt.Errorf("native attempt %d/%d is not from the reviewed controller", runID, attempt)
+		}
+		if err := verifyPreviousDarwinController(read, run.HeadSHA, controller); err != nil {
+			return nil, err
+		}
 	}
 	jobs, err := githubPages[nativeRemoteJob](read, endpoint+"/jobs", "jobs", 1000)
 	if err != nil {
@@ -196,6 +206,35 @@ func readNativeAttempt(read githubReader, source, tag, controller string, runID 
 		return nil, err
 	}
 	return &nativeAttemptArtifacts{run.HeadSHA, start, jobs, artifacts, run.Conclusion == "success"}, nil
+}
+
+func verifyPreviousDarwinController(read githubReader, previous, controller string) error {
+	if !sourceCommit.MatchString(previous) || !sourceCommit.MatchString(controller) || previous == controller {
+		return fmt.Errorf("invalid previous Darwin ARM controller identity")
+	}
+	var history struct {
+		Status    string
+		BehindBy  int                  `json:"behind_by"`
+		MergeBase struct{ SHA string } `json:"merge_base_commit"`
+	}
+	if err := read(publisherRepositoryPath+"/compare/"+previous+"..."+controller, &history); err != nil {
+		return err
+	}
+	if history.Status != "ahead" || history.BehindBy != 0 || history.MergeBase.SHA != previous {
+		return fmt.Errorf("previous Darwin ARM controller is not an ancestor of the reviewed controller")
+	}
+	var buildBlob string
+	for _, commit := range []string{previous, controller} {
+		var file struct{ Path, Type, SHA string }
+		if err := read(publisherRepositoryPath+"/contents/"+nativeBuildWorkflow+"?ref="+commit, &file); err != nil {
+			return err
+		}
+		if file.Path != nativeBuildWorkflow || file.Type != "file" || !sourceCommit.MatchString(file.SHA) || buildBlob != "" && buildBlob != file.SHA {
+			return fmt.Errorf("previous Darwin ARM build workflow differs from the reviewed controller")
+		}
+		buildBlob = file.SHA
+	}
+	return nil
 }
 
 func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName, stepName, artifactName string, additionalSteps ...string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
@@ -255,6 +294,7 @@ func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName,
 type nativeArtifactReader struct {
 	read                    githubReader
 	source, tag, controller string
+	allowPreviousDarwinPair bool
 
 	reuse    map[string]nativeReuseSource
 	attempts map[nativeAttemptKey]*nativeAttemptArtifacts
@@ -289,7 +329,8 @@ func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOr
 	data := r.attempts[key]
 	if data == nil {
 		var err error
-		data, err = readNativeAttempt(r.read, r.source, r.tag, controller, selection.Run, selection.Attempt)
+		previousDarwinPair := r.allowPreviousDarwinPair && platform == darwinARMPlatform && !separateSmoke
+		data, err = readNativeAttempt(r.read, r.source, r.tag, controller, selection.Run, selection.Attempt, previousDarwinPair)
 		if err != nil {
 			return empty, meta, err
 		}
@@ -336,7 +377,7 @@ func loadNativePlatformArtifacts(read githubReader, source, tag, controller stri
 	if err := validNativeSelection(reuse); err != nil {
 		return nil, err
 	}
-	r := nativeArtifactReader{read: read, source: source, tag: tag, controller: controller, reuse: reuse}
+	r := nativeArtifactReader{read: read, source: source, tag: tag, controller: controller, reuse: reuse, allowPreviousDarwinPair: true}
 	return r.all()
 }
 
