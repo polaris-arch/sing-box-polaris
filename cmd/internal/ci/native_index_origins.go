@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -41,6 +42,13 @@ type nativePlatformArtifacts struct {
 	archiveMetadata, smokeMetadata, peerMetadata publisherArtifactMetadata
 }
 type nativePlatformOrigins map[string]nativePlatformArtifacts
+
+const (
+	darwinARMPlatform     = "darwin-arm64"
+	darwinARMStageStep    = "Stage exact frozen Darwin ARM64 archive"
+	nativeSmokeStep       = "Execute final-package Cronet smoke"
+	nativeSmokeUploadStep = "Upload actual smoke receipt"
+)
 
 // These are the published Actions job and artifact names, including matrix fields.
 var nativeArtifactJobs = map[string]struct{ archive, build, consumer string }{
@@ -152,7 +160,7 @@ type nativeAttemptArtifacts struct {
 	artifacts []publisherArtifactMetadata
 }
 
-func readNativeAttempt(read githubReader, source, tag string, runID int64, attempt int) (*nativeAttemptArtifacts, error) {
+func readNativeAttempt(read githubReader, source, tag, controller string, runID int64, attempt int) (*nativeAttemptArtifacts, error) {
 	base := fmt.Sprintf("%s/actions/runs/%d", publisherRepositoryPath, runID)
 	endpoint := fmt.Sprintf("%s/attempts/%d", base, attempt)
 	var run struct {
@@ -164,9 +172,12 @@ func readNativeAttempt(read githubReader, source, tag string, runID int64, attem
 		return nil, err
 	}
 	start, err := time.Parse(time.RFC3339, run.RunStartedAt)
+	frozen := run.HeadSHA == source && run.Branch == tag
+	standalone := controller != "" && controller != source && run.HeadSHA == controller && run.Branch != "" &&
+		run.Branch != tag && run.Status == "completed" && run.Conclusion == "success"
 	if err != nil || run.ID != runID || run.Attempt != attempt || run.Repository.ID != run.HeadRepository.ID || strconv.FormatInt(run.Repository.ID, 10) != repositoryID ||
-		run.HeadSHA != source || run.Path != nativeBuildWorkflow || run.Event != "workflow_dispatch" || run.Branch != tag {
-		return nil, fmt.Errorf("native attempt %d/%d does not identify the requested tag, commit and repository", runID, attempt)
+		run.Path != nativeBuildWorkflow || run.Event != "workflow_dispatch" || (!frozen && !standalone) {
+		return nil, fmt.Errorf("native attempt %d/%d does not identify the requested frozen source or reviewed smoke controller", runID, attempt)
 	}
 	jobs, err := githubPages[nativeRemoteJob](read, endpoint+"/jobs", "jobs", 1000)
 	if err != nil {
@@ -176,10 +187,10 @@ func readNativeAttempt(read githubReader, source, tag string, runID int64, attem
 	if err != nil {
 		return nil, err
 	}
-	return &nativeAttemptArtifacts{source, start, jobs, artifacts}, nil
+	return &nativeAttemptArtifacts{run.HeadSHA, start, jobs, artifacts}, nil
 }
 
-func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName, stepName, artifactName string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
+func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName, stepName, artifactName string, additionalSteps ...string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
 	var origin nativeArtifactOrigin
 	var artifact publisherArtifactMetadata
 	var job *nativeRemoteJob
@@ -192,14 +203,16 @@ func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName,
 			j.Started.Before(a.start) || j.Completed.Before(j.Started) {
 			return origin, artifact, fmt.Errorf("missing, duplicated or stale producer job for %s in %d/%d", artifactName, run, attempt)
 		}
-		upload := 0
-		for _, step := range j.Steps {
-			if step.Name == stepName && step.Status == "completed" && step.Conclusion == "success" {
-				upload++
+		for _, name := range append([]string{stepName}, additionalSteps...) {
+			successes := 0
+			for _, step := range j.Steps {
+				if step.Name == name && step.Status == "completed" && step.Conclusion == "success" {
+					successes++
+				}
 			}
-		}
-		if upload != 1 {
-			return origin, artifact, fmt.Errorf("missing successful upload for %s", artifactName)
+			if successes != 1 {
+				return origin, artifact, fmt.Errorf("missing successful %s for %s", name, artifactName)
+			}
 		}
 		job = j
 	}
@@ -232,11 +245,17 @@ func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName,
 }
 
 type nativeArtifactReader struct {
-	read        githubReader
-	source, tag string
+	read                    githubReader
+	source, tag, controller string
 
 	reuse    map[string]nativeReuseSource
-	attempts map[[2]int64]*nativeAttemptArtifacts
+	attempts map[nativeAttemptKey]*nativeAttemptArtifacts
+}
+
+type nativeAttemptKey struct {
+	run        int64
+	attempt    int
+	controller string
 }
 
 func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
@@ -250,16 +269,23 @@ func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOr
 	if !ok {
 		return empty, meta, fmt.Errorf("platform %s has no source", platform)
 	}
+	var controller string
 	if kind != "archive" && selection.Smoke != nil {
 		selection.Run, selection.Attempt = selection.Smoke.Run, selection.Smoke.Attempt
+		if platform == darwinARMPlatform {
+			controller = r.controller
+		}
 	}
-	key := [2]int64{selection.Run, int64(selection.Attempt)}
+	key := nativeAttemptKey{selection.Run, selection.Attempt, controller}
 	data := r.attempts[key]
 	if data == nil {
 		var err error
-		data, err = readNativeAttempt(r.read, r.source, r.tag, selection.Run, selection.Attempt)
+		data, err = readNativeAttempt(r.read, r.source, r.tag, controller, selection.Run, selection.Attempt)
 		if err != nil {
 			return empty, meta, err
+		}
+		if r.attempts == nil {
+			r.attempts = make(map[nativeAttemptKey]*nativeAttemptArtifacts)
 		}
 		r.attempts[key] = data
 	}
@@ -269,7 +295,11 @@ func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOr
 	if kind == "peer" {
 		return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), "Preserve sanitized native peer receipt only", "native-controlled-peer")
 	}
-	return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), "Upload actual smoke receipt", "smoke-"+platform)
+	var additionalSteps []string
+	if data.sha != r.source {
+		additionalSteps = []string{darwinARMStageStep, nativeSmokeStep}
+	}
+	return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), nativeSmokeUploadStep, "smoke-"+platform, additionalSteps...)
 }
 
 func nativeSmokeJob(platform string) string {
@@ -283,7 +313,7 @@ func loadNativePlatformArtifacts(read githubReader, source, tag, controller stri
 	if err := validNativeSelection(reuse); err != nil {
 		return nil, err
 	}
-	r := nativeArtifactReader{read, source, tag, reuse, make(map[[2]int64]*nativeAttemptArtifacts)}
+	r := nativeArtifactReader{read: read, source: source, tag: tag, controller: controller, reuse: reuse}
 	return r.all()
 }
 
@@ -370,7 +400,7 @@ func stageNativeOriginals(ctx context.Context, dir, source, tree, version string
 					return err
 				}
 				err := p.withArchive(meta, func(z *artifactZIP) error {
-					return extractNativeOriginal(z, sub, info.archive, input.kind, base, source, tree, input.origin, measured)
+					return extractNativeOriginal(z, sub, info.archive, input.kind, base, source, tree, input.origin, measured, false)
 				})
 				if err != nil {
 					return fmt.Errorf("%s: %w", meta.Name, err)
@@ -381,7 +411,7 @@ func stageNativeOriginals(ctx context.Context, dir, source, tree, version string
 	})
 }
 
-func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tree string, origin nativeArtifactOrigin, payloads map[string]readResult) error {
+func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tree string, origin nativeArtifactOrigin, payloads map[string]readResult, retainPayload bool) error {
 	payload := base + ".tar.gz"
 	if strings.HasPrefix(artifact, "binary-windows_") {
 		payload = base + ".zip"
@@ -396,7 +426,13 @@ func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tr
 			if member.UncompressedSize64 > publisherScratchLimit {
 				return fmt.Errorf("oversized native archive %s", name)
 			}
-			measured, err := z.copyMember(member, io.Discard)
+			var measured readResult
+			var err error
+			if retainPayload {
+				measured, err = retainNativeOriginalMember(z, dir, member)
+			} else {
+				measured, err = z.copyMember(member, io.Discard)
+			}
 			if err != nil {
 				return err
 			}
@@ -405,12 +441,7 @@ func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tr
 			if member.UncompressedSize64 > publisherJSONLimit {
 				return fmt.Errorf("oversized native row %s", name)
 			}
-			f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-			if err != nil {
-				return err
-			}
-			_, cpErr := z.copyMember(member, f)
-			if err = errors.Join(cpErr, f.Close()); err != nil {
+			if _, err := retainNativeOriginalMember(z, dir, member); err != nil {
 				return err
 			}
 			rowPresent = true
@@ -433,6 +464,15 @@ func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tr
 	}
 	payloads[payload] = *actual
 	return nil
+}
+
+func retainNativeOriginalMember(z *artifactZIP, dir string, member *zip.File) (readResult, error) {
+	f, err := os.OpenFile(filepath.Join(dir, member.Name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return readResult{}, err
+	}
+	measured, err := z.copyMember(member, f)
+	return measured, errors.Join(err, f.Close())
 }
 
 func nativeCandidateManifestMatches(manifest map[string]any, origin nativeArtifactOrigin, source, tree, name, sha string, size int64) bool {

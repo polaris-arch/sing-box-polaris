@@ -63,6 +63,10 @@ func run(args []string) error {
 		return localNative(ctx, args[1:])
 	case "collect-native-index":
 		return collectNativeIndex(args[1:])
+	case "stage-darwin-arm-smoke":
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		return stageDarwinARMSmoke(ctx, ".", args[1:])
 	case "smoke-native-index":
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()

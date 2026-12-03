@@ -3,10 +3,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-audit-${{ github.run_id }}
   cancel-in-progress: false
 env:
-  NATIVE_SOURCE_SHA: ${{ inputs.build == 'Reuse' && inputs.source_sha || '' }}
-  NATIVE_RELEASE_TAG: ${{ inputs.build == 'Reuse' && inputs.release_tag || '' }}
-  NATIVE_REUSE_SOURCES: ${{ inputs.build == 'Reuse' && inputs.reuse_sources || '' }}
-  NATIVE_POLICY_ROOT: ${{ inputs.build == 'Reuse' && format('{0}/.release-controller', github.workspace) || '' }}
+  NATIVE_SOURCE_SHA: ${{ (inputs.build == 'Reuse' || inputs.build == 'DarwinArmSmoke') && inputs.source_sha || '' }}
+  NATIVE_RELEASE_TAG: ${{ (inputs.build == 'Reuse' || inputs.build == 'DarwinArmSmoke') && inputs.release_tag || '' }}
+  NATIVE_REUSE_SOURCES: ${{ (inputs.build == 'Reuse' || inputs.build == 'DarwinArmSmoke') && inputs.reuse_sources || '' }}
+  NATIVE_POLICY_ROOT: ${{ (inputs.build == 'Reuse' || inputs.build == 'DarwinArmSmoke') && format('{0}/.release-controller', github.workspace) || '' }}
 jobs:
   source_proto:
     name: Generate only runtime protobuf source for review
@@ -159,15 +159,15 @@ jobs:
         go-version-file: release/GO_VERSION
         cache: false
     - name: Bind release version and evidence to annotated dispatch source
-      if: inputs.build != 'Reuse'
+      if: inputs.build != 'Reuse' && inputs.build != 'DarwinArmSmoke'
       id: release_source
       env:
         RELEASE_TAG: ${{ github.ref_name }}
         GH_TOKEN: ${{ github.token }}
         GOTOOLCHAIN: local
       run: go run -mod=readonly ./cmd/internal/ci release-identity --tag "$RELEASE_TAG" --github-output "$GITHUB_OUTPUT"
-    - name: Bind reuse to the frozen annotated release
-      if: inputs.build == 'Reuse'
+    - name: Bind reuse and standalone smoke to the frozen annotated release
+      if: inputs.build == 'Reuse' || inputs.build == 'DarwinArmSmoke'
       id: reuse_source
       env:
         GH_TOKEN: ${{ github.token }}
@@ -424,7 +424,10 @@ jobs:
         if-no-files-found: error
   native_smoke:
     name: Native final-package Cronet and gVisor smoke (${{ matrix.id }})
-    if: ${{ !cancelled() && !inputs.source_generate_only && !failure() && (inputs.build == 'All' || inputs.build == 'Binary') }}
+    if: >-
+      ${{ !cancelled() && !inputs.source_generate_only && !failure() &&
+        (inputs.build == 'All' || inputs.build == 'Binary' ||
+         (inputs.build == 'DarwinArmSmoke' && needs.calculate_version.result == 'success')) }}
     permissions:
       contents: read
       actions: read
@@ -436,15 +439,25 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON('{"include":[{"id":"linux-amd64-purego","runner":"ubuntu-24.04","artifact":"binary-linux_amd64-purego"},{"id":"linux-arm64-purego","runner":"ubuntu-24.04-arm","artifact":"binary-linux_arm64-purego"},{"id":"windows-amd64","runner":"windows-2025","artifact":"binary-windows_amd64"},{"id":"darwin-amd64","runner":"macos-15-intel","artifact":"binary-darwin_amd64"},{"id":"darwin-arm64","runner":"macos-15","artifact":"binary-darwin_arm64"}]}') }}
+      matrix: >-
+        ${{ inputs.build == 'DarwinArmSmoke' && fromJSON('{"include":[{"id":"darwin-arm64","runner":"macos-26","artifact":"binary-darwin_arm64"}]}') ||
+          fromJSON('{"include":[{"id":"linux-amd64-purego","runner":"ubuntu-24.04","artifact":"binary-linux_amd64-purego"},{"id":"linux-arm64-purego","runner":"ubuntu-24.04-arm","artifact":"binary-linux_arm64-purego"},{"id":"windows-amd64","runner":"windows-2025","artifact":"binary-windows_amd64"},{"id":"darwin-amd64","runner":"macos-15-intel","artifact":"binary-darwin_amd64"},{"id":"darwin-arm64","runner":"macos-15","artifact":"binary-darwin_arm64"}]}') }}
     steps:
     - name: Checkout
       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       with:
+        ref: ${{ inputs.build == 'DarwinArmSmoke' && inputs.source_sha || github.sha }}
+        fetch-depth: ${{ inputs.build == 'DarwinArmSmoke' && '0' || '1' }}
+        persist-credentials: false
+    - name: Checkout reviewed archive reuse tools
+      if: inputs.build == 'DarwinArmSmoke'
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
         ref: ${{ github.sha }}
-        fetch-depth: 1
+        path: .release-controller
         persist-credentials: false
     - name: Download exact same-run native archive
+      if: inputs.build != 'DarwinArmSmoke'
       uses: actions/download-artifact@v5
       with:
         name: ${{ matrix.artifact }}
@@ -452,18 +465,33 @@ jobs:
     - name: Setup source-owned Go for native validation
       uses: actions/setup-go@v5
       with:
-        go-version-file: release/GO_VERSION
+        go-version-file: ${{ inputs.build == 'DarwinArmSmoke' && '.release-controller/release/GO_VERSION' || 'release/GO_VERSION' }}
         cache: false
     - name: Build the CI tool for native validation
+      if: inputs.build != 'DarwinArmSmoke'
       env:
         GOTOOLCHAIN: local
       run: go build -mod=readonly -o "${{ runner.temp }}/polaris-ci${{ runner.os == 'Windows' && '.exe' || '' }}" ./cmd/internal/ci
+    - name: Build the reviewed Darwin ARM smoke tools
+      if: inputs.build == 'DarwinArmSmoke'
+      shell: bash
+      env:
+        GOTOOLCHAIN: local
+      run: go -C "$NATIVE_POLICY_ROOT" build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
+    - name: Stage exact frozen Darwin ARM64 archive
+      if: inputs.build == 'DarwinArmSmoke'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EXPECTED_RELEASE_TAG_OBJECT: ${{ needs.calculate_version.outputs.tag_object }}
+      run: '"$RUNNER_TEMP/polaris-ci" stage-darwin-arm-smoke "$RUNNER_TEMP/polaris-arm-smoke-original"'
     - name: Execute final-package Cronet smoke
       shell: bash
       env:
         GOTOOLCHAIN: local
+        NATIVE_SMOKE_DIR: ${{ inputs.build == 'DarwinArmSmoke' && format('{0}/polaris-arm-smoke-original', runner.temp) || 'native' }}
       run: |
-        "$RUNNER_TEMP/polaris-ci${{ runner.os == 'Windows' && '.exe' || '' }}" smoke-native-index native
+        "$RUNNER_TEMP/polaris-ci${{ runner.os == 'Windows' && '.exe' || '' }}" smoke-native-index "$NATIVE_SMOKE_DIR"
     - name: Acquire exact same-run Linux artifact metadata without native execution
       if: matrix.id == 'linux-amd64-purego'
       timeout-minutes: 3
@@ -492,8 +520,12 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: smoke-${{ matrix.id }}
-        path: native/native-row-*.json
+        path: ${{ inputs.build == 'DarwinArmSmoke' && format('{0}/polaris-arm-smoke-original/native-row-*.json', runner.temp) || 'native/native-row-*.json' }}
         if-no-files-found: error
+    - name: Remove staged Darwin ARM64 original
+      if: always() && inputs.build == 'DarwinArmSmoke'
+      shell: bash
+      run: rm -rf -- "${RUNNER_TEMP:?}/polaris-arm-smoke-original"
   native_index:
     name: Assemble native index and source/legal sidecars
     if: >-
@@ -585,7 +617,7 @@ jobs:
     - build_windows
     - native_smoke
     - native_index
-    if: ${{ always() && (inputs.build == 'All' || inputs.build == 'Reuse') && !inputs.source_generate_only }}
+    if: ${{ !cancelled() && needs.native_index.result == 'success' && (inputs.build == 'All' || inputs.build == 'Reuse') && !inputs.source_generate_only }}
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
@@ -638,14 +670,15 @@ jobs:
         - Source
         - Binary
         - Reuse
+        - DarwinArmSmoke
       source_sha:
-        description: 'Reuse only: exact frozen release source commit'
+        description: 'Reuse or DarwinArmSmoke: exact frozen release source commit'
         type: string
       release_tag:
-        description: 'Reuse only: existing annotated release tag bound to source_sha'
+        description: 'Reuse or DarwinArmSmoke: existing annotated release tag bound to source_sha'
         type: string
       reuse_sources:
-        description: 'Reuse only: JSON map selecting run and attempt for all five native platforms and their smoke receipts'
+        description: 'Reuse: native source roster. DarwinArmSmoke reads only its darwin-arm64 archive selection.'
         type: string
 permissions:
   contents: read

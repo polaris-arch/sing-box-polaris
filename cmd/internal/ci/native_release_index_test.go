@@ -475,6 +475,9 @@ func TestNativeReuseBindsAttemptJobAndOriginalArtifact(t *testing.T) {
 	if o, err := pick(); err != nil || o.ArtifactID != 101 || o.RunAttempt != 2 || o.JobID != 12 {
 		t.Fatalf("real retried job not selected: %v %v", o, err)
 	}
+	if _, _, err := data.selectArtifact(42, 2, job.Name, "Upload actual smoke receipt", older.Name, darwinARMStageStep); err == nil {
+		t.Fatal("accepted a controller smoke without a successful original archive staging step")
+	}
 	data.artifacts = append(data.artifacts, newer)
 	if _, err := pick(); err == nil {
 		t.Fatal("accepted two ZIPs in one producer window")
