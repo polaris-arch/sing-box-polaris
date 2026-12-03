@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,7 +46,10 @@ type nativePlatformOrigins map[string]nativePlatformArtifacts
 
 const (
 	darwinARMPlatform     = "darwin-arm64"
+	darwinARMBuildJob     = "Build Darwin binaries (arm64, xcode-27)"
+	darwinARMBuildStep    = "Checkout reviewed Darwin ARM build tools"
 	darwinARMStageStep    = "Stage exact frozen Darwin ARM64 archive"
+	nativeSmokeDownload   = "Download exact same-run native archive"
 	nativeSmokeStep       = "Execute final-package Cronet smoke"
 	nativeSmokeUploadStep = "Upload actual smoke receipt"
 )
@@ -108,11 +112,14 @@ func nativeProductCheckout(root string) (string, error) {
 		source = os.Getenv("GITHUB_SHA")
 		return source, verifyProducerCheckout(root, source)
 	}
-	controller := os.Getenv("GITHUB_SHA")
-	_, err := parseNativeReuseSources(os.Getenv("NATIVE_REUSE_SOURCES"))
-	if err != nil {
+	if _, err := parseNativeReuseSources(os.Getenv("NATIVE_REUSE_SOURCES")); err != nil {
 		return "", err
 	}
+	return nativeFrozenCheckout(root, source)
+}
+
+func nativeFrozenCheckout(root, source string) (string, error) {
+	controller := os.Getenv("GITHUB_SHA")
 	if !sourceCommit.MatchString(source) || !sourceCommit.MatchString(controller) {
 		return "", fmt.Errorf("invalid native source or controller SHA")
 	}
@@ -158,6 +165,7 @@ type nativeAttemptArtifacts struct {
 	start     time.Time
 	jobs      []nativeRemoteJob
 	artifacts []publisherArtifactMetadata
+	succeeded bool
 }
 
 func readNativeAttempt(read githubReader, source, tag, controller string, runID int64, attempt int) (*nativeAttemptArtifacts, error) {
@@ -174,7 +182,7 @@ func readNativeAttempt(read githubReader, source, tag, controller string, runID 
 	start, err := time.Parse(time.RFC3339, run.RunStartedAt)
 	frozen := run.HeadSHA == source && run.Branch == tag
 	standalone := controller != "" && controller != source && run.HeadSHA == controller && run.Branch != "" &&
-		run.Branch != tag && run.Status == "completed" && run.Conclusion == "success"
+		run.Branch != tag && run.Status == "completed" && run.Conclusion != ""
 	if err != nil || run.ID != runID || run.Attempt != attempt || run.Repository.ID != run.HeadRepository.ID || strconv.FormatInt(run.Repository.ID, 10) != repositoryID ||
 		run.Path != nativeBuildWorkflow || run.Event != "workflow_dispatch" || (!frozen && !standalone) {
 		return nil, fmt.Errorf("native attempt %d/%d does not identify the requested frozen source or reviewed smoke controller", runID, attempt)
@@ -187,7 +195,7 @@ func readNativeAttempt(read githubReader, source, tag, controller string, runID 
 	if err != nil {
 		return nil, err
 	}
-	return &nativeAttemptArtifacts{run.HeadSHA, start, jobs, artifacts}, nil
+	return &nativeAttemptArtifacts{run.HeadSHA, start, jobs, artifacts, run.Conclusion == "success"}, nil
 }
 
 func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName, stepName, artifactName string, additionalSteps ...string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
@@ -269,12 +277,13 @@ func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOr
 	if !ok {
 		return empty, meta, fmt.Errorf("platform %s has no source", platform)
 	}
+	separateSmoke := selection.Smoke != nil
 	var controller string
-	if kind != "archive" && selection.Smoke != nil {
+	if platform == darwinARMPlatform {
+		controller = r.controller
+	}
+	if kind != "archive" && separateSmoke {
 		selection.Run, selection.Attempt = selection.Smoke.Run, selection.Smoke.Attempt
-		if platform == darwinARMPlatform {
-			controller = r.controller
-		}
 	}
 	key := nativeAttemptKey{selection.Run, selection.Attempt, controller}
 	data := r.attempts[key]
@@ -289,15 +298,29 @@ func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOr
 		}
 		r.attempts[key] = data
 	}
+	alternateBuild := platform == darwinARMPlatform && slices.ContainsFunc(data.jobs, func(job nativeRemoteJob) bool {
+		return job.Name == darwinARMBuildJob
+	})
 	if kind == "archive" {
+		if data.sha != r.source || alternateBuild {
+			return data.selectArtifact(selection.Run, selection.Attempt, darwinARMBuildJob, "Upload artifact", job.archive,
+				darwinARMBuildStep, "Build", "Seal Darwin native candidate before archive", "Collect actual native archive receipt")
+		}
 		return data.selectArtifact(selection.Run, selection.Attempt, job.build, "Upload artifact", job.archive)
 	}
 	if kind == "peer" {
 		return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), "Preserve sanitized native peer receipt only", "native-controlled-peer")
 	}
 	var additionalSteps []string
-	if data.sha != r.source {
-		additionalSteps = []string{darwinARMStageStep, nativeSmokeStep}
+	if data.sha != r.source || (!separateSmoke && alternateBuild) {
+		if !data.succeeded {
+			return empty, meta, fmt.Errorf("reviewed Darwin ARM smoke attempt did not succeed")
+		}
+		archiveStep := nativeSmokeDownload
+		if separateSmoke {
+			archiveStep = darwinARMStageStep
+		}
+		additionalSteps = []string{archiveStep, nativeSmokeStep}
 	}
 	return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), nativeSmokeUploadStep, "smoke-"+platform, additionalSteps...)
 }

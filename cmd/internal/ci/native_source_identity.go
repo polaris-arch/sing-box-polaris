@@ -71,7 +71,22 @@ func nativeLocalReplacements(root, source string, goMod []byte, readGit gitSourc
 
 func nativeCollectorSource(root string) (map[string]any, error) {
 	source := os.Getenv("GITHUB_SHA")
-	if err := verifyProducerCheckout(root, source); err != nil {
+	if frozen := os.Getenv("NATIVE_SOURCE_SHA"); frozen != "" && os.Getenv("GITHUB_JOB") == "build_darwin" {
+		if os.Getenv("NATIVE_OS") != "darwin" || os.Getenv("NATIVE_ARCH") != "arm64" {
+			return nil, fmt.Errorf("alternate native archive producer is limited to Darwin ARM64")
+		}
+		var err error
+		if source, err = nativeFrozenCheckout(root, frozen); err != nil {
+			return nil, err
+		}
+		tagObject := os.Getenv("EXPECTED_RELEASE_TAG_OBJECT")
+		if !sourceCommit.MatchString(tagObject) {
+			return nil, fmt.Errorf("Darwin ARM archive requires the preflight tag object")
+		}
+		if _, err := verifyCheckoutTag(root, os.Getenv("NATIVE_RELEASE_TAG"), source, tagObject, githubJSON); err != nil {
+			return nil, err
+		}
+	} else if err := verifyProducerCheckout(root, source); err != nil {
 		return nil, err
 	}
 	tree, err := git(root, "rev-parse", "HEAD^{tree}")

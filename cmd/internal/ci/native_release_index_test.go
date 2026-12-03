@@ -456,7 +456,7 @@ func TestNativeReuseBindsAttemptJobAndOriginalArtifact(t *testing.T) {
 	newer := older
 	newer.ID = 101
 	newer.CreatedAt = started.Add(4 * time.Hour).Format(time.RFC3339)
-	data := nativeAttemptArtifacts{source, started, []nativeRemoteJob{job}, []publisherArtifactMetadata{newer, older}}
+	data := nativeAttemptArtifacts{sha: source, start: started, jobs: []nativeRemoteJob{job}, artifacts: []publisherArtifactMetadata{newer, older}}
 	pick := func() (nativeArtifactOrigin, error) {
 		o, _, e := data.selectArtifact(42, data.jobs[0].Attempt, job.Name, "Upload actual smoke receipt", older.Name)
 		return o, e
@@ -510,6 +510,81 @@ func TestNativeReuseSelectsAllFiveAndAllowsSeparateSmoke(t *testing.T) {
 		if _, err := parseNativeReuseSources(bad); err == nil {
 			t.Fatalf("accepted invalid selection %s", bad)
 		}
+	}
+}
+
+func TestNativeReuseBindsDarwinARMAlternateBuildAndSameRunSmoke(t *testing.T) {
+	source, controller := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	const run, attempt = 42, 1
+	started := time.Date(2026, 12, 2, 21, 0, 0, 0, time.UTC)
+	makeJob := func(id int64, name string, minutes int, steps ...string) nativeRemoteJob {
+		job := nativeRemoteJob{ID: id, Name: name, Run: run, Attempt: attempt, SHA: controller, Status: "completed",
+			Conclusion: "success", Started: started.Add(time.Duration(minutes) * time.Minute), Completed: started.Add(time.Duration(minutes+2) * time.Minute)}
+		for _, step := range steps {
+			job.Steps = append(job.Steps, struct{ Name, Status, Conclusion string }{step, "completed", "success"})
+		}
+		return job
+	}
+	makeArtifact := func(id int64, name string, minutes int) publisherArtifactMetadata {
+		expired := false
+		artifact := publisherArtifactMetadata{ID: id, Name: name, Size: 100, Expired: &expired,
+			Digest: "sha256:" + strings.Repeat("b", 64), CreatedAt: started.Add(time.Duration(minutes) * time.Minute).Format(time.RFC3339)}
+		artifact.WorkflowRun.ID, artifact.WorkflowRun.HeadSHA = run, controller
+		return artifact
+	}
+	archive := makeArtifact(21, "binary-darwin_arm64", 2)
+	smoke := makeArtifact(22, "smoke-darwin-arm64", 5)
+	data := &nativeAttemptArtifacts{sha: controller, start: started, succeeded: true, artifacts: []publisherArtifactMetadata{archive, smoke}, jobs: []nativeRemoteJob{
+		makeJob(11, darwinARMBuildJob, 1, "Upload artifact", darwinARMBuildStep, "Build", "Seal Darwin native candidate before archive", "Collect actual native archive receipt"),
+		makeJob(12, nativeSmokeJob(darwinARMPlatform), 4, nativeSmokeUploadStep, nativeSmokeDownload, nativeSmokeStep),
+	}}
+	reuse := map[string]nativeReuseSource{darwinARMPlatform: {Run: run, Attempt: attempt}, "darwin-amd64": {Run: run, Attempt: attempt}}
+	reader := nativeArtifactReader{source: source, controller: controller, reuse: reuse,
+		attempts: map[nativeAttemptKey]*nativeAttemptArtifacts{{run, attempt, controller}: data},
+		read:     func(string, any) error { return fmt.Errorf("no admitted attempt") }}
+	for kind, want := range map[string]int64{"archive": archive.ID, "smoke": smoke.ID} {
+		origin, _, err := reader.platform(darwinARMPlatform, kind)
+		if err != nil || origin.ArtifactID != want || origin.WorkflowCommit != controller {
+			t.Fatalf("alternate Darwin ARM %s = %v, %v", kind, origin, err)
+		}
+	}
+	reader.source = controller
+	for kind, want := range map[string]int64{"archive": archive.ID, "smoke": smoke.ID} {
+		origin, _, err := reader.platform(darwinARMPlatform, kind)
+		if err != nil || origin.ArtifactID != want {
+			t.Fatalf("same-revision alternate Darwin ARM %s = %v, %v", kind, origin, err)
+		}
+	}
+	reader.source = source
+	if _, _, err := reader.platform("darwin-amd64", "archive"); err == nil {
+		t.Fatal("controller origin was admitted for Darwin x64")
+	}
+	data.succeeded = false
+	if _, _, err := reader.platform(darwinARMPlatform, "smoke"); err == nil {
+		t.Fatal("accepted controller smoke from an unsuccessful attempt")
+	}
+	reuse[darwinARMPlatform] = nativeReuseSource{Run: run, Attempt: attempt, Smoke: &nativeRunAttempt{Run: 43, Attempt: 2}}
+	if origin, _, err := reader.platform(darwinARMPlatform, "archive"); err != nil || origin.ArtifactID != archive.ID {
+		t.Fatalf("could not keep the successful archive and select a later smoke: %v, %v", origin, err)
+	}
+	laterJob := makeJob(13, nativeSmokeJob(darwinARMPlatform), 10, nativeSmokeUploadStep, darwinARMStageStep, nativeSmokeStep)
+	laterJob.Run, laterJob.Attempt = 43, 2
+	laterSmoke := makeArtifact(23, smoke.Name, 11)
+	laterSmoke.WorkflowRun.ID = 43
+	reader.attempts[nativeAttemptKey{43, 2, controller}] = &nativeAttemptArtifacts{sha: controller, start: started,
+		succeeded: true, jobs: []nativeRemoteJob{laterJob}, artifacts: []publisherArtifactMetadata{laterSmoke}}
+	if origin, _, err := reader.platform(darwinARMPlatform, "smoke"); err != nil || origin.ArtifactID != laterSmoke.ID {
+		t.Fatalf("later smoke did not use the reviewed controller: %v, %v", origin, err)
+	}
+	reuse[darwinARMPlatform] = nativeReuseSource{Run: run, Attempt: attempt}
+	data.succeeded = true
+	data.jobs[0].Steps[1].Conclusion = "skipped"
+	if _, _, err := reader.platform(darwinARMPlatform, "archive"); err == nil {
+		t.Fatal("accepted alternate archive without the reviewed build tools")
+	}
+	data.jobs[1].Steps[1].Name = darwinARMStageStep
+	if _, _, err := reader.platform(darwinARMPlatform, "smoke"); err == nil {
+		t.Fatal("accepted a smoke that did not download the same-run archive")
 	}
 }
 

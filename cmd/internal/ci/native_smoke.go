@@ -43,7 +43,7 @@ type nativeSmokeExecution struct {
 }
 
 func stageDarwinARMSmoke(ctx context.Context, root string, args []string) (err error) {
-	if len(args) != 1 || os.Getenv("NATIVE_SOURCE_SHA") == "" || os.Getenv("NATIVE_SOURCE_SHA") == os.Getenv("GITHUB_SHA") {
+	if len(args) != 1 || os.Getenv("NATIVE_SOURCE_SHA") == "" {
 		return fmt.Errorf("standalone Darwin ARM smoke requires a frozen source and a staging directory")
 	}
 	source, err := nativeProductCheckout(root)
@@ -70,7 +70,7 @@ func stageDarwinARMSmoke(ctx context.Context, root string, args []string) (err e
 	if err != nil {
 		return err
 	}
-	reader := nativeArtifactReader{read: read, source: source, tag: tag, reuse: reuse}
+	reader := nativeArtifactReader{read: read, source: source, tag: tag, controller: os.Getenv("GITHUB_SHA"), reuse: reuse}
 	origin, metadata, err := reader.platform(darwinARMPlatform, "archive")
 	if err != nil {
 		return err
