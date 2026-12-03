@@ -37,7 +37,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
-    if: github.repository == 'polaris-arch/sing-box-polaris' && github.repository_id == '1421657509'
+    if: >-
+      github.repository == 'polaris-arch/sing-box-polaris' && github.repository_id == '1421657509' &&
+      (inputs.mode != 'publish' || vars.POLARIS_GITHUB_PUBLISH_ENABLED != 'true')
     permissions:
       contents: read
       actions: read
@@ -85,8 +87,10 @@ jobs:
           github-release-audit
         if-no-files-found: warn
   publish:
-    needs: validate
-    if: inputs.mode == 'publish' && vars.POLARIS_GITHUB_PUBLISH_ENABLED == 'true'
+    # The publisher checks the reviewed proposal and the actual bytes before release writes.
+    if: >-
+      github.repository == 'polaris-arch/sing-box-polaris' && github.repository_id == '1421657509' &&
+      inputs.mode == 'publish' && vars.POLARIS_GITHUB_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
