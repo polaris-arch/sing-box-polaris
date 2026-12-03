@@ -2,6 +2,7 @@ package route
 
 import (
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	R "github.com/sagernet/sing-box/route/rule"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -55,6 +56,8 @@ func RuntimeRequirementsFor(options option.RouteOptions, dns option.DNSOptions) 
 		result.Process = result.Process || metadata.ContainsProcessRule
 		result.WIFI = result.WIFI || metadata.ContainsWIFIRule
 	}
+	// PacketTunnel has no source-app identity, including after a rule-set update.
+	result.Process = result.Process && !C.IsIos
 	return result
 }
 

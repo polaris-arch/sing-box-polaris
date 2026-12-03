@@ -9,8 +9,10 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 )
 
 type runtimeProcessFixture struct {
@@ -140,5 +142,29 @@ func TestRuntimeProcessCleanupFailureRemainsVisible(t *testing.T) {
 	}
 	if err := scope.Close(); !errors.Is(err, failure) {
 		t.Fatal("cleanup failure hidden", err)
+	}
+}
+
+func TestProcessRequirementsFollowOwnerAvailability(t *testing.T) {
+	var explicit option.RouteOptions
+	explicit.FindProcess = true
+	var source option.RuleSet
+	var predicate option.HeadlessRule
+	predicate.Type = C.RuleTypeDefault
+	predicate.DefaultOptions.ProcessName = []string{"worker"}
+	source.InlineOptions.Rules = []option.HeadlessRule{predicate}
+	for _, cfg := range []option.RouteOptions{explicit, {RuleSet: []option.RuleSet{source}}} {
+		if RuntimeRequirementsFor(cfg, option.DNSOptions{}).Process == C.IsIos {
+			t.Fatal("native preparation disagrees with platform availability")
+		}
+	}
+	router := &Router{needFindProcess: true}
+	if router.NeedFindProcess() == C.IsIos {
+		t.Fatal("unexpected explicit process lookup")
+	}
+	router.needFindProcess = false
+	router.ruleSetNeedFindProcess.Store(true)
+	if router.NeedFindProcess() == C.IsIos {
+		t.Fatal("unexpected lookup after rule-set update")
 	}
 }

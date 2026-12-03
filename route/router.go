@@ -235,29 +235,33 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if !r.runtimeLeaf {
 			r.network.Initialize(r.ruleSets)
 		}
-		if !r.immutableRuleSets {
-			for _, ruleSet := range r.ruleSets {
-				callback := ruleSet.RegisterCallback(func(adapter.RuleSet) { r.updateRuleSetNeedFindProcess() })
-				scope.Add(func() error { ruleSet.UnregisterCallback(callback); return nil })
-			}
-		}
-		r.updateRuleSetNeedFindProcess()
-		if (r.NeedFindProcess() || r.hasUpdatableRuleSet && !r.immutableRuleSets) && r.processSearcher == nil {
-			// A candidate may provision its first process rule privately. Borrowed
-			// stable searchers are never replaced or registered for leaf cleanup.
-			ownerScope := platformScope
-			if r.runtimeLeaf {
-				ownerScope = scope
-			}
-			monitor.Start("initialize process searcher")
-			err := r.initializeProcessSearcher(ownerScope, process.NewSearcher)
-			monitor.Finish()
-			if err != nil {
-				if r.runtimeLeaf {
-					return E.Cause(err, "initialize runtime process searcher")
+		// PacketTunnel cannot identify the process behind a packet. Rule-set
+		// refresh and other platform observers still run normally.
+		if !C.IsIos {
+			if !r.immutableRuleSets {
+				for _, ruleSet := range r.ruleSets {
+					callback := ruleSet.RegisterCallback(func(adapter.RuleSet) { r.updateRuleSetNeedFindProcess() })
+					scope.Add(func() error { ruleSet.UnregisterCallback(callback); return nil })
 				}
-				if err != os.ErrInvalid {
-					r.logger.Warn(E.Cause(err, "create process searcher"))
+			}
+			r.updateRuleSetNeedFindProcess()
+			if (r.NeedFindProcess() || r.hasUpdatableRuleSet && !r.immutableRuleSets) && r.processSearcher == nil {
+				// A candidate may provision its first process rule privately. Borrowed
+				// stable searchers are never replaced or registered for leaf cleanup.
+				ownerScope := platformScope
+				if r.runtimeLeaf {
+					ownerScope = scope
+				}
+				monitor.Start("initialize process searcher")
+				err := r.initializeProcessSearcher(ownerScope, process.NewSearcher)
+				monitor.Finish()
+				if err != nil {
+					if r.runtimeLeaf {
+						return E.Cause(err, "initialize runtime process searcher")
+					}
+					if err != os.ErrInvalid {
+						r.logger.Warn(E.Cause(err, "create process searcher"))
+					}
 				}
 			}
 		}
@@ -304,7 +308,7 @@ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
 }
 
 func (r *Router) NeedFindProcess() bool {
-	return r.needFindProcess || r.ruleSetNeedFindProcess.Load()
+	return !C.IsIos && (r.needFindProcess || r.ruleSetNeedFindProcess.Load())
 }
 
 func (r *Router) updateRuleSetNeedFindProcess() {

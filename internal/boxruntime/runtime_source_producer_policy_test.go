@@ -358,20 +358,36 @@ func TestRuntimeSourceProducerRefreshAfterFirstPrivateNeighborPublicCommit(t *te
 	}
 }
 
-func TestRuntimeSourceProducerRejectsNewMaterializedPlatformDemand(t *testing.T) {
-	for _, rules := range []string{
-		"[{\"process_name\":[\"new-process\"]}]",
-		"[{\"type\":\"logical\",\"mode\":\"and\",\"rules\":[{\"wifi_ssid\":[\"new-ssid\"]}]}]",
+func TestRuntimeSourceProducerChecksNewMaterializedPlatformDemand(t *testing.T) {
+	for _, tc := range []struct {
+		rules      string
+		needsOwner bool
+	}{
+		{`[{"process_name":["new-process"]},{"domain":["kept.example"]}]`, !C.IsIos},
+		{`[{"type":"logical","mode":"and","rules":[{"wifi_ssid":["new-ssid"]}]}]`, true},
 	} {
-		t.Run(rules, func(t *testing.T) {
+		t.Run(tc.rules, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "sites.json")
 			accepted := runtimeTestSourceBytes("accepted.example")
 			r3SourceWrite(t, path, accepted)
-			f := r3SourceFixture(t, r3SourceCanaryConfig(t, runtimeTestLocalConfig(path)), nil, nil, false)
+			committed := make(chan RuntimeIdentity, 2)
+			f := r3SourceFixture(t, r3SourceCanaryConfig(t, runtimeTestLocalConfig(path)), nil, func(id RuntimeIdentity, _ []byte) error { committed <- id; return nil }, true)
 			producer := runtimeTestProducer(t, f)
 			before := f.identity()
 			canonical := r3SourceCanonical(f)
-			r3SourceWrite(t, path, []byte("{\"version\":3,\"rules\":"+rules+"}"))
+			r3SourceWrite(t, path, []byte("{\"version\":3,\"rules\":"+tc.rules+"}"))
+			if !tc.needsOwner {
+				producer.signal()
+				r3SourceCommit(t, committed, before.Revision+1)
+				r3SourceSettled(t, f)
+				lease, next := f.acquire(t)
+				defer lease.Release()
+				set, found := next.router.RuleSet("sites")
+				if f.box.Router().NeedFindProcess() || !found || !set.Match(&adapter.InboundContext{Domain: "kept.example"}) || set.Match(&adapter.InboundContext{Domain: "absent.example"}) {
+					t.Fatal("published mixed set changed domain matching or requested process ownership")
+				}
+				return
+			}
 			plan, err := producer.planSourceRefresh(context.Background(), before, canonical)
 			if err != nil || plan.Applicable || !r3SourceHasProblem(plan, "SOURCE_REFRESH_REQUIRES_CONFIRMATION") {
 				t.Fatal("source bytes acquired new native lookup authority", plan, err)

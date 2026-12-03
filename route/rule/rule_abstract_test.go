@@ -146,3 +146,37 @@ func TestAbstractLogicalRule_And_WithRuleSetInvert(t *testing.T) {
 		})
 	}
 }
+
+func TestUnavailableProcessRuleSetNeverProvesInverse(t *testing.T) {
+	owner := headlessDefaultRule(t, func(r *abstractDefaultRule) {
+		addOtherItem(r, NewProcessItem([]string{"worker"}))
+	})
+	domain := headlessDefaultRule(t, func(r *abstractDefaultRule) {
+		addDestinationAddressItem(t, r, []string{"known.example"}, nil)
+	})
+	for _, candidate := range []struct {
+		name         string
+		set          adapter.RuleSet
+		invert       bool
+		known, other bool
+	}{
+		{"mixed", newLocalRuleSetForTest("mixed", owner, domain), false, true, false},
+		{"inverted mixed", newRemoteRuleSetForTest("mixed", owner, domain), true, false, !C.IsIos},
+		{"inverted single", newLocalRuleSetForTest("owner", owner), true, !C.IsIos, !C.IsIos},
+		{"inverse logical", newLocalRuleSetForTest("logic", headlessLogicalRule(C.LogicalTypeAnd, true, owner, domain)), false, !C.IsIos, true},
+	} {
+		t.Run(candidate.name, func(t *testing.T) {
+			build := func(r *abstractDefaultRule) {
+				r.invert = candidate.invert
+				addRuleSetItem(r, &RuleSetItem{setList: []adapter.RuleSet{candidate.set}})
+			}
+			for _, matcher := range []adapter.HeadlessRule{routeRuleForTest(build), dnsRuleForTest(build)} {
+				for input, expected := range map[string]bool{"known.example": candidate.known, "other.example": candidate.other} {
+					metadata := testMetadata(input)
+					require.Equal(t, expected, matcher.Match(&metadata), input)
+					require.False(t, metadata.OwnerPredicateInverted)
+				}
+			}
+		})
+	}
+}

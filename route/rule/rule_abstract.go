@@ -55,6 +55,10 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 	if len(r.allItems) == 0 {
 		return true
 	}
+	if C.IsIos && r.invert {
+		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
+		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
+	}
 	matched := r.matchInner(metadata)
 	if r.invert {
 		if !matched {
@@ -68,10 +72,8 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 
 func (r *abstractDefaultRule) matchInner(metadata *adapter.InboundContext) bool {
 	groups := r.evaluateGroups(metadata)
-	for _, item := range r.items {
-		if !item.Match(metadata) {
-			return false
-		}
+	if !r.matchItems(metadata) {
+		return false
 	}
 	if r.ruleSetItem != nil {
 		return r.ruleSetItem.matchWithOuterGroups(metadata, groups)
@@ -81,12 +83,30 @@ func (r *abstractDefaultRule) matchInner(metadata *adapter.InboundContext) bool 
 
 func (r *abstractDefaultRule) evaluateForMerge(metadata *adapter.InboundContext) (ruleGroupMatch, bool) {
 	groups := r.evaluateGroups(metadata)
-	for _, item := range r.items {
-		if !item.Match(metadata) {
-			return ruleGroupMatch{}, false
-		}
+	if !r.matchItems(metadata) {
+		return ruleGroupMatch{}, false
 	}
 	return groups, true
+}
+
+func (r *abstractDefaultRule) matchItems(metadata *adapter.InboundContext) bool {
+	for _, item := range r.items {
+		if C.IsIos {
+			switch item.(type) {
+			case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem, *PackageNameItem, *PackageNameRegexItem, *UserItem, *UserIdItem:
+				// The lower bound of an unknown predicate is false. Under negation
+				// evaluate its upper bound instead, so NOT unknown cannot match.
+				if !metadata.OwnerPredicateInverted {
+					return false
+				}
+				continue
+			}
+		}
+		if !item.Match(metadata) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *abstractDefaultRule) destinationIPCIDRMatchesSource(metadata *adapter.InboundContext) bool {
@@ -196,6 +216,10 @@ func (r *abstractLogicalRule) Close() error {
 }
 
 func (r *abstractLogicalRule) Match(metadata *adapter.InboundContext) bool {
+	if C.IsIos && r.invert {
+		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
+		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
+	}
 	var (
 		matched        bool
 		deferredGroups uint8
