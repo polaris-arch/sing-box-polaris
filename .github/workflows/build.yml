@@ -527,7 +527,7 @@ jobs:
         persist-credentials: false
     - uses: actions/setup-go@v5
       with:
-        go-version: '1.27.4'
+        go-version-file: ${{ inputs.build == 'Reuse' && '.release-controller/release/GO_VERSION' || 'release/GO_VERSION' }}
         cache: false
     - name: Download exact native scope binary-linux_*
       if: inputs.build != 'Reuse'
@@ -604,7 +604,7 @@ jobs:
         persist-credentials: false
     - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
-        go-version-file: release/GO_VERSION
+        go-version-file: ${{ inputs.build == 'Reuse' && '.release-controller/release/GO_VERSION' || 'release/GO_VERSION' }}
         cache: false
     - name: Record exact completed scope
       run: |
