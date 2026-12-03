@@ -400,10 +400,15 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 	notes := "GitHub-only unsigned native core prerelease from " + p.source + ".\n\n" +
 		"sing-box-polaris is a derivative of the fixed SagerNet upstream, not an official SagerNet release. Original authors and license texts are retained. The validated native asset index is attached to this release. The producer inventory, corresponding source bundle and publication mapping remain in the publisher Actions audit artifact.\n\n" +
 		"Audit: https://github.com/" + repository + "/actions/runs/" + os.Getenv("GITHUB_RUN_ID")
+	if err := p.requireTag("tag changed before draft creation"); err != nil {
+		return err
+	}
 	p.storage.record(map[string]any{"phase": "draft", "remoteWriteState": "draft-create-outcome-unknown"})
 	var release publisherRelease
+	// The annotated tag already exists and binds the product. Sending a target
+	// SHA can require unrelated workflow permissions for a non-default branch.
 	if err := publisherWriteRelease(p.ctx, "POST", releasesPath, map[string]any{
-		"tag_name": p.tag, "target_commitish": p.source, "name": p.tag, "body": notes, "draft": true, "prerelease": true,
+		"tag_name": p.tag, "name": p.tag, "body": notes, "draft": true, "prerelease": true,
 	}, &release); err != nil {
 		return err
 	}
@@ -411,6 +416,9 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 		return fmt.Errorf("draft creation response did not confirm the requested release")
 	}
 	p.storage.record(map[string]any{"phase": "upload", "remoteWriteState": "draft-created", "releaseId": release.ID})
+	if err := p.requireTag("tag changed during draft creation; retained as draft"); err != nil {
+		return err
+	}
 	if err := p.uploadAssets(actual, func(name, filename string) error {
 		if err := p.requireTag("tag changed before upload; retained as draft"); err != nil {
 			return err
@@ -460,10 +468,10 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 		}
 		seen[asset.Name] = true
 	}
-	if err := p.requireTag("tag changed; retained as draft"); err != nil {
+	if err := p.checkReleaseListing(release.ID); err != nil {
 		return err
 	}
-	if err := p.checkReleaseListing(release.ID); err != nil {
+	if err := p.requireTag("tag changed; retained as draft"); err != nil {
 		return err
 	}
 	if err := p.ctx.Err(); err != nil {
@@ -471,7 +479,7 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 	}
 	p.storage.record(map[string]any{"phase": "finalize", "remoteWriteState": "finalization-outcome-unknown"})
 	var finalized publisherRelease
-	err = publisherWriteRelease(p.ctx, "PATCH", releasePath, map[string]any{"draft": false, "make_latest": "false"}, &finalized)
+	err = publisherWriteRelease(p.ctx, "PATCH", releasePath, map[string]any{"draft": false, "prerelease": true, "make_latest": "false"}, &finalized)
 	if err == nil && (!finalized.hasIdentity(release.ID, p.tag) || finalized.Draft == nil || *finalized.Draft) {
 		err = fmt.Errorf("finalization response did not confirm the requested release")
 	}

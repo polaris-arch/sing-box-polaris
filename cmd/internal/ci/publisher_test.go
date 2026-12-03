@@ -35,6 +35,10 @@ func publisherFixtureGitHub() int {
 			if len(args) != 7 || args[5] != "--input" || args[6] != "-" {
 				return 4
 			}
+		} else if method == "POST" && endpoint == publisherRepositoryPath+"/releases" || method == "PATCH" && endpoint == publisherRepositoryPath+"/releases/9" {
+			if len(args) != 7 || args[5] != "--input" || args[6] != "-" {
+				return 4
+			}
 		} else if method != "GET" || len(args) != 5 {
 			return 4
 		}
@@ -54,6 +58,7 @@ func publisherFixtureGitHub() int {
 	}
 	draft := filepath.Join(root, "draft")
 	_, draftErr := os.Stat(draft)
+	httpStatus := "200 OK"
 	switch {
 	case included && method == "POST" && endpoint == "graphql":
 		var request struct {
@@ -77,6 +82,17 @@ func publisherFixtureGitHub() int {
 		if request.Variables.Cursor != nil {
 			endpoint += "/" + *request.Variables.Cursor
 		}
+		if endpoint == "graphql-draft/next" && routes["GET tag-after-listing"] != "" {
+			if err := os.WriteFile(filepath.Join(root, "checked-draft-list"), nil, 0o600); err != nil {
+				return 5
+			}
+		}
+	case get && draftErr == nil && strings.HasPrefix(endpoint, publisherRepositoryPath+"/git/ref/tags/"):
+		if routes["GET tag-after-create"] != "" {
+			endpoint = "tag-after-create"
+		} else if _, err := os.Stat(filepath.Join(root, "checked-draft-list")); err == nil {
+			endpoint = "tag-after-listing"
+		}
 	case get && endpoint == publisherRepositoryPath+"/releases/9" && draftErr == nil:
 		payload, err := os.ReadFile(draft)
 		if err != nil {
@@ -99,12 +115,21 @@ func publisherFixtureGitHub() int {
 		if err := uniqueJSON(os.Stdin, &request); err != nil || request["draft"] != true || request["prerelease"] != true {
 			return 8
 		}
+		if _, hasTarget := request["target_commitish"]; hasTarget {
+			return 8
+		}
+		if rejected := routes["rejected-create"]; rejected != "" {
+			fmt.Fprint(os.Stdout, "HTTP/2 403 Forbidden\nx-github-request-id: 1A2B:C3D4:5E6F:01020304\n\n", rejected)
+			fmt.Fprintln(os.Stderr, "fixture-sensitive-message")
+			return 1
+		}
 		if err := os.WriteFile(draft, []byte(routes["draft-record"]), 0o600); err != nil {
 			return 9
 		}
+		httpStatus = "201 Created"
 	case !get && method == "PATCH" && endpoint == publisherRepositoryPath+"/releases/9":
 		var request map[string]any
-		if err := uniqueJSON(os.Stdin, &request); err != nil || request["draft"] != false || request["make_latest"] != "false" {
+		if err := uniqueJSON(os.Stdin, &request); err != nil || request["draft"] != false || request["prerelease"] != true || request["make_latest"] != "false" {
 			return 10
 		}
 		if err := os.WriteFile(draft, []byte(routes["finalized"]), 0o600); err != nil {
@@ -142,7 +167,7 @@ func publisherFixtureGitHub() int {
 		return 17
 	}
 	if included {
-		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\nx-github-request-id: fixture\r\n\r\n")
+		fmt.Fprintf(os.Stdout, "HTTP/2 %s\r\nx-github-request-id: fixture\r\n\r\n", httpStatus)
 	}
 	if strings.HasPrefix(reply, "@") {
 		raw, err := os.ReadFile(filepath.Join(root, reply[1:]))
@@ -224,10 +249,10 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 		"GET " + api + "/actions/runs/42/attempts/1/jobs?per_page=100&page=1": `{"jobs":[{"id":39}]}`,
 	}
 	draft := encode(map[string]any{
-		"id": 9, "tag_name": tag, "draft": true,
+		"id": 9, "tag_name": tag, "draft": true, "target_commitish": "polaris-main",
 		"upload_url": "https://uploads.github.com/" + releases + "/9/assets{?name,label}",
 	})
-	finalized := encode(map[string]any{"id": 9, "tag_name": tag, "draft": false, "html_url": "https://fixture.invalid/release/9"})
+	finalized := encode(map[string]any{"id": 9, "tag_name": tag, "draft": false, "target_commitish": "polaris-main", "html_url": "https://fixture.invalid/release/9"})
 	routes["POST "+releases], routes["PATCH "+releases+"/9"] = draft, finalized
 	routes["draft-record"], routes["finalized"] = draft, finalized
 	releaseNode := func(id int64, name string, draft bool) map[string]any {
@@ -568,7 +593,7 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	}
 	resetAttempt := func() {
 		t.Helper()
-		for _, name := range []string{"draft", "lose-upload", "cancel-patch", "patch-entered"} {
+		for _, name := range []string{"draft", "lose-upload", "cancel-patch", "patch-entered", "checked-draft-list"} {
 			if err := os.Remove(filepath.Join(root, name)); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
@@ -577,6 +602,7 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	normalRoutes := maps.Clone(routes)
 	wrongDraft := strings.Replace(draft, `"id":9`, `"id":90`, 1)
 	wrongResult := strings.Replace(finalized, `"id":9`, `"id":90`, 1)
+	lightweightTag := encode(map[string]any{"object": map[string]any{"type": "commit", "sha": source}})
 	metadataRoute := "GET " + api + "/actions/artifacts/31"
 	var changedMetadata publisherArtifactMetadata
 	if err := json.Unmarshal([]byte(normalRoutes[metadataRoute]), &changedMetadata); err != nil {
@@ -630,6 +656,14 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 			"POST graphql-draft/next": releasePage("next", releaseNode(9, tag, true)),
 		}, false},
 		{"wrong-draft-tag", "draft creation response", "", map[string]string{"POST " + releases: strings.Replace(draft, tag, "different", 1)}, true},
+		{"rejected-create", "HTTP 403 code=integration_permission request_id=1A2B:C3D4:5E6F:01020304", "", map[string]string{
+			"rejected-create": `{"message":"Resource not accessible by integration","documentation_url":"fixture-sensitive-message"}`,
+		}, true},
+		{"invalid-create-reply", "HTTP 201 code=invalid_response_json", "", map[string]string{
+			"POST " + releases: `{"fixture-sensitive-message":1,"fixture-sensitive-message":2}`,
+		}, true},
+		{"rewritten-tag-after-create", "annotated tag required", "", map[string]string{"GET tag-after-create": lightweightTag}, true},
+		{"rewritten-tag-after-listing", "annotated tag required", "", map[string]string{"GET tag-after-listing": lightweightTag}, false},
 		{"wrong-draft-id", "draft identity or state changed", "", map[string]string{"draft-get": wrongDraft}, false},
 		{"lost-final-reply", "PATCH failed", "finalization-readback", map[string]string{"PATCH " + releases + "/9": "@absent"}, false},
 		{"wrong-final-id", "finalization response", "finalization-readback", map[string]string{"PATCH " + releases + "/9": wrongResult}, false},
@@ -644,7 +678,7 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 			maps.Copy(routes, test.override)
 			writeRoutes()
 			start := len(read("calls"))
-			if err := run("publish", test.name, sha256Hex(proposal)); err == nil || !strings.Contains(err.Error(), test.message) {
+			if err := run("publish", test.name, sha256Hex(proposal)); err == nil || !strings.Contains(err.Error(), test.message) || strings.Contains(err.Error(), "fixture-sensitive-message") {
 				t.Fatalf("publication result differs: %v", err)
 			}
 			calls := string(read("calls")[start:])
