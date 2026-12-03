@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -13,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/experimental/locale"
+	"github.com/sagernet/sing-box/internal/boxruntime"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/oomkiller"
@@ -321,21 +323,25 @@ func (i *Instance) Close() error {
 		// Like Box.Close, a repeated close returns nil without waiting.
 		return nil
 	}
-	i.finishClose()
+	i.finishClose(time.Time{})
 	return i.closeResult
 }
 
 // CloseWithResult lets strict transient cleanup read the original result even
 // if Box.Start already triggered automatic close before the daemon catches up.
 func (i *Instance) CloseWithResult() error {
+	return i.closeWithResult(time.Time{})
+}
+
+func (i *Instance) closeWithResult(cleanupDeadline time.Time) error {
 	if i.closeStarted.CompareAndSwap(false, true) {
-		i.finishClose()
+		i.finishClose(cleanupDeadline)
 	}
 	<-i.closeFinished
 	return i.closeResult
 }
 
-func (i *Instance) finishClose() {
+func (i *Instance) finishClose(cleanupDeadline time.Time) {
 	i.closeResult = E.New("instance close did not complete")
 	defer close(i.closeFinished)
 	if i.cancel != nil {
@@ -349,6 +355,11 @@ func (i *Instance) finishClose() {
 		i.urlTestHistoryStorage.Close()
 	}
 	i.closeResult = i.instance.CloseWithResult()
+	if i.closeResult != nil && !cleanupDeadline.IsZero() {
+		ctx, cancel := context.WithDeadline(context.Background(), cleanupDeadline)
+		i.closeResult = boxruntime.ConfirmRuntimeCleanup(ctx, (*boxruntime.Box)(i.instance), i.closeResult)
+		cancel()
+	}
 	if i.tailscaleRetirement != nil {
 		i.tailscaleRetirement.freeze(i.instance.TailscaleStoreRetirement(), true)
 		i.tailscaleRetirement.freezeDirectories(i.instance.TailscaleDirectoryRetirement(), true)

@@ -67,8 +67,9 @@ type StartedService struct {
 	serviceAccess             sync.RWMutex
 	closed                    bool
 	strictCleanup             bool
+	finalCleanupBudget        time.Duration
 	shutdownRequested         bool
-	cleanupErr                error                     // protected by lifecycleAccess; sticky for strict transient hosts
+	cleanupErr                error                     // protected by lifecycleAccess; sticky for strict hosts
 	tailscaleRetirementAccess sync.Mutex                // registry only; no native callbacks under this guard
 	tailscaleRetirementRuns   []*tailscaleRetirementRun // immutable original births; registry guard
 	tailscaleReservedRuns     int                       // unclassified opt-in births; registry guard
@@ -106,6 +107,10 @@ type ServiceOptions struct {
 	// UserID             int
 	// GroupID            int
 	// SystemProxyEnabled bool
+
+	// FinalCleanupBudget bounds confirmation on final strict CloseService,
+	// measured from entry and including the initial cleanup wait.
+	FinalCleanupBudget time.Duration
 }
 
 func NewStartedService(options ServiceOptions) *StartedService {
@@ -131,6 +136,8 @@ func NewStartedService(options ServiceOptions) *StartedService {
 		urlTestSubscriber:       observable.NewSubscriber[struct{}](1),
 		clashModeSubscriber:     observable.NewSubscriber[struct{}](1),
 		notificationSubscriber:  observable.NewSubscriber[*NotificationEvent](notificationQueueSize),
+
+		finalCleanupBudget: options.FinalCleanupBudget,
 	}
 	s.serviceStatusObserver = observable.NewObserver(s.serviceStatusSubscriber, 2)
 	s.logObserver = observable.NewObserver(s.logSubscriber, 64)
@@ -309,12 +316,12 @@ func (s *StartedService) followInstance(ctx context.Context, run func(ctx contex
 	}
 }
 
-// closeInstance runs under lifecycleAccess. Strict transient hosts retain any
+// closeInstance runs under lifecycleAccess. Strict hosts retain any
 // ambiguous cleanup result; an IDLE status or a second close cannot clear it.
-func (s *StartedService) closeInstance(instance *Instance) error {
+func (s *StartedService) closeInstance(instance *Instance, cleanupDeadline time.Time) error {
 	var err error
 	if s.strictCleanup {
-		err = instance.CloseWithResult()
+		err = instance.closeWithResult(cleanupDeadline)
 		if err != nil && s.cleanupErr == nil {
 			s.cleanupErr = err
 		}
@@ -413,7 +420,7 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 			oomRecorder.BeginReload()
 			defer oomRecorder.EndReload()
 		}
-		closeErr := s.closeInstance(oldInstance)
+		closeErr := s.closeInstance(oldInstance, time.Time{})
 		runtimeDebug.FreeOSMemory()
 		if s.strictCleanup && closeErr != nil {
 			s.serviceAccess.Lock()
@@ -449,7 +456,7 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 		s.startInterrupted = false
 		s.instance = nil
 		s.serviceAccess.Unlock()
-		closeErr := s.closeInstance(instance)
+		closeErr := s.closeInstance(instance, time.Time{})
 		runtimeDebug.FreeOSMemory()
 		if s.strictCleanup && closeErr != nil {
 			return closeErr
@@ -460,7 +467,7 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 		s.instance = nil
 		s.updateStatusError(err)
 		s.serviceAccess.Unlock()
-		closeErr := s.closeInstance(instance)
+		closeErr := s.closeInstance(instance, time.Time{})
 		runtimeDebug.FreeOSMemory()
 		if s.strictCleanup && closeErr != nil {
 			return E.Append(E.Cause(err, "start service instance"), closeErr, func(closeErr error) error {
@@ -492,7 +499,11 @@ func (s *StartedService) Close() {
 }
 
 func (s *StartedService) CloseService() error {
+	var cleanupDeadline time.Time
 	if s.strictCleanup {
+		if s.finalCleanupBudget > 0 {
+			cleanupDeadline = time.Now().Add(s.finalCleanupBudget)
+		}
 		// Close may beat Start into the Go lifecycle lock. Mark the host terminal
 		// first so a late Start cannot initialize it after Close returned.
 		s.serviceAccess.Lock()
@@ -515,7 +526,7 @@ func (s *StartedService) CloseService() error {
 	s.updateStatus(ServiceStatus_STOPPING)
 	s.serviceAccess.Unlock()
 	if instance != nil {
-		_ = s.closeInstance(instance)
+		_ = s.closeInstance(instance, cleanupDeadline)
 	}
 	s.serviceAccess.Lock()
 	s.startedAt = time.Time{}

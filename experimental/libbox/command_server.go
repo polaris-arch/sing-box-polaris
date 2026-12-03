@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -109,6 +110,12 @@ func newCommandServer(handler CommandServerHandler, platformInterface PlatformIn
 		commandCloseDone:  make(chan struct{}),
 		commandClosing:    make(chan struct{}),
 	}
+	var finalCleanupBudget time.Duration
+	if C.IsIos && !C.IsTvOS && strictCleanup && !transient {
+		// The extension has a 15-second Stop watchdog and still needs to
+		// export retirement evidence and reset native state after this call.
+		finalCleanupBudget = 9 * time.Second
+	}
 	// configuration.json is a diagnostic snapshot, not an established App
 	// restart source. Durability remains pending without an App owner contract.
 	server.StartedService = daemon.NewStartedService(daemon.ServiceOptions{
@@ -127,6 +134,8 @@ func newCommandServer(handler CommandServerHandler, platformInterface PlatformIn
 		// UserID:           sUserID,
 		// GroupID:          sGroupID,
 		// SystemProxyEnabled: false,
+
+		FinalCleanupBudget: finalCleanupBudget,
 	})
 	if !transient {
 		oomRecorder := oomkiller.NewRecorder(OOMRecorderOptions(server.StartedService))

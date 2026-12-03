@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service"
 )
 
@@ -263,17 +265,56 @@ func (s *Box) startRuntime() error {
 // OS/process dependencies close only when every dependent resource has actually
 // drained. An observation timeout retains the catalog and reports uncertainty.
 func (s *Box) closeRuntimeResources() error {
-	ctx, cancel := context.WithTimeout(context.Background(), C.StopTimeout)
+	timeout := &runtimeCleanupObservationTimeout{s.runtime}
+	ctx, cancel := context.WithTimeoutCause(context.Background(), C.StopTimeout, timeout)
 	defer cancel()
-	return runtimeCleanupResult(s.closeRuntimeResourcesContext(ctx))
+	err := s.closeRuntimeResourcesContext(ctx)
+	if err == timeout {
+		return timeout
+	}
+	return runtimeCleanupResult(err)
 }
 
 var errRuntimeCleanupIncomplete = errors.New("runtime resource cleanup remains unconfirmed")
 
-// Scope.Close deliberately filters closed/canceled errors, including deadline
-// errors. An observer deadline is not successful resource cleanup. Preserve a
-// non-filterable sentinel as a separate multi-error member. Scope.Close expands
-// members before filtering cancellation, while ordinary causes retain errors.Is.
+type runtimeCleanupObservationTimeout struct {
+	runtime *runtimeCoordinator
+}
+
+func (*runtimeCleanupObservationTimeout) Error() string {
+	return errRuntimeCleanupIncomplete.Error() + ": observation deadline exceeded"
+}
+
+func (*runtimeCleanupObservationTimeout) Unwrap() error { return errRuntimeCleanupIncomplete }
+
+// ConfirmRuntimeCleanup may replace only the observation timeout from this
+// Box. Scope.Close has already run the other cleanups and their results stand.
+func ConfirmRuntimeCleanup(ctx context.Context, s *Box, closeErr error) error {
+	if closeErr == nil || ctx.Err() != nil {
+		return closeErr
+	}
+	members := E.Expand(closeErr)
+	for index, member := range members {
+		timeout, ok := member.(*runtimeCleanupObservationTimeout)
+		if !ok || timeout.runtime != s.runtime {
+			continue
+		}
+		select {
+		case <-timeout.runtime.shutdownDone:
+			deadline, bounded := ctx.Deadline()
+			if ctx.Err() == nil && (!bounded || time.Now().Before(deadline)) {
+				members[index] = runtimeCleanupResult(timeout.runtime.shutdownError)
+				return E.Errors(members...)
+			}
+		case <-ctx.Done():
+		}
+		return closeErr
+	}
+	return closeErr
+}
+
+// Scope.Close expands multi-error members before filtering closed/canceled
+// errors. Keep the uncertainty separate, even if the worker's cause is filtered.
 func runtimeCleanupResult(err error) error {
 	if err == nil {
 		return nil
@@ -416,7 +457,7 @@ func (s *Box) closeRuntimeResourcesContext(ctx context.Context) error {
 	case <-c.shutdownDone:
 		return c.shutdownError
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	}
 }
 
