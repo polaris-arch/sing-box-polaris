@@ -6,16 +6,20 @@ import (
 	"bytes"
 	"context"
 	stdtls "crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	coretls "github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	vmess "github.com/sagernet/sing-vmess"
@@ -32,6 +36,7 @@ type visionActualRouter struct {
 	destination M.Socksaddr
 	packets     [][]byte
 	done        chan error
+	innerTLS    *stdtls.Config
 }
 
 func (r *visionActualRouter) RouteConnectionEx(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ N.CloseHandlerFunc) {
@@ -40,6 +45,9 @@ func (r *visionActualRouter) RouteConnectionEx(_ context.Context, conn net.Conn,
 	if metadata.Destination != r.destination {
 		err = errors.New("TCP destination changed")
 		return
+	}
+	if r.innerTLS != nil {
+		conn = stdtls.Server(conn, r.innerTLS)
 	}
 	for _, expected := range r.packets {
 		actual := make([]byte, len(expected))
@@ -88,7 +96,13 @@ func TestRuntimeVisionActualTCPAndXUDP(t *testing.T) {
 		for _, packet := range []bool{false, true} {
 			t.Run(fmt.Sprintf("profile-%s/xudp-%v", profile, packet), func(t *testing.T) { runtimeVisionActualExchange(t, profile, packet, "") })
 		}
+		t.Run(fmt.Sprintf("profile-%s/direct-close", profile), func(t *testing.T) {
+			runtimeVisionActualExchange(t, profile, false, "direct-close")
+		})
 	}
+	t.Run("direct-close-failure", func(t *testing.T) {
+		runtimeVisionActualExchange(t, "", false, "direct-close-failure")
+	})
 }
 
 func TestRuntimeVisionActualRejectsUnsupportedUDPAndFlow(t *testing.T) {
@@ -97,7 +111,7 @@ func TestRuntimeVisionActualRejectsUnsupportedUDPAndFlow(t *testing.T) {
 	}
 }
 
-func runtimeVisionActualExchange(t *testing.T, profile string, packet bool, negative string) {
+func runtimeVisionActualExchange(t *testing.T, profile string, packet bool, variant string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -118,8 +132,13 @@ func runtimeVisionActualExchange(t *testing.T, profile string, packet bool, nega
 	packets := [][]byte{{0x17}, bytes.Repeat([]byte("datagram"), 16), bytes.Repeat([]byte("different-length"), 257)}
 	router := &visionActualRouter{destination: destination, packets: packets, done: make(chan error, 1)}
 	logger := log.NewNOPFactory().Logger()
+	serverLogger := &visionDirectLogger{ContextLogger: logger}
+	directClose := strings.HasPrefix(variant, "direct-close")
+	if directClose {
+		router.innerTLS = &stdtls.Config{Certificates: []stdtls.Certificate{certificate}, MinVersion: stdtls.VersionTLS13}
+	}
 	user := uuid.FromStringOrNil("00000000-0000-0000-0000-000000000123")
-	inbound := &Inbound{logger: logger, router: router, users: []option.VLESSUser{{UUID: user.String(), Flow: vless.FlowVision}}}
+	inbound := &Inbound{logger: serverLogger, router: router, users: []option.VLESSUser{{UUID: user.String(), Flow: vless.FlowVision}}}
 	serverDone := make(chan error, 1)
 	go func() {
 		c, err := listener.Accept()
@@ -149,15 +168,32 @@ func runtimeVisionActualExchange(t *testing.T, profile string, packet bool, nega
 	if err != nil {
 		t.Fatal(err)
 	}
+	if directClose {
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(certPEM)
+		checkVisionDirectClose(t, ctx, raw, config, roots, user, destination, packets, serverLogger, variant == "direct-close-failure")
+		select {
+		case err = <-router.done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("direct VLESS handler not joined")
+		}
+		if err = <-serverDone; err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	secured, err := coretls.ClientHandshake(ctx, raw, config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer secured.Close()
 	dialer := &vlessDialer{flow: vless.FlowVision, visionUUID: user, logger: logger}
-	if negative != "" {
+	if variant != "" {
 		request := vless.Request{UUID: user, Command: vmess.CommandTCP, Destination: destination, Flow: vless.FlowVision}
-		if negative == "direct-udp" {
+		if variant == "direct-udp" {
 			request.Command = vmess.CommandUDP
 		} else {
 			request.Flow = ""
@@ -168,7 +204,7 @@ func runtimeVisionActualExchange(t *testing.T, profile string, packet bool, nega
 		select {
 		case err = <-serverDone:
 			expected := "flow mismatch"
-			if negative == "direct-udp" {
+			if variant == "direct-udp" {
 				expected = "flow does not support UDP"
 			}
 			if err == nil || !strings.Contains(err.Error(), expected) {
@@ -216,19 +252,7 @@ func runtimeVisionActualExchange(t *testing.T, profile string, packet bool, nega
 		var conn net.Conn
 		conn, err = dialer.dialEarlyRuntimeConn(secured, destination)
 		if err == nil {
-			for _, expected := range packets {
-				if _, err = conn.Write(expected); err != nil {
-					break
-				}
-				actual := make([]byte, len(expected))
-				if _, err = io.ReadFull(conn, actual); err != nil {
-					break
-				}
-				if !bytes.Equal(actual, expected) {
-					err = errors.New("TCP roundtrip changed")
-					break
-				}
-			}
+			err = exchangeVisionTCPData(conn, packets)
 		}
 	}
 	// Retire the TLS peer cleanly. Closing the raw socket with unread mux close
@@ -257,5 +281,110 @@ func runtimeVisionActualExchange(t *testing.T, profile string, packet bool, nega
 		}
 	case <-ctx.Done():
 		t.Fatal("VLESS server not joined")
+	}
+}
+
+type visionDirectLogger struct {
+	log.ContextLogger
+	directRead atomic.Bool
+}
+
+func (l *visionDirectLogger) Trace(values ...any) {
+	if len(values) > 0 && values[0] == "XtlsRead readV" {
+		l.directRead.Store(true)
+	}
+}
+
+type visionCloseProbe struct {
+	net.Conn
+	N.Dialer
+	requested, release chan struct{}
+	err                error
+}
+
+func (c *visionCloseProbe) Close() error {
+	close(c.requested)
+	<-c.release
+	return errors.Join(c.Conn.Close(), c.err)
+}
+
+func (c *visionCloseProbe) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return c, nil
+}
+
+func exchangeVisionTCPData(conn net.Conn, packets [][]byte) error {
+	for _, expected := range packets {
+		if _, err := conn.Write(expected); err != nil {
+			return err
+		}
+		actual := make([]byte, len(expected))
+		if _, err := io.ReadFull(conn, actual); err != nil {
+			return err
+		}
+		if !bytes.Equal(actual, expected) {
+			return errors.New("TCP roundtrip changed")
+		}
+	}
+	return nil
+}
+
+func checkVisionDirectClose(t *testing.T, ctx context.Context, raw net.Conn, config coretls.Config, roots *x509.CertPool, user [16]byte, destination M.Socksaddr, packets [][]byte, peer *visionDirectLogger, failClose bool) {
+	t.Helper()
+	probe := &visionCloseProbe{Conn: raw, requested: make(chan struct{}), release: make(chan struct{})}
+	if failClose {
+		probe.err = errors.New("physical close failed")
+	}
+	release := sync.OnceFunc(func() { close(probe.release) })
+	defer release()
+	owner, err := runtimegraph.NewResourceOwner(ctx, adapter.RuntimeResourceID{Incarnation: "vision-close", Sequence: 1}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Outbound{
+		logger: log.NewNOPFactory().Logger(), flow: vless.FlowVision, visionUUID: user,
+		tlsDialer: coretls.NewDialer(probe, config), runtimeSource: owner,
+	}
+	conn, err := h.DialContext(ctx, N.NetworkTCP, destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := stdtls.Client(conn, &stdtls.Config{ServerName: "localhost", RootCAs: roots, MinVersion: stdtls.VersionTLS13})
+	if err = exchangeVisionTCPData(inner, packets); err != nil {
+		t.Fatalf("inner TLS application data: %v", err)
+	}
+	if !peer.directRead.Load() {
+		t.Fatal("peer did not receive direct Vision traffic")
+	}
+	owner.Seal()
+	closed := make(chan error, 1)
+	go func() { closed <- conn.(N.WriteCloser).CloseWrite() }()
+	select {
+	case <-probe.requested:
+	case <-ctx.Done():
+		t.Fatal("outbound did not request physical close")
+	}
+	if owner.CleanupSnapshot().References == 0 {
+		t.Fatal("outbound released before physical close")
+	}
+	release()
+	select {
+	case err = <-closed:
+		if !errors.Is(err, probe.err) {
+			t.Fatalf("CloseWrite: got %v, want %v", err, probe.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("CloseWrite did not join physical close")
+	}
+	if err = conn.Close(); !errors.Is(err, probe.err) {
+		t.Fatalf("cached close: got %v, want %v", err, probe.err)
+	}
+	if failClose {
+		if owner.CleanupSnapshot().References == 0 {
+			t.Fatal("outbound released after failed close")
+		}
+		return
+	}
+	if err = owner.WaitClosed(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -62,6 +62,16 @@ func (c *runtimeTLSConn) NetConn() net.Conn                { return c.raw }
 func (c *runtimeTLSConn) Close() error                     { return c.fence.RuntimeCloseAndWait() }
 func (c *runtimeTLSConn) RuntimeCloseAndWait() error       { return c.fence.RuntimeCloseAndWait() }
 
+// RuntimeTLSCloseWaiter captures the exact TLS owner for protocols that can
+// switch to the guarded raw stream after the handshake.
+func RuntimeTLSCloseWaiter(conn net.Conn) func() error {
+	runtime, ok := conn.(*runtimeTLSConn)
+	if !ok {
+		return nil
+	}
+	return runtime.RuntimeCloseAndWait
+}
+
 // clientHandshakeOwned closes and joins the raw carrier on every failed
 // handshake, including a cancellation callback scheduled after the handshake
 // returned. On success, all subsequent TLS methods use the same method fence.

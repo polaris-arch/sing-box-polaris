@@ -15,16 +15,30 @@ import (
 // must continue through the guarded TLS conn. The returned stream is owned by
 // the outbound carrier or mux physical-session fence; direct mode receives the
 // TLS provider's already-guarded NetConn, never an unguarded socket.
-func (h *vlessDialer) prepareRuntimeVision(original, protocol net.Conn) (result net.Conn, err error) {
-	err = tls.WithRuntimeTLSInspection(original, func(native net.Conn) error {
-		result, err = vless.NewVisionConn(protocol, native, h.visionUUID, h.logger)
+func (h *vlessDialer) prepareRuntimeVision(original, protocol net.Conn) (net.Conn, error) {
+	var vision *vless.VisionConn
+	err := tls.WithRuntimeTLSInspection(original, func(native net.Conn) error {
+		var err error
+		vision, err = vless.NewVisionConn(protocol, native, h.visionUUID, h.logger)
 		return err
 	})
 	if err != nil {
 		return nil, E.Cause(err, "initialize vision")
 	}
-	return result, nil
+	if wait := tls.RuntimeTLSCloseWaiter(original); wait != nil {
+		// Vision closes the request-only raw carrier in direct mode. Join the
+		// owning TLS cleanup so that a pending request cannot become close debt.
+		return &runtimeVisionConn{VisionConn: vision, wait: wait}, nil
+	}
+	return vision, nil
 }
+
+type runtimeVisionConn struct {
+	*vless.VisionConn
+	wait func() error
+}
+
+func (c *runtimeVisionConn) Close() error { return c.wait() }
 
 func (h *vlessDialer) dialEarlyRuntimeConn(conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
 	if h.flow != vless.FlowVision {
