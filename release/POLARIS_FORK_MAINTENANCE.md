@@ -10,6 +10,8 @@ After the candidate passes all acceptance for that release, merge the accepted r
 
 The existing `v1.15.0-polaris-alpha.16` tag identifies an earlier revision. For this release only, keep the actual Polaris patch number in the formal tag. The series has already used `.16.1` through `.16.4`, so reserve `v1.15.0-polaris-alpha.16.5` for the accepted release.
 
+Reuse each verified platform archive for the frozen release, including archives from separate workflow runs or attempts. A failed sibling job leaves a successful platform's archive eligible. Record the original build and native test for each platform and verify that the test covered the exact archive being published. Build only missing or invalid archives and repeat only the checks whose evidence is missing or no longer applies.
+
 ## Original functionality and later additions
 
 The original capabilities are API listener close ownership, Naive inbound HTTP/3 keep-alive, clash-mode synchronization/default mode, Windows system DNS refresh, local search domains, sticky box close result, construction-scope cleanup, Tailscale state-store retirement, transient command server, Android interface binding, per-instance default-interface monitor, mobile DNS cancellation/sealing, strict command server and structured config validation. Dial-side DNS rules are opt-in, retaining bootstrap/IPv6/cancellation/cache and existing default behavior. Deployment of a server using the keep-alive patch is owned by the separate server project.

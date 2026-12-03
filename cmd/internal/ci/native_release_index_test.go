@@ -444,6 +444,72 @@ func TestNativeIndexRetainsProducerBindings(t *testing.T) {
 	}
 }
 
+func TestNativeReuseBindsAttemptJobAndOriginalArtifact(t *testing.T) {
+	source := strings.Repeat("a", 40)
+	started := time.Date(2026, 12, 2, 21, 0, 0, 0, time.UTC)
+	passed := false
+	job := nativeRemoteJob{ID: 11, Name: nativeSmokeJob("windows-amd64"), Run: 42, Attempt: 1, SHA: source, Status: "completed", Conclusion: "success", Started: started.Add(time.Minute), Completed: started.Add(3 * time.Minute)}
+	job.Steps = append(job.Steps, struct{ Name, Status, Conclusion string }{"Upload actual smoke receipt", "completed", "success"})
+	older := publisherArtifactMetadata{ID: 100, Name: "smoke-windows-amd64", Size: 100, Expired: &passed, Digest: "sha256:" + strings.Repeat("a", 64), CreatedAt: started.Add(2 * time.Minute).Format(time.RFC3339)}
+	older.WorkflowRun.ID = 42
+	older.WorkflowRun.HeadSHA = source
+	newer := older
+	newer.ID = 101
+	newer.CreatedAt = started.Add(4 * time.Hour).Format(time.RFC3339)
+	data := nativeAttemptArtifacts{source, started, []nativeRemoteJob{job}, []publisherArtifactMetadata{newer, older}}
+	pick := func() (nativeArtifactOrigin, error) {
+		o, _, e := data.selectArtifact(42, data.jobs[0].Attempt, job.Name, "Upload actual smoke receipt", older.Name)
+		return o, e
+	}
+	if o, err := pick(); err != nil || o.ArtifactID != 100 || o.RunAttempt != 1 || o.JobID != 11 {
+		t.Fatalf("first attempt did not select its exact ZIP: %v %v", o, err)
+	}
+	data.jobs[0].ID = 12
+	data.jobs[0].Attempt = 2
+	data.start = started.Add(3 * time.Hour)
+	if _, err := pick(); err == nil {
+		t.Fatal("accepted prior attempt job copied into the current attempt")
+	}
+	data.jobs[0].Started = started.Add(4*time.Hour - time.Minute)
+	data.jobs[0].Completed = started.Add(4*time.Hour + time.Minute)
+	if o, err := pick(); err != nil || o.ArtifactID != 101 || o.RunAttempt != 2 || o.JobID != 12 {
+		t.Fatalf("real retried job not selected: %v %v", o, err)
+	}
+	data.artifacts = append(data.artifacts, newer)
+	if _, err := pick(); err == nil {
+		t.Fatal("accepted two ZIPs in one producer window")
+	}
+	data.artifacts = data.artifacts[:2]
+	data.jobs[0].Conclusion = "failure"
+	if _, err := pick(); err == nil {
+		t.Fatal("accepted failed retried smoke")
+	}
+}
+
+func TestNativeReuseSelectsAllFiveAndAllowsSeparateSmoke(t *testing.T) {
+	selected := map[string]nativeReuseSource{}
+	for name := range nativeArtifactJobs {
+		selected[name] = nativeReuseSource{Run: 222, Attempt: 1}
+	}
+	selected["darwin-arm64"] = nativeReuseSource{Run: 222, Attempt: 2, Smoke: &nativeRunAttempt{333, 1}}
+	data, _ := json.Marshal(selected)
+	got, err := parseNativeReuseSources(string(data))
+	if err != nil || !reflect.DeepEqual(got, selected) {
+		t.Fatalf("multiple native sources: %v %v", got, err)
+	}
+	for _, bad := range []string{
+		strings.Replace(string(data), `"run":222`, `"Run":222`, 1),
+		strings.Replace(string(data), `"run":333`, `"run":333,"run":333`, 1),
+		strings.Replace(string(data), `"run":333`, `"run":0`, 1),
+		strings.Replace(string(data), `"attempt":2`, `"attempt":0`, 1),
+		strings.Replace(string(data), "darwin-arm64", "other", 1), "{}",
+	} {
+		if _, err := parseNativeReuseSources(bad); err == nil {
+			t.Fatalf("accepted invalid selection %s", bad)
+		}
+	}
+}
+
 func TestNativeCollectorBindsExactSourceBeforeProductWork(t *testing.T) {
 	root := t.TempDir()
 	modules := map[string]string{

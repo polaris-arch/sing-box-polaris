@@ -36,14 +36,14 @@ func assembleNativeIndexCommand(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var reads retryBudget
-	return assembleNativeIndex(ctx, ".", args[0], nativeIndexSchema, func(endpoint string, target any) error {
+	return assembleNativeIndex(ctx, ".", args[0], nativeControllerSchema(), func(endpoint string, target any) error {
 		return publisherRemoteJSON(ctx, endpoint, target, &reads)
 	})
 }
 
 func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string, read githubReader) error {
-	source := os.Getenv("GITHUB_SHA")
-	if err := verifyProducerCheckout(root, source); err != nil {
+	source, err := nativeProductCheckout(root)
+	if err != nil {
 		return err
 	}
 	treeBytes, err := git(root, "rev-parse", "HEAD^{tree}")
@@ -71,12 +71,12 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 	validRun, runOK := nativePositiveInteger(runID)
 	validAttempt, attemptOK := nativePositiveInteger(attempt)
 	if !runOK || !attemptOK || strconv.FormatInt(validRun, 10) != string(runID) || strconv.FormatInt(validAttempt, 10) != string(attempt) ||
-		!strings.HasPrefix(env["GITHUB_WORKFLOW_REF"], repository+"/"+nativeBuildWorkflow+"@") || env["GITHUB_WORKFLOW_SHA"] != source {
+		!strings.HasPrefix(env["GITHUB_WORKFLOW_REF"], repository+"/"+nativeBuildWorkflow+"@") || env["GITHUB_WORKFLOW_SHA"] != os.Getenv("GITHUB_SHA") {
 		return fmt.Errorf("final native producer workflow/source/run/attempt identity differs")
 	}
 	producer := map[string]any{
 		"repository": repository, "repositoryId": json.Number(repositoryID), "workflow": nativeBuildWorkflow,
-		"workflowCommit": source, "runId": runID, "runAttempt": attempt,
+		"workflowCommit": env["GITHUB_WORKFLOW_SHA"], "runId": runID, "runAttempt": attempt,
 	}
 	policyDir := filepath.Dir(schemaPath)
 	var schema map[string]any
@@ -91,9 +91,39 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 	if err != nil {
 		return err
 	}
+	inputs := artifacts
+	var origins nativePlatformOrigins
+	var measured map[string]readResult
+	if raw := os.Getenv("NATIVE_REUSE_SOURCES"); raw != "" {
+		if tag != os.Getenv("NATIVE_RELEASE_TAG") {
+			return fmt.Errorf("assembly version and frozen tag differ")
+		}
+		reuse, err := parseNativeReuseSources(raw)
+		if err != nil {
+			return err
+		}
+		r := nativeArtifactReader{read, source, tag, reuse, make(map[[2]int64]*nativeAttemptArtifacts)}
+		origins, err = r.all()
+		if err != nil {
+			return err
+		}
+		inputs, err = os.MkdirTemp(artifacts, ".native-originals-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(inputs)
+		measured = map[string]readResult{}
+		if err = stageNativeOriginals(ctx, inputs, source, tree, version, origins, measured); err != nil {
+			return err
+		}
+		producer["platformArtifacts"], err = nativeOriginsJSON(origins)
+		if err != nil {
+			return err
+		}
+	}
 	rows := make(map[string]map[string]any, len(expected))
 	archives := make(map[string][]string, len(expected))
-	err = fs.WalkDir(os.DirFS(artifacts), ".", func(relative string, entry fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(os.DirFS(inputs), ".", func(relative string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() {
 			return walkErr
 		}
@@ -105,7 +135,7 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 			return nil
 		}
 		var row map[string]any
-		if err := readNativeSourceJSON(artifacts, relative, &row); err != nil {
+		if err := readNativeSourceJSON(inputs, relative, &row); err != nil {
 			return err
 		}
 		id, _ := row["id"].(string)
@@ -126,7 +156,24 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 		if err := platformSchema.Validate(row); err != nil {
 			return fmt.Errorf("native producer row %s: %w", id, err)
 		}
-		if err := validateNativePlatform(row, target, root, source, tree, version, tag, producer); err != nil {
+		rowProducer := producer
+		if origins != nil {
+			pair, err := origins.forRow(target.target)
+			if err != nil {
+				return err
+			}
+			rowProducer = pair.Smoke.producer()
+			fromSmoke := strings.HasPrefix(filepath.ToSlash(relative), "smoke-")
+			if fromSmoke != (row["finalPackageCronetSmoke"] != nil) {
+				return fmt.Errorf("native row has incorrect archive/smoke role: %s", id)
+			}
+			if fromSmoke {
+				if err = validateSelectedSmoke(row, target); err != nil {
+					return err
+				}
+			}
+		}
+		if err := validateNativePlatform(row, target, root, source, tree, version, tag, rowProducer); err != nil {
 			return err
 		}
 		if previous := rows[id]; previous != nil {
@@ -164,11 +211,14 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 		archive := row["archive"].(map[string]any)
 		name := archive["name"].(string)
 		size, ok := nativePositiveInteger(archive["bytes"])
-		if !ok || size > publisherScratchLimit || len(archives[name]) == 0 {
+		if !ok || size > publisherScratchLimit || (measured == nil && len(archives[name]) == 0) {
 			return fmt.Errorf("missing or unbounded native archive: %s", name)
 		}
+		if measured != nil && (measured[name].Bytes != size || measured[name].SHA256 != archive["sha256"]) {
+			return fmt.Errorf("selected payload differs from native archive row: %s", name)
+		}
 		for _, filename := range archives[name] {
-			if err := checkNativeArchive(artifacts, filename, size, archive["sha256"].(string)); err != nil {
+			if err := checkNativeArchive(inputs, filename, size, archive["sha256"].(string)); err != nil {
 				return err
 			}
 		}
@@ -188,14 +238,18 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 	if err != nil {
 		return err
 	}
-	jobsPath := fmt.Sprintf("repos/%s/actions/runs/%s/attempts/%s/jobs", repository, runID, attempt)
-	jobs, err := githubPages[map[string]any](read, jobsPath, "jobs", 1000)
-	if err != nil {
-		return err
-	}
-	producer["nativeJobs"], err = selectNativeJobs(jobs, source, runID, attempt)
-	if err != nil {
-		return err
+	if origins != nil {
+		producer["nativeJobs"] = origins.jobs()
+	} else {
+		jobsPath := fmt.Sprintf("repos/%s/actions/runs/%s/attempts/%s/jobs", repository, runID, attempt)
+		jobs, err := githubPages[map[string]any](read, jobsPath, "jobs", 1000)
+		if err != nil {
+			return err
+		}
+		producer["nativeJobs"], err = selectNativeJobs(jobs, source, runID, attempt)
+		if err != nil {
+			return err
+		}
 	}
 	index := map[string]any{
 		"schema": "polaris-upstream-native-assets-v1", "repository": repository, "repositoryId": json.Number(repositoryID),
@@ -206,7 +260,10 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 	if err != nil {
 		return err
 	}
-	if _, err := verifyCheckout(root, tag, source, tagObject, read); err != nil {
+	if _, err := nativeProductCheckout(root); err != nil {
+		return err
+	}
+	if _, err := verifyCheckoutTag(root, tag, source, tagObject, read); err != nil {
 		return err
 	}
 	if err := validateSchema(schema, "", index); err != nil {

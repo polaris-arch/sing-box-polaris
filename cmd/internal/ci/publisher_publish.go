@@ -74,7 +74,8 @@ func (p *publisher) assemble(actual, review *publisherInventory) (*publisherRece
 	for _, artifactName := range run.artifactOrder {
 		artifact, expected := run.Artifacts[artifactName], reviewedRun.Artifacts[artifactName]
 		if expected == nil || artifact.ID != expected.ID || artifact.ArchiveSHA256 != expected.ArchiveSHA256 ||
-			artifact.ArchiveBytes != expected.ArchiveBytes || len(artifact.Files) != len(expected.Files) {
+			artifact.ArchiveBytes != expected.ArchiveBytes || len(artifact.Files) != len(expected.Files) ||
+			!reflect.DeepEqual(artifact.Origin, expected.Origin) {
 			return nil, fmt.Errorf("reviewed artifact identity or file scope differs: %s", artifactName)
 		}
 		for _, relative := range artifact.fileOrder {
@@ -295,7 +296,11 @@ func (p *publisher) uploadAssets(actual *publisherInventory, send func(string, s
 		if metadata.ID != expected.ID || metadata.Name != name || metadata.Digest != expected.ArchiveSHA256 || metadata.Size != expected.ArchiveBytes {
 			return fmt.Errorf("public ZIP identity changed")
 		}
-		if metadata.Expired == nil || *metadata.Expired || metadata.WorkflowRun.ID != runID || metadata.WorkflowRun.HeadSHA != actual.SourceCommit {
+		expectedRunID, expectedHead := runID, actual.SourceCommit
+		if origin := expected.Origin; origin != nil {
+			expectedRunID, expectedHead = origin.RunID, origin.WorkflowCommit
+		}
+		if metadata.Expired == nil || *metadata.Expired || metadata.WorkflowRun.ID != expectedRunID || metadata.WorkflowRun.HeadSHA != expectedHead {
 			return fmt.Errorf("public ZIP expired or source changed")
 		}
 		if err := p.withArchive(metadata, func(archive *artifactZIP) error {

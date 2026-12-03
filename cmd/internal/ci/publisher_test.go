@@ -353,6 +353,144 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	if strings.Contains(string(proposal), "fixture public bytes") || !strings.Contains(string(proposal), publicName) {
 		t.Fatal("inventory output lost provenance or exposed payload")
 	}
+	if bytes.Contains(proposal, []byte(`"origin":`)) {
+		t.Fatal("a legacy All proposal must omit artifact origins")
+	}
+	t.Run("controller-receipt", func(t *testing.T) {
+		originalRoutes := maps.Clone(routes)
+		t.Cleanup(func() {
+			routes = originalRoutes
+			writeRoutes()
+		})
+		const controllerRunID = "46"
+		const selection = `{"linux-amd64-purego":{"run":42,"attempt":1,"smoke":{"run":42,"attempt":2}},"linux-arm64-purego":{"run":42,"attempt":1},"windows-amd64":{"run":42,"attempt":1},"darwin-amd64":{"run":42,"attempt":1},"darwin-arm64":{"run":74,"attempt":1}}`
+		expected, err := parseNativeReuseSources(selection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint := api + "/actions/runs/" + controllerRunID
+		controller := os.Getenv("GITHUB_SHA")
+		for _, test := range []struct{ name, head, receiptSource, version, failure string }{
+			{"accepted", controller, source, version, ""},
+			{"wrong-controller-commit", strings.Repeat("7", 40), source, version, "unexpected source or controller revision"},
+			{"wrong-product-source", controller, controller, version, "producer scope/input receipt"},
+			{"noncanonical-version", controller, source, "1.15.0-polaris-alpha.012.22", "producer version differs"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				routes["GET "+endpoint] = encode(map[string]any{
+					"repository": repo, "head_repository": repo, "head_branch": "work/reuse-verified-release-archives",
+					"head_sha": test.head, "path": nativeBuildWorkflow, "status": "completed",
+					"conclusion": "success", "event": "workflow_dispatch",
+					"run_attempt": 2, "run_started_at": "2026-11-18T00:00:00Z",
+				})
+				body := encode(map[string]any{
+					"repository": repository, "repositoryId": 1421657509, "sourceCommit": test.receiptSource,
+					"runId": controllerRunID, "attempt": 2, "version": test.version, "build": "All", "role": "all",
+					"reuseSources": json.RawMessage(selection),
+				})
+				meta := artifact(34, "publisher-run-receipt", [][2]string{{"publisher-run-receipt.json", body}})
+				meta.WorkflowRun.ID, meta.WorkflowRun.HeadSHA = 46, test.head
+				routes["GET "+endpoint+"/artifacts?per_page=100&page=1"] = encode(map[string]any{
+					"artifacts": []publisherArtifactMetadata{meta},
+				})
+				writeRoutes()
+				p := publisher{ctx: t.Context(), source: source, allRun: controllerRunID}
+				err := withPublisherStorage(t.TempDir(), func(storage *publisherStorage) error {
+					p.storage = storage
+					input, err := p.prepareProducer()
+					if err == nil && (input.id != 46 || input.run.HeadSHA != controller || p.tag != tag ||
+						!reflect.DeepEqual(input.reuse, expected)) {
+						return fmt.Errorf("controller receipt lost its reviewed product or selection: %+v, tag=%s", input, p.tag)
+					}
+					return err
+				})
+				if test.failure == "" && err != nil || test.failure != "" && (err == nil || !strings.Contains(err.Error(), test.failure)) {
+					t.Fatalf("controller receipt result differs: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("selected-archive-origin", func(t *testing.T) {
+		metadataRoute := "GET " + api + "/actions/artifacts/31"
+		originalMetadata := routes[metadataRoute]
+		t.Cleanup(func() {
+			routes[metadataRoute] = originalMetadata
+			writeRoutes()
+		})
+		var metadata publisherArtifactMetadata
+		if err := json.Unmarshal([]byte(originalMetadata), &metadata); err != nil {
+			t.Fatal(err)
+		}
+		origin := nativeArtifactOrigin{RunID: 51, RunAttempt: 2, WorkflowCommit: strings.Repeat("e", 40)}
+		for _, test := range []struct {
+			name, head, errorText string
+			runID                 int64
+			changeReviewedAttempt bool
+		}{
+			{name: "selected-origin-matches", runID: origin.RunID, head: origin.WorkflowCommit},
+			{name: "selected-run-id-differs", runID: metadata.WorkflowRun.ID, head: origin.WorkflowCommit, errorText: "public ZIP expired or source changed"},
+			{name: "selected-workflow-commit-differs", runID: origin.RunID, head: source, errorText: "public ZIP expired or source changed"},
+			{name: "reviewed-origin-differs", runID: origin.RunID, head: origin.WorkflowCommit, changeReviewedAttempt: true, errorText: "reviewed artifact identity or file scope differs"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				selectedMetadata := metadata
+				selectedMetadata.WorkflowRun.ID, selectedMetadata.WorkflowRun.HeadSHA = test.runID, test.head
+				routes[metadataRoute] = encode(selectedMetadata)
+				writeRoutes()
+
+				var actual, review publisherInventory
+				for _, inventory := range []*publisherInventory{&actual, &review} {
+					if err := uniqueJSON(bytes.NewReader(proposal), inventory); err != nil {
+						t.Fatal(err)
+					}
+					run := inventory.Runs["all"]
+					run.artifactOrder = []string{artifactName}
+					artifact := run.Artifacts[artifactName]
+					artifact.fileOrder = []string{publicPayload}
+					selectedOrigin := origin
+					artifact.Origin = &selectedOrigin
+				}
+				review.Reviewed = true
+				if test.changeReviewedAttempt {
+					review.Runs["all"].Artifacts[artifactName].Origin.RunAttempt++
+				}
+				path := t.TempDir()
+				p := publisher{
+					ctx: t.Context(), version: version, publicVersion: strings.Replace(version, "-polaris-", "-", 1),
+					audit: path, output: filepath.Join(path, "dist"), receiptFile: "receipt.json",
+				}
+				start := len(read("calls"))
+				uploads := 0
+				err := withPublisherStorage(path, func(storage *publisherStorage) error {
+					p.storage = storage
+					receipt, err := p.assemble(&actual, &review)
+					if err != nil {
+						return err
+					}
+					if len(receipt.Assets) != 1 || receipt.Assets[0].Role != "all" {
+						return fmt.Errorf("selected archive changed public receipt identity: %+v", receipt.Assets)
+					}
+					return p.uploadAssets(&actual, func(name, filename string) error {
+						uploads++
+						body, err := os.ReadFile(filename)
+						if err != nil || name != publicName || string(body) != "fixture public bytes" {
+							return fmt.Errorf("selected upload differs: %s, %q, %v", name, body, err)
+						}
+						return nil
+					})
+				})
+				calls := string(read("calls")[start:])
+				if test.errorText == "" {
+					if err != nil || uploads != 1 || !strings.Contains(calls, "/actions/artifacts/31/zip") {
+						t.Fatalf("selected archive was not uploaded: %v, uploads=%d, calls=%q", err, uploads, calls)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), test.errorText) ||
+					uploads != 0 || strings.Contains(calls, "/actions/artifacts/31/zip") {
+					t.Fatalf("altered origin reached download or upload: %v, uploads=%d, calls=%q", err, uploads, calls)
+				}
+			})
+		}
+	})
 	routes["GET "+api+"/actions/runs/45/artifacts?per_page=100&page=1"] = encode(map[string]any{"artifacts": []publisherArtifactMetadata{
 		artifact(37, "github-release-validation", [][2]string{{"release-inventory-proposal.json", string(proposal)}, {"private-evidence", strings.Repeat("x", 1<<20)}}),
 	}})
@@ -608,6 +746,43 @@ func TestReviewedPublisherFileRequiresExplicitSizeAndName(t *testing.T) {
 	var file publisherFile
 	if err := json.Unmarshal([]byte(`{"bytes":0,"releaseName":null}`), &file); err != nil {
 		t.Fatalf("valid private zero-byte record rejected: %v", err)
+	}
+}
+
+func TestSelectedPublisherNativeRowBindsOriginalSmoke(t *testing.T) {
+	const binary, archiveName = "binary-linux_amd64-purego", "sing-box-1.15.0-polaris-alpha.16.5-linux-amd64.tar.gz"
+	build := map[string]any{
+		"archive": map[string]any{"name": archiveName, "sha256": strings.Repeat("a", 64)},
+	}
+	smoke := maps.Clone(build)
+	smoke["archive"] = maps.Clone(build["archive"].(map[string]any))
+	smoke["trustedExecution"] = map[string]any{"runId": "42", "runAttempt": 1}
+	smoke["finalPackageCronetSmoke"] = map[string]any{"gvisorCompiled": true}
+	index := maps.Clone(smoke)
+	indexArchive := maps.Clone(smoke["archive"].(map[string]any))
+	indexArchive["releaseName"] = "sing-box-polaris-1.15.0-polaris-alpha.16.5-linux-amd64.tar.gz"
+	index["archive"] = indexArchive
+
+	buildSHA, err := publisherNativeRowHash(build, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smokeSHA, err := publisherNativeRowHash(smoke, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifacts := map[string]*publisherArtifact{
+		binary:                     {Files: map[string]*publisherFile{archiveName: {}}, nativeRowSHA: buildSHA},
+		"smoke-linux-amd64-purego": {nativeRowSHA: smokeSHA},
+	}
+	platforms := nativePlatformOrigins{binary: {}}
+	if err := verifyPublisherNativeRow(artifacts, platforms, archiveName, index); err != nil {
+		t.Fatalf("unchanged smoke row with its canonical release name rejected: %v", err)
+	}
+	index["finalPackageCronetSmoke"] = map[string]any{"gvisorCompiled": false}
+	if err := verifyPublisherNativeRow(artifacts, platforms, archiveName, index); err == nil ||
+		!strings.Contains(err.Error(), "differs from the selected producer or smoke row") {
+		t.Fatalf("altered gVisor smoke outcome admitted: %v", err)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sagernet/sing-box/common/badversion"
 )
 
 type publisherRunMetadata struct {
@@ -23,6 +26,7 @@ type publisherRunMetadata struct {
 	HeadRepository struct {
 		ID int64 `json:"id"`
 	} `json:"head_repository"`
+	HeadBranch   string `json:"head_branch"`
 	HeadSHA      string `json:"head_sha"`
 	Path         string `json:"path"`
 	Status       string `json:"status"`
@@ -73,6 +77,8 @@ func (file *publisherFile) UnmarshalJSON(raw []byte) error {
 }
 
 type publisherArtifact struct {
+	Origin        *nativeArtifactOrigin `json:"origin,omitempty"`
+	nativeRowSHA  string
 	ID            int64                     `json:"id"`
 	ArchiveBytes  int64                     `json:"archiveBytes"`
 	ArchiveSHA256 string                    `json:"archiveSha256"`
@@ -220,11 +226,12 @@ func (scope publisherScope) verifyFiles(artifact string, files map[string]*publi
 	return nil
 }
 
-func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, attempt int, producerReceipt *map[string]any) (*publisherArtifact, error) {
+func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, attempt int, producerReceipt *map[string]any, origin *nativeArtifactOrigin) (*publisherArtifact, error) {
 	record := &publisherArtifact{
-		ID: metadata.ID, ArchiveBytes: metadata.Size, ArchiveSHA256: metadata.Digest,
+		Origin: origin, ID: metadata.ID, ArchiveBytes: metadata.Size, ArchiveSHA256: metadata.Digest,
 		Files: make(map[string]*publisherFile),
 	}
+	var manifest map[string]any
 	err := p.withArchive(metadata, func(archive *artifactZIP) error {
 		for _, member := range archive.members {
 			relative := member.Name
@@ -243,7 +250,8 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, attemp
 			var evidence any
 			candidate := strings.HasPrefix(path.Base(relative), "polaris-candidate-manifest-")
 			isReceipt := metadata.Name == "publisher-run-receipt" && relative == "publisher-run-receipt.json"
-			if candidate || isReceipt || metadata.Name == publisherIndexArtifact && relative == publisherIndexFile {
+			isRow := origin != nil && strings.HasPrefix(path.Base(relative), "native-row-")
+			if candidate || isReceipt || isRow || metadata.Name == publisherIndexArtifact && relative == publisherIndexFile {
 				evidence = &provenance
 			}
 			var measured readResult
@@ -263,9 +271,24 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, attemp
 			} else if err := measure(nil); err != nil {
 				return err
 			}
-			if candidate && (provenance["sourceCommit"] != p.source || fmt.Sprint(provenance["workflowRunId"]) != p.allRun ||
+			if candidate && origin == nil && (provenance["sourceCommit"] != p.source || fmt.Sprint(provenance["workflowRunId"]) != strconv.FormatInt(metadata.WorkflowRun.ID, 10) ||
 				fmt.Sprint(provenance["workflowAttempt"]) != strconv.Itoa(attempt)) {
 				return fmt.Errorf("candidate manifest source/run mismatch")
+			}
+			if candidate && origin != nil {
+				if manifest != nil {
+					return fmt.Errorf("ambiguous candidate manifests: %s", metadata.Name)
+				}
+				manifest = provenance
+			}
+			if isRow {
+				if record.nativeRowSHA != "" {
+					return fmt.Errorf("ambiguous native row in %s", metadata.Name)
+				}
+				record.nativeRowSHA, err = publisherNativeRowHash(provenance, strings.HasPrefix(metadata.Name, "smoke-"))
+				if err != nil {
+					return err
+				}
 			}
 			if isReceipt {
 				*producerReceipt = provenance
@@ -281,75 +304,192 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, attemp
 	if len(record.Files) == 0 {
 		return nil, fmt.Errorf("empty artifact")
 	}
+	if origin != nil && strings.HasPrefix(metadata.Name, "binary-") {
+		for relative, file := range record.Files {
+			if file.ReleaseName != nil && !nativeCandidateManifestMatches(manifest, *origin, p.source, p.sourceTree, relative, file.SHA256, file.Bytes) {
+				return nil, fmt.Errorf("candidate manifest differs from selected archive: %s", metadata.Name)
+			}
+		}
+	}
 	return record, nil
 }
 
-func (p *publisher) inventory() (*publisherInventory, error) {
-	scope, scopeSHA, err := publisherReleaseScope(p.version)
-	if err != nil {
-		return nil, err
+// Assembly adds the public archive basename and enriches a producer row with
+// its native smoke proof. Compare everything else to the selected member.
+func publisherNativeRowHash(row map[string]any, smoke bool) (string, error) {
+	archive, ok := row["archive"].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("native row archive missing")
 	}
+	archiveName, _ := archive["name"].(string)
+	publicName, err := publicProductName(archiveName)
+	if err != nil || archive["releaseName"] != nil && archive["releaseName"] != publicName {
+		return "", fmt.Errorf("native row release name differs")
+	}
+	archive["releaseName"] = publicName
+	if !smoke {
+		row = maps.Clone(row)
+		delete(row, "trustedExecution")
+		delete(row, "finalPackageCronetSmoke")
+	}
+	data, err := nativeCanonicalJSON(row)
+	if err != nil {
+		return "", err
+	}
+	return sha256Hex(data), nil
+}
+
+type publisherProducer struct {
+	run       publisherRunMetadata
+	id        int64
+	artifacts map[string]publisherArtifactMetadata
+	receipt   *publisherArtifact
+	reuse     map[string]nativeReuseSource
+}
+
+// The assembly receipt is emitted by the reviewed workflow. Its selection and
+// version are independent of the origins claimed by the index under review.
+func (p *publisher) prepareProducer() (*publisherProducer, error) {
 	runPath := publisherRepositoryPath + "/actions/runs/" + p.allRun
 	var run publisherRunMetadata
 	if err := p.get(runPath, &run); err != nil {
 		return nil, err
 	}
-	if strconv.FormatInt(run.Repository.ID, 10) != repositoryID || strconv.FormatInt(run.HeadRepository.ID, 10) != repositoryID {
-		return nil, fmt.Errorf("foreign run")
+	if strconv.FormatInt(run.Repository.ID, 10) != repositoryID || strconv.FormatInt(run.HeadRepository.ID, 10) != repositoryID ||
+		run.Path != nativeBuildWorkflow || run.Status != "completed" || run.Conclusion != "success" || run.Event != "workflow_dispatch" || run.Attempt < 1 {
+		return nil, fmt.Errorf("foreign, unsuccessful or non-dispatched build workflow")
 	}
-	if run.HeadSHA != p.source || run.Path != scope.Workflow {
-		return nil, fmt.Errorf("wrong source or workflow")
+	tagged := strings.HasPrefix(run.HeadBranch, "v") && badversion.IsCanonicalPolaris(run.HeadBranch[1:])
+	if tagged && run.HeadSHA != p.source || !tagged && (run.HeadBranch == "" || run.HeadSHA != os.Getenv("GITHUB_SHA") || !sourceCommit.MatchString(run.HeadSHA)) {
+		return nil, fmt.Errorf("unexpected source or controller revision for build workflow")
 	}
-	if run.Status != "completed" || run.Conclusion != "success" || run.Event != "workflow_dispatch" || run.Attempt < 1 {
-		return nil, fmt.Errorf("unsuccessful or non-dispatched input run")
-	}
-	artifacts, err := githubPages[publisherArtifactMetadata](p.get, runPath+"/artifacts", "artifacts", 0)
+	id, err := strconv.ParseInt(p.allRun, 10, 64)
 	if err != nil {
 		return nil, err
-	}
-	names, ids := map[string]bool{}, map[int64]bool{}
-	for _, artifact := range artifacts {
-		if _, exists := scope.Rules[artifact.Name]; !exists || names[artifact.Name] || artifact.ID <= 0 || ids[artifact.ID] {
-			return nil, fmt.Errorf("duplicate or unexpected Actions artifact: %s", artifact.Name)
-		}
-		names[artifact.Name], ids[artifact.ID] = true, true
-	}
-	if len(names) != len(scope.Rules) {
-		return nil, fmt.Errorf("incomplete Actions artifact scope")
 	}
 	start, err := time.Parse(time.RFC3339Nano, run.RunStartedAt)
 	if err != nil {
 		return nil, err
 	}
-	runID, err := strconv.ParseInt(p.allRun, 10, 64)
+	artifacts, err := githubPages[publisherArtifactMetadata](p.get, runPath+"/artifacts", "artifacts", 1000)
 	if err != nil {
 		return nil, err
 	}
-	entry := &publisherRun{ID: p.allRun, Attempt: run.Attempt, Workflow: run.Path, Artifacts: make(map[string]*publisherArtifact)}
-	var receipt map[string]any
-	for _, artifact := range artifacts {
-		created, err := time.Parse(time.RFC3339Nano, artifact.CreatedAt)
-		if artifact.Expired == nil || *artifact.Expired || err != nil || created.Before(start) ||
-			artifact.WorkflowRun.ID != runID || artifact.WorkflowRun.HeadSHA != p.source {
-			return nil, fmt.Errorf("expired, stale or foreign artifact: %s", artifact.Name)
+	input := &publisherProducer{run: run, id: id, artifacts: make(map[string]publisherArtifactMetadata)}
+	for _, art := range artifacts {
+		created, err := time.Parse(time.RFC3339Nano, art.CreatedAt)
+		if err == nil && created.Before(start) {
+			continue // GitHub's run-level listing also includes prior attempts.
 		}
-		record, err := p.artifactInventory(artifact, run.Attempt, &receipt)
+		if art.Expired == nil || *art.Expired || err != nil || created.Before(start) ||
+			art.ID <= 0 || input.artifacts[art.Name].ID != 0 ||
+			art.WorkflowRun.ID != id || art.WorkflowRun.HeadSHA != run.HeadSHA {
+			return nil, fmt.Errorf("expired, duplicate, stale or foreign artifact: %s", art.Name)
+		}
+		input.artifacts[art.Name] = art
+	}
+	const name = "publisher-run-receipt"
+	meta, ok := input.artifacts[name]
+	if !ok {
+		return nil, fmt.Errorf("producer input receipt missing")
+	}
+	var receipt map[string]any
+	input.receipt, err = p.artifactInventory(meta, run.Attempt, &receipt, nil)
+	if err != nil {
+		return nil, err
+	}
+	version, _ := receipt["version"].(string)
+	if !badversion.IsCanonicalPolaris(version) || tagged && run.HeadBranch != "v"+version {
+		return nil, fmt.Errorf("producer version differs from canonical tag")
+	}
+	selection, selected := receipt["reuseSources"].(map[string]any)
+	if !tagged || selected {
+		if !selected || len(selection) == 0 {
+			return nil, fmt.Errorf("selected producer workflow lacks reuse sources")
+		}
+		encoded, err := json.Marshal(selection)
 		if err != nil {
 			return nil, err
 		}
-		if err := scope.verifyFiles(artifact.Name, record.Files); err != nil {
-			return nil, err
+		input.reuse, err = parseNativeReuseSources(string(encoded))
+		if err != nil {
+			return nil, fmt.Errorf("invalid producer reuse selection: %w", err)
 		}
-		entry.Artifacts[artifact.Name] = record
-		entry.artifactOrder = append(entry.artifactOrder, artifact.Name)
+		delete(receipt, "reuseSources")
 	}
-
 	expected := map[string]any{
 		"repository": repository, "repositoryId": json.Number(repositoryID), "sourceCommit": p.source,
-		"runId": p.allRun, "attempt": json.Number(strconv.Itoa(run.Attempt)), "version": p.version, "build": "All", "role": "all",
+		"runId": p.allRun, "attempt": json.Number(strconv.Itoa(run.Attempt)), "version": version, "build": "All", "role": "all",
 	}
 	if !reflect.DeepEqual(receipt, expected) {
 		return nil, fmt.Errorf("producer scope/input receipt missing or inconsistent")
+	}
+	p.version, p.tag = version, "v"+version
+	p.publicVersion = strings.Replace(version, "-polaris-", "-", 1)
+	p.receiptFile = "polaris-github-release-receipt-" + version + ".json"
+	return input, nil
+}
+
+func (p *publisher) inventory(input *publisherProducer) (*publisherInventory, error) {
+	scope, scopeSHA, err := publisherReleaseScope(p.version)
+	if err != nil {
+		return nil, err
+	}
+	run := input.run
+	if run.Path != scope.Workflow {
+		return nil, fmt.Errorf("workflow differs from producer scope")
+	}
+	var selection nativePlatformOrigins
+	var origins map[string]nativeArtifactOrigin
+	if input.reuse != nil {
+		if len(input.artifacts) != 2 || input.artifacts[publisherIndexArtifact].ID == 0 {
+			return nil, fmt.Errorf("expected only the assembly receipt and native index")
+		}
+		selection, err = loadNativePlatformArtifacts(p.get, p.source, p.tag, run.HeadSHA, input.id, run.Attempt, input.reuse)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(input.artifacts, selection.artifactMetadata())
+		origins = make(map[string]nativeArtifactOrigin)
+		for platform, job := range nativeArtifactJobs {
+			pair := selection[job.archive]
+			origins[job.archive], origins["smoke-"+platform] = pair.Archive, pair.Smoke
+			if pair.Peer != nil {
+				origins["native-controlled-peer"] = *pair.Peer
+			}
+		}
+	}
+	if len(input.artifacts) != len(scope.Rules) {
+		return nil, fmt.Errorf("incomplete Actions artifact scope")
+	}
+	entry := &publisherRun{ID: p.allRun, Attempt: run.Attempt, Workflow: run.Path, Artifacts: make(map[string]*publisherArtifact)}
+	seenIDs := make(map[int64]bool)
+	for _, name := range slices.Sorted(maps.Keys(input.artifacts)) {
+		id := input.artifacts[name].ID
+		if seenIDs[id] {
+			return nil, fmt.Errorf("duplicate selected artifact ID: %d", id)
+		}
+		seenIDs[id] = true
+		if _, exists := scope.Rules[name]; !exists {
+			return nil, fmt.Errorf("unexpected Actions artifact: %s", name)
+		}
+		record := input.receipt
+		if name != "publisher-run-receipt" {
+			attempt := run.Attempt
+			var origin *nativeArtifactOrigin
+			if selected, found := origins[name]; found {
+				attempt, origin = selected.RunAttempt, &selected
+			}
+			record, err = p.artifactInventory(input.artifacts[name], attempt, nil, origin)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := scope.verifyFiles(name, record.Files); err != nil {
+			return nil, err
+		}
+		entry.Artifacts[name] = record
+		entry.artifactOrder = append(entry.artifactOrder, name)
 	}
 	repoID, _ := strconv.ParseInt(repositoryID, 10, 64)
 	result := &publisherInventory{
@@ -357,9 +497,9 @@ func (p *publisher) inventory() (*publisherInventory, error) {
 		ScopeSHA256: scopeSHA, Runs: map[string]*publisherRun{"all": entry}, SourceTree: p.sourceTree, Tag: p.tag, TagObject: p.tagObject,
 	}
 	jobs := func() ([]map[string]any, error) {
-		return githubPages[map[string]any](p.get, fmt.Sprintf("%s/attempts/%d/jobs", runPath, run.Attempt), "jobs", 1000)
+		return githubPages[map[string]any](p.get, fmt.Sprintf("%s/actions/runs/%s/attempts/%d/jobs", publisherRepositoryPath, p.allRun, run.Attempt), "jobs", 1000)
 	}
-	if err := p.bindNativeIndex(result, runID, jobs); err != nil {
+	if err := p.bindNativeIndex(result, input.id, jobs, selection, run.HeadSHA); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -384,7 +524,7 @@ func (p *publisher) copyNativeAudit() error {
 	return nil
 }
 
-func (p *publisher) bindNativeIndex(result *publisherInventory, runID int64, jobs func() ([]map[string]any, error)) error {
+func (p *publisher) bindNativeIndex(result *publisherInventory, runID int64, jobs func() ([]map[string]any, error), origins nativePlatformOrigins, controller string) error {
 	filename := p.retainedNative(publisherIndexFile)
 	input, err := os.Open(filename)
 	if err != nil {
@@ -392,22 +532,40 @@ func (p *publisher) bindNativeIndex(result *publisherInventory, runID int64, job
 	}
 	defer input.Close()
 	run := result.Runs["all"]
-	if err := p.validateNative(input, p.sourceRoot, p.source, p.sourceTree, p.tag, p.tagObject, runID, run.Attempt, run.Workflow, jobs); err != nil {
+	if origins != nil {
+		err = validateSelectedNativeIndex(input, p.sourceRoot, p.source, p.sourceTree, p.tag, p.tagObject, runID, run.Attempt, run.Workflow, controller, origins, downloadOwnedReplacement)
+	} else {
+		err = p.validateNative(input, p.sourceRoot, p.source, p.sourceTree, p.tag, p.tagObject, runID, run.Attempt, run.Workflow, jobs)
+	}
+	if err != nil {
 		return err
 	}
 	if _, err := input.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	var index struct {
-		Platforms             []struct{ Archive publisherNativeArchive } `json:"platforms"`
-		SourceArchive         map[string]any                             `json:"sourceArchive"`
-		DistributionMaterials map[string]any                             `json:"distributionMaterials"`
+		Platforms             []json.RawMessage `json:"platforms"`
+		SourceArchive         map[string]any    `json:"sourceArchive"`
+		DistributionMaterials map[string]any    `json:"distributionMaterials"`
 	}
 	if err := uniqueJSON(input, &index); err != nil {
 		return err
 	}
 	records := make([]publisherNativeArchive, 0, len(index.Platforms)+1)
-	for _, row := range index.Platforms {
+	for _, raw := range index.Platforms {
+		var row struct{ Archive publisherNativeArchive }
+		if err := uniqueJSON(bytes.NewReader(raw), &row); err != nil {
+			return err
+		}
+		if origins != nil {
+			var content map[string]any
+			if err := uniqueJSON(bytes.NewReader(raw), &content); err != nil {
+				return err
+			}
+			if err := verifyPublisherNativeRow(run.Artifacts, origins, row.Archive.Name, content); err != nil {
+				return err
+			}
+		}
 		records = append(records, row.Archive)
 	}
 	sourceSize, ok := index.SourceArchive["bytes"].(json.Number)
@@ -454,6 +612,32 @@ func (p *publisher) bindNativeIndex(result *publisherInventory, runID int64, job
 		}
 	}
 	return nil
+}
+
+func verifyPublisherNativeRow(artifacts map[string]*publisherArtifact, platforms nativePlatformOrigins, archiveName string, row map[string]any) error {
+	for platform, job := range nativeArtifactJobs {
+		binary := job.archive
+		if _, selected := platforms[binary]; !selected {
+			continue
+		}
+		archive, smoke := artifacts[binary], artifacts["smoke-"+platform]
+		if archive == nil || archive.Files[archiveName] == nil {
+			continue
+		}
+		buildSHA, err := publisherNativeRowHash(row, false)
+		if err != nil {
+			return err
+		}
+		smokeSHA, err := publisherNativeRowHash(row, true)
+		if err != nil {
+			return err
+		}
+		if smoke == nil || archive.nativeRowSHA != buildSHA || smoke.nativeRowSHA != smokeSHA {
+			return fmt.Errorf("native index differs from the selected producer or smoke row: %s", binary)
+		}
+		return nil
+	}
+	return fmt.Errorf("no selected native artifact contains %s", archiveName)
 }
 
 func (p *publisher) reviewedInventory() (*publisherInventory, error) {

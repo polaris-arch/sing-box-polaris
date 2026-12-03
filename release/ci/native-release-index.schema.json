@@ -135,6 +135,34 @@
             "mac-arm64"
           ],
           "additionalProperties": false
+        },
+        "platformArtifacts": {
+          "type": "object",
+          "properties": {
+            "binary-linux_amd64-purego": {
+              "$ref": "#/$defs/nativeArchiveAndSmoke"
+            },
+            "binary-linux_arm64-purego": {
+              "$ref": "#/$defs/nativeArchiveAndSmoke"
+            },
+            "binary-windows_amd64": {
+              "$ref": "#/$defs/nativeArchiveAndSmoke"
+            },
+            "binary-darwin_amd64": {
+              "$ref": "#/$defs/nativeArchiveAndSmoke"
+            },
+            "binary-darwin_arm64": {
+              "$ref": "#/$defs/nativeArchiveAndSmoke"
+            }
+          },
+          "required": [
+            "binary-linux_amd64-purego",
+            "binary-linux_arm64-purego",
+            "binary-windows_amd64",
+            "binary-darwin_amd64",
+            "binary-darwin_arm64"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1353,6 +1381,60 @@
         }
       ],
       "type": "object"
+    },
+    "nativeActionOrigin": {
+      "type": "object",
+      "properties": {
+        "artifactId": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "artifactSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "runId": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "runAttempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "workflowCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "jobId": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "artifactId",
+        "artifactSha256",
+        "runId",
+        "runAttempt",
+        "workflowCommit",
+        "jobId"
+      ]
+    },
+    "nativeArchiveAndSmoke": {
+      "type": "object",
+      "properties": {
+        "archive": {
+          "$ref": "#/$defs/nativeActionOrigin"
+        },
+        "smoke": {
+          "$ref": "#/$defs/nativeActionOrigin"
+        }
+      },
+      "required": [
+        "archive",
+        "smoke"
+      ],
+      "additionalProperties": false
     }
   }
 }

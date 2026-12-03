@@ -2,6 +2,11 @@ name: Full upstream artifacts (unsigned candidate)
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-audit-${{ github.run_id }}
   cancel-in-progress: false
+env:
+  NATIVE_SOURCE_SHA: ${{ inputs.build == 'Reuse' && inputs.source_sha || '' }}
+  NATIVE_RELEASE_TAG: ${{ inputs.build == 'Reuse' && inputs.release_tag || '' }}
+  NATIVE_REUSE_SOURCES: ${{ inputs.build == 'Reuse' && inputs.reuse_sources || '' }}
+  NATIVE_POLICY_ROOT: ${{ inputs.build == 'Reuse' && format('{0}/.release-controller', github.workspace) || '' }}
 jobs:
   source_proto:
     name: Generate only runtime protobuf source for review
@@ -140,25 +145,39 @@ jobs:
     name: Calculate version
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.release_source.outputs.version }}
-      tag_object: ${{ steps.release_source.outputs.tag_object }}
+      version: ${{ steps.reuse_source.outputs.version || steps.release_source.outputs.version }}
+      tag_object: ${{ steps.reuse_source.outputs.tag_object || steps.release_source.outputs.tag_object }}
     steps:
     - name: Checkout
       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       with:
         ref: ${{ github.sha }}
         fetch-depth: 0
+        persist-credentials: false
     - uses: actions/setup-go@v5
       with:
         go-version-file: release/GO_VERSION
         cache: false
     - name: Bind release version and evidence to annotated dispatch source
+      if: inputs.build != 'Reuse'
       id: release_source
       env:
         RELEASE_TAG: ${{ github.ref_name }}
         GH_TOKEN: ${{ github.token }}
         GOTOOLCHAIN: local
       run: go run -mod=readonly ./cmd/internal/ci release-identity --tag "$RELEASE_TAG" --github-output "$GITHUB_OUTPUT"
+    - name: Bind reuse to the frozen annotated release
+      if: inputs.build == 'Reuse'
+      id: reuse_source
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GOTOOLCHAIN: local
+      run: |
+        set -euo pipefail
+        test -n "$NATIVE_REUSE_SOURCES"
+        identity=$(go run -mod=readonly ./cmd/internal/ci release-identity --scope remote --source "$NATIVE_SOURCE_SHA" --tag "$NATIVE_RELEASE_TAG")
+        tag_object=$(jq -er .tagObject <<<"$identity")
+        printf 'version=%s\ntag_object=%s\n' "${NATIVE_RELEASE_TAG#v}" "$tag_object" >> "$GITHUB_OUTPUT"
   build:
     name: Build binary
     if: ${{ !inputs.source_generate_only && (inputs.build == 'All' || inputs.build == 'Binary') }}
@@ -477,7 +496,12 @@ jobs:
         if-no-files-found: error
   native_index:
     name: Assemble native index and source/legal sidecars
-    if: ${{ !inputs.source_generate_only && !failure() && !cancelled() && (inputs.build == 'All' || inputs.build == 'Binary') }}
+    if: >-
+      ${{ always() && !cancelled() && !inputs.source_generate_only &&
+        (((inputs.build == 'All' || inputs.build == 'Binary') && !failure()) ||
+         (inputs.build == 'Reuse' && needs.calculate_version.result == 'success' &&
+          needs.build.result == 'skipped' && needs.build_darwin.result == 'skipped' &&
+          needs.build_windows.result == 'skipped' && needs.native_smoke.result == 'skipped')) }}
     needs:
     - calculate_version
     - build
@@ -491,36 +515,51 @@ jobs:
     - name: Checkout exact source
       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       with:
-        ref: ${{ github.sha }}
+        ref: ${{ inputs.build == 'Reuse' && inputs.source_sha || github.sha }}
         fetch-depth: 0
+        persist-credentials: false
+    - name: Checkout reviewed archive reuse tools
+      if: inputs.build == 'Reuse'
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ github.sha }}
+        path: .release-controller
+        persist-credentials: false
     - uses: actions/setup-go@v5
       with:
         go-version: '1.27.4'
         cache: false
     - name: Download exact native scope binary-linux_*
+      if: inputs.build != 'Reuse'
       uses: actions/download-artifact@v5
       with:
         pattern: binary-linux_*
         path: artifacts
     - name: Download exact native scope binary-windows_*
+      if: inputs.build != 'Reuse'
       uses: actions/download-artifact@v5
       with:
         pattern: binary-windows_*
         path: artifacts
     - name: Download exact native scope binary-darwin_*
+      if: inputs.build != 'Reuse'
       uses: actions/download-artifact@v5
       with:
         pattern: binary-darwin_*
         path: artifacts
     - name: Download exact native scope smoke-*
+      if: inputs.build != 'Reuse'
       uses: actions/download-artifact@v5
       with:
         pattern: smoke-*
         path: artifacts
     - name: Build the CI tool for assembly provenance
-      run: go build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
+      run: go -C "${NATIVE_POLICY_ROOT:-.}" build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
     - name: Assemble final index
       run: |
+        if [[ -n "$NATIVE_REUSE_SOURCES" ]]; then
+          mkdir artifacts
+        fi
         "$RUNNER_TEMP/polaris-ci" assemble-native-index artifacts
       env:
         VERSION: ${{ needs.calculate_version.outputs.version }}
@@ -546,20 +585,31 @@ jobs:
     - build_windows
     - native_smoke
     - native_index
-    if: ${{ always() && inputs.build == 'All' && !inputs.source_generate_only }}
+    if: ${{ always() && (inputs.build == 'All' || inputs.build == 'Reuse') && !inputs.source_generate_only }}
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
     steps:
     - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       with:
+        ref: ${{ inputs.build == 'Reuse' && inputs.source_sha || github.sha }}
         fetch-depth: 0
+        persist-credentials: false
+    - name: Checkout reviewed archive reuse tools
+      if: inputs.build == 'Reuse'
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ github.sha }}
+        path: .release-controller
+        persist-credentials: false
     - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
         go-version-file: release/GO_VERSION
         cache: false
     - name: Record exact completed scope
-      run: go run -mod=readonly ./cmd/internal/ci publisher-receipt
+      run: |
+        go -C "${NATIVE_POLICY_ROOT:-.}" build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
+        "$RUNNER_TEMP/polaris-ci" publisher-receipt
       env:
         PUBLISHER_ROLE: all
         NEEDS_JSON: ${{ toJSON(needs) }}
@@ -587,5 +637,15 @@ jobs:
         - All
         - Source
         - Binary
+        - Reuse
+      source_sha:
+        description: 'Reuse only: exact frozen release source commit'
+        type: string
+      release_tag:
+        description: 'Reuse only: existing annotated release tag bound to source_sha'
+        type: string
+      reuse_sources:
+        description: 'Reuse only: JSON map selecting run and attempt for all five native platforms and their smoke receipts'
+        type: string
 permissions:
   contents: read

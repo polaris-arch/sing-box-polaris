@@ -120,6 +120,15 @@ available for older importers.
 Mobile receipts additionally record all JNI or framework slice binaries and
 final native link evidence. Obtain digests from built artifacts.
 
+When the five archives already exist, dispatch the Build workflow with `build=Reuse`,
+the frozen `source_sha`, its annotated `release_tag`, and a `reuse_sources` JSON map.
+Use the platform keys `linux-amd64-purego`, `linux-arm64-purego`, `windows-amd64`,
+`darwin-amd64`, and `darwin-arm64`. Each value selects its original build with
+`{"run":123,"attempt":1}`. Add `"smoke":{"run":456,"attempt":2}` to the value if
+the matching native test came from another run or attempt. Use the completed
+assembly run as `all_run` in the existing publisher. If a platform is missing,
+rerun its original job before assembling the release.
+
 Package sing-box/Cronet Go wrapper GPL-3.0-or-later license/source instructions,
 matching Naiveproxy/Chromium BSD license texts and all required third-party
 notices. A wrapper LICENSE alone does not cover the entire Chromium dependency

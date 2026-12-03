@@ -101,7 +101,7 @@ func recordCandidate(args []string) error {
 	return writeJSONFile(filepath.Join(root, "polaris-candidate-manifest-"+job+"-"+suffix+".json"), record)
 }
 
-func validateNeeds(generate, source string) error {
+func validateNeeds(generate, source string, selected map[string]string) error {
 	if generate != "true" && generate != "false" {
 		return fmt.Errorf("invalid native receipt selection: RECEIPT_SOURCE_GENERATE_ONLY")
 	}
@@ -116,6 +116,9 @@ func validateNeeds(generate, source string) error {
 	if !ok || len(needs) == 0 {
 		return fmt.Errorf("native direct needs missing")
 	}
+	if selected != nil && len(needs) != len(selected) {
+		return fmt.Errorf("native direct needs differ from selected producer jobs")
+	}
 	for name, value := range needs {
 		entry, ok := value.(map[string]any)
 		if !ok || len(entry) != 2 {
@@ -124,7 +127,11 @@ func validateNeeds(generate, source string) error {
 		if _, ok := entry["outputs"].(map[string]any); !ok {
 			return fmt.Errorf("invalid native job outputs: %s", name)
 		}
-		if entry["result"] != "success" {
+		expected := "success"
+		if selected != nil {
+			expected = selected[name]
+		}
+		if expected == "" || entry["result"] != expected {
 			return fmt.Errorf("producer job did not reach selected terminal result: %s", name)
 		}
 	}
@@ -142,11 +149,15 @@ func publisherReceipt(args []string) error {
 	}
 	for name, expected := range map[string]string{
 		"PUBLISHER_ROLE": "all", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": repository,
-		"GITHUB_REPOSITORY_ID": repositoryID, "RELEASE_BUILD": "All",
+		"GITHUB_REPOSITORY_ID": repositoryID,
 	} {
 		if env[name] != expected {
 			return fmt.Errorf("publisher native context differs: %s", name)
 		}
+	}
+	reuse := env["RELEASE_BUILD"] == "Reuse"
+	if !reuse && env["RELEASE_BUILD"] != "All" {
+		return fmt.Errorf("publisher native context differs: RELEASE_BUILD")
 	}
 	data, err := os.ReadFile("release/ci/github-release.json")
 	if err != nil {
@@ -166,27 +177,41 @@ func publisherReceipt(args []string) error {
 	if !badversion.IsCanonicalPolaris(version) {
 		return fmt.Errorf("expected a canonical Polaris release version")
 	}
-	if env["GITHUB_REF"] != "refs/tags/v"+version {
+	var selected map[string]string
+	var reuseSources map[string]nativeReuseSource
+	if reuse {
+		if os.Getenv("NATIVE_RELEASE_TAG") != "v"+version {
+			return fmt.Errorf("producer tag differs from the selected release version")
+		}
+		reuseSources, err = parseNativeReuseSources(os.Getenv("NATIVE_REUSE_SOURCES"))
+		if err != nil {
+			return fmt.Errorf("producer requires explicit native archive selection: %w", err)
+		}
+		selected = map[string]string{
+			"calculate_version": "success", "native_index": "success",
+			"build": "skipped", "build_darwin": "skipped", "build_windows": "skipped", "native_smoke": "skipped",
+		}
+	} else if env["GITHUB_REF"] != "refs/tags/v"+version {
 		return fmt.Errorf("producer ref must be the release version tag")
 	}
-	if err := validateNeeds(env["RECEIPT_SOURCE_GENERATE_ONLY"], env["NEEDS_JSON"]); err != nil {
+	if err := validateNeeds(env["RECEIPT_SOURCE_GENERATE_ONLY"], env["NEEDS_JSON"], selected); err != nil {
 		return err
 	}
-	head, err := git(".", "rev-parse", "HEAD")
+	source, err := nativeProductCheckout(".")
 	if err != nil {
 		return err
-	}
-	source := strings.TrimSpace(string(head))
-	if source != env["GITHUB_SHA"] {
-		return fmt.Errorf("producer checkout differs from native dispatch")
 	}
 	attempt, err := strconv.Atoi(env["GITHUB_RUN_ATTEMPT"])
 	if err != nil {
 		return err
 	}
-	return writeJSONFile("publisher-run-receipt.json", map[string]any{
+	record := map[string]any{
 		"repository": repository, "repositoryId": plan.RepositoryID, "sourceCommit": source,
 		"runId": env["GITHUB_RUN_ID"], "attempt": attempt,
 		"version": version, "build": "All", "role": "all",
-	})
+	}
+	if reuse {
+		record["reuseSources"] = reuseSources
+	}
+	return writeJSONFile("publisher-run-receipt.json", record)
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +22,56 @@ func validateFinalNativeIndex(index io.Reader, sourceRoot, source, tree, tag, ta
 	return validateNativeIndex(index, nativeIndexSchema, sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, fetchJobs, downloadOwnedReplacement)
 }
 
-func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func() ([]map[string]any, error), download ownedModuleDownload) error {
+type selectedNativeSource struct {
+	controller string
+	origins    nativePlatformOrigins
+}
+
+func validateSelectedNativeIndex(index io.Reader, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow, controller string, origins nativePlatformOrigins, download ownedModuleDownload) error {
+	if !sourceCommit.MatchString(controller) || len(origins) != len(nativeArtifactJobs) {
+		return fmt.Errorf("all five verified native platform origins required")
+	}
+	return validateNativeIndex(index, nativeControllerSchema(), sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, nil, download, selectedNativeSource{controller, origins})
+}
+
+func nativeOriginsJSON(origins nativePlatformOrigins) (map[string]any, error) {
+	data, err := json.Marshal(origins)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	err = uniqueJSON(bytes.NewReader(data), &out)
+	return out, err
+}
+
+func validateSelectedSmoke(row map[string]any, target nativeTarget) error {
+	smoke, _ := row["finalPackageCronetSmoke"].(map[string]any)
+	core, _ := row["core"].(map[string]any)
+	archive, _ := row["archive"].(map[string]any)
+	goos, arch, _ := strings.Cut(target.target, "/")
+	var sidecarSHA any
+	if sidecar, ok := row["sidecar"].(map[string]any); ok {
+		sidecarSHA = sidecar["sha256"]
+	}
+	if smoke == nil || !nativeFieldsMatch(smoke, map[string]any{
+		"status": "passed", "os": goos, "arch": arch, "linkage": target.linkage,
+		"coreSha256": core["sha256"], "librarySha256": sidecarSHA, "gvisorCompiled": true, "naiveOutbound": true, "go": row["goVersion"],
+	}) {
+		return fmt.Errorf("native smoke differs from the packaged target or bytes: %s", target.target)
+	}
+	members, _ := archive["members"].(map[string]any)
+	for _, key := range []string{"core", "sidecar"} {
+		if pin, ok := row[key].(map[string]any); ok && members[fmt.Sprint(archive["root"], "/", pin["member"])] != pin["sha256"] {
+			return fmt.Errorf("native smoke member not in final archive: %s", target.target)
+		}
+	}
+	if goos == "darwin" && smoke["macosExecution"] == nil || target.target == "linux/amd64" && smoke["sealedExecution"] == nil {
+		return fmt.Errorf("native execution proof missing for %s", target.target)
+	}
+	return nil
+}
+
+func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func() ([]map[string]any, error), download ownedModuleDownload, selectedSource ...selectedNativeSource) error {
 	var document map[string]any
 	if err := decodeNativeJSON(index, &document); err != nil {
 		return fmt.Errorf("final native index JSON: %w", err)
@@ -37,9 +87,23 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 		return fmt.Errorf("final native index binding mismatch")
 	}
 	producer := document["producer"].(map[string]any)
+	controller := source
+	var origins nativePlatformOrigins
+	if len(selectedSource) > 0 {
+		controller, origins = selectedSource[0].controller, selectedSource[0].origins
+		actual, err := nativeOriginsJSON(origins)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(producer["platformArtifacts"], actual) {
+			return fmt.Errorf("selected native origin differs from fresh producer/API evidence")
+		}
+	} else if _, present := producer["platformArtifacts"]; present {
+		return fmt.Errorf("mixed native index requires selected artifact verification")
+	}
 	if runID <= 0 || attempt <= 0 || !nativeFieldsMatch(producer, map[string]any{
 		"repository": repository, "repositoryId": json.Number(repositoryID), "workflow": workflow,
-		"workflowCommit": source, "runId": json.Number(strconv.FormatInt(runID, 10)), "runAttempt": json.Number(strconv.Itoa(attempt)),
+		"workflowCommit": controller, "runId": json.Number(strconv.FormatInt(runID, 10)), "runAttempt": json.Number(strconv.Itoa(attempt)),
 	}) {
 		return fmt.Errorf("final native producer identity mismatch")
 	}
@@ -61,17 +125,33 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 			return fmt.Errorf("unexpected or duplicate native identity %s", id)
 		}
 		delete(expected, id)
-		if err := validateNativePlatform(row, target, sourceRoot, source, tree, version, tag, producer); err != nil {
+		rowProducer := producer
+		if origins != nil {
+			pair, err := origins.forRow(target.target)
+			if err != nil {
+				return err
+			}
+			rowProducer = pair.Smoke.producer()
+			if err := validateSelectedSmoke(row, target); err != nil {
+				return err
+			}
+		}
+		if err := validateNativePlatform(row, target, sourceRoot, source, tree, version, tag, rowProducer); err != nil {
 			return err
 		}
 	}
-	jobs, err := fetchJobs()
-	if err != nil {
-		return fmt.Errorf("native producer API job evidence: %w", err)
-	}
-	selected, err := selectNativeJobs(jobs, source, producer["runId"], producer["runAttempt"])
-	if err != nil {
-		return err
+	var selected map[string]any
+	if origins != nil {
+		selected = origins.jobs()
+	} else {
+		jobs, err := fetchJobs()
+		if err != nil {
+			return fmt.Errorf("native producer API job evidence: %w", err)
+		}
+		selected, err = selectNativeJobs(jobs, source, producer["runId"], producer["runAttempt"])
+		if err != nil {
+			return err
+		}
 	}
 	if !reflect.DeepEqual(producer["nativeJobs"], selected) {
 		return fmt.Errorf("native producer job mapping differs from retained proof/API evidence")

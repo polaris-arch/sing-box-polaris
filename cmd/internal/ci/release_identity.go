@@ -85,6 +85,10 @@ func verifyProducerCheckoutWithGit(root, source string, readGit gitSourceReader)
 	if source != os.Getenv("GITHUB_SHA") {
 		return fmt.Errorf("expected source differs from dispatch SHA")
 	}
+	return verifyCleanProductCheckout(root, source, readGit)
+}
+
+func verifyCleanProductCheckout(root, source string, readGit gitSourceReader) error {
 	head, err := readGit(root, "rev-parse", "HEAD")
 	if err != nil {
 		return err

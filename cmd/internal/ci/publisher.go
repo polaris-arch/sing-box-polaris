@@ -17,8 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-
-	"github.com/sagernet/sing-box/common/badversion"
 )
 
 const (
@@ -75,18 +73,6 @@ func runPublisher(ctx context.Context, args []string, validateNative publisherIn
 	if !publisherPositiveID.MatchString(p.allRun) {
 		return fmt.Errorf("invalid run ID")
 	}
-	var run struct {
-		HeadBranch string `json:"head_branch"`
-	}
-	if err := p.get(publisherRepositoryPath+"/actions/runs/"+p.allRun, &run); err != nil {
-		return err
-	}
-	if !strings.HasPrefix(run.HeadBranch, "v") || !badversion.IsCanonicalPolaris(run.HeadBranch[1:]) {
-		return fmt.Errorf("build run must be dispatched on a version tag")
-	}
-	p.tag, p.version = run.HeadBranch, run.HeadBranch[1:]
-	p.publicVersion = strings.Replace(p.version, "-polaris-", "-", 1)
-	p.receiptFile = "polaris-github-release-receipt-" + p.version + ".json"
 	return p.execute()
 }
 
@@ -236,6 +222,10 @@ func (p *publisher) execute() error {
 			return err
 		}
 		p.sourceTree = strings.TrimSpace(string(tree))
+		producer, err := p.prepareProducer()
+		if err != nil {
+			return err
+		}
 		p.tagObject, err = p.currentTag()
 		if err != nil {
 			return err
@@ -253,7 +243,7 @@ func (p *publisher) execute() error {
 			}
 		}
 		storage.record(map[string]any{"phase": "inventory"})
-		actual, err := p.inventory()
+		actual, err := p.inventory(producer)
 		if err != nil {
 			return err
 		}
