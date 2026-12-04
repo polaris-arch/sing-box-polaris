@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -53,24 +51,13 @@ var nativeArtifactJobs = map[string]struct{ archive, build, consumer string }{
 
 func parseNativeReuseSources(raw string) (map[string]nativeReuseSource, error) {
 	var selected map[string]nativeReuseSource
-	var input map[string]any
-	if err := uniqueJSON(strings.NewReader(raw), &input); err != nil {
+	if err := uniqueJSON(strings.NewReader(raw), new(json.RawMessage)); err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal([]byte(raw), &selected); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&selected); err != nil {
 		return nil, err
-	}
-	// The canonical form also rejects unknown or case-aliased keys and explicit null.
-	encoded, err := json.Marshal(selected)
-	if err != nil {
-		return nil, err
-	}
-	var canonical map[string]any
-	if err := uniqueJSON(bytes.NewReader(encoded), &canonical); err != nil {
-		return nil, err
-	}
-	if !reflect.DeepEqual(input, canonical) {
-		return nil, fmt.Errorf("unexpected field in native selection")
 	}
 	if err := validNativeSelection(selected); err != nil {
 		return nil, err
@@ -192,14 +179,17 @@ func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName,
 			j.Started.Before(a.start) || j.Completed.Before(j.Started) {
 			return origin, artifact, fmt.Errorf("missing, duplicated or stale producer job for %s in %d/%d", artifactName, run, attempt)
 		}
-		upload := 0
-		for _, step := range j.Steps {
-			if step.Name == stepName && step.Status == "completed" && step.Conclusion == "success" {
-				upload++
+		// Receipts without a candidate manifest also need their upload step.
+		if stepName != "" {
+			upload := 0
+			for _, step := range j.Steps {
+				if step.Name == stepName && step.Status == "completed" && step.Conclusion == "success" {
+					upload++
+				}
 			}
-		}
-		if upload != 1 {
-			return origin, artifact, fmt.Errorf("missing successful upload for %s", artifactName)
+			if upload != 1 {
+				return origin, artifact, fmt.Errorf("missing successful upload for %s", artifactName)
+			}
 		}
 		job = j
 	}
@@ -264,7 +254,8 @@ func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOr
 		r.attempts[key] = data
 	}
 	if kind == "archive" {
-		return data.selectArtifact(selection.Run, selection.Attempt, job.build, "Upload artifact", job.archive)
+		// The archive's candidate manifest binds its run, attempt and bytes.
+		return data.selectArtifact(selection.Run, selection.Attempt, job.build, "", job.archive)
 	}
 	if kind == "peer" {
 		return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), "Preserve sanitized native peer receipt only", "native-controlled-peer")

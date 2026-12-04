@@ -19,19 +19,14 @@ const nativeIndexSchema = "release/ci/native-release-index.schema.json"
 // source and the publisher's fresh view of the Actions attempt. The publisher
 // separately checks the indexed archive hashes and sizes against artifact bytes.
 func validateFinalNativeIndex(index io.Reader, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func() ([]map[string]any, error)) error {
-	return validateNativeIndex(index, nativeIndexSchema, sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, fetchJobs, downloadOwnedReplacement)
-}
-
-type selectedNativeSource struct {
-	controller string
-	origins    nativePlatformOrigins
+	return validateNativeIndex(index, nativeIndexSchema, sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, fetchJobs, downloadOwnedReplacement, source, nil)
 }
 
 func validateSelectedNativeIndex(index io.Reader, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow, controller string, origins nativePlatformOrigins, download ownedModuleDownload) error {
 	if !sourceCommit.MatchString(controller) || len(origins) != len(nativeArtifactJobs) {
 		return fmt.Errorf("all five verified native platform origins required")
 	}
-	return validateNativeIndex(index, nativeControllerSchema(), sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, nil, download, selectedNativeSource{controller, origins})
+	return validateNativeIndex(index, nativeControllerSchema(), sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, nil, download, controller, origins)
 }
 
 func nativeOriginsJSON(origins nativePlatformOrigins) (map[string]any, error) {
@@ -71,7 +66,7 @@ func validateSelectedSmoke(row map[string]any, target nativeTarget) error {
 	return nil
 }
 
-func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func() ([]map[string]any, error), download ownedModuleDownload, selectedSource ...selectedNativeSource) error {
+func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func() ([]map[string]any, error), download ownedModuleDownload, controller string, origins nativePlatformOrigins) error {
 	var document map[string]any
 	if err := decodeNativeJSON(index, &document); err != nil {
 		return fmt.Errorf("final native index JSON: %w", err)
@@ -87,10 +82,7 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 		return fmt.Errorf("final native index binding mismatch")
 	}
 	producer := document["producer"].(map[string]any)
-	controller := source
-	var origins nativePlatformOrigins
-	if len(selectedSource) > 0 {
-		controller, origins = selectedSource[0].controller, selectedSource[0].origins
+	if origins != nil {
 		actual, err := nativeOriginsJSON(origins)
 		if err != nil {
 			return err

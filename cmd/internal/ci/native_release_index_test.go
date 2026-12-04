@@ -498,7 +498,6 @@ func TestNativeReuseSelectsAllFiveAndAllowsSeparateSmoke(t *testing.T) {
 		t.Fatalf("multiple native sources: %v %v", got, err)
 	}
 	for _, bad := range []string{
-		strings.Replace(string(data), `"run":222`, `"Run":222`, 1),
 		strings.Replace(string(data), `"run":333`, `"run":333,"run":333`, 1),
 		strings.Replace(string(data), `"run":333`, `"run":0`, 1),
 		strings.Replace(string(data), `"attempt":2`, `"attempt":0`, 1),

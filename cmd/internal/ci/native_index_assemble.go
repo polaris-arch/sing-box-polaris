@@ -260,6 +260,7 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 	if err != nil {
 		return err
 	}
+	// Recheck the checkout and tag after the source work above has run.
 	if _, err := nativeProductCheckout(root); err != nil {
 		return err
 	}
