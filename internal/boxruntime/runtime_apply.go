@@ -512,7 +512,8 @@ func (s *Box) observeRuntimeAbort(record *runtimePlanRecord, prepared *preparedR
 func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*runtimeResource, listenerRetirementErr error, logChanges ...*log.RuntimeOptionsChange) {
 	started := time.Now()
 	s.runtime.access.Lock()
-	revision := record.operation.Active.Revision
+	// The resources being retired belong to the generation this apply replaced.
+	retiredRevision := record.operation.Before.Revision
 	s.runtime.access.Unlock()
 	err := listenerRetirementErr
 	for _, change := range logChanges {
@@ -523,8 +524,9 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 	// Report a slow drain once; the wait itself stays unbounded.
 	waitContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	waitErr := waitRuntimeResources(waitContext, resources)
+	timedOut := errors.Is(waitContext.Err(), context.DeadlineExceeded) && errors.Is(waitErr, context.DeadlineExceeded)
 	cancel()
-	if errors.Is(waitErr, context.DeadlineExceeded) {
+	if timedOut {
 		open := 0
 		for _, resource := range resources {
 			select {
@@ -533,13 +535,13 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 				open++
 			}
 		}
-		s.logger.Warn("runtime retirement still draining: revision=", revision, " open=", open, "/", len(resources), " elapsed=", time.Since(started).Round(time.Second), " ", runtimeMemoryReport())
+		s.logger.Warn("runtime retirement still draining: retired_revision=", retiredRevision, " open=", open, "/", len(resources), " elapsed=", time.Since(started).Round(time.Second), " ", runtimeMemoryReport())
 		waitErr = waitRuntimeResources(context.Background(), resources)
 	}
 	err = errors.Join(err, waitErr)
 	var state string
 	defer func() {
-		s.logger.Info("runtime retirement ", state, ": revision=", revision, " retired=", len(resources), " elapsed=", time.Since(started).Round(time.Millisecond), " ", runtimeMemoryReport())
+		s.logger.Info("runtime retirement ", state, ": retired_revision=", retiredRevision, " retired=", len(resources), " elapsed=", time.Since(started).Round(time.Millisecond), " ", runtimeMemoryReport())
 	}()
 	if C.IsIos {
 		// Return the retired generation's pages after the coordinator lock is released.
