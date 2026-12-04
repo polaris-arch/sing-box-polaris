@@ -128,6 +128,10 @@ Use the platform keys `linux-amd64-purego`, `linux-arm64-purego`, `windows-amd64
 the matching native test came from another run or attempt. Use the completed
 assembly run as `all_run` in the existing publisher. If a platform is missing,
 rerun its original job before assembling the release.
+`v1.15.0-polaris-alpha.16.7` predates the Darwin arm64 signature fix, so it
+cannot be published through Reuse. Tags `.16.7` through `.16.11` still carry
+the removed DarwinArmSmoke scope; a `smoke-darwin-arm64` receipt from such a
+run can still be selected, and its row stays bound to the archive bytes.
 
 Package sing-box/Cronet Go wrapper GPL-3.0-or-later license/source instructions,
 matching Naiveproxy/Chromium BSD license texts and all required third-party
