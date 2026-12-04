@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	protocolHTTP "github.com/sagernet/sing-box/protocol/http"
 	"github.com/sagernet/sing/common/json"
@@ -127,6 +128,57 @@ func TestRuntimeECHAndInboundRealmKeepTheirDNSCaptures(t *testing.T) {
 				t.Errorf("%s does not keep its captured %s: %v", name, dependency, node.Dependencies)
 			}
 		}
+	}
+}
+
+// Realm control ECH names its resolver transport, so the Realm walk follows
+// that edge instead of every DNS transport behind the router.
+func TestRuntimeRealmControlECHFollowsOnlyItsResolver(t *testing.T) {
+	options := runtimeRealmDependencyOptions()
+	realm := options.Outbounds[2].Options.(*option.Hysteria2OutboundOptions)
+	realm.DomainResolver = nil
+	realm.Realm.STUNServers = []string{"127.0.0.1:3478"}
+	realm.Realm.HTTPClient = &option.HTTPClientOptions{Tag: "control"}
+	control := option.HTTPClient{Tag: "control"}
+	control.Detour = "carrier-a"
+	control.TLS = &option.OutboundTLSOptions{ECH: &option.OutboundECHOptions{Enabled: true}}
+	options.HTTPClients = []option.HTTPClient{control}
+	options.Route.DefaultHTTPClient = "control"
+	for i := range 2 {
+		options.Outbounds[i].Type = C.TypeSOCKS
+		options.Outbounds[i].Options = &option.SOCKSOutboundOptions{Version: "5", Server: "127.0.0.1", ServerPort: 9}
+	}
+	// Only "bootstrap" detours through Realm; ECH queries "local".
+	options.DNS.Servers[0].Options.(*option.RemoteDNSServerOptions).Detour = "realm"
+	local := &option.RemoteDNSServerOptions{}
+	local.Server = "192.0.2.99"
+	options.DNS.Servers = append(options.DNS.Servers, option.DNSServerOptions{Type: "udp", Tag: "local", Options: local})
+	options.Route.DefaultDomainResolver = &option.DomainResolveOptions{Server: "local"}
+	node := runtimeHTTPNode(t, options, "http-manager")
+	if !slices.Contains(node.Dependencies, "dns-transport:local") {
+		t.Fatal("control ECH lost its captured transport", node.Dependencies)
+	}
+	local.Detour = "realm"
+	if _, _, err := runtimeConfigNodes(context.Background(), runtimeResolveGraphDefaults(options)); err == nil || !strings.Contains(err.Error(), "Realm dependency cycle") {
+		t.Fatal("control ECH through Realm itself was not reported as a cycle", err)
+	}
+}
+
+// A late-bound transport is not behind the router, so Realm ECH keeps an
+// edge to its explicit resolver.
+func TestRuntimeRealmECHKeepsLateBoundResolver(t *testing.T) {
+	options := runtimeRealmDependencyOptions()
+	realm := options.Outbounds[2].Options.(*option.Hysteria2OutboundOptions)
+	realm.Server = "192.0.2.1"
+	realm.ServerPort = 443
+	realm.TLS.ECH = &option.OutboundECHOptions{Enabled: true}
+	realm.DomainResolver = &option.DomainResolveOptions{Server: "replacement"}
+	realm.Realm.STUNServers = []string{"127.0.0.1:3478"}
+	options.Outbounds = append(options.Outbounds, option.Outbound{Type: "selector", Tag: "sel", Options: &option.SelectorOutboundOptions{Outbounds: []string{"carrier-a"}}})
+	options.DNS.Servers[1].Options.(*option.RemoteDNSServerOptions).Detour = "sel"
+	options.Route.DefaultDomainResolver = &option.DomainResolveOptions{Server: "bootstrap"}
+	if node := runtimeHTTPNode(t, options, "outbound:realm"); !slices.Contains(node.Dependencies, "dns-transport:replacement") {
+		t.Fatal("Realm ECH lost its late-bound resolver", node.Dependencies)
 	}
 }
 

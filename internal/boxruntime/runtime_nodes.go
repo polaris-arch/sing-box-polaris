@@ -371,6 +371,13 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 				if tlsOptions := wrapper.TakeOutboundTLSOptions(); tlsOptions != nil && tlsOptions.Enabled && tls.QueriesECHConfig(*tlsOptions) {
 					deps = append(deps, "dns-router")
 					captures = true
+					// Realm skips the captured-transport edge below, and a late-bound
+					// explicit resolver is not reached through the router.
+					if dialer, ok := outbound.Options.(option.DialerOptionsWrapper); ok {
+						if resolver := dialer.TakeDialerOptions().DomainResolver; resolver != nil && resolver.Server != "" {
+							deps = append(deps, "dns-transport:"+resolver.Server)
+						}
+					}
 				}
 			}
 			if hysteria, ok := outbound.Options.(*option.Hysteria2OutboundOptions); ok && hysteria != nil && hysteria.Realm != nil {
@@ -531,6 +538,9 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	// there are no named definitions: its implicit default captures Final.
 	var httpDeps []string
 	var implicitHTTPDefault string
+	// Whether every HTTP use of the router names its transport, which has
+	// its own edge. The Realm walk then need not expand the router.
+	httpRouterScoped := true
 	if len(options.HTTPClients) == 0 && routeOptions.DefaultHTTPClient == "" {
 		if routeOptions.Final != "" {
 			implicitHTTPDefault = "outbound:" + routeOptions.Final
@@ -564,14 +574,18 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		}
 		resolver := value.DomainResolver
 		hasResolver := resolver != nil && (resolver.Server != "" || resolver.Mode == option.DomainResolverModeRules)
+		dials := value.Detour == "" || value.ResolveOnDetour || hasResolver
 		// ECH config fetches query DNS even when the detour resolves the server.
-		if value.Detour == "" || value.ResolveOnDetour || hasResolver || tls.QueriesECHConfig(common.PtrValueOrDefault(value.TLS)) {
+		if dials || tls.QueriesECHConfig(common.PtrValueOrDefault(value.TLS)) {
 			httpDeps = append(httpDeps, "dns-router")
 			if !hasResolver {
 				resolver = routeOptions.DefaultDomainResolver
 			}
 			if resolver != nil && resolver.Server != "" {
 				httpDeps = append(httpDeps, "dns-transport:"+resolver.Server)
+			}
+			if dials || resolver == nil || resolver.Server == "" || resolver.Mode == option.DomainResolverModeRules {
+				httpRouterScoped = false
 			}
 		}
 	}
@@ -740,6 +754,10 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			for _, next := range config.node.Dependencies {
 				if skipDefault && next == implicitHTTPDefault {
 					skipDefault = false // An explicit capture of the same edge still counts.
+					continue
+				}
+				// ECH queries that name a transport bypass DNS rules (dns.Router.Exchange).
+				if dependency == "http-manager" && next == "dns-router" && httpRouterScoped {
 					continue
 				}
 				if err := visit(next); err != nil {
