@@ -518,8 +518,10 @@ func TestNativeReuseBindsDarwinARMAlternateBuildAndSameRunSmoke(t *testing.T) {
 	const run, attempt = 42, 1
 	started := time.Date(2026, 12, 2, 21, 0, 0, 0, time.UTC)
 	makeJob := func(id int64, name string, minutes int, steps ...string) nativeRemoteJob {
-		job := nativeRemoteJob{ID: id, Name: name, Run: run, Attempt: attempt, SHA: controller, Status: "completed",
-			Conclusion: "success", Started: started.Add(time.Duration(minutes) * time.Minute), Completed: started.Add(time.Duration(minutes+2) * time.Minute)}
+		job := nativeRemoteJob{
+			ID: id, Name: name, Run: run, Attempt: attempt, SHA: controller, Status: "completed",
+			Conclusion: "success", Started: started.Add(time.Duration(minutes) * time.Minute), Completed: started.Add(time.Duration(minutes+2) * time.Minute),
+		}
 		for _, step := range steps {
 			job.Steps = append(job.Steps, struct{ Name, Status, Conclusion string }{step, "completed", "success"})
 		}
@@ -527,8 +529,10 @@ func TestNativeReuseBindsDarwinARMAlternateBuildAndSameRunSmoke(t *testing.T) {
 	}
 	makeArtifact := func(id int64, name string, minutes int) publisherArtifactMetadata {
 		expired := false
-		artifact := publisherArtifactMetadata{ID: id, Name: name, Size: 100, Expired: &expired,
-			Digest: "sha256:" + strings.Repeat("b", 64), CreatedAt: started.Add(time.Duration(minutes) * time.Minute).Format(time.RFC3339)}
+		artifact := publisherArtifactMetadata{
+			ID: id, Name: name, Size: 100, Expired: &expired,
+			Digest: "sha256:" + strings.Repeat("b", 64), CreatedAt: started.Add(time.Duration(minutes) * time.Minute).Format(time.RFC3339),
+		}
 		artifact.WorkflowRun.ID, artifact.WorkflowRun.HeadSHA = run, controller
 		return artifact
 	}
@@ -539,9 +543,11 @@ func TestNativeReuseBindsDarwinARMAlternateBuildAndSameRunSmoke(t *testing.T) {
 		makeJob(12, nativeSmokeJob(darwinARMPlatform), 4, nativeSmokeUploadStep, nativeSmokeDownload, nativeSmokeStep),
 	}}
 	reuse := map[string]nativeReuseSource{darwinARMPlatform: {Run: run, Attempt: attempt}, "darwin-amd64": {Run: run, Attempt: attempt}}
-	reader := nativeArtifactReader{source: source, controller: controller, reuse: reuse,
+	reader := nativeArtifactReader{
+		source: source, controller: controller, reuse: reuse,
 		attempts: map[nativeAttemptKey]*nativeAttemptArtifacts{{run, attempt, controller}: data},
-		read:     func(string, any) error { return fmt.Errorf("no admitted attempt") }}
+		read:     func(string, any) error { return fmt.Errorf("no admitted attempt") },
+	}
 	for kind, want := range map[string]int64{"archive": archive.ID, "smoke": smoke.ID} {
 		origin, _, err := reader.platform(darwinARMPlatform, kind)
 		if err != nil || origin.ArtifactID != want || origin.WorkflowCommit != controller {
@@ -566,13 +572,17 @@ func TestNativeReuseBindsDarwinARMAlternateBuildAndSameRunSmoke(t *testing.T) {
 		blobPath := publisherRepositoryPath + "/contents/" + nativeBuildWorkflow + "?ref="
 		blob := map[string]any{"path": nativeBuildWorkflow, "type": "file", "sha": strings.Repeat("d", 40)}
 		repo := map[string]any{"id": 1421657509}
-		runMetadata := map[string]any{"id": run, "run_attempt": attempt, "head_sha": previous, "head_branch": branch,
+		runMetadata := map[string]any{
+			"id": run, "run_attempt": attempt, "head_sha": previous, "head_branch": branch,
 			"path": nativeBuildWorkflow, "status": "completed", "conclusion": "success", "event": "workflow_dispatch",
-			"repository": repo, "head_repository": repo, "run_started_at": started.Format(time.RFC3339)}
+			"repository": repo, "head_repository": repo, "run_started_at": started.Format(time.RFC3339),
+		}
 		responses := map[string]any{
 			attemptEndpoint: runMetadata,
-			compare: map[string]any{"status": "ahead", "behind_by": 0,
-				"merge_base_commit": map[string]any{"sha": previous}},
+			compare: map[string]any{
+				"status": "ahead", "behind_by": 0,
+				"merge_base_commit": map[string]any{"sha": previous},
+			},
 			blobPath + previous:                           blob,
 			blobPath + current:                            blob,
 			attemptEndpoint + "/jobs?per_page=100&page=1": map[string]any{"jobs": data.jobs},
@@ -594,8 +604,10 @@ func TestNativeReuseBindsDarwinARMAlternateBuildAndSameRunSmoke(t *testing.T) {
 			if split {
 				selection.Smoke = &nativeRunAttempt{Run: run, Attempt: attempt}
 			}
-			r := nativeArtifactReader{read: read, source: source, tag: "v1.15.0-polaris-alpha.16.6", controller: current,
-				allowPreviousDarwinPair: allow, reuse: map[string]nativeReuseSource{platform: selection}}
+			r := nativeArtifactReader{
+				read: read, source: source, tag: "v1.15.0-polaris-alpha.16.6", controller: current,
+				allowPreviousDarwinPair: allow, reuse: map[string]nativeReuseSource{platform: selection},
+			}
 			_, _, err := r.platform(platform, kind)
 			return err
 		}
@@ -637,8 +649,10 @@ func TestNativeReuseBindsDarwinARMAlternateBuildAndSameRunSmoke(t *testing.T) {
 	laterJob.Run, laterJob.Attempt = 43, 2
 	laterSmoke := makeArtifact(23, smoke.Name, 11)
 	laterSmoke.WorkflowRun.ID = 43
-	reader.attempts[nativeAttemptKey{43, 2, controller}] = &nativeAttemptArtifacts{sha: controller, start: started,
-		succeeded: true, jobs: []nativeRemoteJob{laterJob}, artifacts: []publisherArtifactMetadata{laterSmoke}}
+	reader.attempts[nativeAttemptKey{43, 2, controller}] = &nativeAttemptArtifacts{
+		sha: controller, start: started,
+		succeeded: true, jobs: []nativeRemoteJob{laterJob}, artifacts: []publisherArtifactMetadata{laterSmoke},
+	}
 	if origin, _, err := reader.platform(darwinARMPlatform, "smoke"); err != nil || origin.ArtifactID != laterSmoke.ID {
 		t.Fatalf("later smoke did not use the reviewed controller: %v, %v", origin, err)
 	}
