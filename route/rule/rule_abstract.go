@@ -94,15 +94,9 @@ func (r *abstractDefaultRule) evaluateForMerge(metadata *adapter.InboundContext)
 
 func (r *abstractDefaultRule) matchItems(metadata *adapter.InboundContext) bool {
 	for _, item := range r.items {
-		// An unknown owner condition cannot establish its own negation.
-		if C.IsIos && ownerDataMissing(item, nil) {
-			if !metadata.OwnerPredicateInverted {
-				return false
-			}
-			continue
-		}
 		if !item.Match(metadata) {
-			if C.IsAndroid && r.androidPlatformOwner && metadata.OwnerPredicateInverted && ownerDataMissing(item, metadata.ProcessInfo) {
+			// An unknown owner condition cannot establish its own negation.
+			if metadata.OwnerPredicateInverted && (C.IsIos || C.IsAndroid && r.androidPlatformOwner) && ownerDataMissing(item, metadata.ProcessInfo) {
 				continue
 			}
 			return false
