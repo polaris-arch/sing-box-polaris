@@ -298,6 +298,8 @@ func publisherWriteRelease(ctx context.Context, method, endpoint string, payload
 		return err
 	}
 	command := exec.CommandContext(ctx, "gh", "api", "--method", method, endpoint, "--input", "-")
+	// stderr reaches the public log and audit artifact; keep gh's HTTP dump off even if DEBUG is set.
+	command.Env = append(os.Environ(), "GH_DEBUG=0")
 	command.Stdin = &input
 	// Writes are issued once; the caller owns finalization readback.
 	output, err := command.Output()
