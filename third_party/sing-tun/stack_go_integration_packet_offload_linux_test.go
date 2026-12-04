@@ -183,3 +183,25 @@ func kernelReadUDPSegments(t *testing.T, socket *net.UDPConn, expected [][]byte)
 	}
 	return source
 }
+
+func TestEnableGSOWithoutVNETHDR(t *testing.T) {
+	var descriptor int
+	newKernelNamespace(t).run(t, func() error {
+		var err error
+		descriptor, err = unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		request, err := unix.NewIfreq("tun0")
+		if err != nil {
+			return err
+		}
+		request.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
+		return unix.IoctlIfreq(descriptor, unix.TUNSETIFF, request)
+	})
+	defer unix.Close(descriptor)
+	err := (&NativeTun{tunFd: descriptor, options: Options{Name: "tun0", FileDescriptor: descriptor}}).enableGSO()
+	if err == nil || err.Error() != "enable offload: IFF_VNET_HDR not enabled" {
+		t.Fatalf("missing IFF_VNET_HDR not reported: %v", err)
+	}
+}
