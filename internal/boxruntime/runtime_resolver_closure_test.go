@@ -162,6 +162,12 @@ func TestRuntimeRealmControlECHFollowsOnlyItsResolver(t *testing.T) {
 	if _, _, err := runtimeConfigNodes(context.Background(), runtimeResolveGraphDefaults(options)); err == nil || !strings.Contains(err.Error(), "Realm dependency cycle") {
 		t.Fatal("control ECH through Realm itself was not reported as a cycle", err)
 	}
+	// A client that dials resolves by DNS rules, so the router stays expanded.
+	local.Detour = ""
+	options.HTTPClients = append(options.HTTPClients, option.HTTPClient{Tag: "dialing"})
+	if _, _, err := runtimeConfigNodes(context.Background(), runtimeResolveGraphDefaults(options)); err == nil || !strings.Contains(err.Error(), "Realm dependency cycle") {
+		t.Fatal("a dialing HTTP client hid the router from the Realm walk", err)
+	}
 }
 
 // A late-bound transport is not behind the router, so Realm ECH keeps an
