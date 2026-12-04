@@ -515,7 +515,7 @@ func TestRuntimeRealmInlineHTTPChangesInvalidateReceivingManager(t *testing.T) {
 }
 
 func TestRuntimeRealmRejectsMissingReferencesAndBootstrapCycles(t *testing.T) {
-	for _, problem := range []string{"missing-http", "duplicate-http", "missing-http-default", "missing-http-detour", "missing-stun-detour", "missing-resolver", "http-self", "named-http-self", "stun-self", "http-indirect", "stun-indirect", "implicit-final-self", "dns-cycle"} {
+	for _, problem := range []string{"missing-http", "duplicate-http", "missing-http-default", "missing-http-detour", "missing-stun-detour", "missing-resolver", "http-self", "named-http-self", "stun-self", "http-indirect", "stun-indirect", "implicit-final-self", "dns-cycle", "late-dns-cycle"} {
 		t.Run(problem, func(t *testing.T) {
 			options := runtimeRealmDependencyOptions()
 			realm := options.Outbounds[2].Options.(*option.Hysteria2OutboundOptions)
@@ -555,6 +555,13 @@ func TestRuntimeRealmRejectsMissingReferencesAndBootstrapCycles(t *testing.T) {
 				options.Route.Final = "realm"
 			case "dns-cycle":
 				options.DNS.Servers[0].Options.(*option.RemoteDNSServerOptions).Detour = "realm"
+			case "late-dns-cycle":
+				// A direct dialer captures its group-detoured server, which the
+				// DNS router itself only late-binds.
+				realm.Detour = "carrier-b"
+				options.Outbounds[1].Options.(*option.DirectOutboundOptions).DomainResolver = &option.DomainResolveOptions{Server: "replacement"}
+				options.Outbounds = append(options.Outbounds, option.Outbound{Type: "selector", Tag: "pick", Options: &option.SelectorOutboundOptions{Outbounds: []string{"realm"}}})
+				options.DNS.Servers[1].Options.(*option.RemoteDNSServerOptions).Detour = "pick"
 			}
 			_, _, err := runtimeConfigNodes(context.Background(), runtimeResolveGraphDefaults(options))
 			if err == nil || (!strings.Contains(err.Error(), "Realm") && !strings.Contains(err.Error(), "realm")) {
