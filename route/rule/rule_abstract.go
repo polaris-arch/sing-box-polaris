@@ -135,15 +135,8 @@ func ownerDataMissing(item RuleItem, owner *adapter.ConnectionOwner) bool {
 		}
 		// Android also accepts exact package names as path aliases. After a
 		// miss, each candidate needs evidence from its own source.
-		for _, value := range matcher.processes {
-			if strings.ContainsAny(value, `/\`) {
-				if len(owner.ProcessPaths) == 0 {
-					return true
-				}
-			} else if len(owner.PackageNames) == 0 {
-				return true
-			}
-		}
+		return matcher.hasFilePath && len(owner.ProcessPaths) == 0 ||
+			matcher.hasPackageAlias && len(owner.PackageNames) == 0
 	}
 	return false
 }
