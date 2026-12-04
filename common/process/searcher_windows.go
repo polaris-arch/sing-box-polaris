@@ -3,7 +3,9 @@ package process
 import (
 	"context"
 	"net/netip"
+	"sync"
 	"syscall"
+	"unsafe"
 
 	"github.com/sagernet/sing-box/adapter"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -86,6 +88,9 @@ func getProcessPath(pid uint32) (string, error) {
 		return ":System", nil
 	}
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err == windows.ERROR_ACCESS_DENIED {
+		return getProcessPathByID(pid)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -97,4 +102,58 @@ func getProcessPath(pid uint32) (string, error) {
 		return "", err
 	}
 	return windows.UTF16ToString(buf[:size]), nil
+}
+
+// SystemProcessIdInformation is undocumented; it reads the image name without
+// opening the process, so a non-elevated Core can name service processes.
+const systemProcessIDInformationClass = 0x58
+
+type systemProcessIDInformation struct {
+	ProcessID uintptr
+	ImageName windows.NTUnicodeString
+}
+
+var (
+	dosDevicesAccess sync.Mutex
+	dosDevices       map[string]string
+)
+
+func getProcessPathByID(pid uint32) (string, error) {
+	buf := make([]uint16, syscall.MAX_LONG_PATH-1)
+	info := systemProcessIDInformation{ProcessID: uintptr(pid)}
+	info.ImageName.MaximumLength = uint16(len(buf) * 2)
+	info.ImageName.Buffer = &buf[0]
+	err := windows.NtQuerySystemInformation(systemProcessIDInformationClass, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil)
+	if err != nil {
+		return "", E.Cause(err, "query image name of process ", pid)
+	}
+	devicePath := windows.UTF16ToString(buf[:info.ImageName.Length/2])
+	dosDevicesAccess.Lock()
+	defer dosDevicesAccess.Unlock()
+	path, loaded := dosPathFromDevicePath(devicePath, dosDevices)
+	if !loaded {
+		dosDevices = loadDOSDevices()
+		path, loaded = dosPathFromDevicePath(devicePath, dosDevices)
+	}
+	if !loaded {
+		return "", E.New("no drive for image path ", devicePath)
+	}
+	return path, nil
+}
+
+func loadDOSDevices() map[string]string {
+	devices := make(map[string]string)
+	drives, _ := windows.GetLogicalDrives()
+	target := make([]uint16, windows.MAX_PATH)
+	for i := range 26 {
+		if drives&(1<<i) == 0 {
+			continue
+		}
+		drive := string(rune('A'+i)) + ":"
+		n, err := windows.QueryDosDevice(windows.StringToUTF16Ptr(drive), &target[0], uint32(len(target)))
+		if err == nil {
+			devices[windows.UTF16ToString(target[:n])] = drive
+		}
+	}
+	return devices
 }

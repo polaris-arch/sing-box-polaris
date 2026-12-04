@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"os/user"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -37,4 +38,17 @@ func FindProcessInfo(searcher Searcher, ctx context.Context, network string, sou
 		}
 	}
 	return info, nil
+}
+
+// dosPathFromDevicePath maps a Windows NT image path such as
+// \Device\HarddiskVolume3\Windows\System32\svchost.exe to its drive form.
+// It has no build tag so the mapping is tested on every host.
+func dosPathFromDevicePath(path string, devices map[string]string) (string, bool) {
+	rest, isDevice := strings.CutPrefix(path, `\Device\`)
+	name, _, _ := strings.Cut(rest, `\`)
+	drive, loaded := devices[`\Device\`+name]
+	if !isDevice || !loaded {
+		return "", false
+	}
+	return drive + rest[len(name):], true
 }
