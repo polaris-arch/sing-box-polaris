@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
@@ -289,9 +288,10 @@ func (*runtimeCleanupObservationTimeout) Unwrap() error { return errRuntimeClean
 
 // ConfirmRuntimeCleanup may replace only the observation timeout from this
 // Box. Scope.Close has already run the other cleanups and their results stand.
+// ctx bounds the wait; it cannot undo a cleanup that has already finished.
 func ConfirmRuntimeCleanup(ctx context.Context, s *Box, closeErr error) error {
-	if closeErr == nil || ctx.Err() != nil {
-		return closeErr
+	if closeErr == nil {
+		return nil
 	}
 	members := E.Expand(closeErr)
 	for index, member := range members {
@@ -301,14 +301,15 @@ func ConfirmRuntimeCleanup(ctx context.Context, s *Box, closeErr error) error {
 		}
 		select {
 		case <-timeout.runtime.shutdownDone:
-			deadline, bounded := ctx.Deadline()
-			if ctx.Err() == nil && (!bounded || time.Now().Before(deadline)) {
-				members[index] = runtimeCleanupResult(timeout.runtime.shutdownError)
-				return E.Errors(members...)
-			}
 		case <-ctx.Done():
+			select {
+			case <-timeout.runtime.shutdownDone:
+			default:
+				return closeErr
+			}
 		}
-		return closeErr
+		members[index] = runtimeCleanupResult(timeout.runtime.shutdownError)
+		return E.Errors(members...)
 	}
 	return closeErr
 }

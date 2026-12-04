@@ -53,6 +53,12 @@ func TestConfirmRuntimeCleanupUsesOriginalWorkerResult(t *testing.T) {
 
 		worker.shutdownError = workerErr
 		close(worker.shutdownDone)
+		// Both channels are ready, and select picks either one.
+		for range 64 {
+			if got := ConfirmRuntimeCleanup(expired, box, initial); !errors.Is(got, cause) || errors.Is(got, errRuntimeCleanupIncomplete) != (workerErr != nil) {
+				t.Fatalf("finished cleanup stayed unconfirmed past the wait deadline: %v", got)
+			}
+		}
 		if got := ConfirmRuntimeCleanup(context.Background(), &Box{}, initial); got != initial {
 			t.Fatalf("different Box used the worker result: %v", got)
 		}
