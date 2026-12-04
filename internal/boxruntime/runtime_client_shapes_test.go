@@ -1016,7 +1016,7 @@ func TestRuntimeListenerRetirementObserverPreservesStickyUnknownReceipt(t *testi
 				record.operation.Errors = []RuntimePlanError{{Code: "POST_COMMIT_FAILURE"}}
 			}
 			c := &runtimeCoordinator{active: identity, now: time.Now, plans: map[string]*runtimePlanRecord{"observer": record}, planStorage: 19}
-			instance := &Box{runtime: c}
+			instance := &Box{runtime: c, logger: log.NewNOPFactory().Logger()}
 			instance.observeRuntimeRetirement(record, nil, row.err)
 			// A later otherwise successful observer must not launder the first result.
 			instance.observeRuntimeRetirement(record, nil, nil)
@@ -1042,7 +1042,7 @@ func TestRuntimeListenerRetirementObserverWaitsForActualOwnerBarrier(t *testing.
 	runtimeTestWait(t, barrier.entered, "actual old owner cleanup")
 	identity := RuntimeIdentity{Incarnation: "observer", Revision: 2, EffectiveDigest: "committed"}
 	record := &runtimePlanRecord{inFlight: true, operation: &RuntimeConfigOperation{State: "COMMITTED_DURABILITY_PENDING", Active: identity, RetirementState: "PENDING"}}
-	instance := &Box{runtime: &runtimeCoordinator{now: time.Now}}
+	instance := &Box{runtime: &runtimeCoordinator{now: time.Now}, logger: log.NewNOPFactory().Logger()}
 	done := make(chan struct{})
 	go func() {
 		instance.observeRuntimeRetirement(record, []*runtimeResource{{owner: owner}}, nil)
@@ -1086,7 +1086,7 @@ func TestRuntimeListenerRetirementOwnerFailureStaysInCatalog(t *testing.T) {
 	resource := &runtimeResource{id: id, owner: owner, scope: scope}
 	record := &runtimePlanRecord{inFlight: true, operation: &RuntimeConfigOperation{State: "COMMITTED", RetirementState: "PENDING"}}
 	c := &runtimeCoordinator{now: time.Now, catalog: map[adapter.RuntimeResourceID]*runtimeResource{id: resource}}
-	instance := &Box{runtime: c}
+	instance := &Box{runtime: c, logger: log.NewNOPFactory().Logger()}
 	instance.observeRuntimeRetirement(record, []*runtimeResource{resource}, nil)
 	c.access.Lock()
 	c.pruneRuntimeCatalogLocked()

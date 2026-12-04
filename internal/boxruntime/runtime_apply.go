@@ -3,8 +3,11 @@ package boxruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"runtime/debug"
+	"runtime/metrics"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
@@ -435,7 +438,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			}
 		}
 	}
-	s.logger.Info("runtime candidate published: created=", len(prepared.created), " reused=", len(prepared.resources)-len(prepared.created), " retired=", len(retired))
+	s.logger.Info("runtime candidate published: revision=", next.Revision, " created=", len(prepared.created), " reused=", len(prepared.resources)-len(prepared.created), " retired=", len(retired), " ", runtimeMemoryReport())
 	coordinator.access.Lock()
 	persist := coordinator.persist
 	coordinator.access.Unlock()
@@ -507,13 +510,37 @@ func (s *Box) observeRuntimeAbort(record *runtimePlanRecord, prepared *preparedR
 }
 
 func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*runtimeResource, listenerRetirementErr error, logChanges ...*log.RuntimeOptionsChange) {
+	started := time.Now()
+	s.runtime.access.Lock()
+	revision := record.operation.Active.Revision
+	s.runtime.access.Unlock()
 	err := listenerRetirementErr
 	for _, change := range logChanges {
 		if change != nil {
 			err = errors.Join(err, change.Retire(context.Background()))
 		}
 	}
-	err = errors.Join(err, waitRuntimeResources(context.Background(), resources))
+	// Report a slow drain once; the wait itself stays unbounded.
+	waitContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	waitErr := waitRuntimeResources(waitContext, resources)
+	cancel()
+	if errors.Is(waitErr, context.DeadlineExceeded) {
+		open := 0
+		for _, resource := range resources {
+			select {
+			case <-resource.owner.Closed():
+			default:
+				open++
+			}
+		}
+		s.logger.Warn("runtime retirement still draining: revision=", revision, " open=", open, "/", len(resources), " elapsed=", time.Since(started).Round(time.Second), " ", runtimeMemoryReport())
+		waitErr = waitRuntimeResources(context.Background(), resources)
+	}
+	err = errors.Join(err, waitErr)
+	var state string
+	defer func() {
+		s.logger.Info("runtime retirement ", state, ": revision=", revision, " retired=", len(resources), " elapsed=", time.Since(started).Round(time.Millisecond), " ", runtimeMemoryReport())
+	}()
 	if C.IsIos {
 		// Return the retired generation's pages after the coordinator lock is released.
 		defer debug.FreeOSMemory()
@@ -529,4 +556,22 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 		record.inFlight = false
 		record.receiptExpires = s.runtime.now().Add(runtimePlanLifetime).UnixMilli()
 	}
+	state = record.operation.RetirementState
+}
+
+// runtimeMemoryReport is the Go runtime's memory in KiB for hot-apply logs.
+func runtimeMemoryReport() string {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/sched/goroutines:goroutines"},
+	}
+	metrics.Read(samples)
+	return fmt.Sprintf("go_kib objects=%d unused=%d free=%d released=%d stacks=%d total=%d goroutines=%d",
+		samples[0].Value.Uint64()>>10, samples[1].Value.Uint64()>>10, samples[2].Value.Uint64()>>10,
+		samples[3].Value.Uint64()>>10, samples[4].Value.Uint64()>>10, samples[5].Value.Uint64()>>10, samples[6].Value.Uint64())
 }
