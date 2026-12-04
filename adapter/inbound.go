@@ -113,7 +113,7 @@ type InboundContext struct {
 
 	// rule cache
 
-	// OwnerPredicateInverted tracks the polarity of nested matches on iOS, where
+	// OwnerPredicateInverted tracks the polarity of nested matches on mobile, where
 	// missing process ownership cannot establish either a predicate or its negation.
 	OwnerPredicateInverted bool
 

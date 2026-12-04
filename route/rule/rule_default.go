@@ -59,8 +59,9 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 	}
 	rule := &DefaultRule{
 		abstractDefaultRule{
-			invert: options.Invert,
-			action: action,
+			androidPlatformOwner: usesAndroidPlatformOwner(ctx),
+			invert:               options.Invert,
+			action:               action,
 		},
 	}
 	router := service.FromContext[adapter.Router](ctx)

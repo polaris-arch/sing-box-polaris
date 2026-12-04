@@ -47,7 +47,8 @@ func NewDefaultHeadlessRule(ctx context.Context, options option.DefaultHeadlessR
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	rule := &DefaultHeadlessRule{
 		abstractDefaultRule{
-			invert: options.Invert,
+			androidPlatformOwner: usesAndroidPlatformOwner(ctx),
+			invert:               options.Invert,
 		},
 	}
 	if len(options.QueryType) > 0 {

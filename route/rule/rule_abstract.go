@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"context"
 	"io"
 	"strings"
 
@@ -8,9 +9,11 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	F "github.com/sagernet/sing/common/format"
+	"github.com/sagernet/sing/service"
 )
 
 type abstractDefaultRule struct {
+	androidPlatformOwner    bool
 	items                   []RuleItem
 	sourceAddressItems      []RuleItem
 	sourcePortItems         []RuleItem
@@ -55,7 +58,7 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 	if len(r.allItems) == 0 {
 		return true
 	}
-	if C.IsIos && r.invert {
+	if (C.IsIos || C.IsAndroid) && r.invert {
 		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
 		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
 	}
@@ -91,22 +94,58 @@ func (r *abstractDefaultRule) evaluateForMerge(metadata *adapter.InboundContext)
 
 func (r *abstractDefaultRule) matchItems(metadata *adapter.InboundContext) bool {
 	for _, item := range r.items {
-		if C.IsIos {
-			switch item.(type) {
-			case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem, *PackageNameItem, *PackageNameRegexItem, *UserItem, *UserIdItem:
-				// The lower bound of an unknown predicate is false. Under negation
-				// evaluate its upper bound instead, so NOT unknown cannot match.
-				if !metadata.OwnerPredicateInverted {
-					return false
-				}
-				continue
+		// An unknown owner condition cannot establish its own negation.
+		if C.IsIos && ownerDataMissing(item, nil) {
+			if !metadata.OwnerPredicateInverted {
+				return false
 			}
+			continue
 		}
 		if !item.Match(metadata) {
+			if C.IsAndroid && r.androidPlatformOwner && metadata.OwnerPredicateInverted && ownerDataMissing(item, metadata.ProcessInfo) {
+				continue
+			}
 			return false
 		}
 	}
 	return true
+}
+
+func usesAndroidPlatformOwner(ctx context.Context) bool {
+	if !C.IsAndroid {
+		return false
+	}
+	platform := service.FromContext[adapter.PlatformInterface](ctx)
+	return platform != nil && platform.UsePlatformConnectionOwnerFinder()
+}
+
+func ownerDataMissing(item RuleItem, owner *adapter.ConnectionOwner) bool {
+	switch matcher := item.(type) {
+	case *ProcessItem, *ProcessPathRegexItem:
+		return owner == nil || len(owner.ProcessPaths) == 0
+	case *PackageNameItem, *PackageNameRegexItem:
+		return owner == nil || len(owner.PackageNames) == 0
+	case *UserIdItem:
+		return owner == nil || owner.UserId == -1
+	case *UserItem:
+		return owner == nil || owner.UserName == ""
+	case *ProcessPathItem:
+		if owner == nil {
+			return true
+		}
+		// Android also accepts exact package names as path aliases. After a
+		// miss, each candidate needs evidence from its own source.
+		for _, value := range matcher.processes {
+			if strings.ContainsAny(value, `/\`) {
+				if len(owner.ProcessPaths) == 0 {
+					return true
+				}
+			} else if len(owner.PackageNames) == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *abstractDefaultRule) destinationIPCIDRMatchesSource(metadata *adapter.InboundContext) bool {
@@ -216,7 +255,7 @@ func (r *abstractLogicalRule) Close() error {
 }
 
 func (r *abstractLogicalRule) Match(metadata *adapter.InboundContext) bool {
-	if C.IsIos && r.invert {
+	if (C.IsIos || C.IsAndroid) && r.invert {
 		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
 		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
 	}

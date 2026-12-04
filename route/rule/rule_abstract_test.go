@@ -1,12 +1,18 @@
 package rule
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/x/list"
+	"github.com/sagernet/sing/service"
 
 	"github.com/stretchr/testify/require"
 	"go4.org/netipx"
@@ -178,5 +184,91 @@ func TestUnavailableProcessRuleSetNeverProvesInverse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type androidOwnerFinderForTest struct{ adapter.PlatformInterface }
+
+func (androidOwnerFinderForTest) UsePlatformConnectionOwnerFinder() bool { return true }
+
+func TestAndroidPlatformOwnerPredicates(t *testing.T) {
+	if !C.IsAndroid {
+		t.Skip("Android platform owner finder")
+	}
+	ctx := service.ContextWith[adapter.PlatformInterface](context.Background(), androidOwnerFinderForTest{})
+	uidOnly := &adapter.ConnectionOwner{UserId: 10123}
+	packages := &adapter.ConnectionOwner{UserId: 10123, PackageNames: []string{"test.one", "test.two"}}
+	executable := &adapter.ConnectionOwner{UserId: 10123, ProcessPaths: []string{"/bin/worker"}}
+	for _, tc := range []struct {
+		condition          string
+		owner              *adapter.ConnectionOwner
+		positive, negative bool
+	}{
+		{`{"package_name":"test.one"}`, nil, false, false},
+		{`{"user_id":0}`, nil, false, false},
+		{`{"user_id":0}`, &adapter.ConnectionOwner{UserId: 0}, true, false},
+		{`{"user_id":10123}`, uidOnly, true, false},
+		{`{"user_id":10124}`, uidOnly, false, true},
+		{`{"package_name_regex":"^test"}`, uidOnly, false, false},
+		{`{"package_name":"test.two"}`, packages, true, false},
+		{`{"package_name":"test.other"}`, packages, false, true},
+		{`{"process_name":"worker"}`, packages, false, false},
+		{`{"process_path_regex":"worker$"}`, packages, false, false},
+		{`{"process_path":"/bin/worker"}`, packages, false, false},
+		{`{"process_path":"C:\\bin\\worker.exe"}`, packages, false, false},
+		{`{"process_path":"\\\\host\\share\\worker.exe"}`, packages, false, false},
+		{`{"process_path":"test.two"}`, packages, true, false},
+		{`{"process_path":"test.other"}`, packages, false, true},
+		{`{"process_path":["/bin/worker","test.two"]}`, packages, true, false},
+		{`{"process_path":["/bin/worker","test.other"]}`, packages, false, false},
+		{`{"process_name":"worker"}`, executable, true, false},
+		{`{"process_path":"/bin/other"}`, executable, false, true},
+	} {
+		t.Run(tc.condition, func(t *testing.T) {
+			var routeOptions option.DefaultRule
+			var dnsOptions option.DefaultDNSRule
+			require.NoError(t, routeOptions.UnmarshalJSONContext(ctx, []byte(tc.condition)))
+			require.NoError(t, dnsOptions.UnmarshalJSONContext(ctx, []byte(tc.condition)))
+			for _, invert := range []bool{false, true} {
+				routeOptions.Invert, dnsOptions.Invert = invert, invert
+				routeRule, err := NewDefaultRule(ctx, nil, routeOptions)
+				require.NoError(t, err)
+				dnsRule, err := NewDefaultDNSRule(ctx, nil, dnsOptions, false)
+				require.NoError(t, err)
+				want := tc.positive
+				if invert {
+					want = tc.negative
+				}
+				for _, matcher := range []adapter.HeadlessRule{routeRule, dnsRule} {
+					m := adapter.InboundContext{ProcessInfo: tc.owner}
+					require.Equal(t, want, matcher.Match(&m), "%s inverse=%v owner=%+v", tc.condition, invert, tc.owner)
+					require.False(t, m.OwnerPredicateInverted)
+				}
+			}
+		})
+	}
+	path := filepath.Join(t.TempDir(), "android-owner.srs")
+	var data bytes.Buffer
+	source := option.PlainRuleSet{Rules: []option.HeadlessRule{{
+		Type:           C.RuleTypeDefault,
+		DefaultOptions: option.DefaultHeadlessRule{ProcessName: []string{"worker"}},
+	}}}
+	require.NoError(t, srs.Write(&data, source, C.RuleSetVersionCurrent))
+	require.NoError(t, os.WriteFile(path, data.Bytes(), 0o600))
+	local := &LocalRuleSet{ctx: ctx, tag: "local", fileFormat: C.RuleSetFormatBinary}
+	require.NoError(t, local.reloadFile(path))
+	remote, err := NewRemoteRuleSet(ctx, nil, "remote", option.RuleSet{Format: C.RuleSetFormatSource})
+	require.NoError(t, err)
+	defer remote.Close()
+	require.NoError(t, remote.loadBytesContext(ctx, []byte(`{"version":4,"rules":[{"process_name":["worker"]},{"domain":["known.example"]}]}`)))
+	for _, set := range []adapter.RuleSet{local, remote} {
+		outer := routeRuleForTest(func(r *abstractDefaultRule) {
+			addRuleSetItem(r, &RuleSetItem{setList: []adapter.RuleSet{set}})
+		})
+		matcher := headlessLogicalRule(C.LogicalTypeAnd, true, outer)
+		m := testMetadata("other.example")
+		m.ProcessInfo = packages
+		require.False(t, matcher.Match(&m), set.Name())
+		require.False(t, m.OwnerPredicateInverted)
 	}
 }

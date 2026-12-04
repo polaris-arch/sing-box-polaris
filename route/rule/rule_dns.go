@@ -117,11 +117,12 @@ type DefaultDNSRule struct {
 
 func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options option.DefaultDNSRule, legacyDNSMode bool) (*DefaultDNSRule, error) {
 	rule := &DefaultDNSRule{
-		invert:           options.Invert,
-		action:           NewDNSRuleAction(logger, options.DNSRuleAction),
-		matchResponse:    options.MatchResponse.IsEnabled(),
-		matchResponseTag: options.MatchResponse.ResponseTag(),
-		race:             options.Race,
+		androidPlatformOwner: usesAndroidPlatformOwner(ctx),
+		invert:               options.Invert,
+		action:               NewDNSRuleAction(logger, options.DNSRuleAction),
+		matchResponse:        options.MatchResponse.IsEnabled(),
+		matchResponseTag:     options.MatchResponse.ResponseTag(),
+		race:                 options.Race,
 	}
 	if options.ResolverPolicy != nil {
 		item := &dnsResolverPolicyItem{policy: *options.ResolverPolicy}
