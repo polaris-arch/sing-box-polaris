@@ -143,3 +143,50 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 	packetQueryWait(t, oldGraph.Drained())
 	packetQueryWait(t, newGraph.Drained())
 }
+
+// A dialer query carrying a routing continuation stays on that view's leaf;
+// a query without one admits current.
+func TestRuntimeDialDNSFollowsContinuationOrCurrent(t *testing.T) {
+	store, err := runtimegraph.NewStore("dial-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Seal()
+	oldDNS := &packetQueryDNS{calls: make(chan func(*mDNS.Msg, error), 1)}
+	newDNS := &packetQueryDNS{calls: make(chan func(*mDNS.Msg, error), 1)}
+	oldID := adapter.RuntimeRevision{Incarnation: "dial-test", Revision: 1}
+	oldGraph, err := runtimegraph.NewGraph(&packetQueryView{identity: oldID, dns: oldDNS}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Publish(adapter.RuntimeRevision{Incarnation: "dial-test"}, oldGraph); err != nil {
+		t.Fatal(err)
+	}
+	oldLease, err := store.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldLease.Release()
+	newGraph, err := runtimegraph.NewGraph(&packetQueryView{identity: adapter.RuntimeRevision{Incarnation: "dial-test", Revision: 2}, dns: newDNS}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Publish(oldID, newGraph); err != nil {
+		t.Fatal(err)
+	}
+	gateway := NewRuntimeDialDNSRouter(store, nil)
+	message := new(mDNS.Msg)
+	message.SetQuestion("example.org.", mDNS.TypeA)
+	for _, row := range []struct {
+		ctx  context.Context
+		want *packetQueryDNS
+	}{{adapter.ContextWithRuntimeLease(context.Background(), oldLease), oldDNS}, {context.Background(), newDNS}} {
+		gateway.ExchangeAsync(row.ctx, message, adapter.DNSQueryOptions{}, func(*mDNS.Msg, error) {})
+		select {
+		case callback := <-row.want.calls:
+			callback(nil, nil)
+		default:
+			t.Fatal("dial query used the wrong DNS leaf")
+		}
+	}
+}

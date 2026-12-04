@@ -407,6 +407,10 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		if dnsLeaf != nil {
 			service.MustRegister[adapter.DNSRouter](ctx, dnsLeaf)
 			service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsLeaf)
+			// Dialers without an exact router edge resolve through the stable gateway.
+			if (config.outbound != nil || config.naiveOptions != nil) && !slices.Contains(config.node.Dependencies, "dns-router") {
+				service.MustRegister[adapter.DNSRouter](ctx, prepared.dialDNS)
+			}
 		}
 		if leaf != nil {
 			service.MustRegister[adapter.Router](ctx, leaf)
@@ -492,6 +496,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	} else {
 		dnsLeaf = dnsComponent.dns
 	}
+	prepared.dialDNS = route.NewRuntimeDialDNSRouter(c.store, dnsLeaf)
 	routeComponent := getComponent("route-router")
 	if owned[bindings["route-router"]] {
 		ctx, contextErr := componentContext("route-router")

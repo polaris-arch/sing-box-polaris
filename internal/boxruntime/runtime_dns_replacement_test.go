@@ -363,3 +363,31 @@ func runtimeTestDNSOptionsReplace(t *testing.T, detour string) {
 	oldLease.Release()
 	runtimeTestWait(t, oldResource.owner.Closed(), "released old DNS transport")
 }
+
+// Outbound dialers capture the stable dial DNS gateway: constructors validate
+// resolver policies against the candidate router, a DNS rule change keeps the
+// dialer, and removing a policy it uses still fails without publishing.
+func TestRuntimeDNSRuleChangeKeepsPolicyDialer(t *testing.T) {
+	config := func(rules string) []byte {
+		content := strings.Replace(string(runtimeTestConfig(1080, "policy.test")), `"server":"192.0.2.1"`, `"server":"a.policy.test","domain_resolver":{"mode":"rules","policy":"p"}`, 1)
+		return []byte(strings.Replace(content, `"final":"resolver"}`, `"final":"resolver","rules":[`+rules+`]}`, 1))
+	}
+	policy := `{"resolver_policy":"p","action":"respond","mode":"fallback","fallback_rcode":"SERVFAIL"}`
+	other := `{"domain":["other.test"],"action":"predefined","rcode":"NXDOMAIN"}`
+	f, options := newRuntimeTestConstruction(t, config(policy), nil)
+	runtimeResourceNew(t, f, options)
+	f.start(t)
+	_, before := f.acquire(t)
+	_, apply := f.plan(t, config(other+","+policy))
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, context.Background(), apply))
+	_, after := f.acquire(t)
+	if after.componentIDs["dns-router"] == before.componentIDs["dns-router"] || after.componentIDs["outbound:a"] != before.componentIDs["outbound:a"] {
+		t.Fatal("DNS rule change did not replace only the router")
+	}
+	expected := f.identity()
+	_, removal := f.plan(t, config(other))
+	operation := runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, context.Background(), removal))
+	if !strings.HasSuffix(operation.State, "UNAPPLIED") || f.identity() != expected {
+		t.Fatal("removing a used resolver policy published", operation)
+	}
+}

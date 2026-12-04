@@ -82,7 +82,7 @@ func TestRuntimeNaiveShareRequiresEquivalentAcyclicDependencies(t *testing.T) {
 		}},
 		{name: "hidden dialer option", both: true, change: func(o *option.NaiveOutboundOptions) { o.UDPBindPort = 12345 }},
 		{name: "multiple engines", both: true, change: func(o *option.NaiveOutboundOptions) { o.InsecureConcurrency = 2 }},
-		{name: "DNS depends on first member", detour: "first"},
+		{name: "DNS depends on first member", detour: "first", share: true},
 		{name: "DNS late-binds a group of members", detour: "select", share: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

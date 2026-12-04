@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestRuntimeDomainSOCKSReplacesCapturedDNSClosure(t *testing.T) {
+func TestRuntimeDomainSOCKSKeepsDialerAcrossDNSChange(t *testing.T) {
 	base := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `"server":"192.0.2.1"`, `"server":"proxy.example"`, 1)
 	f := newRuntimeTestFixture(t, []byte(base), nil)
 	f.start(t)
@@ -18,8 +18,8 @@ func TestRuntimeDomainSOCKSReplacesCapturedDNSClosure(t *testing.T) {
 		t.Fatalf("domain candidate: %+v %v", operation, err)
 	}
 	_, after := f.acquire(t)
-	if before.componentIDs["outbound:a"] == after.componentIDs["outbound:a"] {
-		t.Fatal("domain dialer retained old DNS router capture")
+	if before.componentIDs["dns-router"] == after.componentIDs["dns-router"] || before.componentIDs["outbound:a"] != after.componentIDs["outbound:a"] {
+		t.Fatal("DNS change did not replace only the router")
 	}
 	if before.componentIDs["outbound:b"] != after.componentIDs["outbound:b"] {
 		t.Fatal("numeric independent proxy rebuilt")

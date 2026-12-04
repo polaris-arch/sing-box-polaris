@@ -589,7 +589,7 @@ func TestRuntimePortFlowKeepsOnlyBoundResourceClosure(t *testing.T) {
 	if !dispatcher.NewStage(nil).Dispatch(packet) {
 		t.Fatal("dispatcher did not establish the direct ICMP port flow")
 	}
-	content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
+	content = bytes.Replace(content, []byte(`{"type":"direct","tag":"d"}`), []byte(`{"type":"direct","tag":"d","connect_timeout":"5s"}`), 1)
 	content = bytes.Replace(content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
 	_, request := f.plan(t, content)
 	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), request))

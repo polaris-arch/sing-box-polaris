@@ -489,9 +489,13 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy, wifiCanary bool)
 			}
 			lease, view := f.acquire(t)
 			after, _ := view.inbounds.Get("np-probe-in")
+			directID := view.componentIDs["outbound:direct"]
 			lease.Release()
 			if after != originalCanary {
 				t.Fatal("changing the canary matcher replaced its listener")
+			}
+			if directID != oldView.componentIDs["outbound:direct"] {
+				t.Fatal("changing the canary SSID matcher rebuilt the direct outbound")
 			}
 			checkCanary()
 		}
@@ -568,6 +572,9 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy, wifiCanary bool)
 	defer prepared.abort()
 	if id := prepared.view.componentIDs["rule-set:sites"]; id != sitesID || id == (adapter.RuntimeResourceID{}) {
 		t.Fatalf("withdrawing a canary rebuilt the unchanged domain rule-set: %v -> %v", sitesID, id)
+	}
+	if id := prepared.view.componentIDs["outbound:direct"]; id != oldView.componentIDs["outbound:direct"] {
+		t.Fatal("withdrawing a canary rebuilt the direct outbound")
 	}
 	if err := instance.stageRuntimeListeners(ctx, prepared, withdrawal.Impacts); err != nil {
 		t.Fatal("stage the withdrawal without reconnect permission", err)

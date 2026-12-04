@@ -168,6 +168,7 @@ type preparedRuntimeGraph struct {
 	certificateManager       *certificate.Manager
 	stagedProviders          []adapter.RuntimeStagedEffect
 	componentPreparation     *atomic.Pointer[preparedRuntimeGraph]
+	dialDNS                  *route.RuntimeDialDNSRouter
 	effectAccess             sync.Mutex
 	effectRegistrationClosed bool
 	inlineEffects            []adapter.RuntimeStagedEffect
@@ -198,6 +199,9 @@ type preparedRuntimeGraph struct {
 func (g *preparedRuntimeGraph) releaseConstruction() {
 	if g.componentPreparation != nil {
 		g.componentPreparation.Store(nil)
+	}
+	if g.dialDNS != nil {
+		g.dialDNS.ReleaseCandidate()
 	}
 	if g.rootSnapshot != nil {
 		g.rootSnapshot.Release()

@@ -410,9 +410,6 @@ func TestRuntimeRealmDependencyClosurePreservesOrdinaryDNSOwnershipCycle(t *test
 			membership[name] = index
 		}
 	}
-	if membership["dns-router"] != membership["outbound:carrier-a"] {
-		t.Fatal("existing DNS/direct cycle was split")
-	}
 	realm := membership["outbound:realm"]
 	http := membership["http-manager"]
 	if realm == http || realm == membership["dns-router"] || !slices.Contains(cohorts[realm].Dependencies, http) {
@@ -420,11 +417,11 @@ func TestRuntimeRealmDependencyClosurePreservesOrdinaryDNSOwnershipCycle(t *test
 	}
 }
 
-func TestRuntimeNaiveIPPeerRetainsNativeDNSCallbackDependency(t *testing.T) {
+func TestRuntimeNaiveIPPeerDNSCallbackUsesDialGateway(t *testing.T) {
 	options := option.Options{Outbounds: []option.Outbound{{Type: "naive", Tag: "native", Options: &option.NaiveOutboundOptions{Server: "192.0.2.1", ServerPort: 443}}}}
 	node := runtimeHTTPNode(t, options, "outbound:native")
-	if !slices.Contains(node.Dependencies, "dns-router") {
-		t.Fatal("native DNS callback lost its constructor graph")
+	if slices.Contains(node.Dependencies, "dns-router") {
+		t.Fatal("native DNS callback still rebuilds with the DNS router")
 	}
 }
 

@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
+	D "github.com/sagernet/sing-box/dns"
 
 	"github.com/miekg/dns"
 )
@@ -117,3 +119,62 @@ func (r *RuntimeDNSRouter) HasResolverPolicy(id string) bool {
 }
 
 var _ adapter.DNSRouter = (*RuntimeDNSRouter)(nil)
+
+// RuntimeDialDNSRouter is what outbound dialers capture instead of a DNS leaf,
+// so DNS rule and platform changes do not rebuild them. A call carrying a
+// routing continuation resolves in that admitted view's leaf, as the leaf it
+// replaced did; other calls admit current. Until the preparing graph is
+// published or aborted, its candidate leaf answers, including constructor
+// resolver-policy validation.
+type RuntimeDialDNSRouter struct {
+	RuntimeDNSRouter
+	candidate atomic.Pointer[D.Router]
+}
+
+func NewRuntimeDialDNSRouter(admission adapter.RuntimeAdmission, candidate *D.Router) *RuntimeDialDNSRouter {
+	r := &RuntimeDialDNSRouter{RuntimeDNSRouter: RuntimeDNSRouter{admission: admission}}
+	r.candidate.Store(candidate)
+	return r
+}
+
+// ReleaseCandidate drops the preparing leaf so reused dialers do not retain it.
+func (r *RuntimeDialDNSRouter) ReleaseCandidate() { r.candidate.Store(nil) }
+
+func (r *RuntimeDialDNSRouter) leaf(ctx context.Context) adapter.DNSRouter {
+	if candidate := r.candidate.Load(); candidate != nil {
+		return candidate
+	}
+	if lease, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
+		return lease.View().DNSRouter()
+	}
+	return nil
+}
+
+func (r *RuntimeDialDNSRouter) Exchange(ctx context.Context, message *dns.Msg, options adapter.DNSQueryOptions) (*dns.Msg, error) {
+	if leaf := r.leaf(ctx); leaf != nil {
+		return leaf.Exchange(ctx, message, options)
+	}
+	return r.RuntimeDNSRouter.Exchange(ctx, message, options)
+}
+
+func (r *RuntimeDialDNSRouter) ExchangeAsync(ctx context.Context, message *dns.Msg, options adapter.DNSQueryOptions, callback func(*dns.Msg, error)) {
+	if leaf := r.leaf(ctx); leaf != nil {
+		leaf.ExchangeAsync(ctx, message, options, callback)
+		return
+	}
+	r.RuntimeDNSRouter.ExchangeAsync(ctx, message, options, callback)
+}
+
+func (r *RuntimeDialDNSRouter) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	if leaf := r.leaf(ctx); leaf != nil {
+		return leaf.Lookup(ctx, domain, options)
+	}
+	return r.RuntimeDNSRouter.Lookup(ctx, domain, options)
+}
+
+func (r *RuntimeDialDNSRouter) HasResolverPolicy(id string) bool {
+	if candidate := r.candidate.Load(); candidate != nil {
+		return candidate.HasResolverPolicy(id)
+	}
+	return r.RuntimeDNSRouter.HasResolverPolicy(id)
+}
