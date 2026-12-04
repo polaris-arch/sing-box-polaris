@@ -8,8 +8,6 @@ Publish integration candidates from the work branch. Keep the Polaris product ta
 
 After the candidate passes all acceptance for that release, merge the accepted revision into `polaris-main`. Publish the formal Core release from that revision on `polaris-main` with the upstream version suffix, `v1.15.0-polaris-alpha.17` in this example. Keep existing tags and their artifacts at their original revisions.
 
-The existing `v1.15.0-polaris-alpha.16` tag identifies an earlier revision. For this release only, keep the actual Polaris patch number in the formal tag. The series has already used `.16.1` through `.16.4`, so reserve `v1.15.0-polaris-alpha.16.5` for the accepted release.
-
 Reuse each verified platform archive for the frozen release, including archives from separate workflow runs or attempts. A failed sibling job leaves a successful platform's archive eligible. Record the original build and native test for each platform and verify that the test covered the exact archive being published. Build only missing or invalid archives and repeat only the checks whose evidence is missing or no longer applies.
 
 ## Original functionality and later additions
