@@ -211,9 +211,9 @@ func newNaiveClientSlot(ctx context.Context, logger log.ContextLogger, options o
 		// resolver whose exact dial path can be verified after graph startup.
 		if !queryOptions.UseRules && queryOptions.Policy == "" {
 			probeResolver, _ = queryOptions.Transport.(poolProbeResolver)
-			// A per-outbound resolver on an IP peer has no named transport
-			// edge in the owner's closure. Default resolvers and the single
-			// implicit transport remain captured by the DNS router.
+			// The runtime graph gives the captured transport (explicit, default
+			// or single implicit) an owner edge; the DNS router is not one.
+			// A per-outbound resolver on an IP peer stays outside fixed flow DNS.
 			resolver := options.DomainResolver
 			fixedFlowDNS = queryOptions.Transport != nil && (options.ServerIsDomain() || resolver == nil || resolver.Server == "")
 		}

@@ -6,23 +6,33 @@ import (
 	"testing"
 )
 
-func TestRuntimeDomainSOCKSKeepsDialerAcrossDNSChange(t *testing.T) {
-	base := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `"server":"192.0.2.1"`, `"server":"proxy.example"`, 1)
-	f := newRuntimeTestFixture(t, []byte(base), nil)
-	f.start(t)
-	_, before := f.acquire(t)
-	next := strings.Replace(base, `"server":"192.0.2.53"`, `"server":"192.0.2.54"`, 1)
-	_, request := f.plan(t, []byte(next))
-	operation, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
-	if err != nil || operation.Active.Revision != 2 {
-		t.Fatalf("domain candidate: %+v %v", operation, err)
-	}
-	_, after := f.acquire(t)
-	if before.componentIDs["dns-router"] == after.componentIDs["dns-router"] || before.componentIDs["outbound:a"] != after.componentIDs["outbound:a"] {
-		t.Fatal("DNS change did not replace only the router")
-	}
-	if before.componentIDs["outbound:b"] != after.componentIDs["outbound:b"] {
-		t.Fatal("numeric independent proxy rebuilt")
+// A dialer captures one DNS transport object: the single implicit transport,
+// route.default_domain_resolver or its own domain_resolver server. Replacing
+// that transport must rebuild the dialer rather than reuse a closed transport.
+func TestRuntimeDomainSOCKSReplacesCapturedDNSClosure(t *testing.T) {
+	single := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `"server":"192.0.2.1"`, `"server":"proxy.example"`, 1)
+	explicit := strings.Replace(single, `{"type":"udp","tag":"resolver","server":"192.0.2.53"}]`, `{"type":"udp","tag":"resolver","server":"192.0.2.53"},{"type":"udp","tag":"other","server":"192.0.2.55"}]`, 1)
+	explicit = strings.Replace(explicit, `"route":{`, `"route":{"default_domain_resolver":"resolver",`, 1)
+	explicit = strings.Replace(explicit, `"outbounds":[`, `"outbounds":[{"type":"direct","tag":"d","domain_resolver":"resolver"},`, 1)
+	for _, base := range []string{single, explicit} {
+		f := newRuntimeTestFixture(t, []byte(base), nil)
+		f.start(t)
+		_, before := f.acquire(t)
+		next := strings.Replace(base, `"server":"192.0.2.53"`, `"server":"192.0.2.54"`, 1)
+		_, request := f.plan(t, []byte(next))
+		operation, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
+		if err != nil || operation.Active.Revision != 2 {
+			t.Fatalf("domain candidate: %+v %v", operation, err)
+		}
+		_, after := f.acquire(t)
+		for _, name := range []string{"outbound:a", "outbound:d"} {
+			if id, exists := before.componentIDs[name]; exists && id == after.componentIDs[name] {
+				t.Fatal("dialer retained its old captured DNS transport", name)
+			}
+		}
+		if before.componentIDs["outbound:b"] != after.componentIDs["outbound:b"] {
+			t.Fatal("numeric independent proxy rebuilt")
+		}
 	}
 }
 

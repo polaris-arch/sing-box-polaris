@@ -311,7 +311,8 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 					}
 				}
 			}
-			// Naive installs a native DNS callback even for an IP-addressed peer.
+			// Naive installs a native DNS callback even for an IP-addressed peer;
+			// its captured transport edge is added with the other dialers below.
 			if outbound.Type == C.TypeDirect || outbound.Type == C.TypeNaive {
 				deps = append(deps, "dns-router")
 			}
@@ -688,24 +689,43 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		}
 	}
 	// Outbound dialers capture route.RuntimeDialDNSRouter instead of this router,
-	// so DNS rule and platform changes do not rebuild them. Constructors still
-	// validate resolver policies, so the declared set stays in their identity.
-	// Realm keeps its exact router edge, which its bootstrap walk above follows.
-	var policies []string
+	// so DNS rule and platform changes do not rebuild them. As in
+	// dialer.NewDNSQueryOptions, a dialer still captures one transport object
+	// (explicit server, default server or the single implicit transport) and
+	// keeps an edge to it, or names a resolver policy that is checked here, so
+	// a removed policy still fails closed. Realm keeps its exact router edge,
+	// which its bootstrap walk above follows.
+	declared := make(map[string]bool)
 	for _, rule := range dnsOptions.Rules {
 		if (rule.Type == "" || rule.Type == C.RuleTypeDefault) && rule.DefaultOptions.ResolverPolicy != nil {
-			policies = append(policies, *rule.DefaultOptions.ResolverPolicy)
+			declared[*rule.DefaultOptions.ResolverPolicy] = true
 		}
 	}
-	slices.Sort(policies)
-	declaredPolicies := strings.Join(slices.Compact(policies), "\x00")
 	for i := range nodes {
 		config := configs[nodes[i].Name]
 		if config.outbound == nil || slices.Contains(realmNodes, nodes[i].Name) || !slices.Contains(nodes[i].Dependencies, "dns-router") {
 			continue
 		}
-		nodes[i].Dependencies = slices.DeleteFunc(slices.Clone(nodes[i].Dependencies), func(name string) bool { return name == "dns-router" })
-		nodes[i].Fingerprint = runtimeDigest([]byte(nodes[i].Fingerprint + ":resolver-policies:" + declaredPolicies))
+		var resolver *option.DomainResolveOptions
+		if wrapper, ok := config.outbound.Options.(option.DialerOptionsWrapper); ok {
+			resolver = wrapper.TakeDialerOptions().DomainResolver
+		}
+		if resolver == nil || (resolver.Server == "" && resolver.Mode != option.DomainResolverModeRules) {
+			resolver = routeOptions.DefaultDomainResolver
+		}
+		dependencies := slices.DeleteFunc(slices.Clone(nodes[i].Dependencies), func(name string) bool { return name == "dns-router" })
+		switch {
+		case resolver != nil && resolver.Mode == option.DomainResolverModeRules:
+			if policy := common.PtrValueOrDefault(resolver.Policy); policy != "" && !declared[policy] {
+				return nil, nil, fmt.Errorf("unknown DNS resolver policy: %s: %s", policy, nodes[i].Name)
+			}
+		case resolver != nil && resolver.Server != "":
+			dependencies = append(dependencies, "dns-transport:"+resolver.Server)
+		case len(transports) == 1:
+			dependencies = append(dependencies, transports[0])
+		}
+		slices.Sort(dependencies)
+		nodes[i].Dependencies = slices.Compact(dependencies)
 		config.node = nodes[i]
 		configs[nodes[i].Name] = config
 	}
