@@ -247,6 +247,29 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 				}
 			}
 		}
+		if hysteria, ok := input.Options.(*option.Hysteria2InboundOptions); ok && hysteria.Realm != nil {
+			// As for a Realm outbound, control HTTP belongs to the captured
+			// manager, and STUN hostnames or mapping use the captured router.
+			realm := hysteria.Realm
+			deps = append(deps, "http-manager")
+			if client := common.PtrValueOrDefault(realm.HTTPClient); client.Tag == "" || client.ResolveOnDetour {
+				realmHTTP = append(realmHTTP, client)
+			}
+			if realm.STUNServersIsDomain() || (realm.PortMapping != nil && realm.PortMapping.Enabled) {
+				deps = append(deps, "dns-router")
+			}
+			// STUN hostnames make the constructor capture one transport object.
+			if realm.STUNServersIsDomain() {
+				capturesDefaults = true
+				resolver := realm.STUNDomainResolver
+				if resolver == nil || (resolver.Server == "" && resolver.Mode != option.DomainResolverModeRules) {
+					resolver = routeOptions.DefaultDomainResolver
+				}
+				if resolver != nil && resolver.Server != "" {
+					deps = append(deps, "dns-transport:"+resolver.Server)
+				}
+			}
+		}
 		// The physical ingress routes through the stable admission gateway.
 		// It does not capture the current route router merely by listening.
 		node, err := makeNode(name, &input, deps, capturesDefaults)
@@ -345,7 +368,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			// ECH without a static config builds DNS query options from the
 			// constructor's transports on each config fetch, whatever the server.
 			if wrapper, ok := outbound.Options.(option.OutboundTLSOptionsWrapper); ok {
-				if tlsOptions := wrapper.TakeOutboundTLSOptions(); tlsOptions != nil && tlsOptions.Enabled && tls.HasECH(*tlsOptions) && len(tlsOptions.ECH.Config) == 0 && tlsOptions.ECH.ConfigPath == "" {
+				if tlsOptions := wrapper.TakeOutboundTLSOptions(); tlsOptions != nil && tlsOptions.Enabled && tls.QueriesECHConfig(*tlsOptions) {
 					deps = append(deps, "dns-router")
 					captures = true
 				}
@@ -541,7 +564,8 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		}
 		resolver := value.DomainResolver
 		hasResolver := resolver != nil && (resolver.Server != "" || resolver.Mode == option.DomainResolverModeRules)
-		if value.Detour == "" || value.ResolveOnDetour || hasResolver {
+		// ECH config fetches query DNS even when the detour resolves the server.
+		if value.Detour == "" || value.ResolveOnDetour || hasResolver || tls.QueriesECHConfig(common.PtrValueOrDefault(value.TLS)) {
 			httpDeps = append(httpDeps, "dns-router")
 			if !hasResolver {
 				resolver = routeOptions.DefaultDomainResolver

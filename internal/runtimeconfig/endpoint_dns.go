@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 )
 
 // EndpointDNS collects dependency edges for DNS transports and their endpoints.
@@ -53,6 +55,11 @@ func (p *EndpointDNS) DNSDependencies(server option.DNSServerOptions, name strin
 		if resolver := dialOptions.DomainResolver; resolver != nil && resolver.Server != "" {
 			dependencies = append(dependencies, "dns-transport:"+resolver.Server)
 		}
+	}
+	// ECH config fetches query through the captured router, whatever the
+	// server address. Its required domain_resolver edge is added above.
+	if wrapper, ok := server.Options.(option.OutboundTLSOptionsWrapper); ok && tls.QueriesECHConfig(common.PtrValueOrDefault(wrapper.TakeOutboundTLSOptions())) {
+		dependencies = append(dependencies, "dns-router")
 	}
 	if remote, ok := server.Options.(option.ServerOptionsWrapper); ok && remote.TakeServerOptions().ServerIsDomain() {
 		// TLS/HTTPS/QUIC also capture a resolver router for remote hostnames.

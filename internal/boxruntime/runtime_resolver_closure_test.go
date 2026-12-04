@@ -90,6 +90,46 @@ func TestRuntimeSOCKS4IPServerCapturesNoDNSTransport(t *testing.T) {
 	}
 }
 
+// ECH without a static config and an inbound Realm resolve through the DNS
+// router they captured at construction, whatever their own server address.
+func TestRuntimeECHAndInboundRealmKeepTheirDNSCaptures(t *testing.T) {
+	ech := &option.OutboundTLSOptions{ECH: &option.OutboundECHOptions{Enabled: true}}
+	resolver := &option.RemoteDNSServerOptions{}
+	resolver.Server = "192.0.2.53"
+	dot := &option.RemoteTLSDNSServerOptions{}
+	dot.Server = "192.0.2.60"
+	dot.DomainResolver = &option.DomainResolveOptions{Server: "resolver"}
+	dot.TLS = ech
+	client := option.HTTPClient{Tag: "c"}
+	client.Detour = "direct"
+	client.TLS = ech
+	realm := &option.Hysteria2InboundOptions{Realm: &option.Hysteria2InboundRealm{
+		Hysteria2Realm: option.Hysteria2Realm{
+			ServerURL: "https://control.invalid", RealmID: "fixture",
+			STUNServers: option.LegacyListable[string]{"stun.invalid:3478"}, HTTPClient: &option.HTTPClientOptions{Tag: "c"},
+		},
+		STUNDomainResolver: &option.DomainResolveOptions{Server: "resolver"},
+	}}
+	options := option.Options{
+		DNS:         &option.DNSOptions{Servers: []option.DNSServerOptions{{Type: "udp", Tag: "resolver", Options: resolver}, {Type: "tls", Tag: "dot", Options: dot}}},
+		Outbounds:   []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}},
+		HTTPClients: []option.HTTPClient{client},
+		Inbounds:    []option.Inbound{{Type: "hysteria2", Tag: "realm", Options: realm}},
+	}
+	for name, want := range map[string][]string{
+		"dns-transport:dot": {"dns-router"},
+		"http-manager":      {"dns-router"},
+		"inbound:realm":     {"http-manager", "dns-router", "dns-transport:resolver"},
+	} {
+		node := runtimeHTTPNode(t, options, name)
+		for _, dependency := range want {
+			if !slices.Contains(node.Dependencies, dependency) {
+				t.Errorf("%s does not keep its captured %s: %v", name, dependency, node.Dependencies)
+			}
+		}
+	}
+}
+
 func TestRuntimeDomainDNSTransportCapturesBootstrapAndRouter(t *testing.T) {
 	base := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `[{"type":"udp","tag":"resolver","server":"192.0.2.53"}]`, `[{"type":"udp","tag":"bootstrap","server":"192.0.2.53"},{"type":"tcp","tag":"resolver","server":"dns.example","domain_resolver":"bootstrap"}]`, 1)
 	f := newRuntimeTestFixture(t, []byte(base), nil)

@@ -78,6 +78,12 @@ func HasECH(options option.OutboundTLSOptions) bool {
 	return options.ECH != nil && options.ECH.Enabled
 }
 
+// QueriesECHConfig reports ECH without a static config. Each config fetch
+// then queries DNS through the constructor's router and transports.
+func QueriesECHConfig(options option.OutboundTLSOptions) bool {
+	return HasECH(options) && len(options.ECH.Config) == 0 && options.ECH.ConfigPath == ""
+}
+
 func standardGoClient(options option.OutboundTLSOptions) bool {
 	return (options.Engine == "" || options.Engine == C.TLSEngineGo) &&
 		(options.Reality == nil || !options.Reality.Enabled) && (options.UTLS == nil || !options.UTLS.Enabled)
