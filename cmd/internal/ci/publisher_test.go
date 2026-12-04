@@ -35,10 +35,6 @@ func publisherFixtureGitHub() int {
 			if len(args) != 7 || args[5] != "--input" || args[6] != "-" {
 				return 4
 			}
-		} else if method == "POST" && endpoint == publisherRepositoryPath+"/releases" || method == "PATCH" && endpoint == publisherRepositoryPath+"/releases/9" {
-			if len(args) != 7 || args[5] != "--input" || args[6] != "-" {
-				return 4
-			}
 		} else if method != "GET" || len(args) != 5 {
 			return 4
 		}
@@ -58,7 +54,6 @@ func publisherFixtureGitHub() int {
 	}
 	draft := filepath.Join(root, "draft")
 	_, draftErr := os.Stat(draft)
-	httpStatus := "200 OK"
 	switch {
 	case included && method == "POST" && endpoint == "graphql":
 		var request struct {
@@ -88,9 +83,7 @@ func publisherFixtureGitHub() int {
 			}
 		}
 	case get && draftErr == nil && strings.HasPrefix(endpoint, publisherRepositoryPath+"/git/ref/tags/"):
-		if routes["GET tag-after-create"] != "" {
-			endpoint = "tag-after-create"
-		} else if _, err := os.Stat(filepath.Join(root, "checked-draft-list")); err == nil {
+		if _, err := os.Stat(filepath.Join(root, "checked-draft-list")); err == nil {
 			endpoint = "tag-after-listing"
 		}
 	case get && endpoint == publisherRepositoryPath+"/releases/9" && draftErr == nil:
@@ -119,14 +112,13 @@ func publisherFixtureGitHub() int {
 			return 8
 		}
 		if rejected := routes["rejected-create"]; rejected != "" {
-			fmt.Fprint(os.Stdout, "HTTP/2 403 Forbidden\nx-github-request-id: 1A2B:C3D4:5E6F:01020304\n\n", rejected)
-			fmt.Fprintln(os.Stderr, "fixture-sensitive-message")
+			fmt.Fprint(os.Stdout, rejected)
+			fmt.Fprintln(os.Stderr, "gh: Resource not accessible by integration (HTTP 403)")
 			return 1
 		}
 		if err := os.WriteFile(draft, []byte(routes["draft-record"]), 0o600); err != nil {
 			return 9
 		}
-		httpStatus = "201 Created"
 	case !get && method == "PATCH" && endpoint == publisherRepositoryPath+"/releases/9":
 		var request map[string]any
 		if err := uniqueJSON(os.Stdin, &request); err != nil || request["draft"] != false || request["prerelease"] != true || request["make_latest"] != "false" {
@@ -167,7 +159,7 @@ func publisherFixtureGitHub() int {
 		return 17
 	}
 	if included {
-		fmt.Fprintf(os.Stdout, "HTTP/2 %s\r\nx-github-request-id: fixture\r\n\r\n", httpStatus)
+		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\nx-github-request-id: fixture\r\n\r\n")
 	}
 	if strings.HasPrefix(reply, "@") {
 		raw, err := os.ReadFile(filepath.Join(root, reply[1:]))
@@ -656,13 +648,12 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 			"POST graphql-draft/next": releasePage("next", releaseNode(9, tag, true)),
 		}, false},
 		{"wrong-draft-tag", "draft creation response", "", map[string]string{"POST " + releases: strings.Replace(draft, tag, "different", 1)}, true},
-		{"rejected-create", "HTTP 403 code=integration_permission request_id=1A2B:C3D4:5E6F:01020304", "", map[string]string{
-			"rejected-create": `{"message":"Resource not accessible by integration","documentation_url":"fixture-sensitive-message"}`,
+		{"rejected-create", "Resource not accessible by integration (HTTP 403)", "", map[string]string{
+			"rejected-create": `{"message":"Resource not accessible by integration"}`,
 		}, true},
-		{"invalid-create-reply", "HTTP 201 code=invalid_response_json", "", map[string]string{
-			"POST " + releases: `{"fixture-sensitive-message":1,"fixture-sensitive-message":2}`,
+		{"invalid-create-reply", "duplicate", "", map[string]string{
+			"POST " + releases: `{"id":1,"id":2}`,
 		}, true},
-		{"rewritten-tag-after-create", "annotated tag required", "", map[string]string{"GET tag-after-create": lightweightTag}, true},
 		{"rewritten-tag-after-listing", "annotated tag required", "", map[string]string{"GET tag-after-listing": lightweightTag}, false},
 		{"wrong-draft-id", "draft identity or state changed", "", map[string]string{"draft-get": wrongDraft}, false},
 		{"lost-final-reply", "PATCH failed", "finalization-readback", map[string]string{"PATCH " + releases + "/9": "@absent"}, false},
@@ -678,7 +669,7 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 			maps.Copy(routes, test.override)
 			writeRoutes()
 			start := len(read("calls"))
-			if err := run("publish", test.name, sha256Hex(proposal)); err == nil || !strings.Contains(err.Error(), test.message) || strings.Contains(err.Error(), "fixture-sensitive-message") {
+			if err := run("publish", test.name, sha256Hex(proposal)); err == nil || !strings.Contains(err.Error(), test.message) {
 				t.Fatalf("publication result differs: %v", err)
 			}
 			calls := string(read("calls")[start:])

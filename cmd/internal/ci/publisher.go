@@ -29,10 +29,7 @@ const (
 	publisherProposalLimit  = 64 << 20
 )
 
-var (
-	publisherPositiveID = regexp.MustCompile(`^[1-9][0-9]*$`)
-	githubRequestID     = regexp.MustCompile(`^[[:xdigit:]]{4,16}(:[[:xdigit:]]{4,16}){3,4}$`)
-)
+var publisherPositiveID = regexp.MustCompile(`^[1-9][0-9]*$`)
 
 type publisherIndexValidator func(io.Reader, string, string, string, string, string, int64, int, string, func() ([]map[string]any, error)) error
 
@@ -293,68 +290,24 @@ func (p *publisher) execute() error {
 }
 
 func publisherWriteRelease(ctx context.Context, method, endpoint string, payload any, result any) error {
-	var expectedStatus int
-	switch method {
-	case "POST":
-		expectedStatus = 201
-	case "PATCH":
-		expectedStatus = 200
-	default:
+	if method != "POST" && method != "PATCH" {
 		return fmt.Errorf("unsupported publication operation: %s", method)
 	}
 	var input bytes.Buffer
 	if err := json.NewEncoder(&input).Encode(payload); err != nil {
 		return err
 	}
-	command := exec.CommandContext(ctx, "gh", "api", "--include", "--method", method, endpoint, "--input", "-")
+	command := exec.CommandContext(ctx, "gh", "api", "--method", method, endpoint, "--input", "-")
 	command.Stdin = &input
 	// Writes are issued once; the caller owns finalization readback.
 	output, err := command.Output()
-	head, body, found := bytes.Cut(output, []byte("\r\n\r\n"))
-	if !found {
-		head, body, found = bytes.Cut(output, []byte("\n\n"))
-	}
-	if !found || len(head) > responseHeaderLimit {
-		return errors.Join(fmt.Errorf("GitHub release %s failed: missing response headers", method), err, ctx.Err())
-	}
-	status, headers, headerErr := readHeaders(head)
-	if headerErr != nil {
-		return errors.Join(fmt.Errorf("GitHub release %s failed: invalid response headers", method), err, ctx.Err())
-	}
-	requestID := headers["x-github-request-id"]
-	if !githubRequestID.MatchString(requestID) {
-		requestID = "unknown"
-	}
-	if err != nil || status != expectedStatus {
-		return errors.Join(fmt.Errorf("GitHub release %s failed: HTTP %d code=%s request_id=%s",
-			method, status, githubReleaseErrorCode(body), requestID), err, ctx.Err())
-	}
-	if err := uniqueJSON(bytes.NewReader(body), result); err != nil {
-		return fmt.Errorf("GitHub release %s failed: HTTP %d code=invalid_response_json request_id=%s", method, status, requestID)
-	}
-	return nil
-}
-
-func githubReleaseErrorCode(body []byte) string {
-	var response struct {
-		Message string
-		Errors  []struct{ Code string }
-	}
-	if len(body) <= responseHeaderLimit && json.Unmarshal(body, &response) == nil {
-		for _, problem := range response.Errors {
-			switch problem.Code {
-			case "already_exists", "custom", "invalid", "missing", "missing_field", "unprocessable":
-				return problem.Code
-			}
+	if err != nil {
+		// gh reports the HTTP status and GitHub's message on stderr.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(exitErr.Stderr))
 		}
-		switch response.Message {
-		case "Resource not accessible by integration":
-			return "integration_permission"
-		case "Not Found":
-			return "not_found"
-		case "Validation Failed":
-			return "validation_failed"
-		}
+		return fmt.Errorf("GitHub release %s failed: %w", method, errors.Join(err, ctx.Err()))
 	}
-	return "unknown"
+	return uniqueJSON(bytes.NewReader(output), result)
 }

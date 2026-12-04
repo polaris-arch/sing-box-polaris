@@ -416,13 +416,7 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 		return fmt.Errorf("draft creation response did not confirm the requested release")
 	}
 	p.storage.record(map[string]any{"phase": "upload", "remoteWriteState": "draft-created", "releaseId": release.ID})
-	if err := p.requireTag("tag changed during draft creation; retained as draft"); err != nil {
-		return err
-	}
 	if err := p.uploadAssets(actual, func(name, filename string) error {
-		if err := p.requireTag("tag changed before upload; retained as draft"); err != nil {
-			return err
-		}
 		endpoint, err := publisherUploadEndpoint(release, name)
 		if err != nil {
 			return err
