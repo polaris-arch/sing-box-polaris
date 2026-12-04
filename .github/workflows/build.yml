@@ -309,7 +309,10 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     - name: Seal Darwin native candidate before archive
       run: |
-        /usr/bin/codesign --force --sign - --timestamp=none dist/sing-box
+        # The arm64 linker already signs the executable. Preserve its original bytes.
+        if [[ "${{ matrix.arch }}" != "arm64" ]]; then
+          /usr/bin/codesign --force --sign - --timestamp=none dist/sing-box
+        fi
         /usr/bin/codesign --verify --strict dist/sing-box
         uname -m
         xcodebuild -version
