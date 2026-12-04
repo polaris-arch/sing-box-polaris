@@ -2,8 +2,11 @@ package boxruntime
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sagernet/sing-box/option"
 )
 
 // A dialer captures one DNS transport object: the single implicit transport,
@@ -32,6 +35,27 @@ func TestRuntimeDomainSOCKSReplacesCapturedDNSClosure(t *testing.T) {
 		}
 		if before.componentIDs["outbound:b"] != after.componentIDs["outbound:b"] {
 			t.Fatal("numeric independent proxy rebuilt")
+		}
+	}
+}
+
+// SOCKS4 on an IP server looks up destinations by DNS rules and never builds
+// DNS query options, so its domain_resolver neither owns nor validates anything.
+func TestRuntimeSOCKS4IPServerCapturesNoDNSTransport(t *testing.T) {
+	policy := "unused"
+	for _, resolver := range []*option.DomainResolveOptions{{Mode: option.DomainResolverModeRules, Policy: &policy}, {Server: "resolver"}} {
+		socks := &option.SOCKSOutboundOptions{Version: "4"}
+		socks.Server = "192.0.2.1"
+		socks.DomainResolver = resolver
+		remote := &option.RemoteDNSServerOptions{}
+		remote.Server = "192.0.2.53"
+		options := option.Options{
+			DNS:       &option.DNSOptions{Servers: []option.DNSServerOptions{{Type: "udp", Tag: "resolver", Options: remote}}},
+			Outbounds: []option.Outbound{{Type: "socks", Tag: "s", Options: socks}},
+		}
+		node := runtimeHTTPNode(t, options, "outbound:s")
+		if slices.Contains(node.Dependencies, "dns-transport:resolver") {
+			t.Fatal("SOCKS4 kept an uncaptured DNS transport", node)
 		}
 	}
 }

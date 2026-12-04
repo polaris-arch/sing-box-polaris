@@ -301,6 +301,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 				deps = append(deps, "outbound:"+tag)
 			}
 		default:
+			captures := false
 			if wrapper, ok := outbound.Options.(option.DialerOptionsWrapper); ok {
 				dialOptions := wrapper.TakeDialerOptions()
 				if dialOptions.Detour != "" {
@@ -311,6 +312,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 					hasResolver := resolver != nil && (resolver.Server != "" || resolver.Mode == option.DomainResolverModeRules)
 					if dialOptions.Detour == "" || hasResolver {
 						deps = append(deps, "dns-router")
+						captures = true
 						if resolver != nil && resolver.Server != "" {
 							deps = append(deps, "dns-transport:"+resolver.Server)
 						}
@@ -321,6 +323,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			// its captured transport edge is added with the other dialers below.
 			if outbound.Type == C.TypeDirect || outbound.Type == C.TypeNaive {
 				deps = append(deps, "dns-router")
+				captures = true
 			}
 			if httpOptions, ok := outbound.Options.(*option.HTTPOutboundOptions); ok {
 				resolver := httpOptions.DomainResolver
@@ -332,6 +335,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 					}
 				}
 			}
+			// SOCKS4 looks up destinations by DNS rules and captures no transport.
 			if socks, ok := outbound.Options.(*option.SOCKSOutboundOptions); ok {
 				resolvesServer := socks.ServerIsDomain() && (socks.Detour == "" || socks.DomainResolver != nil)
 				if resolvesServer || socks.Version == "4" {
@@ -385,7 +389,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			// transport) and keeps an edge to it, or names a resolver policy
 			// that is checked here, so a removed policy still fails closed.
 			// The Realm walk below must see this edge.
-			if !slices.Contains(realmNodes, name) && slices.Contains(deps, "dns-router") {
+			if captures && !slices.Contains(realmNodes, name) {
 				var resolver *option.DomainResolveOptions
 				if wrapper, ok := outbound.Options.(option.DialerOptionsWrapper); ok {
 					resolver = wrapper.TakeDialerOptions().DomainResolver
