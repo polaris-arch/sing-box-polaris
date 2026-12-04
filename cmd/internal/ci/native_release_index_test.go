@@ -486,6 +486,54 @@ func TestNativeReuseBindsAttemptJobAndOriginalArtifact(t *testing.T) {
 	}
 }
 
+func TestNativeOriginalArchiveMatchesItsCandidateManifest(t *testing.T) {
+	source, tree := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	base := "sing-box-1.0.0-linux-amd64"
+	payload := []byte("archive bytes")
+	origin := nativeArtifactOrigin{RunID: 42, RunAttempt: 2}
+	extract := func(digest string) (map[string]readResult, error) {
+		manifest := fmt.Sprintf(`{"schema":"polaris-upstream-candidate-files-v1","repository":%q,"repositoryId":%s,"sourceCommit":%q,"sourceTree":%q,`+
+			`"workflowRunId":"42","workflowAttempt":"2","files":[{"path":%q,"sha256":%q,"bytes":%d}]}`,
+			repository, repositoryID, source, tree, base+".tar.gz", digest, len(payload))
+		var data bytes.Buffer
+		archive := zip.NewWriter(&data)
+		for name, content := range map[string][]byte{base + ".tar.gz": payload, "native-row-" + base + ".json": []byte("{}"), "polaris-candidate-manifest-1.json": []byte(manifest)} {
+			writer, err := archive.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Write(content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		filename := filepath.Join(dir, "artifact.zip")
+		if err := os.WriteFile(filename, data.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Open(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		z, err := openArtifactZIP(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payloads := map[string]readResult{}
+		return payloads, extractNativeOriginal(z, t.TempDir(), "binary-linux_amd64-purego", "archive", base, source, tree, origin, payloads)
+	}
+	if payloads, err := extract(sha256Hex(payload)); err != nil || payloads[base+".tar.gz"].SHA256 != sha256Hex(payload) {
+		t.Fatalf("matching manifest rejected: %v", err)
+	}
+	if _, err := extract(strings.Repeat("0", 64)); err == nil || !strings.Contains(err.Error(), "candidate manifest differs") {
+		t.Fatalf("archive accepted with a manifest digest that differs: %v", err)
+	}
+}
+
 func TestNativeReuseSelectsAllFiveAndAllowsSeparateSmoke(t *testing.T) {
 	selected := map[string]nativeReuseSource{}
 	for name := range nativeArtifactJobs {
