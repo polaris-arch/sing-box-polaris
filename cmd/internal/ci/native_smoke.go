@@ -42,68 +42,6 @@ type nativeSmokeExecution struct {
 	close    func() error
 }
 
-func stageDarwinARMSmoke(ctx context.Context, root string, args []string) (err error) {
-	if len(args) != 1 || os.Getenv("NATIVE_SOURCE_SHA") == "" {
-		return fmt.Errorf("standalone Darwin ARM smoke requires a frozen source and a staging directory")
-	}
-	source, err := nativeProductCheckout(root)
-	if err != nil {
-		return err
-	}
-	tag, tagObject := os.Getenv("NATIVE_RELEASE_TAG"), os.Getenv("EXPECTED_RELEASE_TAG_OBJECT")
-	if !sourceCommit.MatchString(tagObject) {
-		return fmt.Errorf("standalone Darwin ARM smoke requires the preflight tag object")
-	}
-	var reads retryBudget
-	read := func(endpoint string, target any) error {
-		return publisherRemoteJSON(ctx, endpoint, target, &reads)
-	}
-	if _, err := verifyCheckoutTag(root, tag, source, tagObject, read); err != nil {
-		return err
-	}
-	treeBytes, err := git(root, "rev-parse", "HEAD^{tree}")
-	if err != nil {
-		return err
-	}
-	tree := strings.TrimSpace(string(treeBytes))
-	reuse, err := parseNativeReuseSources(os.Getenv("NATIVE_REUSE_SOURCES"))
-	if err != nil {
-		return err
-	}
-	reader := nativeArtifactReader{read: read, source: source, tag: tag, controller: os.Getenv("GITHUB_SHA"), reuse: reuse}
-	origin, metadata, err := reader.platform(darwinARMPlatform, "archive")
-	if err != nil {
-		return err
-	}
-	directory := args[0]
-	if err := os.Mkdir(directory, 0o700); err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, os.RemoveAll(directory))
-		}
-	}()
-	version := strings.TrimPrefix(tag, "v")
-	base := "sing-box-" + version + "-" + darwinARMPlatform
-	if err := withPublisherStorage(directory, func(storage *publisherStorage) error {
-		p := publisher{ctx: ctx, storage: storage}
-		return p.withArchive(metadata, func(z *artifactZIP) error {
-			return extractNativeOriginal(z, directory, metadata.Name, "archive", base, source, tree, origin, make(map[string]readResult), true)
-		})
-	}); err != nil {
-		return err
-	}
-	var row map[string]any
-	if err := readNativeSourceJSON(directory, "native-row-"+base+".json", &row); err != nil {
-		return err
-	}
-	if !nativeFieldsMatch(row, map[string]any{"id": base, "target": "darwin/arm64", "sourceCommit": source, "sourceTree": tree, "tag": tag, "version": version}) {
-		return fmt.Errorf("standalone Darwin ARM producer row differs from the frozen source")
-	}
-	return nil
-}
-
 func smokeNativeIndex(ctx context.Context, root string, args []string) (err error) {
 	if len(args) != 1 {
 		return fmt.Errorf("expected one directory for smoke-native-index")

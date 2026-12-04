@@ -102,7 +102,8 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 		if err != nil {
 			return err
 		}
-		origins, err = loadNativePlatformArtifacts(read, source, tag, env["GITHUB_WORKFLOW_SHA"], validRun, int(validAttempt), reuse)
+		r := nativeArtifactReader{read, source, tag, reuse, make(map[[2]int64]*nativeAttemptArtifacts)}
+		origins, err = r.all()
 		if err != nil {
 			return err
 		}
