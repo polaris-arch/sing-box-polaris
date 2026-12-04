@@ -147,11 +147,15 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		if _, exists := configs[name]; exists {
 			return nil, nil, fmt.Errorf("duplicate runtime source")
 		}
-		configs[name] = runtimeNodeOptions{node: node, ruleSet: &set}
 		sets = append(sets, name)
 		// Process and Wi-Fi requirements span all sets. DNS mode checks read
 		// IP and query-type predicates only from sets named by DNS rules.
 		metadata := R.RuntimeRuleSetMetadata(set.InlineOptions.Rules)
+		// Only SSID/BSSID matchers capture the generation's Wi-Fi reader.
+		if metadata.ContainsWIFIRule {
+			node.Dependencies = append(node.Dependencies, "platform-runtime")
+		}
+		configs[name] = runtimeNodeOptions{node: node, ruleSet: &set}
 		if metadata.ContainsProcessRule || metadata.ContainsWIFIRule ||
 			dnsRuleSets[set.Tag[0]] && (metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule) {
 			dnsDeps = append(dnsDeps, name)
@@ -621,7 +625,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	}
 	configs["platform-runtime"] = runtimeNodeOptions{node: platformNode}
 	for name, config := range configs {
-		capture := name == "route-router" || name == "dns-router" || config.ruleSet != nil
+		capture := name == "route-router" || name == "dns-router"
 		if config.transport != nil && config.transport.Type == C.DNSTypeLocal {
 			capture = true
 		}

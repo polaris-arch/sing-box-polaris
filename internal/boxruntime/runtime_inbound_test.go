@@ -554,6 +554,9 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy, wifiCanary bool)
 	held := clientShapeOpenTunnel(t, "tcp4", address)
 	held.exchange(t, "before canary retirement")
 	withdrawal := planFor(original, false)
+	lease, beforeWithdrawal := f.acquire(t)
+	sitesID := beforeWithdrawal.componentIDs["rule-set:sites"]
+	lease.Release()
 	next := withdrawal.Expected
 	next.Revision++
 	next.EffectiveDigest = withdrawal.CandidateDigest
@@ -563,6 +566,9 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy, wifiCanary bool)
 		t.Fatal(err)
 	}
 	defer prepared.abort()
+	if id := prepared.view.componentIDs["rule-set:sites"]; id != sitesID || id == (adapter.RuntimeResourceID{}) {
+		t.Fatalf("withdrawing a canary rebuilt the unchanged domain rule-set: %v -> %v", sitesID, id)
+	}
 	if err := instance.stageRuntimeListeners(ctx, prepared, withdrawal.Impacts); err != nil {
 		t.Fatal("stage the withdrawal without reconnect permission", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -298,7 +299,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		resource := bindings[name]
 		networkOwner := adapter.NetworkManager(s.network)
 		config := configs[name]
-		if prepared.platform != nil && (name == "route-router" || name == "dns-router" || config.ruleSet != nil || config.transport != nil && config.transport.Type == C.DNSTypeLocal) {
+		if prepared.platform != nil && slices.Contains(config.node.Dependencies, "platform-runtime") {
 			networkOwner = prepared.platform.NetworkView(networkOwner)
 		}
 		ctx, err := route.ContextWithRuntimeNetworkOptions(resource.owner.Context(), networkOwner, routeOptions, runtimeMark)
