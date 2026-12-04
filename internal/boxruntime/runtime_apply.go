@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime/debug"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -512,6 +514,10 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 		}
 	}
 	err = errors.Join(err, waitRuntimeResources(context.Background(), resources))
+	if C.IsIos {
+		// Return the retired generation's pages after the coordinator lock is released.
+		defer debug.FreeOSMemory()
+	}
 	s.runtime.access.Lock()
 	defer s.runtime.access.Unlock()
 	// A prior post-commit failure is sticky even when resource draining later
