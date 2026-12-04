@@ -312,7 +312,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	}
 	// Freeze sources before admitting an executable plan. The resulting options
 	// are private decoded values and constructors never reread mutable inputs.
-	options, sources, sourceDigest, sourceErrors := runtimeSnapshotSources(ctx, parseContext, options, trusted)
+	options, sources, sourceDigest, sourceErrors := runtimeSnapshotSources(ctx, parseContext, options, trusted, currentSources...)
 	if len(sourceErrors) != 0 {
 		plan.Errors = sourceErrors
 		return cloneRuntimePlan(plan), nil

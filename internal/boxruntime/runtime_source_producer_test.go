@@ -152,6 +152,33 @@ func TestRuntimeLocalSourceChangedAfterPlanPreservesCurrent(t *testing.T) {
 	runtimeTestRequireCleanSourceAbort(t, f, operation, request.Expected)
 }
 
+func TestRuntimeReusedLocalDecodeStillChecksSourceAtCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sites.json")
+	if err := os.WriteFile(path, runtimeTestSourceBytes("example.org"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := runtimeTestLocalConfig(path)
+	f := newRuntimeTestFixture(t, config, nil)
+	f.start(t)
+	runtimeTestProducer(t, f).stop()
+	plan, request := f.plan(t, []byte(strings.Replace(string(config), `"server_port":1080`, `"server_port":1081`, 1)))
+	f.box.runtime.access.Lock()
+	record := f.box.runtime.plans[plan.TransactionID]
+	reused := record != nil && &record.options.Route.RuleSet[0].InlineOptions.Rules[0] == &f.box.runtime.options.Route.RuleSet[0].InlineOptions.Rules[0]
+	f.box.runtime.access.Unlock()
+	if plan.NoOp || !reused {
+		t.Fatal("unchanged local bytes were decoded again", plan.NoOp)
+	}
+	if err := os.WriteFile(path, runtimeTestSourceBytes("changed.example"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	operation, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeTestRequireCleanSourceAbort(t, f, operation, request.Expected)
+}
+
 func TestRuntimeSourceSignalCoalescesAndStopsAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &runtimeSourceProducer{ctx: ctx, cancel: cancel, changed: make(chan struct{}, 1)}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ type runtimeSourceSnapshot struct {
 	candidateDigest          string
 	downloadDependencyDigest string
 	updateInterval           time.Duration
+	ruleSet                  option.RuleSet
 }
 
 func runtimeSourceInputLimit(limits *option.RuleSetResourceLimits) int64 {
@@ -58,7 +60,7 @@ func runtimeReadSource(ctx context.Context, path string, inputLimit int64) ([]by
 	return content, nil
 }
 
-func runtimeSnapshotSources(request context.Context, registry context.Context, options option.Options, trusted map[string]runtimeSourceSnapshot) (option.Options, []runtimeSourceSnapshot, string, []RuntimePlanError) {
+func runtimeSnapshotSources(request context.Context, registry context.Context, options option.Options, trusted map[string]runtimeSourceSnapshot, current ...runtimeSourceSnapshot) (option.Options, []runtimeSourceSnapshot, string, []RuntimePlanError) {
 	// Freeze selector ownership before remote download consumers become inline.
 	options = withAppProbeSelectionScope(options)
 	if options.Route == nil {
@@ -134,6 +136,17 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			if len(content) > runtimeSourceByteLimit || totalBytes > 64<<20 || len(snapshots) >= 256 {
 				return options, nil, "", []RuntimePlanError{{Code: "SOURCE_BUDGET_EXHAUSTED", Path: "route.rule_set"}}
 			}
+			digest := runtimeDigest(content)
+			// Unchanged local bytes keep the decode the current graph already owns.
+			if reused := slices.IndexFunc(current, func(previous runtimeSourceSnapshot) bool {
+				return previous.localTag == tag && previous.identity == identity && previous.path == path && previous.digest == digest && previous.ruleSet.Type == C.RuleSetTypeInline
+			}); source.Type == C.RuleSetTypeLocal && reused >= 0 {
+				frozen = append(frozen, current[reused].ruleSet)
+				snapshots = append(snapshots, current[reused])
+				runtimegraph.HashField(hash, identity)
+				runtimegraph.HashField(hash, digest)
+				continue
+			}
 			var compatible option.PlainRuleSetCompat
 			var limits srs.ReadLimits
 			if source.ResourceLimits != nil {
@@ -174,11 +187,11 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			inline.LocalOptions = option.LocalRuleSet{}
 			inline.RemoteOptions = option.RemoteRuleSet{}
 			frozen = append(frozen, inline)
-			digest := runtimeDigest(content)
 			snapshot := runtimeSourceSnapshot{identity: identity, path: path, digest: digest, content: append([]byte(nil), content...)}
 			switch source.Type {
 			case C.RuleSetTypeLocal:
 				snapshot.localTag = tag
+				snapshot.ruleSet = inline
 			case C.RuleSetTypeRemote:
 				prepared := trusted[identity]
 				snapshot.path = prepared.path
