@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -51,12 +52,8 @@ var nativeArtifactJobs = map[string]struct{ archive, build, consumer string }{
 
 func parseNativeReuseSources(raw string) (map[string]nativeReuseSource, error) {
 	var selected map[string]nativeReuseSource
-	if err := uniqueJSON(strings.NewReader(raw), new(json.RawMessage)); err != nil {
-		return nil, err
-	}
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&selected); err != nil {
+	// json/v2 matches member names exactly and rejects duplicate names.
+	if err := jsonv2.Unmarshal([]byte(raw), &selected, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return nil, err
 	}
 	if err := validNativeSelection(selected); err != nil {
