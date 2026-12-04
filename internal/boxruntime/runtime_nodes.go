@@ -342,6 +342,14 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 					deps = append(deps, "dns-router")
 				}
 			}
+			// ECH without a static config builds DNS query options from the
+			// constructor's transports on each config fetch, whatever the server.
+			if wrapper, ok := outbound.Options.(option.OutboundTLSOptionsWrapper); ok {
+				if tlsOptions := wrapper.TakeOutboundTLSOptions(); tlsOptions != nil && tlsOptions.Enabled && tls.HasECH(*tlsOptions) && len(tlsOptions.ECH.Config) == 0 && tlsOptions.ECH.ConfigPath == "" {
+					deps = append(deps, "dns-router")
+					captures = true
+				}
+			}
 			if hysteria, ok := outbound.Options.(*option.Hysteria2OutboundOptions); ok && hysteria != nil && hysteria.Realm != nil {
 				// Control HTTP always belongs to the captured manager. Literal-only
 				// STUN without mapping never consults Realm's resolver; keeping that

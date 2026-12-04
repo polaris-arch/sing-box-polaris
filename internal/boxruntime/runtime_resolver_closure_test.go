@@ -6,7 +6,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/option"
+	protocolHTTP "github.com/sagernet/sing-box/protocol/http"
+	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 )
 
 // A dialer captures one DNS transport object: the single implicit transport,
@@ -35,6 +40,31 @@ func TestRuntimeDomainSOCKSReplacesCapturedDNSClosure(t *testing.T) {
 		}
 		if before.componentIDs["outbound:b"] != after.componentIDs["outbound:b"] {
 			t.Fatal("numeric independent proxy rebuilt")
+		}
+	}
+}
+
+// ECH without a static config fetches its config list through the transport
+// it finds at handshake, even when the dialer resolves nothing.
+func TestRuntimeECHDialerReplacesCapturedDNSTransport(t *testing.T) {
+	for _, server := range []string{`"server":"192.0.2.10"`, `"server":"proxy.example","detour":"b"`} {
+		base := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `"outbounds":[`, `"outbounds":[{"type":"http","tag":"e",`+server+`,"server_port":443,"tls":{"enabled":true,"server_name":"ech.example","ech":{"enabled":true}}},`, 1)
+		f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
+		protocolHTTP.RegisterOutbound(service.FromContext[adapter.OutboundRegistry](f.ctx).(*outbound.Registry))
+		if err := json.UnmarshalContext(f.ctx, []byte(base), &options.Options); err != nil {
+			t.Fatal(err)
+		}
+		runtimeResourceNew(t, f, options)
+		f.start(t)
+		_, before := f.acquire(t)
+		_, request := f.plan(t, []byte(strings.Replace(base, `"server":"192.0.2.53"`, `"server":"192.0.2.54"`, 1)))
+		operation, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
+		if err != nil || operation.Active.Revision != 2 {
+			t.Fatalf("transport candidate: %+v %v", operation, err)
+		}
+		_, after := f.acquire(t)
+		if before.componentIDs["outbound:e"] == after.componentIDs["outbound:e"] {
+			t.Fatal("ECH dialer retained its old captured DNS transport", server)
 		}
 	}
 }
