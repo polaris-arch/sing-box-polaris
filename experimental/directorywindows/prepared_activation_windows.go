@@ -106,7 +106,7 @@ func prepareActivationWithSource(ctx context.Context, options option.Options, po
 		//nolint:staticcheck // ST1005: Windows is a proper noun; preserve the stable error contract.
 		return nil, fmt.Errorf("Windows directory domain already supplied")
 	}
-	validated, err := validateWindowsActivationOptions(ctx, options, source, info)
+	validated, err := validateWindowsActivationOptions(ctx, options, source, info, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +156,7 @@ func validatePreparedActivation(ctx context.Context, options option.Options, sou
 	}
 	// Serialization/projection validation can invoke option marshaling. Keep it
 	// outside the one-shot mutex; the frozen token fields never change.
-	validated, err := validateWindowsActivationOptions(ctx, options, source, info)
+	validated, err := validateWindowsActivationOptions(ctx, options, source, info, 1)
 	if err != nil {
 		return err
 	}
@@ -187,7 +187,7 @@ func validatePreparedActivation(ctx context.Context, options option.Options, sou
 	return nil
 }
 
-func validateWindowsActivationOptions(ctx context.Context, options option.Options, source string, info *debug.BuildInfo) (*validatedWindowsActivation, error) {
+func validateWindowsActivationOptions(ctx context.Context, options option.Options, source string, info *debug.BuildInfo, version int) (*validatedWindowsActivation, error) {
 	if len(options.RawMessage) == 0 {
 		return nil, fmt.Errorf("prepared Windows directory activation requires original parsed config bytes")
 	}
@@ -198,7 +198,7 @@ func validateWindowsActivationOptions(ctx context.Context, options option.Option
 		return nil, fmt.Errorf("missing Windows directory activation envelope")
 	}
 	envelope := *options.PolarisWindowsDirectory
-	if envelope.Version != 1 || !windowsEnvelopePath(envelope.Root) || !windowsEnvelopeHex(envelope.RunNonce, 32) {
+	if envelope.Version != version || !windowsEnvelopePath(envelope.Root) || !windowsEnvelopeHex(envelope.RunNonce, 32) {
 		return nil, fmt.Errorf("invalid Windows directory activation envelope")
 	}
 	if err := ValidateSource(envelope.ExpectedSource, source, info); err != nil {

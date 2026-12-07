@@ -1,7 +1,7 @@
 package option
 
-// WindowsDirectoryEmptyStandaloneVersion is accepted only by the protected
-// standalone stdin launch with an empty Tailscale inventory.
+// WindowsDirectoryEmptyStandaloneVersion starts a protected standalone run
+// with an empty Tailscale inventory, then binds added children to that run.
 const WindowsDirectoryEmptyStandaloneVersion = 2
 
 // A Windows launch envelope opts into the separately mapped cooperative domain.

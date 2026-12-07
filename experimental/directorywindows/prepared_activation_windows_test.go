@@ -425,13 +425,15 @@ func TestEmptyStandaloneStartupBindsOnlyOriginalWindowsDirectoryAuthority(t *tes
 	_, options, source, info := preparedActivationFixture(t)
 	envelope := options.PolarisWindowsDirectory
 	envelope.Version = option.WindowsDirectoryEmptyStandaloneVersion
+	endpoints := options.Endpoints
 	options.Endpoints = nil
 	ctx := adapter.ContextWithTailscaleWindowsStartupRoot(context.Background(), envelope.Root)
 	setActivationFixtureRaw(t, ctx, &options)
-	result, err := prepareUnpreparedWithSource(ctx, options, func(string) error {
-		t.Error("an empty startup attempted a durable failure write")
+	poison := func(string) error {
+		t.Error("standalone startup or child validation attempted a durable failure write")
 		return nil
-	}, source, info)
+	}
+	result, err := prepareUnpreparedWithSource(ctx, options, poison, source, info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,6 +452,33 @@ func TestEmptyStandaloneStartupBindsOnlyOriginalWindowsDirectoryAuthority(t *tes
 	binding := service.PtrFromContext[adapter.TailscaleStoreRunBinding](result)
 	if binding == nil || binding.RunNonce != envelope.RunNonce || binding.ConfigDigest != hex.EncodeToString(digest[:]) {
 		t.Fatal("empty startup replaced the original run binding")
+	}
+
+	childBinding := &adapter.TailscaleStoreRunBinding{RunNonce: strings.Repeat("2", 64), ConfigDigest: strings.Repeat("3", 64)}
+	childContext := service.ContextWithPtr(service.ExtendContext(result), childBinding)
+	options.Endpoints = endpoints
+	setActivationFixtureRaw(t, childContext, &options)
+	child, err := preparePhysicalChildActivationWithSource(childContext, options, poison, source, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childMapping := adapter.TailscaleDirectoryMappingFromContext(child)
+	paths := endpoints[0].Options.(*option.TailscaleEndpointOptions)
+	physical, _, resolved := childMapping.Resolve(paths.StateDirectory, paths.TaildropDirectory)
+	if !resolved || physical != filepath.Join(domain.PhysicalRoot(), filepath.Base(paths.StateDirectory)) ||
+		childMapping.Domain() != domain || service.PtrFromContext[adapter.TailscaleStoreRunBinding](child) != childBinding {
+		t.Fatal("child did not retain original domain and its own retirement binding")
+	}
+
+	changed := *envelope
+	changed.RunNonce = strings.Repeat("4", 32)
+	options.PolarisWindowsDirectory = &changed
+	setActivationFixtureRaw(t, childContext, &options)
+	if _, err := preparePhysicalChildActivationWithSource(childContext, options, poison, source, info); err == nil {
+		t.Fatal("child replaced the original domain nonce")
+	}
+	if _, _, ok := childMapping.Resolve(paths.StateDirectory, paths.TaildropDirectory); !ok {
+		t.Fatal("a rejected child invalidated an existing mapping")
 	}
 }
 

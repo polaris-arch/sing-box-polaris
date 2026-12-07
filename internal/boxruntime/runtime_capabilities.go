@@ -13,6 +13,12 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+const WindowsTailscaleV2Child = "ts-windows-v2-child-v1"
+
+func SupportsWindowsTailscaleV2Child() bool {
+	return runtime.GOOS == "windows" && len(runtimeTailscaleHotFeatures) != 0
+}
+
 // This is a protocol/implementation inventory, not a source signature. Hosts
 // must also verify their pinned custom-kernel artifact/receipt. A field marked
 // supported remains subject to Plan and to its registered platform adapters.
@@ -214,6 +220,9 @@ func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
 		ImplementationManifestDigest:        runtimeDigest(encoded),
 		SupportedClientImpactPolicyVersions: impactPolicies,
 		TailscaleHotFeatures:                append([]string(nil), runtimeTailscaleHotFeatures...),
+	}
+	if SupportsWindowsTailscaleV2Child() {
+		result.TailscaleHotFeatures = append(result.TailscaleHotFeatures, WindowsTailscaleV2Child)
 	}
 	reason := func(code, path string) {
 		result.Fields = append(result.Fields, RuntimeFieldCapability{

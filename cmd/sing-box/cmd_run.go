@@ -143,8 +143,14 @@ func create(options option.Options, persist func(box.RuntimeIdentity, []byte) er
 	if envelope := options.PolarisWindowsDirectory; envelope != nil &&
 		envelope.Version == option.WindowsDirectoryEmptyStandaloneVersion &&
 		workingDir != "" && resourceDirectory != "" &&
-		len(configPaths) == 1 && configPaths[0] == "stdin" && len(configDirectories) == 0 {
-		ctx = adapter.ContextWithTailscaleWindowsStartupRoot(ctx, resourceDirectory)
+		len(configPaths) == 1 && len(configDirectories) == 0 {
+		// The helper passes stdin. A direct run retains its existing exact-file
+		// persistence and qualifies only with the profile in the explicit root.
+		path := configPaths[0]
+		if path == "stdin" || workingDir == resourceDirectory &&
+			filepath.IsAbs(path) && filepath.Dir(path) == resourceDirectory {
+			ctx = adapter.ContextWithTailscaleWindowsStartupRoot(ctx, resourceDirectory)
+		}
 	}
 	if disableColor {
 		ctx = box.ContextWithRuntimeLogDisableColor(ctx)

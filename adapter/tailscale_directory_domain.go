@@ -158,7 +158,7 @@ type (
 )
 
 // ContextWithTailscaleWindowsStartupRoot carries the explicit resource directory
-// of a standalone stdin launch. Only the Windows empty startup path consumes it.
+// of a standalone launch. Windows uses it to bind the empty startup domain.
 func ContextWithTailscaleWindowsStartupRoot(ctx context.Context, root string) context.Context {
 	return context.WithValue(ctx, tailscaleWindowsStartupRootKey{}, root)
 }
