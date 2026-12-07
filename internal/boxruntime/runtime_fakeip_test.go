@@ -313,3 +313,54 @@ func TestRuntimeFakeIPRestoreFailureNamesFakeIPCompensation(t *testing.T) {
 		}
 	}
 }
+
+// Plan admits a store_fakeip IPv6 toggle only when Apply's toggle accepts it:
+// a cache that is not the manager's own instance is rejected at Plan.
+func TestRuntimeFakeIPPersistentTogglePlanMatchesApply(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	physical := cachefile.New(context.Background(), logger, option.CacheFileOptions{Path: filepath.Join(t.TempDir(), "cache.db"), StoreFakeIP: true})
+	scope := adapter.NewScope(context.Background(), logger)
+	if err := physical.Start(adapter.StartStateInitialize, scope); err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.CacheFile](ctx, physical)
+	manager := fakeip.NewEmptyManager(ctx, logger)
+	if err := manager.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	persist := func(RuntimeIdentity, []byte) error { return nil }
+	instance := &Box{runtime: &runtimeCoordinator{ctx: ctx, fakeIP: manager, persist: persist}}
+	initial := runtimeFakeIPCandidate(t, "198.18.0.0/15")
+	initial.initial = true
+	if err := instance.prepareRuntimeFakeIP(context.Background(), initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.fakeIPMigration.InitializePersistentStorage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	commit, err := initial.fenceRuntimeFakeIP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit.Publish()
+	initial.fakeIPMigration.ActivatePersistence()
+	ipv6 := runtimeClientFakeIPIPv6(t, runtimeFakeIPCandidate(t, "198.18.0.0/15").options)
+	if problems := instance.runtimeClientFakeIPRangeProblems(ipv6, 1); len(problems) != 0 {
+		t.Fatal("toggle Apply accepts was rejected at Plan", problems)
+	}
+	foreignCtx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.CacheFile](foreignCtx, &runtimeUndoFailureCache{physical})
+	foreign := &Box{runtime: &runtimeCoordinator{ctx: foreignCtx, fakeIP: manager, persist: persist}}
+	problems := foreign.runtimeClientFakeIPRangeProblems(ipv6, 1)
+	if len(problems) != 1 || problems[0].DependencyPath[0] != "fakeip.store_fakeip" {
+		t.Fatal("Plan admitted a toggle Apply cannot carry", problems)
+	}
+	candidate := runtimeFakeIPCandidate(t, "198.18.0.0/15")
+	candidate.options = ipv6
+	if err := foreign.prepareRuntimeFakeIP(context.Background(), candidate); !errors.Is(err, fakeip.ErrPersistentMigrationRequired) {
+		t.Fatal("Apply toggle preconditions diverged from Plan", err)
+	}
+}

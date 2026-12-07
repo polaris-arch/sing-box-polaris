@@ -34,8 +34,8 @@ func (m *Manager) PreparePersistentFamilyToggle(ctx context.Context, inet4Range,
 	if err := validRanges(inet4Range, inet6Range); err != nil {
 		return nil, err
 	}
-	storage, ok := cache.(PersistentFamilyStorage)
-	if !ok || !cache.StoreFakeIP() || service.FromContext[adapter.CacheFile](m.store.ctx) != cache {
+	storage, ok := m.familyToggleStorage(cache)
+	if !ok {
 		return nil, ErrPersistentMigrationRequired
 	}
 	done, ok := m.work.Reserve()
@@ -52,8 +52,7 @@ func (m *Manager) PreparePersistentFamilyToggle(ctx context.Context, inet4Range,
 	m.protection.prune(m.now())
 	m.collectNamespacesLocked()
 	base := m.active
-	if base.empty || m.authority != nil || base.store.storage != adapter.FakeIPStorage(storage) ||
-		base.store.inet4Range != inet4Range || base.store.inet6Range.IsValid() == inet6Range.IsValid() {
+	if !m.familyToggleBaseLocked(storage, inet4Range, inet6Range) {
 		done()
 		return nil, ErrPersistentMigrationRequired
 	}
@@ -67,6 +66,31 @@ func (m *Manager) PreparePersistentFamilyToggle(ctx context.Context, inet4Range,
 	namespace := &memoryNamespace{id: m.nextNamespace, store: store, owned: make(map[netip.Addr]struct{})}
 	m.namespaces[namespace.id] = namespace
 	return &RangeMigration{manager: m, namespace: namespace, base: base, permit: NewAnswerPermit(), done: done, toggle: &familyToggle{storage: storage}}, nil
+}
+
+// CanTogglePersistentFamily reports whether PreparePersistentFamilyToggle
+// would accept these ranges against the current allocator. Plan uses it so a
+// hot-apply verdict matches what Apply accepts; Prepare rechecks in its fence.
+func (m *Manager) CanTogglePersistentFamily(cache adapter.CacheFile, inet4Range, inet6Range netip.Prefix) bool {
+	storage, ok := m.familyToggleStorage(cache)
+	if !ok || validRanges(inet4Range, inet6Range) != nil || !m.started.Load() {
+		return false
+	}
+	m.mappingAccess.Lock()
+	defer m.mappingAccess.Unlock()
+	return m.familyToggleBaseLocked(storage, inet4Range.Masked(), inet6Range.Masked())
+}
+
+func (m *Manager) familyToggleStorage(cache adapter.CacheFile) (PersistentFamilyStorage, bool) {
+	storage, ok := cache.(PersistentFamilyStorage)
+	return storage, ok && cache.StoreFakeIP() && service.FromContext[adapter.CacheFile](m.store.ctx) == cache
+}
+
+// The ranges must be masked. Only the IPv6 range may appear or disappear.
+func (m *Manager) familyToggleBaseLocked(storage PersistentFamilyStorage, inet4Range, inet6Range netip.Prefix) bool {
+	base := m.active
+	return base != nil && !base.empty && m.authority == nil && base.store.storage == adapter.FakeIPStorage(storage) &&
+		base.store.inet4Range == inet4Range && base.store.inet6Range.IsValid() != inet6Range.IsValid()
 }
 
 // A toggle also holds allocationAccess: an allocator reserves metadata outside

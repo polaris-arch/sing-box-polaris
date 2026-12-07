@@ -202,6 +202,7 @@ func (s *Box) runtimeClientFakeIPRangeProblems(options option.Options, policy ui
 		return problems
 	}
 	count := 0
+	var next6 netip.Prefix
 	if options.DNS != nil {
 		for _, server := range options.DNS.Servers {
 			if server.Type != C.DNSTypeFakeIP {
@@ -216,6 +217,7 @@ func (s *Box) runtimeClientFakeIPRangeProblems(options option.Options, policy ui
 			if after6.IsValid() && after6 != fixed6 {
 				return problems
 			}
+			next6 = after6
 		}
 	}
 	if count != 1 {
@@ -228,9 +230,10 @@ func (s *Box) runtimeClientFakeIPRangeProblems(options option.Options, policy ui
 		return []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "dns.servers", DependencyPath: []string{"fakeip.configuration_durability"}, Message: "range migration requires the original configuration persistence owner"}}
 	}
 	// Both sides keep the fixed IPv4 range, so only the IPv6 range is added or
-	// removed. A store_fakeip cache keeps its IPv4 mappings in place for that.
+	// removed. A store_fakeip cache keeps its IPv4 mappings in place for that,
+	// under the same preconditions Apply's family toggle checks.
 	cache := service.FromContext[adapter.CacheFile](s.runtime.ctx)
-	if _, toggle := cache.(fakeip.PersistentFamilyStorage); cache != nil && cache.StoreFakeIP() && !toggle {
+	if cache != nil && cache.StoreFakeIP() && !s.runtime.fakeIP.CanTogglePersistentFamily(cache, fixed4, next6) {
 		return []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "dns.servers", DependencyPath: []string{"fakeip.store_fakeip"}, Message: "persistent store_fakeip ranges change only on restart"}}
 	}
 	return nil

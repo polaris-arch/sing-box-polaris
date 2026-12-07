@@ -653,3 +653,40 @@ func TestPersistentFamilyToggleFailedUndoReportsAndColdStarts(t *testing.T) {
 		}
 	}
 }
+
+// Plan reads the same predicate Prepare enforces, so a verdict never diverges.
+func TestPersistentFamilyToggleReadinessMatchesPrepare(t *testing.T) {
+	cache := openFamilyCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	defer cache.scope.Close()
+	other := openFamilyCache(t, filepath.Join(t.TempDir(), "other.db"))
+	defer other.scope.Close()
+	manager, err := coldStart(t, cache, familyInet4, netip.Prefix{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	for _, item := range []struct {
+		name  string
+		cache adapter.CacheFile
+		inet4 netip.Prefix
+		inet6 netip.Prefix
+		ready bool
+	}{
+		{"add IPv6", cache.CacheFile, familyInet4, familyInet6, true},
+		{"no family change", cache.CacheFile, familyInet4, netip.Prefix{}, false},
+		{"IPv4 changed", cache.CacheFile, netip.MustParsePrefix("198.20.0.0/15"), familyInet6, false},
+		{"foreign cache instance", other.CacheFile, familyInet4, familyInet6, false},
+		{"no cache", nil, familyInet4, familyInet6, false},
+	} {
+		if manager.CanTogglePersistentFamily(item.cache, item.inet4, item.inet6) != item.ready {
+			t.Fatal(item.name, "readiness diverged")
+		}
+		candidate, err := manager.PreparePersistentFamilyToggle(context.Background(), item.inet4, item.inet6, item.cache)
+		if item.ready != (err == nil) {
+			t.Fatal(item.name, "Prepare diverged from readiness", err)
+		}
+		if candidate != nil {
+			candidate.Abort()
+		}
+	}
+}
