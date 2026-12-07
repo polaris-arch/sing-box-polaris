@@ -161,6 +161,64 @@ func TestIdleRetiredAttachmentsDoNotRequireTUNClose(t *testing.T) {
 	}
 }
 
+func TestPhysicalRetirementFailsBoundFlows(t *testing.T) {
+	f := newOwnershipFixture()
+	physical := make(chan struct{})
+	f.physicalRetiring = physical
+	port := &ownershipPort{fixture: f, address: netip.MustParseAddr("192.0.2.1")}
+	f.port = port
+	var returned [][]byte
+	d, s := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+		return FlowVerdict{Action: ActionFlow, Port: port, Ownership: f.flow()}
+	}}, &ownershipWriteback{write: func(packets [][]byte) error { returned = append(returned, packets...); return nil }})
+	t.Cleanup(d.Close)
+	tcpPacket := func(sourcePort uint16, flags header.TCPFlags) ([]byte, forwardPacket) {
+		raw := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+		ip := header.IPv4(raw)
+		ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(raw)), TTL: 64, Protocol: uint8(header.TCPProtocolNumber), SrcAddr: netip.MustParseAddr("198.18.0.2"), DstAddr: netip.MustParseAddr("203.0.113.1")})
+		header.TCP(ip.Payload()).Encode(&header.TCPFields{SrcPort: sourcePort, DstPort: 443, DataOffset: header.TCPMinimumSize, Flags: flags})
+		parsed, _ := parseForwardPacket(raw)
+		return raw, parsed
+	}
+	raw, p := tcpPacket(12345, header.TCPFlagSyn)
+	key := p.flowKey()
+	if !s.DispatchParsed(raw, ForwardFrameMeta{}, &p) {
+		t.Fatal("flow not installed")
+	}
+	s.Flush()
+	s.access.Lock()
+	r := s.table[key].flow.attachment.returnPath
+	s.access.Unlock()
+
+	// The restored physical port has a fresh lifetime.
+	f.access.Lock()
+	f.physicalRetiring = make(chan struct{})
+	f.access.Unlock()
+	close(physical)
+	// The idle established flow must not keep the retired attachment alive.
+	waitOwnership(t, r.completion)
+
+	raw, p = tcpPacket(12345, header.TCPFlagAck)
+	if !s.DispatchParsed(raw, ForwardFrameMeta{}, &p) {
+		t.Fatal("retired flow packet fell through")
+	}
+	s.Flush()
+	if len(returned) != 1 || header.TCP(header.IPv4(returned[0]).Payload()).Flags()&header.TCPFlagRst == 0 {
+		t.Fatalf("retired flow was not reset: %d replies", len(returned))
+	}
+
+	raw, p = tcpPacket(23456, header.TCPFlagSyn)
+	if !s.DispatchParsed(raw, ForwardFrameMeta{}, &p) {
+		t.Fatal("new flow did not reach the restored port")
+	}
+	s.access.Lock()
+	entry := s.table[p.flowKey()]
+	s.access.Unlock()
+	if entry == nil || entry.action != ActionFlow || entry.flow.attachment.returnPath == r {
+		t.Fatal("new flow reused the retired attachment")
+	}
+}
+
 // This wrapper blocks only the attachment's final Release, after NAT cleanup.
 // Its Retain method deliberately returns the underlying independent handle.
 type attachmentTailOwner struct {

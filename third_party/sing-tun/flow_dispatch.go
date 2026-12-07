@@ -645,10 +645,31 @@ func (d *ForwardDispatcher) natFor(port Port, ownership FlowOwnership) *attachme
 				case <-r.detached:
 					return
 				}
+				d.failFlows(r)
 				d.detachIdle(r)
 			}()
 		}
 		return use
+	}
+}
+
+// A retired attachment can no longer carry its flows, and their table
+// entries would pin it until the idle timeout. TCP flows answer their next
+// packet with a reset; other flows are judged again on their next packet.
+func (d *ForwardDispatcher) failFlows(r *portReturn) {
+	d.stagesAccess.Lock()
+	stages := append([]*ForwardStage(nil), d.stages...)
+	d.stagesAccess.Unlock()
+	for _, s := range stages {
+		s.access.Lock()
+		now := d.now()
+		for key, entry := range s.table {
+			if entry.flow == nil || entry.flow.attachment.returnPath != r { continue }
+			s.removeEntry(key, entry, FlowCloseReset)
+			if entry.flow.protocol == uint8(header.TCPProtocolNumber) { s.installSimple(key, ActionReject, entry.flow.protocol, now) }
+		}
+		s.access.Unlock()
+		s.drainRetired()
 	}
 }
 

@@ -25,7 +25,7 @@ type ownershipFixture struct {
 	port Port
 }
 type flowFixtureHandle struct { fixture *ownershipFixture; released bool }
-type portFixtureHandle struct { fixture *ownershipFixture; released bool }
+type portFixtureHandle struct { fixture *ownershipFixture; released bool; physical <-chan struct{} }
 type ownershipContextKey struct{}
 
 func newOwnershipFixture() *ownershipFixture {
@@ -50,7 +50,7 @@ func (h *flowFixtureHandle) BindContext(ctx context.Context) context.Context { r
 func (h *flowFixtureHandle) RetainPort(port Port) (PortOwnership, error) {
 	f := h.fixture; f.access.Lock(); defer f.access.Unlock()
 	if h.released || f.refs == 0 || port != f.port { return nil, errFlowOwnershipClosed }
-	f.refs++; return &portFixtureHandle{fixture:f}, nil
+	f.refs++; return &portFixtureHandle{fixture:f, physical:f.physicalRetiring}, nil
 }
 func (h *flowFixtureHandle) Release() {
 	f:=h.fixture; f.access.Lock(); defer f.access.Unlock()
@@ -60,12 +60,14 @@ func (h *flowFixtureHandle) Release() {
 func (h *portFixtureHandle) Retain() (PortOwnership, error) {
 	f:=h.fixture; f.access.Lock(); defer f.access.Unlock()
 	if h.released || f.refs == 0 { return nil, errFlowOwnershipClosed }
-	f.refs++; return &portFixtureHandle{fixture:f}, nil
+	// Mirror the adapter: a port retired with its physical device admits no new use.
+	select { case <-h.physical: return nil, errFlowOwnershipClosed; default: }
+	f.refs++; return &portFixtureHandle{fixture:f, physical:h.physical}, nil
 }
 func (h *portFixtureHandle) Retiring() <-chan struct{} { return h.fixture.retiring }
 
 func (h *portFixtureHandle) PhysicalRetiring() <-chan struct{} {
-	return h.fixture.physicalRetiring
+	return h.physical
 }
 func (h *portFixtureHandle) Release() {
 	f:=h.fixture; f.access.Lock(); defer f.access.Unlock()
