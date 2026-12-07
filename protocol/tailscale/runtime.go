@@ -204,7 +204,7 @@ func (p *runtimeEndpointPhysical) waitOriginalClose(retiring bool) error {
 			}
 		}
 	} else if startup, ok := p.registration.(adapter.RuntimeTailscaleStartupClose); ok {
-		if startupErr := startup.WaitOriginalStartupClose(); startupErr != nil {
+		if startupErr := startup.WaitOriginalStartupClose(retiring); startupErr != nil {
 			return runtimeTLS.NewRuntimeCleanupError(errors.Join(err, startupErr))
 		}
 	}
@@ -337,14 +337,21 @@ func (t *Endpoint) RuntimeReservePhysical(ctx context.Context) error {
 		ResourceID: r.source.ID(), Generation: p.generation, Tag: t.Tag(), StateDirectory: r.stateDirectory, TaildropDirectory: r.taildropDirectory,
 		ConstructionDone: p.constructionDone, CloseDone: p.closeDone, ConstructionResult: p.constructionResult, CloseResult: p.closeResult, StoreScopes: p.storeScopes, DirectoryScopes: p.directoryScopes,
 	}
-	if adapter.RuntimeTailscaleNativeWriterRequired(ctx) {
+	nativeWriter := adapter.RuntimeTailscaleNativeWriterRequired(ctx)
+	originalNative := adapter.RuntimeTailscaleStartupChild(t.ctx) && adapter.RuntimeTailscaleStartupWriterFromContext(r.baseContext) != nil
+	if nativeWriter || originalNative {
 		state, taildrop, directoryErr := RuntimePhysicalDirectories(r.baseContext, r.options)
 		if directoryErr != nil {
 			p.reservationErr = directoryErr
 			return directoryErr
 		}
-		p.nativeWriter = &adapter.RuntimeTailscaleDirectories{State: state, Taildrop: taildrop}
-		request.NativeWriter = p.nativeWriter
+		directories := &adapter.RuntimeTailscaleDirectories{State: state, Taildrop: taildrop}
+		if nativeWriter {
+			p.nativeWriter = directories
+			request.NativeWriter = directories
+		} else {
+			request.OriginalNativeWriter = directories
+		}
 	}
 	p.registration, err = adapter.RegisterRuntimeTailscaleChild(registrationContext, request)
 	if err == nil && p.nativeWriter != nil {
@@ -372,25 +379,36 @@ func (t *Endpoint) RuntimeStop() {
 	}
 }
 
-func (t *Endpoint) runtimeNativeWriter() *runtimeEndpointPhysical {
+func (t *Endpoint) RuntimeHasNativeWriter() bool {
 	if t.runtime == nil {
-		return nil
+		return false
 	}
 	t.runtime.mu.Lock()
 	defer t.runtime.mu.Unlock()
 	p := t.runtime.physical
-	if p == nil || p.nativeWriter == nil {
-		return nil
-	}
-	return p
+	return p != nil && p.nativeWriter != nil
 }
 
-func (t *Endpoint) RuntimeHasNativeWriter() bool { return t.runtimeNativeWriter() != nil }
+func (t *Endpoint) RuntimeCanRetireStartupWriter() bool {
+	if t.runtime == nil {
+		return false
+	}
+	t.runtime.mu.Lock()
+	defer t.runtime.mu.Unlock()
+	p := t.runtime.physical
+	if p == nil {
+		return false
+	}
+	startup, ok := p.registration.(adapter.RuntimeTailscaleStartupClose)
+	return ok && startup.CanRetireOriginalTailscale()
+}
 
 // Mark only after publishing removal. An earlier graph can still hold a
 // logical attachment to this same physical writer.
 func (t *Endpoint) RuntimeRetireNativeWriter() func(context.Context) error {
-	p := t.runtimeNativeWriter()
+	t.runtime.mu.Lock()
+	p := t.runtime.physical
+	t.runtime.mu.Unlock()
 	if p == nil {
 		return func(context.Context) error { return errors.New("original native Tailscale writer is unavailable") }
 	}

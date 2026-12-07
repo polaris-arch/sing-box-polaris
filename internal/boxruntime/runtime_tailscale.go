@@ -99,7 +99,7 @@ func matchRuntimeTailscaleWriters(inputs []runtimeTailscaleInput, prior []*proto
 	}
 	if native {
 		for _, old := range prior {
-			if !kept[old] && !matched[old] && !old.RuntimeHasNativeWriter() {
+			if !kept[old] && !matched[old] && !old.RuntimeHasNativeWriter() && !old.RuntimeCanRetireStartupWriter() {
 				return nil, runtimeEndpointRestart(old.Tag(), "Android warm Tailscale requires retaining startup endpoint writers")
 			}
 		}

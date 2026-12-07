@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -195,6 +196,109 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 	defer platform.mu.Unlock()
 	if len(platform.owners) != 0 || !reflect.DeepEqual(platform.releases, []bool{true}) {
 		t.Fatal("Close did not release the exact warm writer once")
+	}
+}
+
+type nativeTailscaleStartupFixture struct {
+	*nativeTailscaleClaimsFixture
+	retire func(string, adapter.RuntimeTailscaleDirectories) error
+}
+
+func (*nativeTailscaleStartupFixture) SupportsOriginalTailscaleRetirement() bool { return true }
+
+func (p *nativeTailscaleStartupFixture) RetireOriginalTailscaleWriter(tag string, directories adapter.RuntimeTailscaleDirectories) error {
+	return p.retire(tag, directories)
+}
+
+func TestRuntimeTailscaleStartupWriterHotRetirement(t *testing.T) {
+	host, raw, originalState := runtimeTailscaleStartupFixture(t)
+	base := &nativeTailscaleClaimsFixture{owners: make(map[string]adapter.RuntimeTailscaleWriterScope)}
+	platform := &nativeTailscaleStartupFixture{nativeTailscaleClaimsFixture: base}
+	host.ctx = service.ContextWith[adapter.PlatformInterface](host.ctx, platform)
+	start := startWithTailscaleCohort(t, host, raw)
+	run := host.snapshotTailscaleRetirementRuns()[1]
+	requested := make(chan adapter.RuntimeTailscaleDirectories, 1)
+	allowReturn := make(chan struct{})
+	var unblock sync.Once
+	defer unblock.Do(func() { close(allowReturn) })
+	platform.retire = func(tag string, directories adapter.RuntimeTailscaleDirectories) error {
+		row := run.snapshot()
+		select {
+		case <-run.closeFinished:
+		default:
+			return errors.New("startup callback preceded the original physical close")
+		}
+		if tag != "retained" || row.RunNonce != start.InitialChildren[0].RunNonce || !row.CensusComplete ||
+			row.Terminal != "SealedDrained" {
+			return errors.New("startup callback did not follow the original writer proof")
+		}
+		requested <- directories
+		<-allowReturn
+		return nil
+	}
+	ctx := ContextWithRuntimeActor(context.Background(), "owner")
+	active, err := host.GetRuntimeCapabilities(ctx, nil)
+	if err != nil || !slices.Contains(active.TailscaleHotFeatures, "ts-android-delete-startup-v1") {
+		t.Fatalf("registered startup owner did not expose its capability: %v %v", active, err)
+	}
+	apply := func(content string) *RuntimeConfigOperation {
+		t.Helper()
+		plan, err := host.PlanRuntimeConfig(ctx, &PlanRuntimeConfigRequest{
+			ContractVersion: box.RuntimeConfigContractVersion, Expected: active.Active, ExpectedControlRevision: active.ControlRevision,
+			ConfigContent: content, ClientImpactPolicyVersion: uint32(box.RuntimeClientImpactPolicyExplicit),
+		})
+		if err != nil || !plan.Applicable {
+			t.Fatalf("startup writer change was not applicable: %v %v", plan, err)
+		}
+		operation, err := host.ApplyRuntimeConfig(ctx, &ApplyRuntimeConfigRequest{
+			ContractVersion: box.RuntimeConfigContractVersion, Expected: active.Active, ExpectedControlRevision: active.ControlRevision,
+			PlanId: plan.PlanId, TransactionId: plan.TransactionId, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+		})
+		if err != nil || operation.Active.Incarnation != active.Active.Incarnation ||
+			operation.Active.AppliedRevision != active.Active.AppliedRevision+1 {
+			t.Fatalf("startup writer change did not commit in its original incarnation: %v %v", operation, err)
+		}
+		active.Active, active.ControlRevision = operation.Active, operation.ControlRevision
+		return operation
+	}
+	removal := apply(`{"log":{"disabled":true}}`)
+	select {
+	case directories := <-requested:
+		if directories.State != originalState || directories.Taildrop != filepath.Join(filepath.Dir(originalState), "drop") {
+			t.Fatal("callback lost the original startup directories", directories)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup writer did not send its original retirement callback")
+	}
+	status := func() string {
+		t.Helper()
+		value, err := host.GetRuntimeConfigStatus(ctx, &RuntimeConfigStatusRequest{
+			ContractVersion: box.RuntimeConfigContractVersion, RuntimeIncarnation: active.Active.Incarnation, TransactionId: removal.TransactionId,
+		})
+		if err != nil || value.Operation == nil {
+			t.Fatalf("startup writer retirement receipt unavailable: %v %v", value, err)
+		}
+		return value.Operation.RetirementState
+	}
+	if got := status(); got != "PENDING" {
+		t.Fatal("drain was certified before the startup owner response", got)
+	}
+	unblock.Do(func() { close(allowReturn) })
+	deadline := time.Now().Add(5 * time.Second)
+	for status() != "DRAINED" {
+		if time.Now().After(deadline) {
+			t.Fatal("startup writer did not drain", status())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	apply(raw)
+	if err := host.CloseService(); err != nil {
+		t.Fatal(err)
+	}
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	if len(requested) != 0 || len(base.owners) != 0 || !reflect.DeepEqual(base.releases, []bool{true}) {
+		t.Fatal("re-added runtime writer did not use its own claim and release")
 	}
 }
 

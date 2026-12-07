@@ -64,12 +64,14 @@ type runtimeTailscaleChild struct {
 	selected                    option.Endpoint
 	plan                        runtimeChildDirectoryPlan
 	native                      adapter.RuntimeTailscaleWriterPlatform
+	originalNative              adapter.RuntimeTailscaleStartupWriterPlatform
 	nativeScope                 adapter.RuntimeTailscaleWriterScope
 	nativeReservation           *nativeTailscaleRunReservation
 	nativeCloseDone             chan struct{}
 	nativeCloseResult           error
 	nativeCloseWait             sync.Once
 	nativeCloseWaitResult       error
+	originalWriterClosed        bool
 	claimKnown, claimed         bool
 	directoryEntered            bool
 	entered, committed, aborted bool
@@ -153,6 +155,9 @@ func (s *StartedService) registerRuntimeTailscaleChild(ctx context.Context, requ
 		child.nativeReservation, err = s.reserveNativeTailscaleRetirementRun(run, parent)
 	} else if startupChild && parent.startupReservation != nil {
 		child.nativeCloseDone = make(chan struct{})
+		if request.OriginalNativeWriter != nil {
+			child.originalNative = adapter.RuntimeTailscaleStartupWriterFromContext(s.ctx)
+		}
 		err = parent.startupReservation.consume(run)
 	} else {
 		err = s.appendTailscaleRetirementRun(run)
@@ -335,7 +340,8 @@ func (c *runtimeTailscaleChild) observeActualClose() {
 	if proof.claimed && proof.writerClosed {
 		result = c.native.ReleaseRuntimeTailscaleWriter(c.nativeScope, true)
 	} else if c.native == nil && c.nativeCloseDone != nil && proof.writerClosed {
-		result = nil // exact typed initial child's observer, with no native callback
+		c.originalWriterClosed = true
+		result = nil
 	}
 }
 
@@ -379,19 +385,26 @@ func (c *runtimeTailscaleChild) originalCloseProof() runtimeTailscaleCloseProof 
 
 func (c *runtimeTailscaleChild) WaitOriginalNativeClose(retiring bool) error {
 	if retiring {
-		return c.waitOriginalNativeClose(0)
+		return c.waitOriginalNativeClose(0, false)
 	}
-	return c.waitOriginalNativeClose(runtimeTailscaleNativeCloseTimeout)
+	return c.waitOriginalNativeClose(runtimeTailscaleNativeCloseTimeout, false)
 }
 
-func (c *runtimeTailscaleChild) WaitOriginalStartupClose() error {
+func (c *runtimeTailscaleChild) CanRetireOriginalTailscale() bool {
+	return c.originalNative != nil
+}
+
+func (c *runtimeTailscaleChild) WaitOriginalStartupClose(retiring bool) error {
 	if c.nativeCloseDone == nil {
 		return nil // ordinary untyped children retain their existing close behavior
 	}
-	return c.waitOriginalNativeClose(runtimeTailscaleNativeCloseTimeout)
+	if retiring {
+		return c.waitOriginalNativeClose(0, true)
+	}
+	return c.waitOriginalNativeClose(runtimeTailscaleNativeCloseTimeout, false)
 }
 
-func (c *runtimeTailscaleChild) waitOriginalNativeClose(timeout time.Duration) error {
+func (c *runtimeTailscaleChild) waitOriginalNativeClose(timeout time.Duration, retireStartup bool) error {
 	c.nativeCloseWait.Do(func() {
 		var deadline <-chan time.Time
 		if timeout > 0 {
@@ -402,6 +415,13 @@ func (c *runtimeTailscaleChild) waitOriginalNativeClose(timeout time.Duration) e
 		select {
 		case <-c.nativeCloseDone:
 			c.nativeCloseWaitResult = c.nativeCloseResult
+			if retireStartup && c.nativeCloseWaitResult == nil {
+				if c.originalNative == nil || !c.originalWriterClosed {
+					c.nativeCloseWaitResult = errRuntimeTailscaleNativeCloseUnknown
+				} else {
+					c.nativeCloseWaitResult = c.originalNative.RetireOriginalTailscaleWriter(c.request.Tag, *c.request.OriginalNativeWriter)
+				}
+			}
 		case <-deadline:
 			// A later callback still belongs to the original host scope. It
 			// cannot turn this already timed-out Close into an acknowledgement.

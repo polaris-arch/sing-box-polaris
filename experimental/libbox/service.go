@@ -44,6 +44,7 @@ type platformInterfaceWrapper struct {
 	runtimeTailscaleAccess      sync.Mutex
 	runtimeTailscaleFrozen      bool
 	runtimeTailscalePlatform    RuntimeTailscalePlatform
+	runtimeTailscaleStartup     RuntimeTailscalePlatformV2
 	runtimeTailscaleQuarantined bool
 }
 

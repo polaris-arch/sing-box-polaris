@@ -459,7 +459,7 @@ func checkRuntimeTailscaleNativeCloseWait(t *testing.T, retiring bool) {
 			t.Fatalf("hot retirement ended before native release: %v", err)
 		case <-time.After(runtimeTailscaleNativeCloseTimeout + 50*time.Millisecond):
 		}
-	} else if err := child.waitOriginalNativeClose(5 * time.Millisecond); !errors.Is(err, errRuntimeTailscaleNativeCloseUnknown) {
+	} else if err := child.waitOriginalNativeClose(5*time.Millisecond, false); !errors.Is(err, errRuntimeTailscaleNativeCloseUnknown) {
 		t.Fatalf("unfinished native release was acknowledged: %v", err)
 	}
 	select {

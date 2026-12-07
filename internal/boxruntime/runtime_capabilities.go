@@ -263,6 +263,9 @@ func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
 	// is a runtime report outside the build-inventory digest. The platform
 	// queries run before the coordinator lock.
 	tunClass := runtimeClientTunCapabilityClass(runtime.GOOS, service.FromContext[adapter.PlatformInterface](s.runtime.ctx))
+	if len(runtimeTailscaleHotFeatures) != 0 && adapter.RuntimeTailscaleStartupWriterFromContext(s.runtime.ctx) != nil {
+		result.TailscaleHotFeatures = append(result.TailscaleHotFeatures, "ts-android-delete-startup-v1")
+	}
 	s.runtime.access.Lock()
 	// Startup owners need this identity before Start to bind persistence. Never
 	// hide it merely because new transactions are not yet admitted.

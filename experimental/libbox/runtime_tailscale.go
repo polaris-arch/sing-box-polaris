@@ -20,6 +20,13 @@ type RuntimeTailscalePlatform interface {
 	ReleaseRuntimeTailscale(scope *RuntimeTailscaleScope, acquired bool) error
 }
 
+// RuntimeTailscalePlatformV2 also acknowledges the physical retirement of a
+// startup writer from the original main claim. The V1 registration stays valid.
+type RuntimeTailscalePlatformV2 interface {
+	RuntimeTailscalePlatform
+	RetireOriginalTailscale(tag string, stateDirectory string, taildropDirectory string) error
+}
+
 // RuntimeTailscaleScope is immutable and issued only by the original Go child
 // registrar. Its digest identifies the accepted Plan configuration.
 type RuntimeTailscaleScope struct {
@@ -42,11 +49,21 @@ func (s *RuntimeTailscaleScope) TaildropDirectory() string {
 // SetRuntimeTailscalePlatform installs a typed opt-in on the strict Android
 // main server, before the original Box initializes.
 func (s *CommandServer) SetRuntimeTailscalePlatform(platform RuntimeTailscalePlatform) error {
+	return s.setRuntimeTailscalePlatform(platform, nil, 1)
+}
+
+// SetRuntimeTailscalePlatformV2 opts the original Android main owner into
+// startup writer retirement. It has the same one-time registration as V1.
+func (s *CommandServer) SetRuntimeTailscalePlatformV2(platform RuntimeTailscalePlatformV2) error {
+	return s.setRuntimeTailscalePlatform(platform, platform, 2)
+}
+
+func (s *CommandServer) setRuntimeTailscalePlatform(platform RuntimeTailscalePlatform, startup RuntimeTailscalePlatformV2, version int32) error {
 	w := s.platformWrapper
 	if w == nil || !w.androidTailscaleHost || !s.strictCleanup || s.transient || platform == nil {
 		return errors.New("native Tailscale registration requires the strict original Android main command owner")
 	}
-	if platform.RuntimeTailscaleVersion() != 1 {
+	if platform.RuntimeTailscaleVersion() != version {
 		return errors.New("unsupported native Tailscale bridge version")
 	}
 	s.commandAccess.Lock()
@@ -57,7 +74,31 @@ func (s *CommandServer) SetRuntimeTailscalePlatform(platform RuntimeTailscalePla
 		return errors.New("native Tailscale registration is already frozen")
 	}
 	w.runtimeTailscalePlatform = platform
+	w.runtimeTailscaleStartup = startup
 	return nil
+}
+
+func (w *platformInterfaceWrapper) SupportsOriginalTailscaleRetirement() bool {
+	w.runtimeTailscaleAccess.Lock()
+	defer w.runtimeTailscaleAccess.Unlock()
+	return w.runtimeTailscaleStartup != nil
+}
+
+func (w *platformInterfaceWrapper) RetireOriginalTailscaleWriter(tag string, directories adapter.RuntimeTailscaleDirectories) (err error) {
+	w.runtimeTailscaleAccess.Lock()
+	native := w.runtimeTailscaleStartup
+	w.runtimeTailscaleAccess.Unlock()
+	if native == nil {
+		return errors.New("original native Tailscale startup owner is unavailable")
+	}
+	defer func() {
+		if recover() != nil || err != nil {
+			// An unacknowledged retirement pins this original claim in the host.
+			// No runtime claim was acquired; other writer scopes remain usable.
+			err = errors.New("native Tailscale startup retirement did not acknowledge its original scope")
+		}
+	}()
+	return native.RetireOriginalTailscale(tag, directories.State, directories.Taildrop)
 }
 
 func (w *platformInterfaceWrapper) RequiresRuntimeTailscaleWriter() bool {
@@ -123,3 +164,4 @@ func (w *platformInterfaceWrapper) quarantineRuntimeTailscaleAdmission() {
 }
 
 var _ adapter.RuntimeTailscaleWriterPlatform = (*platformInterfaceWrapper)(nil)
+var _ adapter.RuntimeTailscaleStartupWriterPlatform = (*platformInterfaceWrapper)(nil)

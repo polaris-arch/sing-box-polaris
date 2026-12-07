@@ -20,6 +20,7 @@ type RuntimeTailscaleChildRequest struct {
 	StoreScopes                            func() []TailscaleStoreNode
 	DirectoryScopes                        func() []TailscaleDirectoryNode
 	NativeWriter                           *RuntimeTailscaleDirectories
+	OriginalNativeWriter                   *RuntimeTailscaleDirectories
 }
 
 // RuntimeTailscaleDirectories are the configured paths resolved by the actual
@@ -53,6 +54,21 @@ func RuntimeTailscaleWriterFromContext(ctx context.Context) RuntimeTailscaleWrit
 	return platform
 }
 
+// Startup writers already belong to the native main owner. Their retirement
+// acknowledges physical closure without acquiring or releasing a runtime claim.
+type RuntimeTailscaleStartupWriterPlatform interface {
+	SupportsOriginalTailscaleRetirement() bool
+	RetireOriginalTailscaleWriter(tag string, directories RuntimeTailscaleDirectories) error
+}
+
+func RuntimeTailscaleStartupWriterFromContext(ctx context.Context) RuntimeTailscaleStartupWriterPlatform {
+	platform, _ := RuntimeTailscaleWriterFromContext(ctx).(RuntimeTailscaleStartupWriterPlatform)
+	if platform == nil || !platform.SupportsOriginalTailscaleRetirement() {
+		return nil
+	}
+	return platform
+}
+
 type RuntimeTailscaleChildRegistration interface {
 	Context() context.Context
 	Prepare(context.Context) error
@@ -68,9 +84,10 @@ type RuntimeTailscaleNativeClose interface {
 }
 
 // RuntimeTailscaleStartupClose optionally joins the original startup census
-// observer after the physical owner's CloseDone. It does not release a JNI claim.
+// observer after CloseDone. A published hot removal can notify the native owner.
 type RuntimeTailscaleStartupClose interface {
-	WaitOriginalStartupClose() error
+	CanRetireOriginalTailscale() bool
+	WaitOriginalStartupClose(retiring bool) error
 }
 type (
 	RuntimeTailscaleChildRegistrar    func(context.Context, RuntimeTailscaleChildRequest) (RuntimeTailscaleChildRegistration, error)
