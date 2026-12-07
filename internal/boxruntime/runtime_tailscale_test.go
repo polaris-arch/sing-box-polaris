@@ -187,6 +187,7 @@ type runtimeTailscaleChildFixture struct {
 	constructedErr error
 	abortErr       error
 	holdAbort      bool
+	domain         *adapter.TailscaleDirectoryDomain
 }
 
 type runtimeTailscaleChildRegistrationFixture struct {
@@ -207,10 +208,20 @@ func (f *runtimeTailscaleChildFixture) register(ctx context.Context, request ada
 	if !ok {
 		return nil, errors.New("missing physical child base")
 	}
+	ctx = service.ContextWithPtr(service.ExtendContext(base), &adapter.TailscaleStoreRunBinding{RunNonce: "k0-run", ConfigDigest: "k0-config"})
+	if f.domain != nil {
+		// Like the daemon's Unix registrar, each child gets its own mapping
+		// under the host's managed domain.
+		mapping, err := adapter.NewTailscaleDirectoryMapping(f.domain, []adapter.TailscaleDirectoryMappingInput{{StateDirectory: request.StateDirectory, TaildropDirectory: request.TaildropDirectory}})
+		if err != nil {
+			return nil, err
+		}
+		ctx = adapter.ContextWithTailscaleDirectoryMapping(ctx, mapping)
+	}
 	f.access.Lock()
 	defer f.access.Unlock()
 	registration := &runtimeTailscaleChildRegistrationFixture{
-		ctx:        service.ContextWithPtr(service.ExtendContext(base), &adapter.TailscaleStoreRunBinding{RunNonce: "k0-run", ConfigDigest: "k0-config"}),
+		ctx:        ctx,
 		request:    request,
 		prepareErr: f.prepareErr,
 		builtErr:   f.constructedErr,
@@ -291,9 +302,19 @@ func (r *runtimeTailscaleChildRegistrationFixture) closed() bool {
 // The control URL is a closed loopback port, so no tailnet is ever contacted.
 func newRuntimeTailscaleHotFixture(t *testing.T, failedClose bool) (*runtimeTestFixture, *runtimeTailscaleChildFixture, func(...string) []byte) {
 	t.Helper()
+	return newRuntimeTailscaleHotFixtureIn(t, failedClose, nil)
+}
+
+// A non-nil domain places every candidate under its logical root, as the App's
+// managed iOS (and Windows envelope) hosts do.
+func newRuntimeTailscaleHotFixtureIn(t *testing.T, failedClose bool, domain *adapter.TailscaleDirectoryDomain) (*runtimeTestFixture, *runtimeTailscaleChildFixture, func(...string) []byte) {
+	t.Helper()
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
-	children := &runtimeTailscaleChildFixture{}
+	children := &runtimeTailscaleChildFixture{domain: domain}
 	ctx := adapter.ContextWithRuntimeTailscaleChildRegistrar(f.ctx, children.register)
+	if domain != nil {
+		ctx = adapter.ContextWithTailscaleDirectoryDomain(ctx, domain)
+	}
 	protocolTS.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](ctx).(*endpoint.Registry))
 	f.ctx, options.Context = ctx, ctx
 	var err error
@@ -322,9 +343,14 @@ func newRuntimeTailscaleHotFixture(t *testing.T, failedClose bool) (*runtimeTest
 		value := options.Options
 		value.Endpoints = nil
 		for _, tag := range tags {
+			state, drop := filepath.Join(root, tag, "state"), filepath.Join(root, tag, "drop")
+			if domain != nil {
+				state = filepath.Join(domain.LogicalRoot(), tag)
+				drop = filepath.Join(state, "Taildrop")
+			}
 			value.Endpoints = append(value.Endpoints, option.Endpoint{Type: C.TypeTailscale, Tag: tag, Options: &option.TailscaleEndpointOptions{
-				StateDirectory:    filepath.Join(root, tag, "state"),
-				TaildropDirectory: filepath.Join(root, tag, "drop"),
+				StateDirectory:    state,
+				TaildropDirectory: drop,
 				ControlURL:        "http://127.0.0.1:1",
 				Hostname:          "k0-" + tag,
 			}})
