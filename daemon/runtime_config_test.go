@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -220,6 +223,23 @@ func TestRuntimeHostOOMKillerStaysOwnedAcrossPublicationAndReplay(t *testing.T) 
 
 func TestRuntimeHostOOMKillerClosesWhenIngressCleanupFails(t *testing.T) {
 	host, _ := retirementPureHost(t)
+	// A failed strict close keeps the stable reservation, and with it cache.db,
+	// charged on uncertainty (internal/boxruntime/runtime_lifecycle.go). Windows
+	// cannot delete an open file, so this host runs in a directory that outlives
+	// TempDir cleanup; the retained handle is part of what the test pins.
+	retained, err := os.MkdirTemp("", "polaris-retained-cache-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(retained); err == nil {
+		retained = resolved
+	}
+	t.Chdir(retained)
+	t.Cleanup(func() {
+		if err := os.RemoveAll(retained); err != nil && runtime.GOOS != "windows" {
+			t.Error(err)
+		}
+	})
 	owners := observeRuntimeHostOOMKiller(host)
 	ingressFailure := errors.New("test ingress cleanup failure")
 	oomFailure := errors.New("test host OOM cleanup failure")
@@ -242,6 +262,9 @@ func TestRuntimeHostOOMKillerClosesWhenIngressCleanupFails(t *testing.T) {
 		if !errors.Is(err, ingressFailure) || !errors.Is(err, oomFailure) || owner.closeCount != 1 {
 			t.Fatalf("close lost a cleanup result or repeated OOM cleanup: count = %d, error = %v", owner.closeCount, err)
 		}
+	}
+	if runtime.GOOS == "linux" && openFileCount(t, filepath.Join(retained, "cache.db")) == 0 {
+		t.Fatal("failed strict close released cache.db instead of keeping it charged")
 	}
 }
 
