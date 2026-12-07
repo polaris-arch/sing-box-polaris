@@ -83,6 +83,7 @@ type RuntimeConfigCapabilities struct {
 	Enabled                             bool                               `json:"enabled"`
 	Identity                            RuntimeIdentity                    `json:"identity"`
 	SupportedClientImpactPolicyVersions []RuntimeClientImpactPolicyVersion `json:"supported_client_impact_policy_versions"`
+	TailscaleHotFeatures                []string                           `json:"tailscale_hot_features"`
 }
 
 // RuntimeFieldCapability describes a bounded implementation surface. Plan still

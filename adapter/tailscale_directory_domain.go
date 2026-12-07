@@ -196,19 +196,28 @@ func NewTailscaleDirectoryMapping(d *TailscaleDirectoryDomain, inputs []Tailscal
 	m := &TailscaleDirectoryMapping{domain: d, entries: make(map[TailscaleDirectoryMappingInput]TailscaleDirectoryMappingInput)}
 	seen := make(map[string]bool)
 	for _, in := range inputs {
-		valid := canonicalDirectoryPath(in.StateDirectory) && filepath.Dir(in.StateDirectory) == d.logicalRoot && canonicalDirectoryPath(in.TaildropDirectory)
-		rel, err := filepath.Rel(in.StateDirectory, in.TaildropDirectory)
-		valid = valid && err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-		if !valid || seen[in.StateDirectory] {
+		if !d.Admits(in) || seen[in.StateDirectory] {
 			err := errors.New("tailscale configuration is outside managed directory domain")
 			d.Fail(err)
 			return nil, err
 		}
 		seen[in.StateDirectory] = true
+		rel, _ := filepath.Rel(in.StateDirectory, in.TaildropDirectory)
 		state := filepath.Join(d.physicalRoot, filepath.Base(in.StateDirectory))
 		m.entries[in] = TailscaleDirectoryMappingInput{state, filepath.Join(state, rel)}
 	}
 	return m, nil
+}
+
+// Admits is the per-member path rule of NewTailscaleDirectoryMapping without
+// its side effect: a runtime Plan rejects a new member here instead of letting
+// its construction fail, and thereby revoke, a domain other writers still use.
+func (d *TailscaleDirectoryDomain) Admits(in TailscaleDirectoryMappingInput) bool {
+	if !canonicalDirectoryPath(in.StateDirectory) || filepath.Dir(in.StateDirectory) != d.logicalRoot || !canonicalDirectoryPath(in.TaildropDirectory) {
+		return false
+	}
+	rel, err := filepath.Rel(in.StateDirectory, in.TaildropDirectory)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 func (m *TailscaleDirectoryMapping) Domain() *TailscaleDirectoryDomain { return m.domain }

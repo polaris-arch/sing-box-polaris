@@ -193,6 +193,7 @@ type runtimeTailscaleChildFixture struct {
 type runtimeTailscaleChildRegistrationFixture struct {
 	ctx         context.Context
 	request     adapter.RuntimeTailscaleChildRequest
+	planDigest  string
 	prepareErr  error
 	builtErr    error
 	abortErr    error
@@ -208,6 +209,7 @@ func (f *runtimeTailscaleChildFixture) register(ctx context.Context, request ada
 	if !ok {
 		return nil, errors.New("missing physical child base")
 	}
+	planDigest, _ := adapter.RuntimeTailscalePlanDigest(ctx)
 	ctx = service.ContextWithPtr(service.ExtendContext(base), &adapter.TailscaleStoreRunBinding{RunNonce: "k0-run", ConfigDigest: "k0-config"})
 	if f.domain != nil {
 		// Like the daemon's Unix registrar, each child gets its own mapping
@@ -223,6 +225,7 @@ func (f *runtimeTailscaleChildFixture) register(ctx context.Context, request ada
 	registration := &runtimeTailscaleChildRegistrationFixture{
 		ctx:        ctx,
 		request:    request,
+		planDigest: planDigest,
 		prepareErr: f.prepareErr,
 		builtErr:   f.constructedErr,
 		abortErr:   f.abortErr,

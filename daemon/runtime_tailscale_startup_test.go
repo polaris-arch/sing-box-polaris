@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -198,7 +199,8 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 }
 
 // A desktop-shaped (non-native) hot addition: its census row carries the
-// accepted Plan digest rather than a digest of the construction bytes.
+// accepted Plan digest rather than a digest of the construction bytes, and the
+// running Core advertises that behavior by name.
 func TestRuntimeTailscaleHotAdditionRowCarriesPlanDigest(t *testing.T) {
 	host, raw, originalState := runtimeTailscaleStartupFixture(t)
 	startWithTailscaleCohort(t, host, raw)
@@ -206,6 +208,9 @@ func TestRuntimeTailscaleHotAdditionRowCarriesPlanDigest(t *testing.T) {
 	active, err := host.GetRuntimeCapabilities(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Contains(active.TailscaleHotFeatures, "ts-plan-digest-all-v1") {
+		t.Fatalf("running Core does not advertise its Plan-digest census rows: %v", active.TailscaleHotFeatures)
 	}
 	var config map[string]any
 	if err = json.Unmarshal([]byte(raw), &config); err != nil {

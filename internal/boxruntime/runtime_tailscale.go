@@ -17,6 +17,10 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+// Tailscale hot-apply behaviors implemented by this build. Hosts gate their
+// own hot paths on these names; one name per independently merged batch.
+var runtimeTailscaleHotFeatures = []string{"ts-plan-digest-all-v1"}
+
 type runtimeTailscaleEndpointTransaction struct {
 	next        []*protocolTS.Endpoint
 	publication *protocolTS.RuntimeEndpointPublication
@@ -318,6 +322,10 @@ func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replace
 		if _, err := validateRuntimeTailscaleAdditions(c.ctx, platform, changed, selected); err != nil {
 			return err
 		}
+	} else if domain := adapter.TailscaleDirectoryDomainFromContext(c.ctx); domain.Active() {
+		if err := validateRuntimeTailscaleManagedAdditions(domain, changed, selected); err != nil {
+			return err
+		}
 	}
 	for index, value := range inputs {
 		if !replaced["endpoint:"+value.tag] {
@@ -354,8 +362,34 @@ func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replace
 	return nil
 }
 
+// A scoped writer names its own state directory and runs no SSH server, whose
+// filesystem writes no directory scope bounds. Both Android native admission
+// and a managed directory domain require this of a new writer.
+func runtimeTailscaleScopedWriter(options option.TailscaleEndpointOptions) bool {
+	return options.StateDirectory != "" && (options.SSHServer == nil || !options.SSHServer.Enabled)
+}
+
+// An addition the managed directory domain cannot map would fail that whole
+// domain during construction and strand every writer already running in it.
+// Only additions are born through the registrar; a shared rebuild keeps its
+// already-mapped physical writer.
+func validateRuntimeTailscaleManagedAdditions(domain *adapter.TailscaleDirectoryDomain, inputs []runtimeTailscaleInput, matches map[string]*protocolTS.Endpoint) error {
+	for _, input := range inputs {
+		if matches[input.tag] != nil {
+			continue
+		}
+		if !runtimeTailscaleScopedWriter(input.options) {
+			return runtimeEndpointRestart(input.tag, "managed Tailscale directory domain requires an explicit state directory and no SSH server")
+		}
+		if !domain.Admits(adapter.TailscaleDirectoryMappingInput{StateDirectory: input.options.StateDirectory, TaildropDirectory: input.options.TaildropDirectory}) {
+			return runtimeEndpointRestart(input.tag, "Tailscale state or Taildrop directory is outside the managed directory domain")
+		}
+	}
+	return nil
+}
+
 func validateRuntimeTailscaleWriter(ctx context.Context, platform adapter.RuntimeTailscaleWriterPlatform, additions int, tag string, options option.TailscaleEndpointOptions) error {
-	if additions != 1 || options.SystemInterface || options.StateDirectory == "" || options.SSHServer != nil && options.SSHServer.Enabled {
+	if additions != 1 || options.SystemInterface || !runtimeTailscaleScopedWriter(options) {
 		return runtimeEndpointRestart(tag, "Android warm Tailscale requires one new scoped userspace endpoint with an explicit state directory")
 	}
 	state, taildrop, err := protocolTS.RuntimePhysicalDirectories(ctx, options)

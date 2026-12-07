@@ -108,6 +108,7 @@ func (s *StartedService) GetRuntimeCapabilities(ctx context.Context, _ *emptypb.
 	}
 	result := &RuntimeCapabilities{ContractVersion: capability.ContractVersion, ConnectedHotEnabled: capability.Enabled, ImplementationManifestDigest: capability.ImplementationManifestDigest, Active: runtimeIdentity(capability.Identity), ReceiptRetentionSeconds: 300, MaxReceipts: 256, FullEffectiveSchemaSupported: capability.FullConfiguration, ControlRevision: capability.Identity.ControlRevision}
 	result.TlsFingerprintCapabilitiesJson = document
+	result.TailscaleHotFeatures = append([]string(nil), capability.TailscaleHotFeatures...)
 	if capability.Enabled && capability.Identity.Revision != 0 {
 		result.ExitIpProbeVersion = box.RuntimeExitIPProbeVersion
 		if ctx.Value(poolProbeAuthorizationKey{}) == true {

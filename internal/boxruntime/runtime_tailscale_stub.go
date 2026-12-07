@@ -8,6 +8,8 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
+var runtimeTailscaleHotFeatures []string
+
 type runtimeTailscaleEndpointTransaction struct{}
 
 func (s *Box) stageRuntimeTailscaleEndpoints(context.Context, *preparedRuntimeGraph, []*runtimeResource, []*runtimeResource) (*runtimeTailscaleEndpointTransaction, error) {

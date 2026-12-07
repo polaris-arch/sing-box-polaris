@@ -360,8 +360,11 @@ type RuntimeCapabilities struct {
 	ExitIpProbeVersion uint32 `protobuf:"varint,12,opt,name=exit_ip_probe_version,json=exitIpProbeVersion,proto3" json:"exit_ip_probe_version,omitempty"`
 	// Zero means the Core cannot authorize isolated pool CONNECT probes.
 	PoolProbeTicketVersion uint32 `protobuf:"varint,13,opt,name=pool_probe_ticket_version,json=poolProbeTicketVersion,proto3" json:"pool_probe_ticket_version,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Named Tailscale hot-apply behaviors this running Core implements. Each
+	// kernel batch adds its own name; absence means the behavior is unavailable.
+	TailscaleHotFeatures []string `protobuf:"bytes,14,rep,name=tailscale_hot_features,json=tailscaleHotFeatures,proto3" json:"tailscale_hot_features,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *RuntimeCapabilities) Reset() {
@@ -483,6 +486,13 @@ func (x *RuntimeCapabilities) GetPoolProbeTicketVersion() uint32 {
 		return x.PoolProbeTicketVersion
 	}
 	return 0
+}
+
+func (x *RuntimeCapabilities) GetTailscaleHotFeatures() []string {
+	if x != nil {
+		return x.TailscaleHotFeatures
+	}
+	return nil
 }
 
 type AuthorizePoolProbeRequest struct {
@@ -1991,7 +2001,7 @@ const file_daemon_runtime_config_proto_rawDesc = "" +
 	"\x0fadapter_version\x18\x05 \x01(\tR\x0eadapterVersion\x12\x1e\n" +
 	"\n" +
 	"conditions\x18\x06 \x03(\tR\n" +
-	"conditions\"\x83\x06\n" +
+	"conditions\"\xb9\x06\n" +
 	"\x13RuntimeCapabilities\x12)\n" +
 	"\x10contract_version\x18\x01 \x01(\rR\x0fcontractVersion\x122\n" +
 	"\x15connected_hot_enabled\x18\x02 \x01(\bR\x13connectedHotEnabled\x12D\n" +
@@ -2006,7 +2016,8 @@ const file_daemon_runtime_config_proto_rawDesc = "" +
 	" \x01(\tR\x1etlsFingerprintCapabilitiesJson\x12T\n" +
 	"'supported_client_impact_policy_versions\x18\v \x03(\rR#supportedClientImpactPolicyVersions\x121\n" +
 	"\x15exit_ip_probe_version\x18\f \x01(\rR\x12exitIpProbeVersion\x129\n" +
-	"\x19pool_probe_ticket_version\x18\r \x01(\rR\x16poolProbeTicketVersion\"\xb1\x01\n" +
+	"\x19pool_probe_ticket_version\x18\r \x01(\rR\x16poolProbeTicketVersion\x124\n" +
+	"\x16tailscale_hot_features\x18\x0e \x03(\tR\x14tailscaleHotFeatures\"\xb1\x01\n" +
 	"\x19AuthorizePoolProbeRequest\x12\x14\n" +
 	"\x05graph\x18\x01 \x01(\tR\x05graph\x12\x12\n" +
 	"\x04slot\x18\x02 \x01(\rR\x04slot\x12\x1d\n" +

@@ -213,6 +213,7 @@ func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
 		Fields:                              fields,
 		ImplementationManifestDigest:        runtimeDigest(encoded),
 		SupportedClientImpactPolicyVersions: impactPolicies,
+		TailscaleHotFeatures:                append([]string(nil), runtimeTailscaleHotFeatures...),
 	}
 	reason := func(code, path string) {
 		result.Fields = append(result.Fields, RuntimeFieldCapability{
