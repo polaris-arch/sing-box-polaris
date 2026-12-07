@@ -155,7 +155,7 @@ type nativeCloseWaiterFixture struct {
 }
 
 func (nativeCloseWaiterFixture) Abort() error { return nil }
-func (f nativeCloseWaiterFixture) WaitOriginalNativeClose() error {
+func (f nativeCloseWaiterFixture) WaitOriginalNativeClose(_ bool) error {
 	return f.wait()
 }
 

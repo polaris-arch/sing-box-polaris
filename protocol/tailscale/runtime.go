@@ -45,6 +45,7 @@ type runtimeEndpointPhysical struct {
 	active           *runtimeEndpointBinding
 	bootstrap        *runtimeEndpointBinding
 	closing          bool
+	nativeRetiring   bool
 	baseLease        adapter.RuntimeResourceLease
 	returns          runtimeEndpointReturn
 	generation       uint64
@@ -169,7 +170,10 @@ func (p *runtimeEndpointPhysical) close() error {
 		// No physical lock is held and the observer can already inspect CloseDone
 		// and the original CloseResult. Only this opt-in joins the native handoff.
 		if native, ok := p.registration.(adapter.RuntimeTailscaleNativeClose); ok {
-			if nativeErr := native.WaitOriginalNativeClose(); nativeErr != nil {
+			p.mu.Lock()
+			retiring := p.nativeRetiring
+			p.mu.Unlock()
+			if nativeErr := native.WaitOriginalNativeClose(retiring); nativeErr != nil {
 				return runtimeTLS.NewRuntimeCleanupError(errors.Join(err, nativeErr))
 			}
 		}
@@ -338,6 +342,30 @@ func (t *Endpoint) RuntimeStop() {
 		if p.active == b {
 			p.active = nil
 		}
+		p.mu.Unlock()
+	}
+}
+
+func (t *Endpoint) runtimeNativeWriter() *runtimeEndpointPhysical {
+	if t.runtime == nil {
+		return nil
+	}
+	t.runtime.mu.Lock()
+	defer t.runtime.mu.Unlock()
+	p := t.runtime.physical
+	if p == nil || p.nativeWriter == nil {
+		return nil
+	}
+	return p
+}
+
+func (t *Endpoint) RuntimeHasNativeWriter() bool { return t.runtimeNativeWriter() != nil }
+
+// Set only after publishing the graph that removed this physical writer.
+func (t *Endpoint) RuntimeRetireNativeWriter() {
+	if p := t.runtimeNativeWriter(); p != nil {
+		p.mu.Lock()
+		p.nativeRetiring = true
 		p.mu.Unlock()
 	}
 }

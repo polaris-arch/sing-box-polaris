@@ -37,7 +37,7 @@ func newRuntimeTailscaleManagedDomain(t *testing.T) *adapter.TailscaleDirectoryD
 // SealedDrained, and the released lease admits the same directory again.
 func TestRuntimeTailscaleManagedDrainedRetirementSealsDirectoryCensus(t *testing.T) {
 	domain := newRuntimeTailscaleManagedDomain(t)
-	f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, domain)
+	f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, domain, nil)
 	runtimeTailscaleApply(t, f, candidate("node"))
 	first := children.registration(t, 0)
 	live := first.request.DirectoryScopes()
@@ -74,7 +74,7 @@ func TestRuntimeTailscaleManagedDrainedRetirementSealsDirectoryCensus(t *testing
 // Every runtime-born child also carries the accepted Plan digest.
 func TestRuntimeTailscaleManagedPlanRejectsUnmappableAdditionAndKeepsDomain(t *testing.T) {
 	domain := newRuntimeTailscaleManagedDomain(t)
-	f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, domain)
+	f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, domain, nil)
 	added := runtimeTailscaleApply(t, f, candidate("node"))
 	first := children.registration(t, 0)
 	if first.planDigest == "" || first.planDigest != added.CandidateDigest {

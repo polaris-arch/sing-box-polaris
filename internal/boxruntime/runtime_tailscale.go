@@ -19,11 +19,16 @@ import (
 
 // Tailscale hot-apply behaviors implemented by this build. Hosts gate their
 // own hot paths on these names; one name per independently merged batch.
-var runtimeTailscaleHotFeatures = []string{"ts-plan-digest-all-v1"}
+var runtimeTailscaleHotFeatures = []string{"ts-plan-digest-all-v1", "ts-android-delete-runtime-v1"}
 
 type runtimeTailscaleEndpointTransaction struct {
 	next        []*protocolTS.Endpoint
+	retire      []*protocolTS.Endpoint
 	publication *protocolTS.RuntimeEndpointPublication
+}
+
+func (t *runtimeTailscaleEndpointTransaction) retiringNative() bool {
+	return t != nil && len(t.retire) != 0
 }
 
 type runtimeTailscaleInput struct {
@@ -82,8 +87,8 @@ func matchRuntimeTailscaleWriters(inputs []runtimeTailscaleInput, prior []*proto
 	}
 	if native {
 		for _, old := range prior {
-			if !kept[old] && !matched[old] {
-				return nil, runtimeEndpointRestart(old.Tag(), "Android warm Tailscale requires retaining existing endpoint writers")
+			if !kept[old] && !matched[old] && !old.RuntimeHasNativeWriter() {
+				return nil, runtimeEndpointRestart(old.Tag(), "Android warm Tailscale requires retaining startup endpoint writers")
 			}
 		}
 	}
@@ -135,6 +140,14 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 		return t, err
 	}
 	if native {
+		for _, old := range selected {
+			kept[old] = true
+		}
+		for _, old := range prior {
+			if !kept[old] {
+				t.retire = append(t.retire, old)
+			}
+		}
 		addition, err := validateRuntimeTailscaleAdditions(s.runtime.ctx, platform, inputs, selected)
 		if err != nil {
 			return t, err
@@ -212,6 +225,9 @@ func (t *runtimeTailscaleEndpointTransaction) preparePublication() error {
 func (t *runtimeTailscaleEndpointTransaction) publish() {
 	if t != nil {
 		t.publication.Publish()
+		for _, old := range t.retire {
+			old.RuntimeRetireNativeWriter()
+		}
 	}
 }
 
@@ -280,9 +296,8 @@ func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replace
 		if platform != nil {
 			c.access.Lock()
 			defer c.access.Unlock()
-			for _, old := range runtimeTailscaleParticipants(c.resources) {
-				return runtimeEndpointRestart(old.Tag(), "Android warm Tailscale requires retaining existing endpoint writers")
-			}
+			_, err := matchRuntimeTailscaleWriters(nil, runtimeTailscaleParticipants(c.resources), nil, true)
+			return err
 		}
 		return nil
 	}

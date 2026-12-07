@@ -377,7 +377,10 @@ func (c *runtimeTailscaleChild) originalCloseProof() runtimeTailscaleCloseProof 
 	return runtimeTailscaleCloseProof{writerClosed: writerClosed, claimed: c.claimed}
 }
 
-func (c *runtimeTailscaleChild) WaitOriginalNativeClose() error {
+func (c *runtimeTailscaleChild) WaitOriginalNativeClose(retiring bool) error {
+	if retiring {
+		return c.waitOriginalNativeClose(0)
+	}
 	return c.waitOriginalNativeClose(runtimeTailscaleNativeCloseTimeout)
 }
 
@@ -390,12 +393,16 @@ func (c *runtimeTailscaleChild) WaitOriginalStartupClose() error {
 
 func (c *runtimeTailscaleChild) waitOriginalNativeClose(timeout time.Duration) error {
 	c.nativeCloseWait.Do(func() {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
+		var deadline <-chan time.Time
+		if timeout > 0 {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			deadline = timer.C
+		}
 		select {
 		case <-c.nativeCloseDone:
 			c.nativeCloseWaitResult = c.nativeCloseResult
-		case <-timer.C:
+		case <-deadline:
 			// A later callback still belongs to the original host scope. It
 			// cannot turn this already timed-out Close into an acknowledgement.
 			c.nativeReservation.finish(true)

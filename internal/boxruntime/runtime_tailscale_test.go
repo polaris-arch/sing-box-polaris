@@ -198,6 +198,7 @@ type runtimeTailscaleChildRegistrationFixture struct {
 	builtErr    error
 	abortErr    error
 	abortGate   chan struct{}
+	nativeWait  chan bool
 	gateOnce    sync.Once
 	abortEnter  chan struct{}
 	abortOnce   sync.Once
@@ -231,6 +232,9 @@ func (f *runtimeTailscaleChildFixture) register(ctx context.Context, request ada
 		abortErr:   f.abortErr,
 		abortGate:  make(chan struct{}),
 		abortEnter: make(chan struct{}),
+	}
+	if request.NativeWriter != nil {
+		registration.nativeWait = make(chan bool, 1)
 	}
 	if !f.holdAbort {
 		registration.open()
@@ -291,6 +295,12 @@ func (r *runtimeTailscaleChildRegistrationFixture) Abort() error {
 	return r.abortErr
 }
 
+func (r *runtimeTailscaleChildRegistrationFixture) WaitOriginalNativeClose(retiring bool) error {
+	r.nativeWait <- retiring
+	<-r.abortGate
+	return nil
+}
+
 func (r *runtimeTailscaleChildRegistrationFixture) closed() bool {
 	select {
 	case <-r.request.CloseDone:
@@ -305,18 +315,22 @@ func (r *runtimeTailscaleChildRegistrationFixture) closed() bool {
 // The control URL is a closed loopback port, so no tailnet is ever contacted.
 func newRuntimeTailscaleHotFixture(t *testing.T, failedClose bool) (*runtimeTestFixture, *runtimeTailscaleChildFixture, func(...string) []byte) {
 	t.Helper()
-	return newRuntimeTailscaleHotFixtureIn(t, failedClose, nil)
+	return newRuntimeTailscaleHotFixtureIn(t, failedClose, nil, nil)
 }
 
 // A non-nil domain places every candidate under its logical root, as the App's
 // managed iOS (and Windows envelope) hosts do.
-func newRuntimeTailscaleHotFixtureIn(t *testing.T, failedClose bool, domain *adapter.TailscaleDirectoryDomain) (*runtimeTestFixture, *runtimeTailscaleChildFixture, func(...string) []byte) {
+func newRuntimeTailscaleHotFixtureIn(t *testing.T, failedClose bool, domain *adapter.TailscaleDirectoryDomain, native *runtimeTailscaleAdvisoryFixture) (*runtimeTestFixture, *runtimeTailscaleChildFixture, func(...string) []byte) {
 	t.Helper()
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
 	children := &runtimeTailscaleChildFixture{domain: domain}
 	ctx := adapter.ContextWithRuntimeTailscaleChildRegistrar(f.ctx, children.register)
 	if domain != nil {
 		ctx = adapter.ContextWithTailscaleDirectoryDomain(ctx, domain)
+	}
+	if native != nil {
+		ctx = service.ContextWith[adapter.PlatformInterface](ctx, native)
+		ctx = adapter.ContextWithRuntimeTailscaleChildCapacity(ctx, func() bool { return true })
 	}
 	protocolTS.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](ctx).(*endpoint.Registry))
 	f.ctx, options.Context = ctx, ctx
@@ -394,7 +408,18 @@ func runtimeTailscaleRetirement(f *runtimeTestFixture, request RuntimeConfigAppl
 }
 
 func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing.T) {
-	f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+	t.Run("desktop", func(t *testing.T) {
+		f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+		checkRuntimeTailscaleReAdd(t, f, children, candidate, false)
+	})
+	t.Run("Android", func(t *testing.T) {
+		f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, nil, &runtimeTailscaleAdvisoryFixture{allowed: true})
+		checkRuntimeTailscaleReAdd(t, f, children, candidate, true)
+	})
+}
+
+func checkRuntimeTailscaleReAdd(t *testing.T, f *runtimeTestFixture, children *runtimeTailscaleChildFixture, candidate func(...string) []byte, native bool) {
+	t.Helper()
 	children.holdAbort = true
 	runtimeTailscaleApply(t, f, candidate("node"))
 	first := children.registration(t, 0)
@@ -416,6 +441,16 @@ func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing
 	runtimeTailscaleRestartRequired(t, f, candidate("node"))
 
 	first.open()
+	if native {
+		select {
+		case retiring := <-first.nativeWait:
+			if !retiring || !first.closed() {
+				t.Fatal("hot deletion did not wait for the original native handoff after physical close")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("native handoff did not start")
+		}
+	}
 	waitRetryState(t, f.box.runtime, func() bool { return runtimeTailscaleRetirement(f, removal) == "DRAINED" })
 	if !first.closed() || first.request.CloseResult() != nil {
 		t.Fatal("DRAINED before the retired physical writer closed cleanly")

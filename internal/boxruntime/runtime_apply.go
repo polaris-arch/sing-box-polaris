@@ -488,7 +488,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		s.registerOriginalExactSourceTailLocked(record)
 		coordinator.access.Unlock()
 	}
-	go s.observeRuntimeRetirement(record, retired, listenerRetirementErr, prepared.logChange)
+	go s.observeRuntimeRetirement(record, retired, listenerRetirementErr, prepared.endpointTransaction.tailscale.retiringNative(), prepared.logChange)
 	coordinator.access.Lock()
 	operation = cloneRuntimeOperation(*record.operation)
 	coordinator.access.Unlock()
@@ -514,7 +514,7 @@ func (s *Box) observeRuntimeAbort(record *runtimePlanRecord, prepared *preparedR
 	// Sticky cleanup failures retain the charged record and uncertain resources.
 }
 
-func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*runtimeResource, listenerRetirementErr error, logChanges ...*log.RuntimeOptionsChange) {
+func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*runtimeResource, listenerRetirementErr error, retiringNative bool, logChanges ...*log.RuntimeOptionsChange) {
 	started := time.Now()
 	s.runtime.access.Lock()
 	// The resources being retired belong to the generation this apply replaced.
@@ -526,12 +526,15 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 			err = errors.Join(err, change.Retire(context.Background()))
 		}
 	}
-	// Report a slow drain once; the wait itself stays unbounded.
-	waitContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	waitErr := waitRuntimeResources(waitContext, resources)
-	timedOut := errors.Is(waitContext.Err(), context.DeadlineExceeded) && errors.Is(waitErr, context.DeadlineExceeded)
-	cancel()
-	if timedOut {
+	var waitErr error
+	for {
+		waitContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		waitErr = waitRuntimeResources(waitContext, resources)
+		timedOut := errors.Is(waitContext.Err(), context.DeadlineExceeded) && errors.Is(waitErr, context.DeadlineExceeded)
+		cancel()
+		if !timedOut {
+			break
+		}
 		open := 0
 		for _, resource := range resources {
 			select {
@@ -541,7 +544,10 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 			}
 		}
 		s.logger.Warn("runtime retirement still draining: retired_revision=", retiredRevision, " open=", open, "/", len(resources), " elapsed=", time.Since(started).Round(time.Second), " ", runtimeMemoryReport())
-		waitErr = waitRuntimeResources(context.Background(), resources)
+		if !retiringNative {
+			waitErr = waitRuntimeResources(context.Background(), resources)
+			break
+		}
 	}
 	err = errors.Join(err, waitErr)
 	var state string

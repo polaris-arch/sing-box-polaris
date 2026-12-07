@@ -270,7 +270,7 @@ func TestRuntimeTailscaleNativeStrictReloadRetainsOriginalWarmParent(t *testing.
 			} else {
 				child.finish(t, runtimeNoAcquisitionFixture{}, nil, false)
 			}
-			if err := child.WaitOriginalNativeClose(); err != nil {
+			if err := child.WaitOriginalNativeClose(false); err != nil {
 				t.Fatal(err)
 			}
 			if err := host.StartOrReloadService(context.Background(), coldConfig, nil); err != nil {
@@ -346,7 +346,7 @@ func TestRuntimeTailscaleNativeUnclassifiedCapacityReleasedOnlyByOriginalNoAcqui
 				t.Fatal("capacity reservation appeared in the export")
 			}
 			child.finish(t, runtimeNoAcquisitionFixture{}, test.closeErr, false)
-			if err := child.WaitOriginalNativeClose(); (err != nil) != (test.closeErr != nil) {
+			if err := child.WaitOriginalNativeClose(false); (err != nil) != (test.closeErr != nil) {
 				t.Fatalf("original close acknowledgement = %v", err)
 			}
 			if host.runtimeTailscaleChildHasCapacity() != (test.closeErr == nil) {
@@ -401,14 +401,14 @@ func TestRuntimeTailscaleNativeSameDirectoryConflictThenOriginalCloseReleases(t 
 		t.Fatal("second owner entered directory preparation")
 	}
 	concurrent.finish(t, denied, nil, false)
-	if concurrent.WaitOriginalNativeClose() != nil || len(other.snapshotTailscaleRetirementRuns()) != 0 {
+	if concurrent.WaitOriginalNativeClose(false) != nil || len(other.snapshotTailscaleRetirementRuns()) != 0 {
 		t.Fatal("rejected claim added an unadmitted row to the original writer history")
 	}
 	if first.nativeScope.Binding.RunNonce == concurrent.nativeScope.Binding.RunNonce || !first.claimed {
 		t.Fatal("main and other child did not have distinct original claims")
 	}
 	first.finish(t, nil, nil, true)
-	if err := first.WaitOriginalNativeClose(); err != nil || len(platform.releases) != 1 || !platform.releases[0] {
+	if err := first.WaitOriginalNativeClose(false); err != nil || len(platform.releases) != 1 || !platform.releases[0] {
 		t.Fatal("checked original writer Close was not acknowledged")
 	}
 	retry := registerNativeTailscaleFixture(t, other, dirs)
@@ -417,7 +417,13 @@ func TestRuntimeTailscaleNativeSameDirectoryConflictThenOriginalCloseReleases(t 
 	}
 }
 
-func TestRuntimeTailscaleNativeCloseWaitIsStickyWhenOriginalReleaseStalls(t *testing.T) {
+func TestRuntimeTailscaleNativeCloseWaitWhenOriginalReleaseStalls(t *testing.T) {
+	t.Run("stop", func(t *testing.T) { checkRuntimeTailscaleNativeCloseWait(t, false) })
+	t.Run("hot retirement", func(t *testing.T) { checkRuntimeTailscaleNativeCloseWait(t, true) })
+}
+
+func checkRuntimeTailscaleNativeCloseWait(t *testing.T, retiring bool) {
+	t.Helper()
 	releaseEntered, allowRelease := make(chan bool, 1), make(chan struct{})
 	defer close(allowRelease)
 	platform := &nativeTailscaleClaimsFixture{owners: make(map[string]adapter.RuntimeTailscaleWriterScope)}
@@ -444,7 +450,16 @@ func TestRuntimeTailscaleNativeCloseWaitIsStickyWhenOriginalReleaseStalls(t *tes
 	case <-time.After(5 * time.Second):
 		t.Fatal("original writer release never started")
 	}
-	if err := child.waitOriginalNativeClose(5 * time.Millisecond); !errors.Is(err, errRuntimeTailscaleNativeCloseUnknown) {
+	var retired chan error
+	if retiring {
+		retired = make(chan error, 1)
+		go func() { retired <- child.WaitOriginalNativeClose(true) }()
+		select {
+		case err := <-retired:
+			t.Fatalf("hot retirement ended before native release: %v", err)
+		case <-time.After(runtimeTailscaleNativeCloseTimeout + 50*time.Millisecond):
+		}
+	} else if err := child.waitOriginalNativeClose(5 * time.Millisecond); !errors.Is(err, errRuntimeTailscaleNativeCloseUnknown) {
 		t.Fatalf("unfinished native release was acknowledged: %v", err)
 	}
 	select {
@@ -459,7 +474,16 @@ func TestRuntimeTailscaleNativeCloseWaitIsStickyWhenOriginalReleaseStalls(t *tes
 	case <-time.After(5 * time.Second):
 		t.Fatal("old release did not complete")
 	}
-	if child.nativeCloseResult != nil || !errors.Is(child.WaitOriginalNativeClose(), errRuntimeTailscaleNativeCloseUnknown) {
+	if retiring {
+		select {
+		case err := <-retired:
+			if err != nil {
+				t.Fatalf("hot retirement did not acknowledge late native release: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("hot retirement did not settle after native release")
+		}
+	} else if child.nativeCloseResult != nil || !errors.Is(child.WaitOriginalNativeClose(false), errRuntimeTailscaleNativeCloseUnknown) {
 		t.Fatal("late original release rewrote the returned Close acknowledgement")
 	}
 }

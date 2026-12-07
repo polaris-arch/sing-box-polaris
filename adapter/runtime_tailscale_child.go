@@ -61,9 +61,10 @@ type RuntimeTailscaleChildRegistration interface {
 }
 
 // RuntimeTailscaleNativeClose observes completion of the native writer host
-// after the physical owner's own CloseDone. The wait is bounded and sticky.
+// after the physical owner's own CloseDone. Hot retirement can wait for the
+// original handoff in the background; direct Stop keeps its bounded wait.
 type RuntimeTailscaleNativeClose interface {
-	WaitOriginalNativeClose() error
+	WaitOriginalNativeClose(retiring bool) error
 }
 
 // RuntimeTailscaleStartupClose optionally joins the original startup census
