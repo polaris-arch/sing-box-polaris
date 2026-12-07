@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 
 	"github.com/sagernet/sing/common/control"
@@ -21,7 +22,7 @@ type routeTestMonitor struct {
 
 func (routeTestMonitor) RegisterMyInterface(string) {}
 
-func startRouteTestTun(t *testing.T, address netip.Prefix, interfaceScope bool) *NativeTun {
+func startRouteTestTun(t *testing.T, address netip.Prefix, interfaceScope bool) (*NativeTun, func() error) {
 	t.Helper()
 	tunInterface, err := New(Options{
 		Name:             CalculateInterfaceName(""),
@@ -34,11 +35,19 @@ func startRouteTestTun(t *testing.T, address netip.Prefix, interfaceScope bool) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tunInterface.Close() })
+	var (
+		closeOnce sync.Once
+		closeErr  error
+	)
+	closeTun := func() error {
+		closeOnce.Do(func() { closeErr = tunInterface.Close() })
+		return closeErr
+	}
+	t.Cleanup(func() { _ = closeTun() })
 	if err = tunInterface.Start(); err != nil {
 		t.Fatal(err)
 	}
-	return tunInterface.(*NativeTun)
+	return tunInterface.(*NativeTun), closeTun
 }
 
 // routeFlags returns the flags of the IPv4 route to destination on the
@@ -77,8 +86,8 @@ func TestInterfaceScopeRouteRemovalKeepsPrimaryRoute(t *testing.T) {
 		t.Skip("requires SING_TUN_DARWIN_ROUTE_TEST=1 as root on a disposable macOS machine")
 	}
 	destination := netip.MustParseAddr("198.18.77.0")
-	primary := startRouteTestTun(t, netip.MustParsePrefix("198.18.77.1/24"), false)
-	scoped := startRouteTestTun(t, netip.MustParsePrefix("198.18.77.2/24"), true)
+	primary, _ := startRouteTestTun(t, netip.MustParsePrefix("198.18.77.1/24"), false)
+	scoped, closeScoped := startRouteTestTun(t, netip.MustParsePrefix("198.18.77.2/24"), true)
 	primaryInterface, err := net.InterfaceByName(primary.options.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +114,7 @@ func TestInterfaceScopeRouteRemovalKeepsPrimaryRoute(t *testing.T) {
 		t.Fatal("removing the scoped routes touched the wrong route")
 	}
 
-	if err = scoped.Close(); err != nil {
+	if err = closeScoped(); err != nil {
 		t.Fatal(err)
 	}
 	if _, found := routeFlags(t, destination, primaryInterface.Index); !found {
