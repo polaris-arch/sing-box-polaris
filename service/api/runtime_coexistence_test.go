@@ -53,6 +53,7 @@ func (*runtimeAPIPlatform) CreateDefaultInterfaceMonitor(logger.Logger) tun.Defa
 func (*runtimeAPIPlatform) UsePlatformNetworkInterfaces() bool                     { return true }
 func (*runtimeAPIPlatform) NetworkInterfaces() ([]adapter.NetworkInterface, error) { return nil, nil }
 func (*runtimeAPIPlatform) UsePlatformAutoDetectInterfaceControl() bool            { return false }
+func (*runtimeAPIPlatform) UsePlatformInterface() bool                             { return false }
 func (*runtimeAPIPlatform) UnderNetworkExtension() bool                            { return false }
 func (*runtimeAPIPlatform) ClearDNSCache()                                         {}
 func (*runtimeAPIPlatform) UsePlatformConnectionOwnerFinder() bool                 { return true }

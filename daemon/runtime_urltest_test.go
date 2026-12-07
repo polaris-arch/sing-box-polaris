@@ -45,6 +45,7 @@ func (*runtimeURLTestPlatform) NetworkInterfaces() ([]adapter.NetworkInterface, 
 	return nil, nil
 }
 func (*runtimeURLTestPlatform) UsePlatformAutoDetectInterfaceControl() bool { return false }
+func (*runtimeURLTestPlatform) UsePlatformInterface() bool                  { return false }
 func (*runtimeURLTestPlatform) UnderNetworkExtension() bool                 { return false }
 func (*runtimeURLTestPlatform) ClearDNSCache()                              {}
 func (*runtimeURLTestPlatform) UsePlatformConnectionOwnerFinder() bool      { return true }
