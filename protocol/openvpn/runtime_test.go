@@ -97,6 +97,9 @@ func TestRuntimeClientPortRetiresWithActivePhysical(t *testing.T) {
 	default:
 		t.Fatal("closed physical client kept its return path")
 	}
+	if err := logical.DetachReturn(nil); err != nil {
+		t.Fatal("detaching from the closed physical client failed:", err)
+	}
 	logical.handoff.active.Store(&ClientEndpoint{runtime: second})
 	select {
 	case <-logical.RuntimePortRetiring():

@@ -897,7 +897,8 @@ func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
-			return err
+			// Only an open client accepts a return path; a closed client took it down with its device.
+			return nil
 		}
 		defer leave()
 	}
