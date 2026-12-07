@@ -177,7 +177,7 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 		return nil
 	}
 	var result error
-	result = errors.Join(result, t.tailscale.compensate(ctx))
+	result = errors.Join(result, t.tailscale.compensate())
 	result = errors.Join(result, t.clients.compensate(ctx))
 	// Terminal close joins an outstanding Stage operation, including a caller
 	// timeout. It cannot report completion merely because ctx was cancelled.

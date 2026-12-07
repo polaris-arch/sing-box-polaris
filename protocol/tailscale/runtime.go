@@ -326,22 +326,6 @@ func (t *Endpoint) RuntimeReservePhysical(ctx context.Context) error {
 	return err
 }
 
-func (t *Endpoint) RuntimeReleasePhysicalReservation(ctx context.Context) error {
-	if err := t.RuntimeValidate(); err != nil {
-		return err
-	}
-	return t.runtime.run(ctx, func() error {
-		t.runtime.mu.Lock()
-		reserved := t.runtime.reserved
-		t.runtime.reserved = nil
-		t.runtime.mu.Unlock()
-		if reserved == nil {
-			return nil
-		}
-		return reserved.close()
-	})
-}
-
 func (t *Endpoint) RuntimeStop() {
 	if t.runtime == nil {
 		return

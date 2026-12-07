@@ -19,7 +19,6 @@ import (
 
 type runtimeTailscaleEndpointTransaction struct {
 	next        []*protocolTS.Endpoint
-	reserved    []*protocolTS.Endpoint
 	publication *protocolTS.RuntimeEndpointPublication
 }
 
@@ -178,7 +177,6 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 		if err := value.RuntimeSetPhysicalBase(base, s.runtime.stable.owner, s.logFactory.NewLogger("endpoint/tailscale["+value.Tag()+"]")); err != nil {
 			return t, err
 		}
-		t.reserved = append(t.reserved, value)
 		if err := value.RuntimeReservePhysical(ctx); err != nil {
 			return t, err
 		}
@@ -213,16 +211,15 @@ func (t *runtimeTailscaleEndpointTransaction) publish() {
 	}
 }
 
-func (t *runtimeTailscaleEndpointTransaction) compensate(ctx context.Context) error {
+// Terminal close owns an unstaged reservation as well as a staged physical
+// child: it joins any outstanding Stage and closes whichever holder remains.
+func (t *runtimeTailscaleEndpointTransaction) compensate() error {
 	if t == nil {
 		return nil
 	}
 	var err error
 	for _, value := range slices.Backward(t.next) {
 		err = errors.Join(err, value.RuntimeCloseAndWait())
-	}
-	for _, value := range slices.Backward(t.reserved) {
-		err = errors.Join(err, value.RuntimeReleasePhysicalReservation(ctx))
 	}
 	return err
 }

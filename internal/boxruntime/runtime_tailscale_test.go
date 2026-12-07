@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -156,6 +157,10 @@ func TestRuntimeTailscaleAndroidPlanRequiresCapacityAndApplyUsesOriginalRegistra
 	if f.identity() != before || operation.Active != before {
 		t.Fatal("writer failure changed the active incarnation/revision")
 	}
+	waitRetryState(t, f.box.runtime, func() bool {
+		record := f.box.runtime.plans[apply.TransactionID]
+		return record != nil && !record.inFlight && record.operation.State == "ABORTED_UNAPPLIED"
+	})
 }
 
 func TestRuntimeTailscaleAndroidEmptyCandidateChecksOnlyActiveEndpointInventory(t *testing.T) {
@@ -418,24 +423,24 @@ func TestRuntimeTailscaleReAddSameDirectoryAfterFailedCloseAlwaysRestarts(t *tes
 	}
 }
 
-// Every abort after a child registration currently settles as ABORTED_DEGRADED,
-// not ABORTED_UNAPPLIED: compensation closes the logical endpoint first, so the
-// later RuntimeReleasePhysicalReservation returns net.ErrClosed and is recorded
-// as compensation failure (runtime_tailscale.go compensate, runtime_endpoints.go
-// Compensate, runtime_apply.go observeRuntimeAbort). The child close itself is
-// clean and completes before the terminal receipt.
+// A clean compensating close settles ABORTED_UNAPPLIED only after the child's
+// CloseDone. A failed close is a real compensation failure: it is reported and
+// the receipt stays charged in ABORTING_UNAPPLIED, never ABORTED_UNAPPLIED.
 func TestRuntimeTailscaleAbortedReceiptFollowsChildCloseDone(t *testing.T) {
 	for _, test := range []struct {
-		name           string
-		prepare, built error
+		name                  string
+		prepare, built, abort error
+		state                 string
+		codes                 []string
 	}{
-		{name: "prepare", prepare: errors.New("controlled child preparation failure")},
-		{name: "constructed", built: errors.New("controlled child construction commit failure")},
+		{name: "prepare", prepare: errors.New("controlled child preparation failure"), state: "ABORTED_UNAPPLIED", codes: []string{"PREPARATION_FAILED"}},
+		{name: "constructed", built: errors.New("controlled child construction commit failure"), state: "ABORTED_UNAPPLIED", codes: []string{"PREPARATION_FAILED"}},
+		{name: "failed close", prepare: errors.New("controlled child preparation failure"), abort: errors.New("controlled physical close failure"), state: "ABORTING_UNAPPLIED", codes: []string{"PREPARATION_FAILED", "CERTIFICATE_COMPENSATION_INCOMPLETE"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+			f, children, candidate := newRuntimeTailscaleHotFixture(t, test.abort != nil)
 			children.holdAbort = true
-			children.prepareErr, children.constructedErr = test.prepare, test.built
+			children.prepareErr, children.constructedErr, children.abortErr = test.prepare, test.built, test.abort
 			before := f.identity()
 			_, request := f.plan(t, candidate("node"))
 			result := runtimeTestApplyAsync(f, context.Background(), request)
@@ -463,14 +468,40 @@ func TestRuntimeTailscaleAbortedReceiptFollowsChildCloseDone(t *testing.T) {
 			if operation.Active != before || strings.HasPrefix(operation.State, "COMMITTED") {
 				t.Fatalf("failed child changed the active graph: %+v", operation)
 			}
-			waitRetryState(t, f.box.runtime, func() bool { return terminal() != "" })
-			if !child.closed() || child.request.CloseResult() != nil {
-				t.Fatal("terminal abort receipt was reported before the child CloseDone closed cleanly")
+			if test.abort == nil {
+				waitRetryState(t, f.box.runtime, func() bool { return terminal() != "" })
+			} else {
+				// The failed close is sticky on the candidate's resource owner, so the
+				// abort observer keeps the record charged instead of settling it.
+				var owner *runtimeResource
+				f.box.runtime.access.Lock()
+				for _, resource := range f.box.runtime.catalog {
+					for _, component := range resource.components {
+						if component.endpoint != nil && component.endpoint.Tag() == "node" {
+							owner = resource
+						}
+					}
+				}
+				f.box.runtime.access.Unlock()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := owner.owner.WaitClosed(ctx)
+				cancel()
+				if err == nil || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("failed candidate close was not sticky on its resource owner: %v", err)
+				}
+			}
+			if !child.closed() || (child.request.CloseResult() == nil) != (test.abort == nil) {
+				t.Fatal("terminal abort receipt was reported before the child CloseDone closed with its result")
 			}
 			f.box.runtime.access.Lock()
-			state, reported := terminal(), f.box.runtime.plans[request.TransactionID].operation.Errors
+			record := f.box.runtime.plans[request.TransactionID]
+			state, inFlight, reported := record.operation.State, record.inFlight, record.operation.Errors
 			f.box.runtime.access.Unlock()
-			if state != "ABORTED_DEGRADED" || len(reported) != 2 || reported[0].Code != "PREPARATION_FAILED" || reported[1].Code != "CERTIFICATE_COMPENSATION_INCOMPLETE" {
+			codes := make([]string, 0, len(reported))
+			for _, problem := range reported {
+				codes = append(codes, problem.Code)
+			}
+			if state != test.state || inFlight != (test.abort != nil) || !slices.Equal(codes, test.codes) {
 				t.Fatalf("failed Tailscale addition settled as %q %+v", state, reported)
 			}
 			if f.identity() != before {
