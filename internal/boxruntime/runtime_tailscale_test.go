@@ -421,6 +421,14 @@ func TestRuntimeTailscaleReAddSameDirectoryAfterFailedCloseAlwaysRestarts(t *tes
 	if state != "UNKNOWN" {
 		t.Fatalf("failed retirement later reported %q", state)
 	}
+	// The failed writer stays quarantined with its stable base lease, so the
+	// shutdown worker may never drain. Stop still returns an explicit
+	// cleanup-unconfirmed result within its observation bound.
+	started := time.Now()
+	err := f.box.closeRuntimeResources()
+	if elapsed := time.Since(started); err == nil || !errors.Is(err, errRuntimeCleanupIncomplete) || elapsed > C.StopTimeout+2*time.Second {
+		t.Fatalf("stop after a failed Tailscale close returned %v after %v", err, elapsed)
+	}
 }
 
 // A clean compensating close settles ABORTED_UNAPPLIED only after the child's
