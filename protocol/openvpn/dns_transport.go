@@ -98,7 +98,9 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if t.resource != nil && (endpoint.runtime == nil || endpoint.runtime.source.ID() != t.resource.ID()) {
 		return E.New("endpoint DNS callback requires the same runtime resource cohort")
 	}
-	if endpoint.runtime != nil {
+	if endpoint.handoff != nil {
+		t.dnsLifecycle.LinkProducer(endpoint.ctx)
+	} else if endpoint.runtime != nil {
 		t.dnsLifecycle.LinkProducer(endpoint.runtime.ctx)
 	}
 	t.dialer = endpoint

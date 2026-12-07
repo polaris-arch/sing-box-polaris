@@ -63,6 +63,8 @@ type ClientEndpoint struct {
 	statusAccess   sync.Mutex
 	statusUpdated  chan struct{}
 	terminalError  string
+	handoff        *runtimeClientHandoff
+	logical        *ClientEndpoint
 }
 
 type clientState struct {
@@ -77,6 +79,24 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.OpenVPNClientEndpointOptions) (adapter.Endpoint, error) {
+	client, err := newPhysicalClient(ctx, router, logger, tag, options)
+	if err != nil {
+		return nil, err
+	}
+	if C.IsLinux && client.runtime != nil {
+		client.handoff = &runtimeClientHandoff{
+			open: func(ctx context.Context) (*ClientEndpoint, error) {
+				return newPhysicalClient(ctx, router, logger, tag, options)
+			},
+		}
+		if err := adapter.DeferConstructionCleanup(ctx, client.RuntimeCloseAndWait); err != nil {
+			return nil, err
+		}
+	}
+	return client, nil
+}
+
+func newPhysicalClient(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.OpenVPNClientEndpointOptions) (*ClientEndpoint, error) {
 	loopContext, cancelLoop := context.WithCancel(ctx)
 	clientEndpoint := &ClientEndpoint{
 		endpointBase: endpointBase{
@@ -587,6 +607,12 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 			return E.Cause(err, "start device")
 		}
 		c.deviceStarted = true
+		if C.IsLinux && c.system && c.runtime != nil {
+			if err := c.network.UpdateInterfaces(); err != nil {
+				c.stateAccess.Unlock()
+				return E.Cause(err, "refresh system endpoint interface")
+			}
+		}
 	}
 	routeSet, err := buildIPSet(configuration.Routes, configuration.ExcludedRoutes)
 	if err != nil {
@@ -618,6 +644,11 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 			state.tunnelInfo.ConnectedSince = time.Now()
 		}
 	})
+	c.stateAccess.Unlock()
+	if c.logical != nil {
+		c = c.logical
+	}
+	c.stateAccess.Lock()
 	dnsTransport := c.dnsTransport
 	c.stateAccess.Unlock()
 	if dnsTransport != nil {
@@ -638,7 +669,7 @@ func (c *ClientEndpoint) installDNSTransport(dnsTransport *DNSTransport) error {
 	if c.dnsTransport != nil && c.dnsTransport != dnsTransport && c.dnsTransport.Tag() != dnsTransport.Tag() {
 		return E.New("only one DNS server is allowed for an endpoint")
 	}
-	err := dnsTransport.updateResolvers(c.state.Load().configuration)
+	err := dnsTransport.updateResolvers(c.activePhysical().state.Load().configuration)
 	if err != nil {
 		return err
 	}
@@ -734,6 +765,7 @@ func (c *ClientEndpoint) readLoop(ctx context.Context) {
 }
 
 func (c *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -749,6 +781,7 @@ func (c *ClientEndpoint) OnDemand() bool {
 }
 
 func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -773,7 +806,11 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 	c.client.Resume()
 	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
-	err := c.client.WaitReady(waitCtx)
+	return c.waitAuthenticated(waitCtx)
+}
+
+func (c *ClientEndpoint) waitAuthenticated(ctx context.Context) error {
+	err := c.client.WaitReady(ctx)
 	if err != nil {
 		return err
 	}
@@ -789,8 +826,8 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 			return nil
 		}
 		select {
-		case <-waitCtx.Done():
-			return waitCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-statusUpdated:
 		}
 	}
@@ -801,6 +838,7 @@ func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) ad
 }
 
 func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -812,6 +850,7 @@ func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
 }
 
 func (c *ClientEndpoint) PortMTU() uint32 {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -830,6 +869,7 @@ func (c *ClientEndpoint) UpstreamPort() any {
 }
 
 func (c *ClientEndpoint) AttachReturn(returnPath tun.Return) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -841,6 +881,7 @@ func (c *ClientEndpoint) AttachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -899,6 +940,7 @@ func (c *ClientEndpoint) ready() bool {
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -1023,6 +1065,7 @@ func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.Packe
 }
 
 func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	c = c.activePhysical()
 	if c.runtime == nil {
 		return c.dialContext(ctx, network, destination)
 	}
@@ -1061,6 +1104,7 @@ func (c *ClientEndpoint) dialContext(ctx context.Context, network string, destin
 }
 
 func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	c = c.activePhysical()
 	if c.runtime == nil {
 		return c.listenPacketWithDestination(ctx, destination)
 	}
@@ -1117,6 +1161,7 @@ func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksad
 }
 
 func (c *ClientEndpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -1137,6 +1182,7 @@ func (c *ClientEndpoint) PreferredDomain(metadata *adapter.InboundContext, domai
 }
 
 func (c *ClientEndpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {

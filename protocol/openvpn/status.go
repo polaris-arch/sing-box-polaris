@@ -11,6 +11,7 @@ import (
 var _ adapter.OpenVPNEndpoint = (*ClientEndpoint)(nil)
 
 func (c *ClientEndpoint) OpenVPNStatus() adapter.OpenVPNStatus {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -60,6 +61,7 @@ func (c *ClientEndpoint) StatusUpdated() <-chan struct{} {
 }
 
 func (c *ClientEndpoint) CompleteChallenge(challengeID string, response adapter.OpenVPNChallengeResponse) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -75,6 +77,7 @@ func (c *ClientEndpoint) CompleteChallenge(challengeID string, response adapter.
 }
 
 func (c *ClientEndpoint) CancelChallenge(challengeID string) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -89,6 +92,9 @@ func (c *ClientEndpoint) notifyStatusUpdated() {
 	c.statusAccess.Lock()
 	c.notifyStatusUpdatedLocked()
 	c.statusAccess.Unlock()
+	if c.logical != nil {
+		c.logical.notifyStatusUpdated()
+	}
 }
 
 func (c *ClientEndpoint) notifyStatusUpdatedLocked() {
@@ -101,6 +107,9 @@ func (c *ClientEndpoint) setTerminalError(err error) {
 	c.terminalError = err.Error()
 	c.notifyStatusUpdatedLocked()
 	c.statusAccess.Unlock()
+	if c.logical != nil {
+		c.logical.notifyStatusUpdated()
+	}
 }
 
 func (c *ClientEndpoint) watchChallenges(ctx context.Context) {
