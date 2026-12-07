@@ -163,12 +163,17 @@ func requiredMaterialSource(ctx context.Context, name string, inlineValues []str
 	return material, nil
 }
 
-func configurationFromClientEvent(event ovpn.TunnelConfigurationEvent, logger log.ContextLogger) ovpntransport.Configuration {
+// A configured MTU takes precedence over a pushed tun-mtu: users lower it to
+// work around path MTU problems the server cannot see.
+func configurationFromClientEvent(event ovpn.TunnelConfigurationEvent, configuredMTU uint32, logger log.ContextLogger) ovpntransport.Configuration {
 	configuration := event.Configuration
 	var addresses []netip.Prefix
 	addresses = append(addresses, configuration.LocalIPv4...)
 	addresses = append(addresses, configuration.LocalIPv6...)
-	mtu := configuration.TunMTU
+	mtu := configuredMTU
+	if mtu == 0 {
+		mtu = configuration.TunMTU
+	}
 	if mtu == 0 {
 		mtu = ovpntransport.DefaultMTU
 	}

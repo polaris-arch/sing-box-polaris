@@ -127,6 +127,38 @@ func TestRuntimeSystemClientDeviceConflictStopsSession(t *testing.T) {
 	}
 }
 
+type mtuRecordingDevice struct {
+	device.Device
+	mtu uint32
+}
+
+func (d *mtuRecordingDevice) UpdateConfiguration(configuration device.Configuration) error {
+	d.mtu = configuration.MTU
+	return nil
+}
+func (d *mtuRecordingDevice) Start() error { return nil }
+
+func TestClientConfiguredMTUOverridesPushedTunMTU(t *testing.T) {
+	for _, testCase := range []struct {
+		configured, pushed, want uint32
+	}{
+		{configured: 1380, pushed: 1500, want: 1380},
+		{configured: 0, pushed: 1450, want: 1450},
+		{configured: 0, pushed: 0, want: 1500},
+	} {
+		recorder := &mtuRecordingDevice{}
+		c := &ClientEndpoint{endpointBase: endpointBase{logger: log.NewNOPFactory().Logger()}, device: recorder, mtu: testCase.configured, statusUpdated: make(chan struct{})}
+		c.state.Store(&clientState{})
+		err := c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{Configuration: ovpn.TunnelConfiguration{TunMTU: testCase.pushed}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recorder.mtu != testCase.want || c.state.Load().tunnelInfo.MTU != testCase.want {
+			t.Fatalf("configured %d pushed %d: device MTU %d, reported %d, want %d", testCase.configured, testCase.pushed, recorder.mtu, c.state.Load().tunnelInfo.MTU, testCase.want)
+		}
+	}
+}
+
 func TestRuntimeClientJoinsCallbacksBeforeDeviceCleanup(t *testing.T) {
 	r := fixtureRuntimeClient()
 	leave, err := r.callbacks.Acquire()

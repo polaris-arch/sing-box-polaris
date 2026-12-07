@@ -56,6 +56,7 @@ type ClientEndpoint struct {
 	deviceOptions  *device.Options
 	device         device.Device
 	onDemand       bool
+	mtu            uint32
 	stateAccess    sync.Mutex
 	state          atomic.Pointer[clientState]
 	dnsTransport   *DNSTransport
@@ -112,6 +113,7 @@ func newPhysicalClient(ctx context.Context, router adapter.Router, logger log.Co
 		dnsRouter:     service.FromContext[adapter.DNSRouter](ctx),
 		statusUpdated: make(chan struct{}),
 		onDemand:      options.OnDemand,
+		mtu:           options.MTU,
 	}
 	if err := clientEndpoint.initializeRuntime(ctx); err != nil {
 		cancelLoop()
@@ -586,7 +588,7 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 	}
 	defer c.notifyStatusUpdated()
 	c.stateAccess.Lock()
-	configuration := configurationFromClientEvent(event, c.logger)
+	configuration := configurationFromClientEvent(event, c.mtu, c.logger)
 	c.updateState(func(state *clientState) {
 		state.tunnelConfigured = false
 	})
