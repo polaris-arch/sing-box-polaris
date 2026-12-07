@@ -9,11 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns/transport/fakeip"
+	"github.com/sagernet/sing-box/experimental/cachefile"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 
 	mdns "github.com/miekg/dns"
 )
@@ -221,4 +224,66 @@ func TestRuntimeFakeIPHotReloadHandsOffMappingsInMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtimeFakeIPCleanupAssertSuccess(t, f.box)
+}
+
+type runtimeUndoFailureCache struct{ *cachefile.CacheFile }
+
+func (c *runtimeUndoFailureCache) FakeIPCommitFamilyChange(metadata *adapter.FakeIPMetadata, purgeIPv6 bool) (func() error, error) {
+	if _, err := c.CacheFile.FakeIPCommitFamilyChange(metadata, purgeIPv6); err != nil {
+		return nil, err
+	}
+	return func() error { return errors.New("injected undo failure") }, nil
+}
+
+// Apply joins this publication abort error into the graph compensation
+// error, which makes the receipt ABORTED_DEGRADED instead of UNAPPLIED.
+func TestRuntimeFakeIPPublicationAbortReportsFailedFamilyRestore(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	physical := cachefile.New(context.Background(), logger, option.CacheFileOptions{Path: filepath.Join(t.TempDir(), "cache.db"), StoreFakeIP: true})
+	scope := adapter.NewScope(context.Background(), logger)
+	if err := physical.Start(adapter.StartStateInitialize, scope); err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.CacheFile](ctx, &runtimeUndoFailureCache{physical})
+	manager := fakeip.NewEmptyManager(ctx, logger)
+	if err := manager.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	instance := &Box{runtime: &runtimeCoordinator{ctx: ctx, fakeIP: manager}}
+	initial := runtimeFakeIPCandidate(t, "198.18.0.0/15")
+	initial.initial = true
+	if err := instance.prepareRuntimeFakeIP(context.Background(), initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.fakeIPMigration.InitializePersistentStorage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	commit, err := initial.fenceRuntimeFakeIP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit.Publish()
+	initial.fakeIPMigration.ActivatePersistence()
+	toggle := runtimeFakeIPCandidate(t, "198.18.0.0/15")
+	toggle.options = runtimeClientFakeIPIPv6(t, toggle.options)
+	if err = instance.prepareRuntimeFakeIP(context.Background(), toggle); err != nil {
+		t.Fatal("store_fakeip IPv6 add did not select the family toggle", err)
+	}
+	publication := runtimeFakeIPPublication{}
+	if publication.commit, err = toggle.fenceRuntimeFakeIP(); err != nil {
+		t.Fatal(err)
+	}
+	if err = publication.abort(); !errors.Is(err, fakeip.ErrFamilyRestoreIncomplete) {
+		t.Fatal("failed family restore was not reported to the runtime", err)
+	}
+	if err = publication.abort(); err != nil {
+		t.Fatal("finished publication reported compensation twice", err)
+	}
+	toggle.abort()
+	if inet4, inet6, _ := manager.RuntimeRangeIdentity(); inet4 != netip.MustParsePrefix("198.18.0.0/15") || inet6.IsValid() {
+		t.Fatal("aborted toggle replaced the active allocator", inet4, inet6)
+	}
 }

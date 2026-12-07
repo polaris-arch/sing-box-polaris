@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -270,13 +271,18 @@ func (c *familyCache) crash(t *testing.T) {
 // coldStart binds the persistent allocator exactly as the initial graph does.
 func coldStart(t *testing.T, cache *familyCache, inet4Range, inet6Range netip.Prefix) (*Manager, error) {
 	t.Helper()
+	return coldStartWith(t, cache.CacheFile, inet4Range, inet6Range)
+}
+
+func coldStartWith(t *testing.T, cache adapter.CacheFile, inet4Range, inet6Range netip.Prefix) (*Manager, error) {
+	t.Helper()
 	ctx := service.ContextWithDefaultRegistry(context.Background())
-	service.MustRegister[adapter.CacheFile](ctx, cache.CacheFile)
+	service.MustRegister[adapter.CacheFile](ctx, cache)
 	manager := NewEmptyManager(ctx, log.NewNOPFactory().Logger())
 	if err := manager.Start(); err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := manager.PrepareInitialPersistentRanges(context.Background(), inet4Range, inet6Range, cache.CacheFile)
+	candidate, err := manager.PrepareInitialPersistentRanges(context.Background(), inet4Range, inet6Range, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,5 +563,93 @@ func TestPersistentFamilyToggleCrashAfterCommitColdStarts(t *testing.T) {
 		}
 		_ = cold.Close()
 		_ = reopened.scope.Close()
+	}
+}
+
+// undoFailureCache commits the real transaction but cannot restore it.
+type undoFailureCache struct{ *cachefile.CacheFile }
+
+func (c *undoFailureCache) FakeIPCommitFamilyChange(metadata *adapter.FakeIPMetadata, purgeIPv6 bool) (func() error, error) {
+	if _, err := c.CacheFile.FakeIPCommitFamilyChange(metadata, purgeIPv6); err != nil {
+		return nil, err
+	}
+	return func() error { return errors.New("injected undo failure") }, nil
+}
+
+// A failed undo is reported, and the durable image still cold-starts with
+// either the published-old or the unpublished-new configuration.
+func TestPersistentFamilyToggleFailedUndoReportsAndColdStarts(t *testing.T) {
+	for _, removeIPv6 := range []bool{true, false} {
+		for _, allocate := range []bool{false, true} {
+			before6, after6 := familyInet6, netip.Prefix{}
+			if !removeIPv6 {
+				before6, after6 = after6, before6
+			}
+			path := filepath.Join(t.TempDir(), "cache.db")
+			cache := openFamilyCache(t, path)
+			failing := &undoFailureCache{cache.CacheFile}
+			manager, err := coldStartWith(t, failing, familyInet4, before6)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v4 := familyCreate(t, manager, "v4.example", false)
+			if removeIPv6 {
+				familyCreate(t, manager, "v6.example", true)
+			}
+			candidate, err := manager.PreparePersistentFamilyToggle(context.Background(), familyInet4, after6, failing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commit, _, err := candidate.PrepareCommit()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = commit.Abort(); !errors.Is(err, ErrFamilyRestoreIncomplete) {
+				t.Fatal("failed undo was not reported", err)
+			}
+			candidate.ActivatePersistence()
+			if metadata := familySnapshot(t, cache).Metadata; metadata == nil || metadata.Inet6Range != after6 {
+				t.Fatal("injected undo failure did not leave the committed image", metadata)
+			}
+			if inet4, inet6, _ := manager.RuntimeRangeIdentity(); inet4 != familyInet4 || inet6 != before6 {
+				t.Fatal("aborted toggle replaced the active allocator", inet6)
+			}
+			// The base allocator rewrites its ranges before its next mapping,
+			// including an IPv6 mapping the committed image no longer covers.
+			var next netip.Addr
+			if allocate {
+				next = familyCreate(t, manager, "next.example", removeIPv6)
+				if err = cache.FlushFakeIP(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if metadata := familySnapshot(t, cache).Metadata; metadata == nil || metadata.Inet6Range != before6 {
+					t.Fatal("base allocator wrote a mapping without its ranges", metadata)
+				}
+			}
+			cache.crash(t)
+			image, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, inet6 := range []netip.Prefix{before6, after6} {
+				copyPath := filepath.Join(t.TempDir(), "cache.db")
+				if err = os.WriteFile(copyPath, image, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				reopened := openFamilyCache(t, copyPath)
+				cold, err := coldStart(t, reopened, familyInet4, inet6)
+				if err != nil {
+					t.Fatal("cold start failed after a failed undo", removeIPv6, allocate, inet6, err)
+				}
+				if allocate && inet6 == before6 && familyLookup(cold, next) != "next.example" {
+					t.Fatal("cold start lost the mapping written after the failed undo", removeIPv6)
+				}
+				if !allocate && inet6 == after6 && familyLookup(cold, v4) != "v4.example" {
+					t.Fatal("cold start lost the IPv4 mapping of the committed image", removeIPv6)
+				}
+				_ = cold.Close()
+				_ = reopened.scope.Close()
+			}
+		}
 	}
 }

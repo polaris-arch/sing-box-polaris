@@ -2,6 +2,7 @@ package fakeip
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -122,19 +123,23 @@ func (c *RangeMigration) publishFamilyToggleLocked() {
 
 // Restore the base image after a committed toggle loses publication. The base
 // allocator rewrites its own metadata before its next mapping either way, so a
-// failed undo cannot leave a mapping outside the persisted ranges.
-func (c *RangeMigration) abortFamilyToggleLocked() {
+// failed undo cannot leave a mapping outside the persisted ranges. The failure
+// is still returned so the runtime receipt reports degraded compensation.
+func (c *RangeMigration) abortFamilyToggleLocked() error {
 	if c.toggle == nil || c.toggle.undo == nil {
-		return
+		return nil
 	}
 	undo := c.toggle.undo
 	c.toggle.undo = nil
-	if err := undo(); err != nil {
+	err := undo()
+	if err != nil {
 		c.base.store.logger.Error("restore fake-IP family change after aborted publication: ", err)
+		err = fmt.Errorf("%w: %w", ErrFamilyRestoreIncomplete, err)
 	}
 	c.base.store.addressAccess.Lock()
 	c.base.store.reservedCount = 0
 	c.base.store.addressAccess.Unlock()
+	return err
 }
 
 // After a store_fakeip IPv6 removal purges the shared cache, an answer or flow

@@ -275,7 +275,11 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			}
 		}
 		var publication runtimeFakeIPPublication
-		defer func() { publication.abort() }()
+		defer func() {
+			if err := publication.abort(); err != nil {
+				prepared.compensationError = errors.Join(prepared.compensationError, err)
+			}
+		}()
 		if prepared != nil {
 			publication.apiHandoffs = prepared.apiHandoffs
 			publication.probeResets = prepared.probeResets

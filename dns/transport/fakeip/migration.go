@@ -18,8 +18,11 @@ var (
 	ErrPersistentMigrationRequired = errors.New("persistent fake-IP range change requires a restart")
 	ErrMigrationConflict           = errors.New("fake-IP range migration has no collision-safe allocation capacity")
 	ErrMigrationStale              = errors.New("fake-IP migration candidate is stale or finalized")
-	ErrAllocationConflict          = errors.New("fake-IP configured pool is exhausted by other retained namespaces")
-	ErrNoActiveNamespace           = errors.New("box fake-IP authority has no active allocation namespace")
+	// A committed family toggle lost publication and its undo failed: the
+	// cache may hold the unpublished ranges until the base allocator rewrites them.
+	ErrFamilyRestoreIncomplete = errors.New("previous fake-IP cache image could not be confirmed restored")
+	ErrAllocationConflict      = errors.New("fake-IP configured pool is exhausted by other retained namespaces")
+	ErrNoActiveNamespace       = errors.New("box fake-IP authority has no active allocation namespace")
 )
 
 type memoryNamespace struct {
@@ -289,7 +292,9 @@ func (c *RangeMigration) PrepareCommit() (*RangeCommit, MigrationImpact, error) 
 	}
 	// Freeze the permit against an outside abort/commit before publication.
 	if !c.permit.state.CompareAndSwap(0, 3) {
-		c.abortFamilyToggleLocked()
+		if err := c.abortFamilyToggleLocked(); err != nil {
+			return fail(impact, errors.Join(ErrMigrationStale, err))
+		}
 		return fail(impact, ErrMigrationStale)
 	}
 	return commit, impact, nil
@@ -320,18 +325,20 @@ func (c *RangeCommit) Publish() {
 	// Reclamation is deliberately outside the publication/fence operation.
 }
 
-func (c *RangeCommit) Abort() {
+// Abort reports only a compensation failure; the abort itself always completes.
+func (c *RangeCommit) Abort() error {
 	if !c.state.CompareAndSwap(0, 2) {
-		return
+		return nil
 	}
 	candidate := c.candidate
-	candidate.abortFamilyToggleLocked()
+	err := candidate.abortFamilyToggleLocked()
 	candidate.permit.state.Store(2)
 	candidate.state.Store(3)
 	if candidate.namespace != candidate.base {
 		candidate.namespace.aborted = true
 	}
 	candidate.unlockFence()
+	return err
 }
 
 func (c *RangeMigration) Abort() {

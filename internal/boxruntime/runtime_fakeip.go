@@ -88,6 +88,9 @@ func (g *preparedRuntimeGraph) fenceRuntimeFakeIP(contexts ...context.Context) (
 		return nil, errors.New("source-only fake-IP selection changed")
 	}
 	commit, _, err := g.fakeIPMigration.PrepareCommit()
+	if errors.Is(err, fakeip.ErrFamilyRestoreIncomplete) {
+		g.compensationError = errors.Join(g.compensationError, err)
+	}
 	return commit, err
 }
 
@@ -104,7 +107,8 @@ type runtimeFakeIPPublication struct {
 	listeners      *listener.PreparedListenerPublication
 }
 
-func (p runtimeFakeIPPublication) abort() {
+// The error is only a fake-IP compensation failure; every participant is finished.
+func (p runtimeFakeIPPublication) abort() error {
 	if p.log != nil {
 		p.log.Finish()
 	}
@@ -112,8 +116,9 @@ func (p runtimeFakeIPPublication) abort() {
 		p.listeners.Finish()
 	}
 	if p.commit != nil {
-		p.commit.Abort()
+		return p.commit.Abort()
 	}
+	return nil
 }
 
 func (p runtimeFakeIPPublication) Publish() {
