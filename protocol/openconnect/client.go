@@ -181,6 +181,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		Context:             ctx,
 		Logger:              logger,
 		System:              options.System,
+		ExclusiveDevice:     C.IsLinux && openConnectEndpoint.runtime != nil,
 		Handler:             openConnectEndpoint,
 		UDPTimeout:          udpTimeout,
 		ICMPTimeout:         C.ICMPTimeout,
