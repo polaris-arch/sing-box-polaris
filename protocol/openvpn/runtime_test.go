@@ -188,7 +188,7 @@ func TestClientConfiguredMTUOverridesPushedTunMTU(t *testing.T) {
 		{configured: 0, pushed: 0, want: 1500},
 	} {
 		recorder := &mtuRecordingDevice{}
-		c := &ClientEndpoint{endpointBase: endpointBase{logger: log.NewNOPFactory().Logger()}, device: recorder, mtu: testCase.configured, statusUpdated: make(chan struct{})}
+		c := &ClientEndpoint{logger: log.NewNOPFactory().Logger(), device: recorder, mtu: testCase.configured, statusUpdated: make(chan struct{})}
 		c.state.Store(&clientState{})
 		err := c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{Configuration: ovpn.TunnelConfiguration{TunMTU: testCase.pushed}})
 		if err != nil {
