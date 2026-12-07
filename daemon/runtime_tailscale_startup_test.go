@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -192,6 +194,101 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 	defer platform.mu.Unlock()
 	if len(platform.owners) != 0 || !reflect.DeepEqual(platform.releases, []bool{true}) {
 		t.Fatal("Close did not release the exact warm writer once")
+	}
+}
+
+// Android hot addition that fails after the native claim: the original
+// physical close returns the claim to the host before the receipt settles
+// ABORTED_UNAPPLIED, so the App never withdraws a still-claimed directory.
+func TestRuntimeTailscaleNativeAdditionAbortReturnsClaimBeforeReceipt(t *testing.T) {
+	host, raw, originalState := runtimeTailscaleStartupFixture(t)
+	platform := &nativeTailscaleClaimsFixture{owners: make(map[string]adapter.RuntimeTailscaleWriterScope)}
+	host.ctx = service.ContextWith[adapter.PlatformInterface](host.ctx, platform)
+	startWithTailscaleCohort(t, host, raw)
+	var config map[string]any
+	if err := json.Unmarshal([]byte(raw), &config); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(originalState)
+	config["endpoints"] = append(config["endpoints"].([]any), map[string]any{
+		"type": "tailscale", "tag": "added", "state_directory": filepath.Join(root, "added-state"),
+		"taildrop_directory": filepath.Join(root, "added-drop"), "hostname": "added", "control_url": "http://127.0.0.1:1", "on_demand": true,
+	})
+	content, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := ContextWithRuntimeActor(context.Background(), "owner")
+	active, err := host.GetRuntimeCapabilities(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := host.PlanRuntimeConfig(ctx, &PlanRuntimeConfigRequest{
+		ContractVersion: box.RuntimeConfigContractVersion, Expected: active.Active, ExpectedControlRevision: active.ControlRevision,
+		ConfigContent: string(content), ClientImpactPolicyVersion: uint32(box.RuntimeClientImpactPolicyExplicit),
+	})
+	if err != nil || !plan.Applicable {
+		t.Fatalf("native addition was not applicable: %v %v", plan, err)
+	}
+	// The claim succeeds, then the request is cancelled before directory entry.
+	applyContext, cancel := context.WithCancel(ctx)
+	defer cancel()
+	releaseEntered, allowRelease := make(chan struct{}), make(chan struct{})
+	var enterOnce sync.Once
+	platform.onClaim = cancel
+	platform.onRelease = func() {
+		enterOnce.Do(func() { close(releaseEntered) })
+		<-allowRelease
+	}
+	applied := make(chan error, 1)
+	go func() {
+		_, err := host.ApplyRuntimeConfig(applyContext, &ApplyRuntimeConfigRequest{
+			ContractVersion: box.RuntimeConfigContractVersion, Expected: active.Active, ExpectedControlRevision: active.ControlRevision,
+			PlanId: plan.PlanId, TransactionId: plan.TransactionId, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+		})
+		applied <- err
+	}()
+	state := func() RuntimeOperationState {
+		t.Helper()
+		current, err := host.GetRuntimeConfigStatus(ctx, &RuntimeConfigStatusRequest{ContractVersion: box.RuntimeConfigContractVersion, RuntimeIncarnation: active.Active.Incarnation, TransactionId: plan.TransactionId})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.Operation == nil {
+			return RuntimeOperationState(-1)
+		}
+		return current.Operation.State
+	}
+	select {
+	case <-releaseEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("aborted native addition never returned its claim")
+	}
+	// Hold the release well inside the 2-second native close bound.
+	for held := time.Now(); time.Since(held) < 300*time.Millisecond; time.Sleep(time.Millisecond) {
+		if state() == RuntimeOperationState_ABORTED_UNAPPLIED {
+			t.Fatal("receipt settled ABORTED_UNAPPLIED while the native claim was still held")
+		}
+	}
+	close(allowRelease)
+	if err := <-applied; err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for state() != RuntimeOperationState_ABORTED_UNAPPLIED {
+		if time.Now().After(deadline) {
+			t.Fatalf("aborted native addition settled as %v", state())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	platform.mu.Lock()
+	owners, releases := len(platform.owners), append([]bool(nil), platform.releases...)
+	platform.mu.Unlock()
+	if owners != 0 || !reflect.DeepEqual(releases, []bool{false}) {
+		t.Fatalf("aborted addition left native claims %d with releases %v", owners, releases)
+	}
+	if err := host.CloseService(); err != nil {
+		t.Fatal(err)
 	}
 }
 
