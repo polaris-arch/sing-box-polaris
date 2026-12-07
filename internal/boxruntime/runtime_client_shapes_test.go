@@ -1017,9 +1017,9 @@ func TestRuntimeListenerRetirementObserverPreservesStickyUnknownReceipt(t *testi
 			}
 			c := &runtimeCoordinator{active: identity, now: time.Now, plans: map[string]*runtimePlanRecord{"observer": record}, planStorage: 19}
 			instance := &Box{runtime: c, logger: log.NewNOPFactory().Logger()}
-			instance.observeRuntimeRetirement(record, nil, row.err, false)
+			instance.observeRuntimeRetirement(record, nil, row.err, nil)
 			// A later otherwise successful observer must not launder the first result.
-			instance.observeRuntimeRetirement(record, nil, nil, false)
+			instance.observeRuntimeRetirement(record, nil, nil, nil)
 			status, err := instance.GetRuntimeConfigStatus("actor-a", identity.Incarnation, "observer")
 			if err != nil || status.LookupState != "FOUND" || status.Operation == nil || status.Operation.RetirementState != "UNKNOWN" || status.Operation.State != "COMMITTED" || status.Operation.Active != identity || !status.Operation.Durable {
 				t.Fatal("retirement error changed commit or vanished from actual status", status, err)
@@ -1045,7 +1045,7 @@ func TestRuntimeListenerRetirementObserverWaitsForActualOwnerBarrier(t *testing.
 	instance := &Box{runtime: &runtimeCoordinator{now: time.Now}, logger: log.NewNOPFactory().Logger()}
 	done := make(chan struct{})
 	go func() {
-		instance.observeRuntimeRetirement(record, []*runtimeResource{{owner: owner}}, nil, false)
+		instance.observeRuntimeRetirement(record, []*runtimeResource{{owner: owner}}, nil, nil)
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -1087,7 +1087,7 @@ func TestRuntimeListenerRetirementOwnerFailureStaysInCatalog(t *testing.T) {
 	record := &runtimePlanRecord{inFlight: true, operation: &RuntimeConfigOperation{State: "COMMITTED", RetirementState: "PENDING"}}
 	c := &runtimeCoordinator{now: time.Now, catalog: map[adapter.RuntimeResourceID]*runtimeResource{id: resource}}
 	instance := &Box{runtime: c, logger: log.NewNOPFactory().Logger()}
-	instance.observeRuntimeRetirement(record, []*runtimeResource{resource}, nil, false)
+	instance.observeRuntimeRetirement(record, []*runtimeResource{resource}, nil, nil)
 	c.access.Lock()
 	c.pruneRuntimeCatalogLocked()
 	kept := c.catalog[id] == resource

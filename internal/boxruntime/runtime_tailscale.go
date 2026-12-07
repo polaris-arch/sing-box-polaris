@@ -24,11 +24,23 @@ var runtimeTailscaleHotFeatures = []string{"ts-plan-digest-all-v1", "ts-android-
 type runtimeTailscaleEndpointTransaction struct {
 	next        []*protocolTS.Endpoint
 	retire      []*protocolTS.Endpoint
+	nativeWaits []func(context.Context) error
 	publication *protocolTS.RuntimeEndpointPublication
 }
 
 func (t *runtimeTailscaleEndpointTransaction) retiringNative() bool {
-	return t != nil && len(t.retire) != 0
+	return t != nil && len(t.nativeWaits) != 0
+}
+
+func (t *runtimeTailscaleEndpointTransaction) waitNativeRetirements(ctx context.Context) error {
+	if t == nil {
+		return nil
+	}
+	var err error
+	for _, wait := range t.nativeWaits {
+		err = errors.Join(err, wait(ctx))
+	}
+	return err
 }
 
 type runtimeTailscaleInput struct {
@@ -226,7 +238,7 @@ func (t *runtimeTailscaleEndpointTransaction) publish() {
 	if t != nil {
 		t.publication.Publish()
 		for _, old := range t.retire {
-			old.RuntimeRetireNativeWriter()
+			t.nativeWaits = append(t.nativeWaits, old.RuntimeRetireNativeWriter())
 		}
 	}
 }

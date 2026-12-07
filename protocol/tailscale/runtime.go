@@ -45,7 +45,7 @@ type runtimeEndpointPhysical struct {
 	active           *runtimeEndpointBinding
 	bootstrap        *runtimeEndpointBinding
 	closing          bool
-	nativeRetiring   bool
+	nativeRetirement *runtimeNativeRetirement
 	baseLease        adapter.RuntimeResourceLease
 	returns          runtimeEndpointReturn
 	generation       uint64
@@ -56,6 +56,21 @@ type runtimeEndpointPhysical struct {
 	closeOnce        sync.Once
 	closeDone        chan struct{}
 	closeErr         error
+}
+
+type runtimeNativeRetirement struct {
+	once sync.Once
+	done chan struct{}
+	err  error
+}
+
+func (r *runtimeNativeRetirement) wait(ctx context.Context) error {
+	select {
+	case <-r.done:
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p *runtimeEndpointPhysical) constructed(err error) {
@@ -165,14 +180,25 @@ func (p *runtimeEndpointPhysical) close() error {
 		p.mu.Unlock()
 	})
 	<-p.closeDone
+	p.mu.Lock()
+	retirement := p.nativeRetirement
+	p.mu.Unlock()
+	if retirement == nil {
+		return p.waitOriginalClose(false)
+	}
+	retirement.once.Do(func() {
+		retirement.err = p.waitOriginalClose(true)
+		close(retirement.done)
+	})
+	return retirement.err
+}
+
+func (p *runtimeEndpointPhysical) waitOriginalClose(retiring bool) error {
 	err := p.closeResult()
 	if p.nativeWriter != nil && p.registration != nil {
 		// No physical lock is held and the observer can already inspect CloseDone
 		// and the original CloseResult. Only this opt-in joins the native handoff.
 		if native, ok := p.registration.(adapter.RuntimeTailscaleNativeClose); ok {
-			p.mu.Lock()
-			retiring := p.nativeRetiring
-			p.mu.Unlock()
 			if nativeErr := native.WaitOriginalNativeClose(retiring); nativeErr != nil {
 				return runtimeTLS.NewRuntimeCleanupError(errors.Join(err, nativeErr))
 			}
@@ -361,13 +387,19 @@ func (t *Endpoint) runtimeNativeWriter() *runtimeEndpointPhysical {
 
 func (t *Endpoint) RuntimeHasNativeWriter() bool { return t.runtimeNativeWriter() != nil }
 
-// Set only after publishing the graph that removed this physical writer.
-func (t *Endpoint) RuntimeRetireNativeWriter() {
-	if p := t.runtimeNativeWriter(); p != nil {
-		p.mu.Lock()
-		p.nativeRetiring = true
-		p.mu.Unlock()
+// Mark only after publishing removal. An earlier graph can still hold a
+// logical attachment to this same physical writer.
+func (t *Endpoint) RuntimeRetireNativeWriter() func(context.Context) error {
+	p := t.runtimeNativeWriter()
+	if p == nil {
+		return func(context.Context) error { return errors.New("original native Tailscale writer is unavailable") }
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.nativeRetirement == nil {
+		p.nativeRetirement = &runtimeNativeRetirement{done: make(chan struct{})}
+	}
+	return p.nativeRetirement.wait
 }
 
 func (t *Endpoint) RuntimeCloseAndWait() error {

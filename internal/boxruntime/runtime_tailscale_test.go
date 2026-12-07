@@ -416,6 +416,64 @@ func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing
 		f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, nil, &runtimeTailscaleAdvisoryFixture{allowed: true})
 		checkRuntimeTailscaleReAdd(t, f, children, candidate, true)
 	})
+	t.Run("Android writer shared with retained DNS generation", func(t *testing.T) {
+		f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, nil, &runtimeTailscaleAdvisoryFixture{allowed: true})
+		runtimeTailscaleApply(t, f, candidate("node"))
+		child := children.registration(t, 0)
+		prior := runtimeTailscaleLogicalEndpoint(t, f, "node")
+		lease, _, connected, err := f.box.AcquireRuntimeAPI()
+		if err != nil || !connected {
+			t.Fatalf("reserve the original logical graph: %v", err)
+		}
+		defer func() {
+			if lease != nil {
+				lease.Release()
+			}
+		}()
+		dnsChange := func(content []byte) []byte {
+			return bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
+		}
+		runtimeTailscaleApply(t, f, dnsChange(candidate("node")))
+		current := runtimeTailscaleLogicalEndpoint(t, f, "node")
+		if current == prior || current.NATIdentity() != prior.NATIdentity() {
+			t.Fatal("DNS rebuild did not share the original physical writer")
+		}
+		var owner *runtimeResource
+		f.box.runtime.access.Lock()
+		for _, resource := range f.box.runtime.resources {
+			for _, component := range resource.components {
+				if component.endpoint == current {
+					owner = resource
+				}
+			}
+		}
+		f.box.runtime.access.Unlock()
+		removal := runtimeTailscaleApply(t, f, dnsChange(candidate()))
+		if owner == nil {
+			t.Fatal("missing latest logical owner")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := owner.owner.WaitClosed(ctx); err != nil {
+			t.Fatal("latest logical owner did not retire", err)
+		}
+		for until := time.Now().Add(100 * time.Millisecond); time.Now().Before(until); time.Sleep(time.Millisecond) {
+			f.box.runtime.access.Lock()
+			state := runtimeTailscaleRetirement(f, removal)
+			f.box.runtime.access.Unlock()
+			if state != "PENDING" || child.closed() {
+				t.Fatalf("shared writer closed or reported %s with an older attachment still held", state)
+			}
+		}
+		runtimeTailscaleRestartRequired(t, f, dnsChange(candidate("node")))
+		lease.Release()
+		lease = nil
+		waitRetryState(t, f.box.runtime, func() bool { return runtimeTailscaleRetirement(f, removal) == "DRAINED" })
+		if !child.closed() || !<-child.nativeWait {
+			t.Fatal("DRAINED did not follow the shared child's original native handoff")
+		}
+		runtimeTailscaleApply(t, f, dnsChange(candidate("node")))
+	})
 }
 
 func checkRuntimeTailscaleReAdd(t *testing.T, f *runtimeTestFixture, children *runtimeTailscaleChildFixture, candidate func(...string) []byte, native bool) {
