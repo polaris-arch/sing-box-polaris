@@ -133,3 +133,75 @@ func TestExclusiveSystemDeviceKeepsForeignTUN(t *testing.T) {
 		t.Fatal("exclusive device left behind after close")
 	}
 }
+
+// Run as root inside a throwaway network namespace, e.g.
+// SING_BOX_TUN_NETNS_TEST=1 unshare -rn ./device.test -test.run SystemDeviceRepliesPassReversePathFilter
+func TestSystemDeviceRepliesPassReversePathFilter(t *testing.T) {
+	if os.Getenv("SING_BOX_TUN_NETNS_TEST") == "" || os.Geteuid() != 0 {
+		t.Skip("requires SING_BOX_TUN_NETNS_TEST=1 as root in an isolated network namespace")
+	}
+	uplink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "uplink0"}}
+	if err := netlink.LinkAdd(uplink); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netlink.LinkDel(uplink) })
+	address, _ := netlink.ParseAddr("192.0.2.1/24")
+	if err := netlink.AddrAdd(uplink, address); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(uplink); err != nil {
+		t.Fatal(err)
+	}
+	defaultRoute := &netlink.Route{
+		Dst:       &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+		Gw:        net.ParseIP("192.0.2.254"),
+		LinkIndex: uplink.Attrs().Index,
+	}
+	if err := netlink.RouteAdd(defaultRoute); err != nil {
+		t.Fatal(err)
+	}
+	logger := log.NewNOPFactory().Logger()
+	monitor, err := tun.NewDefaultInterfaceMonitor(nil, logger, tun.DefaultInterfaceMonitorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "tun-rpf0"
+	tunnelDevice, err := New(Options{
+		Context:       service.ContextWith[adapter.NetworkManager](context.Background(), exclusiveTestNetworkManager{monitor: monitor}),
+		Logger:        logger,
+		System:        true,
+		Name:          name,
+		MTU:           1500,
+		Configuration: Configuration{MTU: 1500, Address: []netip.Prefix{netip.MustParsePrefix("10.123.41.2/24")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tunnelDevice.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tunnelDevice.Close() })
+	setRPFilter := func(value string) {
+		for _, conf := range []string{"all", name} {
+			if err := os.WriteFile("/proc/sys/net/ipv4/conf/"+conf+"/rp_filter", []byte(value), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	acceptReply := func(mode string) {
+		_, err := netlink.RouteGetWithOptions(net.ParseIP("10.123.41.2"), &netlink.RouteGetOptions{Iif: name, SrcAddr: net.ParseIP("203.0.113.10")})
+		if err != nil {
+			t.Fatalf("%s reverse path filter dropped a reply on %s: %v", mode, name, err)
+		}
+	}
+	// udev applies sysctl.d globs such as net.ipv4.conf.*.rp_filter = 1 after
+	// the device appears, overriding the loose mode written at creation.
+	setRPFilter("1")
+	acceptReply("strict")
+	// Loose mode still needs a route to the source.
+	if err = netlink.RouteDel(defaultRoute); err != nil {
+		t.Fatal(err)
+	}
+	setRPFilter("2")
+	acceptReply("loose without a default route")
+}

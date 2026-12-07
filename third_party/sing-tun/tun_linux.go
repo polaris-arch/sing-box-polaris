@@ -783,6 +783,9 @@ func routesForOptions(options Options, tunLink netlink.Link) ([]netlink.Route, e
 	if !options.AutoRoute && len(options.Inet6Address) > 0 && len(options.Inet6RouteAddress) == 0 {
 		routeRanges = append(routeRanges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
 	}
+	if !options.AutoRoute && options.InterfaceScope && len(options.Inet4Address) > 0 && len(options.Inet4RouteAddress) == 0 {
+		routeRanges = append(routeRanges, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+	}
 	// Do not create gateway on linux by default
 	gateway4, gateway6 := options.Inet4GatewayAddr(), options.Inet6GatewayAddr()
 	return common.Map(routeRanges, func(it netip.Prefix) netlink.Route {
@@ -801,8 +804,8 @@ func routesForOptions(options Options, tunLink netlink.Link) ([]netlink.Route, e
 	}), nil
 }
 
-func (t *NativeTun) nextIndex6() int {
-	ruleList, err := netlink.RuleList(netlink.FAMILY_V6)
+func (t *NativeTun) nextIndex(family int) int {
+	ruleList, err := netlink.RuleList(family)
 	if err != nil {
 		return -1
 	}
@@ -818,15 +821,34 @@ func (t *NativeTun) nextIndex6() int {
 
 func (t *NativeTun) rules() []*netlink.Rule {
 	if !t.options.AutoRoute {
+		var rules []*netlink.Rule
 		if len(t.options.Inet6Address) > 0 {
 			it := netlink.NewRule()
-			it.Priority = t.nextIndex6()
+			it.Priority = t.nextIndex(netlink.FAMILY_V6)
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET6
 			it.OifName = t.options.Name
-			return []*netlink.Rule{it}
+			rules = append(rules, it)
 		}
-		return nil
+		if t.options.InterfaceScope {
+			// Replies to interface-bound sockets arrive here while the main
+			// table routes their sources elsewhere. The loose rp_filter written
+			// in start does not hold: udev applies sysctl.d globs such as
+			// net.ipv4.conf.*.rp_filter=1 after the link appears, and loose mode
+			// still drops sources without any route. The reverse path lookup
+			// runs as iif lo from the reply's destination, so route this
+			// device's addresses to its table, as auto_route does.
+			for _, address := range t.options.Inet4Address {
+				it := netlink.NewRule()
+				it.Priority = t.nextIndex(netlink.FAMILY_V4)
+				it.IifName = "lo"
+				it.Src = address.Masked()
+				it.Table = t.options.IPRoute2TableIndex
+				it.Family = unix.AF_INET
+				rules = append(rules, it)
+			}
+		}
+		return rules
 	}
 
 	var p4, p6 bool
