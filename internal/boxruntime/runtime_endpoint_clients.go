@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
+	protocolOC "github.com/sagernet/sing-box/protocol/openconnect"
 )
 
 // Prepared clients own their engines and may allocate a system device during
@@ -26,6 +27,14 @@ type runtimeClientEndpointTransaction struct {
 	next     []runtimePreparedClientEndpoint
 	reserved []runtimePreparedClientEndpoint
 	publish  []func()
+	handoffs map[string]runtimeOpenConnectHandoff
+	paused   []runtimePausedOpenConnect
+}
+
+type runtimePausedOpenConnect struct {
+	next     *protocolOC.Endpoint
+	previous *protocolOC.Endpoint
+	restore  func(context.Context) error
 }
 
 func runtimeClientEndpointParticipants(resources []*runtimeResource) []runtimePreparedClientEndpoint {
@@ -86,8 +95,25 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		var previous *protocolOC.Endpoint
+		if next, ok := value.(*protocolOC.Endpoint); ok {
+			previous = t.handoffs[next.Tag()].previous
+			if previous != nil {
+				t.paused = append(t.paused, runtimePausedOpenConnect{next: next, previous: previous})
+				restore, err := previous.RuntimeSuspendForDTLSHandoff()
+				t.paused[len(t.paused)-1].restore = restore
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if err := value.RuntimeStagePhysical(ctx); err != nil {
 			return err
+		}
+		if previous != nil {
+			if err := t.paused[len(t.paused)-1].next.RuntimeWaitDTLS(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -105,16 +131,30 @@ func (t *runtimeClientEndpointTransaction) preparePublication() error {
 		}
 		t.publish = append(t.publish, publish)
 	}
+	for _, handoff := range t.paused {
+		t.publish = append(t.publish, handoff.previous.RuntimeMarkDTLSHandedOff)
+	}
 	return nil
 }
 
 func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error {
 	var result error
+	closeFailed := make(map[runtimePreparedClientEndpoint]bool)
 	for _, value := range slices.Backward(t.next) {
-		result = errors.Join(result, value.RuntimeCloseAndWait())
+		if err := value.RuntimeCloseAndWait(); err != nil {
+			closeFailed[value] = true
+			result = errors.Join(result, err)
+		}
 	}
 	for _, value := range slices.Backward(t.reserved) {
 		result = errors.Join(result, value.RuntimeReleasePhysicalReservation(ctx))
+	}
+	for _, handoff := range slices.Backward(t.paused) {
+		if handoff.restore == nil || closeFailed[handoff.next] {
+			result = errors.Join(result, errors.New("OpenConnect fixed DTLS handoff could not be rolled back"))
+			continue
+		}
+		result = errors.Join(result, handoff.restore(ctx))
 	}
 	return result
 }

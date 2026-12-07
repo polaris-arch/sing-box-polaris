@@ -55,7 +55,9 @@ func TestMaterialSourcePreservesEmptyAndUsesWindowsResourceBase(t *testing.T) {
 
 func fixtureRuntimeClient() *runtimeClientState {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &runtimeClientState{ctx: ctx, cancel: cancel, scope: adapter.NewScope(ctx, log.NewNOPFactory().Logger()), callbacks: outbound.NewRuntimeIOFence(nil), carriers: outbound.NewRuntimeIOFenceSet(), closeDone: make(chan struct{})}
+	r := &runtimeClientState{ctx: ctx, cancel: cancel, scope: adapter.NewScope(ctx, log.NewNOPFactory().Logger()), callbacks: outbound.NewRuntimeIOFence(nil), closeDone: make(chan struct{})}
+	r.resetCarriers()
+	return r
 }
 
 func TestRuntimeClientPublicationRequiresCompletedStage(t *testing.T) {

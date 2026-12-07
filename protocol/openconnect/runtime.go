@@ -22,6 +22,8 @@ type runtimeClientState struct {
 	cancel      context.CancelFunc
 	callbacks   *outbound.RuntimeIOFence
 	carriers    *outbound.RuntimeIOFenceSet
+	carrierCtx  context.Context
+	cancelIO    context.CancelFunc
 	begin       func(context.Context) (context.Context, func(), error)
 	gate        atomic.Bool
 	ingress     atomic.Bool
@@ -36,6 +38,11 @@ type runtimeClientState struct {
 	nativeOnce  sync.Once
 	nativeErr   error
 	nativeClose func() error
+
+	clientAccess sync.Mutex
+	keepClient   bool
+	suspended    bool
+	portReleased atomic.Bool
 }
 
 func (e *endpointBase) initializeRuntime(ctx context.Context) error {
@@ -47,7 +54,8 @@ func (e *endpointBase) initializeRuntime(ctx context.Context) error {
 		return errors.New("endpoint runtime owner missing")
 	}
 	owned, cancel := context.WithCancel(ctx)
-	r := &runtimeClientState{source: source, ctx: owned, cancel: cancel, callbacks: outbound.NewRuntimeIOFence(nil), carriers: outbound.NewRuntimeIOFenceSet(), closeDone: make(chan struct{})}
+	r := &runtimeClientState{source: source, ctx: owned, cancel: cancel, callbacks: outbound.NewRuntimeIOFence(nil), closeDone: make(chan struct{}), keepClient: true}
+	r.resetCarriers()
 	e.runtime = r
 	e.logger = outbound.WrapRuntimeLogger(e.logger, r.callbacks)
 	r.scope = adapter.NewScope(owned, e.logger)
@@ -103,18 +111,19 @@ func (r *runtimeClientState) close() error {
 		r.mu.Lock()
 		r.closing = true
 		done := r.stageDone
+		carriers := r.carriers
 		r.mu.Unlock()
 		r.gate.Store(false)
 		r.ingress.Store(false)
 		r.cancel()
 		_ = r.callbacks.Close()
-		r.carriers.Stop()
+		carriers.Stop()
 		if done != nil {
 			<-done
 		}
 		nativeErr := r.closeNative()
 		callbackErr := r.callbacks.Wait()
-		r.closeErr = errors.Join(nativeErr, callbackErr, r.scope.Close(), r.carriers.Wait())
+		r.closeErr = errors.Join(nativeErr, callbackErr, r.scope.Close(), carriers.Wait())
 		if tls.IsRuntimeCleanupIncomplete(r.stageErr) {
 			r.closeErr = errors.Join(r.closeErr, r.stageErr)
 		}
@@ -254,6 +263,28 @@ func (r *runtimeClientState) wrapDialer(base N.Dialer) N.Dialer {
 	return &runtimeClientDialer{runtime: r, base: base}
 }
 
+// The caller holds mu once the endpoint is in use.
+func (r *runtimeClientState) resetCarriers() {
+	r.carrierCtx, r.cancelIO = context.WithCancel(r.ctx)
+	r.carriers = outbound.NewRuntimeIOFenceSet()
+}
+
+func (r *runtimeClientState) beginCarrier(ctx context.Context) (context.Context, *outbound.RuntimeIOCreation, func(), error) {
+	r.mu.Lock()
+	carriers, carrierCtx := r.carriers, r.carrierCtx
+	r.mu.Unlock()
+	creation, err := carriers.Begin()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(carrierCtx, cancel)
+	return ctx, creation, func() {
+		stop()
+		cancel()
+	}, nil
+}
+
 type runtimeClientDialer struct {
 	runtime *runtimeClientState
 	base    N.Dialer
@@ -280,11 +311,12 @@ func (c *runtimeDTLSConn) Close() error { return c.runtimeCSTPConn.Close() }
 
 func (d *runtimeClientDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	r := d.runtime
-	creation, err := r.carriers.Begin()
+	ctx, creation, cancel, err := r.beginCarrier(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer creation.Done()
+	defer cancel()
 	ctx, release, err := r.begin(ctx)
 	if err != nil {
 		return nil, err
@@ -311,11 +343,12 @@ func (d *runtimeClientDialer) DialContext(ctx context.Context, network string, d
 
 func (d *runtimeClientDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	r := d.runtime
-	creation, err := r.carriers.Begin()
+	ctx, creation, cancel, err := r.beginCarrier(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer creation.Done()
+	defer cancel()
 	ctx, release, err := r.begin(ctx)
 	if err != nil {
 		return nil, err

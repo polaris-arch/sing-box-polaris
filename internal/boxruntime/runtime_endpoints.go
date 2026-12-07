@@ -91,6 +91,16 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 		}
 	}
 	s.runtime.access.Unlock()
+	if !g.initial && len(t.clients.next) != 0 {
+		replaced := make(map[string]bool, len(t.clients.next))
+		for _, endpoint := range t.clients.next {
+			replaced["endpoint:"+endpoint.Tag()] = true
+		}
+		t.clients.handoffs = runtimeOpenConnectHandoffs(g.clientImpactPolicy, g.options, replaced, current, retained)
+		if problems := runtimeNodeReplacementProblems(g.options, replaced, current, t.clients.handoffs); len(problems) > 0 {
+			return t, &runtimeEndpointRestartRequiredError{detail: problems[0]}
+		}
+	}
 	old := runtimeWireGuardParticipants(current)
 	byTag := make(map[string]*protocolWG.Endpoint, len(old))
 	for _, value := range old {

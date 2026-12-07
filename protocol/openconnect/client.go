@@ -574,11 +574,7 @@ func (e *Endpoint) SetKeepIdleConnections(keep bool) {
 		}
 		defer leave()
 	}
-	if keep {
-		e.client.Resume()
-	} else {
-		e.client.Suspend()
-	}
+	e.keepConnection(keep)
 }
 
 func (e *Endpoint) waitReady(ctx context.Context) error {
@@ -588,7 +584,9 @@ func (e *Endpoint) waitReady(ctx context.Context) error {
 		}
 		return nil
 	}
-	e.client.Resume()
+	if !e.keepConnection(true) {
+		return net.ErrClosed
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
 	err := e.client.WaitReady(waitCtx)
@@ -725,7 +723,9 @@ func (e *Endpoint) WritePackets(packets [][]byte) error {
 		defer leave()
 	}
 	if e.onDemand {
-		e.client.Resume()
+		if !e.keepConnection(true) {
+			return net.ErrClosed
+		}
 	}
 	if !e.ready() {
 		return E.New("endpoint is not ready yet")
@@ -747,7 +747,10 @@ func (e *Endpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 		defer leave()
 	}
 	if e.onDemand {
-		e.client.Resume()
+		if !e.keepConnection(true) {
+			buf.ReleaseMulti(packetBuffers)
+			return net.ErrClosed
+		}
 	}
 	if !e.ready() {
 		buf.ReleaseMulti(packetBuffers)

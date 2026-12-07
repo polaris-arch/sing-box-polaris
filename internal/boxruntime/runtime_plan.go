@@ -373,7 +373,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		}
 	}
 	replacementNames := runtimePlanReplacementLookup(ctx, options, selectorIntents, plannedRootDigest)
-	if problems, replacementErr := s.preflightRuntimeNodeReplacements(options, replacementNames); replacementErr != nil {
+	if problems, impacts, replacementErr := s.preflightRuntimeNodeReplacements(version, options, replacementNames); replacementErr != nil {
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Message: "replacement ownership could not be validated"}}
 		return cloneRuntimePlan(plan), nil
 	} else if len(problems) > 0 {
@@ -382,6 +382,8 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 			plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: problem.Path, UpdateClass: "RESTART_REQUIRED", Reason: problem.Message, ReconnectRequired: true})
 		}
 		return cloneRuntimePlan(plan), nil
+	} else {
+		plan.Impacts = append(plan.Impacts, impacts...)
 	}
 	if problems, certErr := s.preflightRuntimeCertificates(ctx, options, replacementNames); certErr != nil {
 		plan.Errors = []RuntimePlanError{{Code: "CERTIFICATE_PREFLIGHT_FAILED", Path: "certificate_providers", Message: "certificate resource identities could not be validated"}}

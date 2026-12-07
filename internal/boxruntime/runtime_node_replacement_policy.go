@@ -2,6 +2,8 @@ package boxruntime
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -9,7 +11,7 @@ import (
 	protocolTor "github.com/sagernet/sing-box/protocol/tor"
 )
 
-func runtimeNodeReplacementProblems(options option.Options, replaced map[string]bool, current []*runtimeResource) []RuntimePlanError {
+func runtimeNodeReplacementProblems(options option.Options, replaced map[string]bool, current []*runtimeResource, handoffs map[string]runtimeOpenConnectHandoff) []RuntimePlanError {
 	existingEndpoints := make(map[string]bool)
 	for _, resource := range current {
 		for name, component := range resource.components {
@@ -61,6 +63,9 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 		}
 		if value, ok := node.Options.(*option.OpenConnectEndpointOptions); ok {
 			field, reason := protocolOC.RuntimeReplacementProblem(*value)
+			if field == "dtls_local_port" && handoffs[tag].previous != nil {
+				continue
+			}
 			// A newly added HOTP owner starts from its configured counter. Only reuse
 			// of an existing identity needs transfer of the already consumed counter.
 			if field == "token.counter" && !existingEndpoints[name] {
@@ -72,15 +77,74 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 	return problems
 }
 
-func (s *Box) preflightRuntimeNodeReplacements(options option.Options, replacementNames runtimeReplacementLookup) ([]RuntimePlanError, error) {
+type runtimeOpenConnectHandoff struct {
+	previous *protocolOC.Endpoint
+	path     string
+}
+
+func runtimeOpenConnectHandoffs(policy RuntimeClientImpactPolicyVersion, options option.Options, replaced map[string]bool, current, retained []*runtimeResource) map[string]runtimeOpenConnectHandoff {
+	if policy != RuntimeClientImpactPolicyExplicit {
+		return nil
+	}
+	currentByTag := make(map[string]*protocolOC.Endpoint)
+	oldOwners := make(map[uint16]int)
+	for _, value := range runtimeClientEndpointParticipants(current) {
+		if endpoint, ok := value.(*protocolOC.Endpoint); ok {
+			currentByTag[endpoint.Tag()] = endpoint
+		}
+	}
+	for _, value := range runtimeClientEndpointParticipants(retained) {
+		if endpoint, ok := value.(*protocolOC.Endpoint); ok && endpoint.RuntimeFixedDTLSPort() != 0 {
+			oldOwners[endpoint.RuntimeFixedDTLSPort()]++
+		}
+	}
+	nextOwners := make(map[uint16]int)
+	for _, input := range options.Endpoints {
+		if value, ok := input.Options.(*option.OpenConnectEndpointOptions); ok && !value.NoUDP && value.DTLSLocalPort != 0 {
+			nextOwners[value.DTLSLocalPort]++
+		}
+	}
+	result := make(map[string]runtimeOpenConnectHandoff)
+	for i, input := range options.Endpoints {
+		tag := input.Tag
+		if tag == "" {
+			tag = fmt.Sprint(i)
+		}
+		previous := currentByTag[tag]
+		value, ok := input.Options.(*option.OpenConnectEndpointOptions)
+		if !ok || !replaced["endpoint:"+tag] || previous == nil || !previous.RuntimeCanHandoffDTLS(*value) {
+			continue
+		}
+		if oldOwners[value.DTLSLocalPort] == 1 && nextOwners[value.DTLSLocalPort] == 1 {
+			result[tag] = runtimeOpenConnectHandoff{previous: previous, path: fmt.Sprintf("endpoints[%d].dtls_local_port", i)}
+		}
+	}
+	return result
+}
+
+func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyVersion, options option.Options, replacementNames runtimeReplacementLookup) ([]RuntimePlanError, []RuntimeImpact, error) {
 	s.runtime.access.Lock()
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
+	var retained []*runtimeResource
+	for _, resource := range s.runtime.catalog {
+		if resource.networkReady {
+			retained = append(retained, resource)
+		}
+	}
 	s.runtime.access.Unlock()
 	replaced, err := replacementNames(current)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return runtimeNodeReplacementProblems(options, replaced, current), nil
+	handoffs := runtimeOpenConnectHandoffs(policy, options, replaced, current, retained)
+	var impacts []RuntimeImpact
+	for _, handoff := range handoffs {
+		impacts = append(impacts, RuntimeImpact{Path: handoff.path, UpdateClass: "AFFECTED_RECONNECT",
+			Reason: "fixed DTLS port handoff reconnects this OpenConnect endpoint", ReconnectRequired: true,
+			AffectedSessionClasses: []string{"connections using the changed OpenConnect endpoint"}})
+	}
+	slices.SortFunc(impacts, func(a, b RuntimeImpact) int { return strings.Compare(a.Path, b.Path) })
+	return runtimeNodeReplacementProblems(options, replaced, current, handoffs), impacts, nil
 }
 
 func (s *Box) checkPreparedRuntimeNodeReplacements(g *preparedRuntimeGraph) error {
@@ -95,8 +159,15 @@ func (s *Box) checkPreparedRuntimeNodeReplacements(g *preparedRuntimeGraph) erro
 	}
 	s.runtime.access.Lock()
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
+	var retained []*runtimeResource
+	for _, resource := range s.runtime.catalog {
+		if resource.networkReady {
+			retained = append(retained, resource)
+		}
+	}
 	s.runtime.access.Unlock()
-	if problems := runtimeNodeReplacementProblems(g.options, replaced, current); len(problems) > 0 {
+	handoffs := runtimeOpenConnectHandoffs(g.clientImpactPolicy, g.options, replaced, current, retained)
+	if problems := runtimeNodeReplacementProblems(g.options, replaced, current, handoffs); len(problems) > 0 {
 		return &runtimeEndpointRestartRequiredError{detail: problems[0]}
 	}
 	return nil
