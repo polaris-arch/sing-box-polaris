@@ -168,6 +168,10 @@ func (c *RangeMigration) abortFamilyToggleLocked() error {
 
 // After a store_fakeip IPv6 removal purges the shared cache, an answer or flow
 // leased by the retired namespace keeps its identity until the lease ends.
+// Only toggles reach this: lookupLocked calls it with no authority and a
+// non-empty active namespace. A non-toggle Publish from a non-empty base
+// installs an authority, and the empty bootstrap namespace never owns a lease,
+// so before a published toggle every current lease is the active namespace's.
 func (m *Manager) retiredLeaseLocked(address netip.Addr) (string, uint64, bool) {
 	var domain string
 	var namespace uint64

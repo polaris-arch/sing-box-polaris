@@ -690,3 +690,55 @@ func TestPersistentFamilyToggleReadinessMatchesPrepare(t *testing.T) {
 		}
 	}
 }
+
+// The retired-lease lookup covers every persistent miss, but only a published
+// toggle can retire a leased namespace: the bootstrap namespace leases nothing
+// and the initial persistent namespace's own leases never bypass the cache.
+func TestPersistentRetiredLeaseLookupNeedsAPublishedToggle(t *testing.T) {
+	cache := openFamilyCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	defer cache.scope.Close()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.CacheFile](ctx, cache.CacheFile)
+	manager := NewEmptyManager(ctx, log.NewNOPFactory().Logger())
+	if err := manager.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	answer := func(address netip.Addr, domain string) (adapter.FakeIPAnswerLease, error) {
+		return manager.ProtectAnswer(&mDNS.Msg{Answer: []mDNS.RR{&mDNS.AAAA{
+			Hdr:  mDNS.RR_Header{Name: domain + ".", Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 3600},
+			AAAA: net.IP(address.AsSlice()),
+		}}})
+	}
+	if lease, err := answer(familyInet6.Addr().Next(), "early.example"); lease != nil || err != nil {
+		t.Fatal("bootstrap namespace leased an answer", lease, err)
+	}
+	candidate, err := manager.PrepareInitialPersistentRanges(context.Background(), familyInet4, familyInet6, cache.CacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = candidate.InitializePersistentStorage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	commit, _, err := candidate.PrepareCommit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit.Publish()
+	candidate.ActivatePersistence()
+	if familyLookup(manager, familyInet6.Addr().Next()) != "" {
+		t.Fatal("bootstrap answer recognized after initial binding")
+	}
+	v6 := familyCreate(t, manager, "leased.example", true)
+	lease, err := answer(v6, "leased.example")
+	if err != nil || lease == nil {
+		t.Fatal(lease, err)
+	}
+	lease.Delivered(time.Now())
+	if err = cache.FakeIPReset(); err != nil {
+		t.Fatal(err)
+	}
+	if familyLookup(manager, v6) != "" {
+		t.Fatal("active namespace lease bypassed the cache without a toggle")
+	}
+}
