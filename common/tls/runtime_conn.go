@@ -128,7 +128,13 @@ func (c *runtimeTLSCloser) Close() error {
 	// interruption first, rather than waiting for that write to unblock itself.
 	_ = c.raw.Close()
 	tlsErr := c.Conn.Close()
-	rawErr := c.raw.RuntimeCloseAndWait()
+	return RuntimeTLSCloseResult(tlsErr, c.raw.RuntimeCloseAndWait())
+}
+
+// RuntimeTLSCloseResult combines a completed TLS close and the result of
+// joining the actual carrier close. A close-notify write may be rejected
+// because the owner has already sealed the carrier.
+func RuntimeTLSCloseResult(tlsErr, rawErr error) error {
 	if rawErr == nil && runtimeTLSAlreadyClosed(tlsErr) {
 		tlsErr = nil
 	}

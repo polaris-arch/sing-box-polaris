@@ -33,8 +33,6 @@ type runtimeClientState struct {
 	closeOnce   sync.Once
 	closeDone   chan struct{}
 	closeErr    error
-	nativeOnce  sync.Once
-	nativeErr   error
 	nativeClose func() error
 }
 
@@ -87,18 +85,6 @@ func (r *runtimeClientState) installNative(closeNative func() error) error {
 	return nil
 }
 
-func (r *runtimeClientState) closeNative() error {
-	r.nativeOnce.Do(func() {
-		if r.nativeClose != nil {
-			r.nativeErr = r.nativeClose()
-		}
-	})
-	if r.nativeErr != nil {
-		return tls.NewRuntimeCleanupError(r.nativeErr)
-	}
-	return nil
-}
-
 func (r *runtimeClientState) close() error {
 	r.closeOnce.Do(func() {
 		r.closeErr = tls.NewRuntimeCleanupError(errors.New("endpoint cleanup did not complete"))
@@ -115,9 +101,13 @@ func (r *runtimeClientState) close() error {
 		if done != nil {
 			<-done
 		}
-		nativeErr := r.closeNative()
+		var nativeErr error
+		if r.nativeClose != nil {
+			nativeErr = r.nativeClose()
+		}
 		callbackErr := r.callbacks.Wait()
-		r.closeErr = errors.Join(nativeErr, callbackErr, r.scope.Close(), r.carriers.Wait())
+		scopeErr := r.scope.Close()
+		r.closeErr = errors.Join(tls.RuntimeTLSCloseResult(nativeErr, r.carriers.Wait()), callbackErr, scopeErr)
 		if tls.IsRuntimeCleanupIncomplete(r.stageErr) {
 			r.closeErr = errors.Join(r.closeErr, r.stageErr)
 		}
@@ -237,13 +227,6 @@ func (c *ClientEndpoint) RuntimeCloseAndWait() error {
 		return errors.New("endpoint runtime owner missing")
 	}
 	return c.runtime.close()
-}
-
-func (c *ClientEndpoint) closeNativeClient() error {
-	if c.runtime != nil {
-		return c.runtime.closeNative()
-	}
-	return c.client.Close()
 }
 
 func (r *runtimeClientState) acquire() (func(), error) {

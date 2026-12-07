@@ -3,6 +3,8 @@ package openvpn
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -127,13 +129,39 @@ func TestRuntimeClientLateNativeConstructorCompensates(t *testing.T) {
 	}
 }
 
-func TestRuntimeClientNativeCloseErrorIsSticky(t *testing.T) {
-	r := fixtureRuntimeClient()
-	calls := 0
-	r.nativeClose = func() error { calls++; return errors.New("native close failed") }
-	first := r.close()
-	second := r.close()
-	if !tls.IsRuntimeCleanupIncomplete(first) || second != first || calls != 1 {
-		t.Fatal("native cleanup result changed")
+func TestRuntimeClientNativeCloseResult(t *testing.T) {
+	closedTLS := errors.Join(outbound.ErrRuntimeClosePending, fmt.Errorf("close-notify: %w", net.ErrClosed))
+	failure := errors.New("native close failed")
+	for _, test := range []struct {
+		name    string
+		native  error
+		carrier error
+		wantErr bool
+	}{
+		{name: "joined close", native: closedTLS},
+		{name: "native failure", native: errors.Join(closedTLS, failure), wantErr: true},
+		{name: "carrier failure", native: closedTLS, carrier: failure, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := fixtureRuntimeClient()
+			creation, err := r.carriers.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = creation.Register(outbound.NewRuntimeIOFence(func() error { return test.carrier }))
+			creation.Done()
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			r.nativeClose = func() error { calls++; return test.native }
+			first := r.close()
+			if (first != nil) != test.wantErr || (test.wantErr && !tls.IsRuntimeCleanupIncomplete(first)) {
+				t.Fatalf("native cleanup result: %v", first)
+			}
+			if r.close() != first || calls != 1 {
+				t.Fatal("native cleanup result changed")
+			}
+		})
 	}
 }

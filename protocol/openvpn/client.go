@@ -182,7 +182,6 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		if err := clientEndpoint.runtime.installNative(client.Close); err != nil {
 			return nil, err
 		}
-		clientEndpoint.runtime.scope.Add(clientEndpoint.closeNativeClient)
 	}
 	success = true
 	return clientEndpoint, nil
@@ -680,7 +679,9 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			loopGroup.Wait()
 			return nil
 		})
-		scope.Add(c.closeNativeClient)
+		if c.runtime == nil {
+			scope.Add(c.client.Close)
+		}
 		err := c.client.Start()
 		if err != nil {
 			return err
