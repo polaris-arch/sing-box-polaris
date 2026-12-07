@@ -31,6 +31,10 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+// Tests may observe the registered view of the one physical cache to inject
+// failures the real cache cannot produce. The physical cache keeps its lifecycle.
+var runtimeCacheFileView = func(cache *cachefile.CacheFile) adapter.CacheFile { return cache }
+
 // Initial runtime allocation uses the same resource constructor as Apply. This
 // predicate is an adapter inventory, not a promise of whole-schema completion.
 func runtimeInitialEligible(ctx context.Context, options Options) bool {
@@ -162,7 +166,7 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	experimentalOptions := common.PtrValueOrDefault(options.Experimental)
 	if options.PlatformLogWriter != nil || (experimentalOptions.CacheFile != nil && experimentalOptions.CacheFile.Enabled) {
 		cache := cachefile.New(ctx, factory.NewLogger("cache-file"), common.PtrValueOrDefault(experimentalOptions.CacheFile))
-		service.MustRegister[adapter.CacheFile](ctx, cache)
+		service.MustRegister[adapter.CacheFile](ctx, runtimeCacheFileView(cache))
 		instance.internalService = append(instance.internalService, cache)
 	}
 	// Recognition exists even when this revision has no fake-IP server, so

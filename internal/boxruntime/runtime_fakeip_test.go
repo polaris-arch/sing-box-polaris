@@ -364,3 +364,75 @@ func TestRuntimeFakeIPPersistentTogglePlanMatchesApply(t *testing.T) {
 		t.Fatal("Apply toggle preconditions diverged from Plan", err)
 	}
 }
+
+// Registered as the Box's own cache view, so the persistent allocator binds
+// to it. The commit lands; the Apply context is then canceled
+// so publication aborts after the fence, and the restore fails.
+type runtimeApplyUndoFailureCache struct {
+	*cachefile.CacheFile
+	cancel context.CancelFunc
+}
+
+func (c *runtimeApplyUndoFailureCache) FakeIPCommitFamilyChange(metadata *adapter.FakeIPMetadata, purgeIPv6 bool) (func() error, error) {
+	if _, err := c.CacheFile.FakeIPCommitFamilyChange(metadata, purgeIPv6); err != nil {
+		return nil, err
+	}
+	c.cancel()
+	return func() error { return errors.New("injected undo failure") }, nil
+}
+
+// End to end through Apply: an aborted publication whose fake-IP restore fails
+// settles as ABORTED_DEGRADED with the fake-IP compensation code.
+func TestRuntimeFakeIPApplyFailedFamilyRestoreSettlesDegraded(t *testing.T) {
+	f, options := runtimeFakeIPCleanupConstruction(t, filepath.Join(t.TempDir(), "cache.db"), nil)
+	// DNS stores need the concrete cache type; this test only exercises fake-IP.
+	options.Experimental.CacheFile.StoreDNS = false
+	applyCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	view := runtimeCacheFileView
+	t.Cleanup(func() { runtimeCacheFileView = view })
+	runtimeCacheFileView = func(cache *cachefile.CacheFile) adapter.CacheFile {
+		return &runtimeApplyUndoFailureCache{CacheFile: cache, cancel: cancel}
+	}
+	instance, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.box = instance
+	t.Cleanup(func() { _ = instance.CloseWithResult() })
+	if err := f.box.BindRuntimePersistenceOptions(func(RuntimeIdentity, []byte) error { return nil }, "exact_configuration_file", true); err != nil {
+		t.Fatal(err)
+	}
+	f.start(t)
+	before := f.identity()
+	ipv6 := runtimeClientFakeIPIPv6(t, options.Options)
+	encoded, err := json.MarshalContext(f.ctx, ipv6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := f.box.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "actor-a", before, encoded, nil, RuntimeClientImpactPolicyExplicit)
+	if err != nil || !plan.Applicable {
+		t.Fatal("store_fakeip IPv6 toggle was not planned as hot reload", plan, err)
+	}
+	op, err := f.box.applyRuntimeConfig(applyCtx, "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+	if err != nil || op.Active != before || strings.HasPrefix(op.State, "COMMITTED") {
+		t.Fatalf("aborted toggle changed the active graph: %+v %v", op, err)
+	}
+	var state string
+	var reported []RuntimePlanError
+	waitRetryState(t, f.box.runtime, func() bool {
+		record := f.box.runtime.plans[plan.TransactionID]
+		if record == nil || record.operation == nil || record.inFlight || !strings.HasPrefix(record.operation.State, "ABORTED_") {
+			return false
+		}
+		state, reported = record.operation.State, append([]RuntimePlanError(nil), record.operation.Errors...)
+		return true
+	})
+	attributed := false
+	for _, problem := range reported {
+		attributed = attributed || problem.Code == "COMPENSATION_INCOMPLETE" && problem.Path == "dns.servers"
+	}
+	if state != "ABORTED_DEGRADED" || !attributed {
+		t.Fatalf("failed fake-IP restore settled as %q %+v", state, reported)
+	}
+}
