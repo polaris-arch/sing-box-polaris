@@ -320,7 +320,8 @@ func (w *Endpoint) DetachReturn(returnPath tun.Return) error {
 	if w.runtime != nil {
 		child, leave, err := w.runtimeChild()
 		if err != nil {
-			return err
+			// Only an open child accepts a return path; a closed child took it down with its device.
+			return nil
 		}
 		defer leave()
 		return child.DetachReturn(returnPath)

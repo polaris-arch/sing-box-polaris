@@ -338,6 +338,22 @@ func (w *Endpoint) runtimeChild() (*Endpoint, func(), error) {
 	return p.child, leave, nil
 }
 
+// The forward dispatcher attaches its return path to the physical child
+// behind this logical port. Retiring that attachment with the child lets the
+// next flow attach to the restored child.
+func (w *Endpoint) RuntimePortRetiring() <-chan struct{} {
+	if w.runtime == nil {
+		return nil
+	}
+	w.runtime.mu.Lock()
+	p := w.runtime.physical
+	w.runtime.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	return p.ctx.Done()
+}
+
 type RuntimeEndpointPublication struct{ physical []*runtimeEndpointPhysical }
 
 func PrepareRuntimeEndpointPublication(endpoints []*Endpoint) (*RuntimeEndpointPublication, error) {
