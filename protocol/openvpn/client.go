@@ -93,7 +93,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		statusUpdated: make(chan struct{}),
 		onDemand:      options.OnDemand,
 	}
-	if err := clientEndpoint.initializeRuntime(ctx, options.System); err != nil {
+	if err := clientEndpoint.initializeRuntime(ctx); err != nil {
 		cancelLoop()
 		return nil, err
 	}

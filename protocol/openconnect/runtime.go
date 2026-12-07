@@ -38,12 +38,9 @@ type runtimeClientState struct {
 	nativeClose func() error
 }
 
-func (e *endpointBase) initializeRuntime(ctx context.Context, system bool) error {
+func (e *endpointBase) initializeRuntime(ctx context.Context) error {
 	if !adapter.IsRuntimePreparation(ctx) {
 		return nil
-	}
-	if system {
-		return errors.New("system endpoint device requires restart")
 	}
 	source, ok := adapter.RuntimeResourceSourceFromContext(ctx)
 	if !ok {
@@ -131,7 +128,7 @@ func (r *runtimeClientState) close() error {
 
 func (e *Endpoint) RuntimeValidate() error {
 	if e.runtime == nil {
-		return errors.New("endpoint lacks prepared userspace ownership")
+		return errors.New("endpoint lacks prepared runtime ownership")
 	}
 	return nil
 }

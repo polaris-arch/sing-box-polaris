@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 )
 
 type runtimeClientEndpointFixture struct {
@@ -83,5 +85,39 @@ func TestRuntimeClientEndpointPublicationIsExplicit(t *testing.T) {
 	tx.publish[0]()
 	if events[len(events)-1] != "a:publish" {
 		t.Fatal("missing explicit publication")
+	}
+}
+
+func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
+	endpoints := []option.Endpoint{
+		{Type: C.TypeOpenConnect, Tag: "vpn", Options: &option.OpenConnectEndpointOptions{System: true}},
+		{Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{
+			OpenVPNEndpointOptions: option.OpenVPNEndpointOptions{System: true},
+		}},
+	}
+	for _, endpoint := range endpoints {
+		t.Run(endpoint.Type, func(t *testing.T) {
+			config := option.Options{Endpoints: []option.Endpoint{endpoint}}
+			instance := &Box{runtime: &runtimeCoordinator{ctx: context.Background()}}
+			unchanged := func([]*runtimeResource) (map[string]bool, error) { return nil, nil }
+			changed := func([]*runtimeResource) (map[string]bool, error) {
+				return map[string]bool{"endpoint:vpn": true}, nil
+			}
+			requireRestart := func(err error) {
+				t.Helper()
+				var plan *runtimeEndpointRestartRequiredError
+				if !errors.As(err, &plan) || plan.detail.Code != "RESTART_REQUIRED" || plan.detail.Path != "endpoints.vpn" {
+					t.Fatalf("expected a restart for endpoints.vpn, got %v", err)
+				}
+			}
+
+			requireRestart(instance.preflightRuntimeEndpoints(config, changed))
+			instance.runtime.options = config
+			if err := instance.preflightRuntimeEndpoints(config, unchanged); err != nil {
+				t.Fatalf("unrelated edit should retain the system device: %v", err)
+			}
+			requireRestart(instance.preflightRuntimeEndpoints(config, changed))
+			requireRestart(instance.preflightRuntimeEndpoints(option.Options{}, unchanged))
+		})
 	}
 }

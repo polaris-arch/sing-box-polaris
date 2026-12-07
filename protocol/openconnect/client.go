@@ -127,7 +127,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		onDemand:        options.OnDemand,
 	}
 	openConnectEndpoint.state.Store(new(clientState))
-	if err := openConnectEndpoint.initializeRuntime(ctx, options.System); err != nil {
+	if err := openConnectEndpoint.initializeRuntime(ctx); err != nil {
 		cancelLoop()
 		return nil, err
 	}

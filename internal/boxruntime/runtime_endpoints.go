@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/sagernet/sing-box/common/tls"
@@ -13,8 +14,8 @@ import (
 	"github.com/sagernet/sing/common"
 )
 
-// This transaction owns newly constructed children. A system WireGuard child
-// can be staged only at startup. Unchanged children stay with their graph owner.
+// This transaction owns newly constructed children. Native VPN devices with
+// startup-only ownership stay with their original graph owner between edits.
 type runtimeEndpointTransaction struct {
 	clients     runtimeClientEndpointTransaction
 	tailscale   *runtimeTailscaleEndpointTransaction
@@ -68,6 +69,14 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 		return nil, err
 	}
 	t := &runtimeEndpointTransaction{next: runtimeWireGuardParticipants(g.created), clients: runtimeClientEndpointTransaction{next: runtimeClientEndpointParticipants(g.created)}}
+	if !g.initial && len(t.clients.next) != 0 {
+		devices := runtimeClientSystemDevices(g.options.Endpoints)
+		for _, endpoint := range t.clients.next {
+			if devices[endpoint.Tag()] {
+				return t, runtimeEndpointRestart(endpoint.Tag(), "system endpoint devices require restart")
+			}
+		}
+	}
 	s.runtime.access.Lock()
 	s.runtime.pruneRuntimeCatalogLocked()
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
@@ -213,6 +222,7 @@ func (s *Box) preflightRuntimeEndpoints(options option.Options, replacementNames
 	c.access.Lock()
 	c.pruneRuntimeCatalogLocked()
 	current := append([]*runtimeResource(nil), c.resources...)
+	currentOptions := c.options.Endpoints
 	var retained []*runtimeResource
 	for _, resource := range c.catalog {
 		if !needsPortCensus {
@@ -225,12 +235,24 @@ func (s *Box) preflightRuntimeEndpoints(options option.Options, replacementNames
 	}
 	c.access.Unlock()
 	prior := runtimeWireGuardParticipants(current)
-	if !hasWireGuard && len(prior) == 0 {
+	oldDevices := runtimeClientSystemDevices(currentOptions)
+	newDevices := runtimeClientSystemDevices(options.Endpoints)
+	if !hasWireGuard && len(prior)+len(oldDevices)+len(newDevices) == 0 {
 		return nil
 	}
 	replace, err := replacementNames(current)
 	if err != nil {
 		return err
+	}
+	for _, tag := range slices.Sorted(maps.Keys(oldDevices)) {
+		if !newDevices[tag] || replace["endpoint:"+tag] {
+			return runtimeEndpointRestart(tag, "changing or removing a system endpoint device requires restart")
+		}
+	}
+	for _, tag := range slices.Sorted(maps.Keys(newDevices)) {
+		if !oldDevices[tag] {
+			return runtimeEndpointRestart(tag, "system endpoint devices require restart")
+		}
 	}
 	priorByTag := make(map[string]*protocolWG.Endpoint, len(prior))
 	for _, value := range prior {

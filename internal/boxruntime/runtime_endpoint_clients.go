@@ -3,14 +3,15 @@ package boxruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 )
 
-// Prepared client endpoints own private userspace engines. Physical system
-// devices and servers are rejected by their validators before Stage. Publication
-// callbacks must contain prevalidated RAM stores only, never external I/O.
+// Prepared clients own their engines and may allocate a system device during
+// cold startup. Publication callbacks contain only prevalidated RAM stores.
 type runtimePreparedClientEndpoint interface {
 	adapter.Endpoint
 	RuntimeValidate() error
@@ -39,6 +40,30 @@ func runtimeClientEndpointParticipants(resources []*runtimeResource) []runtimePr
 		}
 	}
 	return result
+}
+
+func runtimeClientSystemDevices(endpoints []option.Endpoint) map[string]bool {
+	var devices map[string]bool
+	for i, endpoint := range endpoints {
+		var system bool
+		switch options := endpoint.Options.(type) {
+		case *option.OpenConnectEndpointOptions:
+			system = options.System
+		case *option.OpenVPNClientEndpointOptions:
+			system = options.System
+		}
+		if system {
+			if devices == nil {
+				devices = make(map[string]bool)
+			}
+			tag := endpoint.Tag
+			if tag == "" {
+				tag = fmt.Sprint(i)
+			}
+			devices[tag] = true
+		}
+	}
+	return devices
 }
 
 func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
