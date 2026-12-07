@@ -110,8 +110,8 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 			}
 
 			_, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
-			if C.IsLinux && endpoint.Type == C.TypeOpenVPNClient {
-				// A new system OpenVPN device has no previous owner to reconnect.
+			if C.IsLinux {
+				// A new system device has no previous owner to reconnect.
 				if err != nil {
 					t.Fatalf("explicit Linux addition should hand off the device: %v", err)
 				}

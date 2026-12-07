@@ -3,7 +3,6 @@ package boxruntime
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 
 	"github.com/sagernet/sing-box/common/tls"
@@ -70,14 +69,6 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 		return nil, err
 	}
 	t := &runtimeEndpointTransaction{next: runtimeWireGuardParticipants(g.created), clients: runtimeClientEndpointTransaction{next: runtimeClientEndpointParticipants(g.created)}}
-	if !g.initial && len(t.clients.next) != 0 {
-		devices := runtimeClientSystemDevices(g.options.Endpoints)
-		for _, endpoint := range t.clients.next {
-			if devices[endpoint.Tag()] {
-				return t, runtimeEndpointRestart(endpoint.Tag(), "system endpoint devices require restart")
-			}
-		}
-	}
 	s.runtime.access.Lock()
 	s.runtime.pruneRuntimeCatalogLocked()
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
@@ -102,7 +93,7 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 	}
 	if !g.initial {
 		var err error
-		t.clients.openvpn, err = planRuntimeOpenVPNSystemHandoffs(g.clientImpactPolicy, currentOptions, g.options.Endpoints, replaced, current)
+		t.clients.system, err = planRuntimeSystemHandoffs(g.clientImpactPolicy, currentOptions, g.options.Endpoints, replaced, current)
 		if err != nil {
 			return t, err
 		}
@@ -251,27 +242,15 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	}
 	c.access.Unlock()
 	prior := runtimeWireGuardParticipants(current)
-	oldDevices := runtimeClientSystemDevices(currentOptions)
-	newDevices := runtimeClientSystemDevices(options.Endpoints)
-	if !hasWireGuard && len(prior)+len(oldDevices)+len(newDevices) == 0 &&
-		len(runtimeOpenVPNClientOptions(currentOptions))+len(runtimeOpenVPNClientOptions(options.Endpoints)) == 0 {
+	if !hasWireGuard && len(prior) == 0 &&
+		len(runtimeSystemHandoffOptions(currentOptions))+len(runtimeSystemHandoffOptions(options.Endpoints)) == 0 {
 		return nil, nil
 	}
 	replace, err := replacementNames(current)
 	if err != nil {
 		return nil, err
 	}
-	for _, tag := range slices.Sorted(maps.Keys(oldDevices)) {
-		if !newDevices[tag] || replace["endpoint:"+tag] {
-			return nil, runtimeEndpointRestart(tag, "changing or removing a system endpoint device requires restart")
-		}
-	}
-	for _, tag := range slices.Sorted(maps.Keys(newDevices)) {
-		if !oldDevices[tag] {
-			return nil, runtimeEndpointRestart(tag, "system endpoint devices require restart")
-		}
-	}
-	openVPN, err := planRuntimeOpenVPNSystemHandoffs(policy, currentOptions, options.Endpoints, replace, current)
+	system, err := planRuntimeSystemHandoffs(policy, currentOptions, options.Endpoints, replace, current)
 	if err != nil {
 		return nil, err
 	}
@@ -287,11 +266,11 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 			AffectedSessionClasses: []string{"connections using the changed VPN endpoint"},
 		})
 	}
-	for _, previous := range openVPN.previous {
+	for _, previous := range system.previous {
 		impacts = append(impacts, RuntimeImpact{
 			Path:                   "endpoints." + previous.Tag() + ".system",
 			UpdateClass:            "AFFECTED_RECONNECT",
-			Reason:                 "replacing the OpenVPN device reconnects this endpoint",
+			Reason:                 "replacing the system device reconnects this endpoint",
 			ReconnectRequired:      true,
 			AffectedSessionClasses: []string{"connections using the changed VPN endpoint"},
 		})

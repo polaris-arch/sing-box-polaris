@@ -7,9 +7,7 @@ import (
 	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/option"
 	protocolOC "github.com/sagernet/sing-box/protocol/openconnect"
-	protocolOVPN "github.com/sagernet/sing-box/protocol/openvpn"
 )
 
 // Prepared clients own their engines and may allocate a system device during
@@ -30,8 +28,8 @@ type runtimeClientEndpointTransaction struct {
 	publish    []func()
 	handoffs   map[string]runtimeOpenConnectHandoff
 	paused     []runtimePausedOpenConnect
-	openvpn    runtimeOpenVPNSystemHandoffs
-	stopped    []*protocolOVPN.ClientEndpoint
+	system     runtimeSystemHandoffs
+	stopped    []runtimeSystemHandoffEndpoint
 	restoreErr error
 }
 
@@ -55,28 +53,6 @@ func runtimeClientEndpointParticipants(resources []*runtimeResource) []runtimePr
 	return result
 }
 
-func runtimeClientSystemDevices(endpoints []option.Endpoint) map[string]bool {
-	var devices map[string]bool
-	for i, endpoint := range endpoints {
-		var system bool
-		switch options := endpoint.Options.(type) {
-		case *option.OpenConnectEndpointOptions:
-			system = options.System
-		}
-		if system {
-			if devices == nil {
-				devices = make(map[string]bool)
-			}
-			tag := endpoint.Tag
-			if tag == "" {
-				tag = fmt.Sprint(i)
-			}
-			devices[tag] = true
-		}
-	}
-	return devices
-}
-
 func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 	// Validate every participant before any candidate is allowed to bind.
 	for _, value := range t.next {
@@ -93,7 +69,7 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 			return err
 		}
 	}
-	for _, previous := range t.openvpn.previous {
+	for _, previous := range t.system.previous {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -107,7 +83,7 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 			return err
 		}
 		var wait func(context.Context) error
-		if next, ok := value.(*protocolOVPN.ClientEndpoint); ok && t.openvpn.wait[next.Tag()] {
+		if next, ok := value.(runtimeSystemHandoffEndpoint); ok && t.system.wait[next.Tag()] {
 			wait = next.RuntimeWaitHandoff
 		}
 		if next, ok := value.(*protocolOC.Endpoint); ok {
@@ -163,14 +139,14 @@ func (t *runtimeClientEndpointTransaction) preparePublication() error {
 
 func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error {
 	var result error
-	var openVPNCloseErr error
+	var systemCloseErr error
 	closeFailed := make(map[runtimePreparedClientEndpoint]bool)
 	for _, value := range slices.Backward(t.next) {
 		if err := value.RuntimeCloseAndWait(); err != nil {
 			closeFailed[value] = true
 			result = errors.Join(result, err)
-			if _, ok := value.(*protocolOVPN.ClientEndpoint); ok {
-				openVPNCloseErr = errors.Join(openVPNCloseErr, err)
+			if _, ok := value.(runtimeSystemHandoffEndpoint); ok {
+				systemCloseErr = errors.Join(systemCloseErr, err)
 			}
 		}
 	}
@@ -185,8 +161,8 @@ func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error
 		result = errors.Join(result, handoff.restore(ctx))
 	}
 	for _, previous := range slices.Backward(t.stopped) {
-		if openVPNCloseErr != nil {
-			t.restoreErr = fmt.Errorf("OpenVPN candidate cleanup did not complete: %w", openVPNCloseErr)
+		if systemCloseErr != nil {
+			t.restoreErr = fmt.Errorf("system device candidate cleanup did not complete: %w", systemCloseErr)
 			break
 		}
 		t.restoreErr = errors.Join(t.restoreErr, previous.RuntimeRestorePhysical(ctx))
