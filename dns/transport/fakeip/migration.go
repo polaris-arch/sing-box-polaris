@@ -75,6 +75,7 @@ type RangeMigration struct {
 	done       func()
 	activation sync.Once
 	initial    *fixedPersistentPreparation
+	toggle     *familyToggle
 	mustReuse  bool // source-only selection proof; never a new namespace
 }
 
@@ -236,27 +237,32 @@ type RangeCommit struct {
 
 func (c *RangeMigration) PrepareCommit() (*RangeCommit, MigrationImpact, error) {
 	m := c.manager
-	m.mappingAccess.Lock()
+	c.lockFence()
 	if c.initial != nil && !c.initial.ready {
-		m.mappingAccess.Unlock()
+		c.unlockFence()
 		return nil, MigrationImpact{}, ErrInitialPersistentBindingRequired
 	}
 	if m.work.Sealed() || m.active != c.base || !c.state.CompareAndSwap(0, 1) {
-		m.mappingAccess.Unlock()
+		c.unlockFence()
 		return nil, MigrationImpact{}, ErrMigrationStale
 	}
 	fail := func(impact MigrationImpact, err error) (*RangeCommit, MigrationImpact, error) {
 		c.state.Store(0)
-		m.mappingAccess.Unlock()
+		c.unlockFence()
 		return nil, impact, err
 	}
 	m.protection.prune(m.now())
 	impact := m.migrationImpactLocked(c.namespace)
-	if c.namespace != c.base && (capacityBlocked(impact.IPv4) || capacityBlocked(impact.IPv6)) {
+	// A family toggle continues the same IPv4 allocator; its retained leases are not foreign.
+	if c.namespace != c.base && c.toggle == nil && (capacityBlocked(impact.IPv4) || capacityBlocked(impact.IPv6)) {
 		return fail(impact, &MigrationConflictError{Impact: impact})
 	}
 	commit := &RangeCommit{candidate: c}
-	if c.namespace != c.base && !c.base.empty && m.authority == nil {
+	if c.toggle != nil {
+		if err := c.commitFamilyToggleLocked(); err != nil {
+			return fail(impact, err)
+		}
+	} else if c.namespace != c.base && !c.base.empty && m.authority == nil {
 		// Snapshot only in-memory storage while mutation is fenced. Preparing
 		// this map does not alter live allocation or cache setters.
 		commit.authority = make(map[netip.Addr]authorityEntry)
@@ -283,6 +289,7 @@ func (c *RangeMigration) PrepareCommit() (*RangeCommit, MigrationImpact, error) 
 	}
 	// Freeze the permit against an outside abort/commit before publication.
 	if !c.permit.state.CompareAndSwap(0, 3) {
+		c.abortFamilyToggleLocked()
 		return fail(impact, ErrMigrationStale)
 	}
 	return commit, impact, nil
@@ -306,9 +313,10 @@ func (c *RangeCommit) Publish() {
 		m.active = candidate.namespace
 		m.store = candidate.namespace.store
 	}
+	candidate.publishFamilyToggleLocked()
 	candidate.permit.state.Store(1)
 	candidate.state.Store(2)
-	m.mappingAccess.Unlock()
+	candidate.unlockFence()
 	// Reclamation is deliberately outside the publication/fence operation.
 }
 
@@ -317,12 +325,13 @@ func (c *RangeCommit) Abort() {
 		return
 	}
 	candidate := c.candidate
+	candidate.abortFamilyToggleLocked()
 	candidate.permit.state.Store(2)
 	candidate.state.Store(3)
 	if candidate.namespace != candidate.base {
 		candidate.namespace.aborted = true
 	}
-	candidate.manager.mappingAccess.Unlock()
+	candidate.unlockFence()
 }
 
 func (c *RangeMigration) Abort() {
@@ -432,6 +441,9 @@ func (m *Manager) lookupLocked(address netip.Addr) (string, uint64, bool) {
 		return "", m.active.id, false
 	}
 	domain, found := m.store.Lookup(address)
+	if !found {
+		return m.retiredLeaseLocked(address)
+	}
 	return domain, m.active.id, found
 }
 

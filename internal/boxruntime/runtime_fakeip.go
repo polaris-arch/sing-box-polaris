@@ -69,6 +69,8 @@ func (s *Box) prepareRuntimeFakeIP(ctx context.Context, prepared *preparedRuntim
 		migration, err = s.runtime.fakeIP.PrepareRanges(ctx, configuration.Inet4Range.Build(netip.Prefix{}), configuration.Inet6Range.Build(netip.Prefix{}))
 		if errors.Is(err, fakeip.ErrInitialPersistentBindingRequired) && cache != nil && cache.StoreFakeIP() {
 			migration, err = s.runtime.fakeIP.PrepareInitialPersistentRanges(ctx, configuration.Inet4Range.Build(netip.Prefix{}), configuration.Inet6Range.Build(netip.Prefix{}), cache)
+		} else if errors.Is(err, fakeip.ErrPersistentMigrationRequired) && cache != nil && cache.StoreFakeIP() {
+			migration, err = s.runtime.fakeIP.PreparePersistentFamilyToggle(ctx, configuration.Inet4Range.Build(netip.Prefix{}), configuration.Inet6Range.Build(netip.Prefix{}), cache)
 		}
 	}
 	if err != nil {
@@ -220,9 +222,10 @@ func (s *Box) runtimeClientFakeIPRangeProblems(options option.Options, policy ui
 	if !persistBound {
 		return []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "dns.servers", DependencyPath: []string{"fakeip.configuration_durability"}, Message: "range migration requires the original configuration persistence owner"}}
 	}
-	// A store_fakeip allocator keeps its cache.db mappings; ranges change on restart.
+	// Both sides keep the fixed IPv4 range, so only the IPv6 range is added or
+	// removed. A store_fakeip cache keeps its IPv4 mappings in place for that.
 	cache := service.FromContext[adapter.CacheFile](s.runtime.ctx)
-	if cache != nil && cache.StoreFakeIP() {
+	if _, toggle := cache.(fakeip.PersistentFamilyStorage); cache != nil && cache.StoreFakeIP() && !toggle {
 		return []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "dns.servers", DependencyPath: []string{"fakeip.store_fakeip"}, Message: "persistent store_fakeip ranges change only on restart"}}
 	}
 	return nil

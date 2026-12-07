@@ -3,6 +3,7 @@ package cachefile
 import (
 	"bytes"
 	"context"
+	"maps"
 	"net/netip"
 	"os"
 
@@ -204,4 +205,171 @@ func (c *CacheFile) FakeIPReset() error {
 		}
 		return nil
 	})
+}
+
+// fakeIPFamilyImage is the exact pre-commit metadata and, when purged, IPv6 data.
+type fakeIPFamilyImage struct {
+	metadata []byte
+	purged   bool
+	address6 map[string][]byte
+	domain6  map[string][]byte
+}
+
+// FakeIPCommitFamilyChange writes admitted fake-IP data and the new metadata in
+// one transaction. purgeIPv6 also deletes every IPv6 mapping, including queued
+// ones. A failed transaction changes nothing and restores the queue. The undo
+// restores the exact previous metadata and IPv6 image for an aborted publication.
+func (c *CacheFile) FakeIPCommitFamilyChange(metadata *adapter.FakeIPMetadata, purgeIPv6 bool) (func() error, error) {
+	c.flushAccess.Lock()
+	defer c.flushAccess.Unlock()
+	c.pendingAccess.Lock()
+	writing := c.pending
+	c.writing = writing
+	c.pending = newPendingWrites()
+	c.pendingAccess.Unlock()
+	// The new metadata supersedes a queued one; purged IPv6 data is never written.
+	filtered := *writing
+	filtered.fakeIPMetadata = nil
+	dropped := newPendingWrites()
+	dropped.fakeIPMetadata = writing.fakeIPMetadata
+	if purgeIPv6 {
+		filtered.fakeIPDomain = make(map[netip.Addr]string, len(writing.fakeIPDomain))
+		for address, domain := range writing.fakeIPDomain {
+			if address.Is4() {
+				filtered.fakeIPDomain[address] = domain
+			} else {
+				dropped.fakeIPDomain[address] = domain
+			}
+		}
+		maps.Copy(dropped.fakeIPAddress6, writing.fakeIPAddress6)
+	}
+	var previous fakeIPFamilyImage
+	err := c.fakeIPUpdate(func(tx *bbolt.Tx) error {
+		previous = captureFakeIPFamilyImage(tx, purgeIPv6)
+		if purgeIPv6 {
+			if err := purgeFakeIP6(tx); err != nil {
+				return err
+			}
+		}
+		if err := c.writePending(tx, &filtered); err != nil {
+			return err
+		}
+		return putFakeIPMetadata(tx, metadata)
+	})
+	c.pendingAccess.Lock()
+	if err != nil {
+		c.restoreFakeIPLocked(writing)
+	}
+	c.writing = nil
+	c.pendingAccess.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return c.undoFakeIPFamilyChange(previous, dropped) }, nil
+}
+
+func (c *CacheFile) fakeIPUpdate(fn func(*bbolt.Tx) error) error {
+	// A database retained by runtime views must not take the legacy reset path.
+	if c.runtimeStrict.Load() {
+		return c.runtimeUpdate(fn)
+	}
+	return c.update(fn)
+}
+
+func isFakeIP6Key(key []byte) bool {
+	return len(key) == 16 && !bytes.Equal(key, keyMetadata)
+}
+
+func captureFakeIPFamilyImage(tx *bbolt.Tx, purgeIPv6 bool) fakeIPFamilyImage {
+	image := fakeIPFamilyImage{purged: purgeIPv6}
+	bucket := tx.Bucket(bucketFakeIP)
+	if bucket != nil {
+		image.metadata = bytes.Clone(bucket.Get(keyMetadata))
+	}
+	if !purgeIPv6 {
+		return image
+	}
+	image.address6 = make(map[string][]byte)
+	image.domain6 = make(map[string][]byte)
+	if bucket != nil {
+		_ = bucket.ForEach(func(key, value []byte) error {
+			if isFakeIP6Key(key) {
+				image.address6[string(key)] = bytes.Clone(value)
+			}
+			return nil
+		})
+	}
+	if bucket = tx.Bucket(bucketFakeIPDomain6); bucket != nil {
+		_ = bucket.ForEach(func(key, value []byte) error {
+			image.domain6[string(key)] = bytes.Clone(value)
+			return nil
+		})
+	}
+	return image
+}
+
+func purgeFakeIP6(tx *bbolt.Tx) error {
+	if bucket := tx.Bucket(bucketFakeIP); bucket != nil {
+		var keys [][]byte
+		_ = bucket.ForEach(func(key, _ []byte) error {
+			if isFakeIP6Key(key) {
+				keys = append(keys, bytes.Clone(key))
+			}
+			return nil
+		})
+		for _, key := range keys {
+			if err := bucket.Delete(key); err != nil {
+				return err
+			}
+		}
+	}
+	if tx.Bucket(bucketFakeIPDomain6) != nil {
+		return tx.DeleteBucket(bucketFakeIPDomain6)
+	}
+	return nil
+}
+
+// The restored queue is admitted only after the durable image is back, so a
+// queued IPv6 mapping can never be flushed under metadata without IPv6.
+func (c *CacheFile) undoFakeIPFamilyChange(previous fakeIPFamilyImage, dropped *pendingWrites) error {
+	c.flushAccess.Lock()
+	defer c.flushAccess.Unlock()
+	err := c.fakeIPUpdate(func(tx *bbolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+		if err != nil {
+			return err
+		}
+		if previous.metadata == nil {
+			err = bucket.Delete(keyMetadata)
+		} else {
+			err = bucket.Put(keyMetadata, previous.metadata)
+		}
+		if err != nil || !previous.purged {
+			return err
+		}
+		for key, value := range previous.address6 {
+			if err = bucket.Put([]byte(key), value); err != nil {
+				return err
+			}
+		}
+		if len(previous.domain6) == 0 {
+			return nil
+		}
+		if bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6); err != nil {
+			return err
+		}
+		for key, value := range previous.domain6 {
+			if err = bucket.Put([]byte(key), value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	c.pendingAccess.Lock()
+	c.restoreFakeIPLocked(dropped)
+	c.pendingAccess.Unlock()
+	return nil
 }

@@ -124,7 +124,7 @@ func runtimeClientFakeIPIPv6(t *testing.T, options option.Options) option.Option
 }
 
 // Same-range hot reload hands retained mappings to the next graph through the
-// one Box Manager. A store_fakeip IPv6 range switch is a restart decision.
+// one Box Manager. A store_fakeip IPv6 add/remove keeps IPv4 mappings in place.
 func TestRuntimeFakeIPHotReloadHandsOffMappingsInMemory(t *testing.T) {
 	f, options := runtimeFakeIPCleanupConstruction(t, filepath.Join(t.TempDir(), "cache.db"), nil)
 	runtimeFakeIPCleanupBox(t, f, options)
@@ -178,17 +178,44 @@ func TestRuntimeFakeIPHotReloadHandsOffMappingsInMemory(t *testing.T) {
 		t.Fatal("hot reload lost the in-memory mapping handoff", reused, err)
 	}
 	ipv6 := runtimeClientFakeIPIPv6(t, next)
-	problems := f.box.runtimeClientFakeIPRangeProblems(ipv6, 1)
-	if len(problems) != 1 || problems[0].Code != "RESTART_REQUIRED" || len(problems[0].DependencyPath) != 1 || problems[0].DependencyPath[0] != "fakeip.store_fakeip" {
-		t.Fatal("store_fakeip range switch was not a restart decision", problems)
+	if problems := f.box.runtimeClientFakeIPRangeProblems(ipv6, 1); len(problems) != 0 {
+		t.Fatal("store_fakeip IPv6 toggle was rejected", problems)
 	}
-	encoded, err = json.MarshalContext(f.ctx, ipv6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := f.box.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "actor-a", f.identity(), encoded, nil, RuntimeClientImpactPolicyExplicit)
-	if err != nil || plan.Applicable {
-		t.Fatal("store_fakeip IPv6 range switch was planned as hot reload", plan, err)
+	v6 := netip.MustParsePrefix("2001:2::/48")
+	// Add then remove IPv6 under store_fakeip; the IPv4 mapping stays in place.
+	for _, step := range []struct {
+		options option.Options
+		inet6   netip.Prefix
+	}{{ipv6, v6}, {next, netip.Prefix{}}} {
+		encoded, err = json.MarshalContext(f.ctx, step.options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := f.box.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "actor-a", f.identity(), encoded, nil, RuntimeClientImpactPolicyExplicit)
+		if err != nil || !plan.Applicable || len(plan.Errors) != 0 {
+			t.Fatal("store_fakeip IPv6 toggle was not planned as hot reload", plan, err)
+		}
+		op, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+		if err != nil || op.Active.Revision != plan.Expected.Revision+1 {
+			t.Fatal("store_fakeip IPv6 toggle not published", op, err)
+		}
+		if v4After, v6After, _ := f.box.runtime.fakeIP.RuntimeRangeIdentity(); v4After != v4 || v6After != step.inet6 {
+			t.Fatal("IPv6 toggle published the wrong ranges", v4After, v6After)
+		}
+		current, err := f.box.runtime.fakeIP.Borrow(v4, step.inet6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reused, err := current.Create("retained.example", false)
+		if err != nil || reused != address {
+			t.Fatal("IPv6 toggle lost the persistent IPv4 mapping", reused, err)
+		}
+		if step.inet6.IsValid() {
+			if added, err := current.Create("added.example", true); err != nil || !v6.Contains(added) {
+				t.Fatal("added IPv6 range does not allocate", added, err)
+			}
+		}
+		_ = current.Close()
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)

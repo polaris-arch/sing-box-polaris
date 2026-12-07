@@ -25,7 +25,8 @@ var (
 // not change the existing cursor capacity, reuse policy or cache-file format.
 // In-memory range migration uses a shared authority plus final-answer and active
 // mapping guards. A persistent store_fakeip allocator never changes ranges in
-// place; unchanged-range persistence remains the exact existing Store path.
+// place, except that PreparePersistentFamilyToggle may add or remove only the
+// IPv6 range; unchanged-range persistence remains the exact existing Store path.
 type Manager struct {
 	store            *Store
 	work             lifecycle.Work
@@ -44,6 +45,7 @@ type Manager struct {
 	nextNamespace    uint64
 	authority        map[netip.Addr]authorityEntry
 	domains          map[domainKey]netip.Addr
+	inet6Resume      netip.Addr // last IPv6 cursor of a removed store_fakeip family
 }
 
 func NewManager(ctx context.Context, logger logger.Logger, inet4Range, inet6Range netip.Prefix) (*Manager, error) {

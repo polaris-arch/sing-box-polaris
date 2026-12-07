@@ -4,13 +4,21 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net"
 	"net/netip"
+	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/experimental/cachefile"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/service"
+
+	mDNS "github.com/miekg/dns"
 )
 
 type fixedInitialCacheFixture struct {
@@ -228,5 +236,326 @@ func TestOrdinaryPrepareNeverReadsUnopenedPersistentCache(t *testing.T) {
 	}
 	if cache.snapshots != 0 || cache.resets != 0 || cache.writes != 0 {
 		t.Fatal("ordinary prepare touched unopened persistent cache")
+	}
+}
+
+var (
+	familyInet4 = netip.MustParsePrefix("198.18.0.0/15")
+	familyInet6 = netip.MustParsePrefix("2001:2::/48")
+)
+
+type familyCache struct {
+	*cachefile.CacheFile
+	scope *adapter.Scope
+}
+
+func openFamilyCache(t *testing.T, path string) *familyCache {
+	t.Helper()
+	cache := cachefile.New(context.Background(), logger.NOP(), option.CacheFileOptions{Path: path, StoreFakeIP: true})
+	scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
+	if err := cache.Start(adapter.StartStateInitialize, scope); err != nil {
+		t.Fatal(err)
+	}
+	return &familyCache{CacheFile: cache, scope: scope}
+}
+
+// crash drops queued writes and releases the file without any Close flush.
+func (c *familyCache) crash(t *testing.T) {
+	t.Helper()
+	if err := c.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// coldStart binds the persistent allocator exactly as the initial graph does.
+func coldStart(t *testing.T, cache *familyCache, inet4Range, inet6Range netip.Prefix) (*Manager, error) {
+	t.Helper()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.CacheFile](ctx, cache.CacheFile)
+	manager := NewEmptyManager(ctx, log.NewNOPFactory().Logger())
+	if err := manager.Start(); err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := manager.PrepareInitialPersistentRanges(context.Background(), inet4Range, inet6Range, cache.CacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = candidate.InitializePersistentStorage(context.Background()); err != nil {
+		candidate.Abort()
+		return nil, err
+	}
+	commit, _, err := candidate.PrepareCommit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit.Publish()
+	candidate.ActivatePersistence()
+	return manager, nil
+}
+
+func familyCreate(t *testing.T, manager *Manager, domain string, ipv6 bool) netip.Addr {
+	t.Helper()
+	inet4, inet6, _ := manager.RuntimeRangeIdentity()
+	store, err := manager.Borrow(inet4, inet6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	address, err := store.Create(domain, ipv6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return address
+}
+
+func familyLookup(manager *Manager, address netip.Addr) string {
+	domain, _ := manager.RecognitionStore().Lookup(address)
+	return domain
+}
+
+func familyToggleCommit(t *testing.T, manager *Manager, cache *familyCache, inet6Range netip.Prefix) (*RangeMigration, *RangeCommit) {
+	t.Helper()
+	candidate, err := manager.PreparePersistentFamilyToggle(context.Background(), familyInet4, inet6Range, cache.CacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, _, err := candidate.PrepareCommit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return candidate, commit
+}
+
+func familySnapshot(t *testing.T, cache *familyCache) adapter.FakeIPStorageSnapshot {
+	t.Helper()
+	snapshot, err := cache.SnapshotFakeIP(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func TestPersistentFamilyToggleAddKeepsIPv4AndSurvivesColdStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	cache := openFamilyCache(t, path)
+	manager, err := coldStart(t, cache, familyInet4, netip.Prefix{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4 := familyCreate(t, manager, "v4.example", false)
+	candidate, commit := familyToggleCommit(t, manager, cache, familyInet6)
+	commit.Publish()
+	candidate.ActivatePersistence()
+	if familyLookup(manager, v4) != "v4.example" || familyCreate(t, manager, "v4.example", false) != v4 {
+		t.Fatal("IPv4 mapping changed by IPv6 addition")
+	}
+	if next := familyCreate(t, manager, "next.example", false); next == v4 {
+		t.Fatal("IPv4 cursor restarted")
+	}
+	v6 := familyCreate(t, manager, "v6.example", true)
+	if !familyInet6.Contains(v6) || familyLookup(manager, v6) != "v6.example" {
+		t.Fatal("added IPv6 range does not allocate", v6)
+	}
+	if err = manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = cache.scope.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openFamilyCache(t, path)
+	defer reopened.scope.Close()
+	cold, err := coldStart(t, reopened, familyInet4, familyInet6)
+	if err != nil {
+		t.Fatal("cold start rejected the committed image", err)
+	}
+	defer cold.Close()
+	if familyLookup(cold, v4) != "v4.example" || familyLookup(cold, v6) != "v6.example" {
+		t.Fatal("cold start lost mappings")
+	}
+}
+
+func TestPersistentFamilyToggleRemovePurgesIPv6WithoutCrossMapping(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	cache := openFamilyCache(t, path)
+	manager, err := coldStart(t, cache, familyInet4, familyInet6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4 := familyCreate(t, manager, "v4.example", false)
+	flushed := familyCreate(t, manager, "old.example", true)
+	if err = cache.FlushFakeIP(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	queued := familyCreate(t, manager, "queued.example", true)
+	candidate, commit := familyToggleCommit(t, manager, cache, netip.Prefix{})
+	commit.Publish()
+	candidate.ActivatePersistence()
+	snapshot := familySnapshot(t, cache)
+	for address := range snapshot.Mappings {
+		if address.Is6() {
+			t.Fatal("IPv6 mapping survived removal", address)
+		}
+	}
+	if snapshot.Metadata == nil || snapshot.Metadata.Inet6Range.IsValid() || snapshot.Metadata.Inet4Range != familyInet4 || snapshot.Mappings[v4] != "v4.example" {
+		t.Fatal("removal metadata or IPv4 mapping wrong", snapshot.Metadata)
+	}
+	if _, found := cache.FakeIPLoadDomain("old.example", true); found {
+		t.Fatal("IPv6 reverse mapping survived removal")
+	}
+	if familyLookup(manager, flushed) != "" || familyLookup(manager, queued) != "" {
+		t.Fatal("unleased IPv6 address still recognized")
+	}
+	// Re-adding IPv6 resumes after the removed cursor; an old address is never reissued.
+	candidate, commit = familyToggleCommit(t, manager, cache, familyInet6)
+	commit.Publish()
+	candidate.ActivatePersistence()
+	again := familyCreate(t, manager, "old.example", true)
+	if again == flushed || again == queued || familyLookup(manager, flushed) != "" || familyLookup(manager, again) != "old.example" {
+		t.Fatal("re-added IPv6 reused a removed identity", again, flushed, queued)
+	}
+	if err = manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = cache.scope.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openFamilyCache(t, path)
+	defer reopened.scope.Close()
+	cold, err := coldStart(t, reopened, familyInet4, familyInet6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.Close()
+	if familyLookup(cold, v4) != "v4.example" || familyLookup(cold, again) != "old.example" || familyLookup(cold, flushed) != "" {
+		t.Fatal("reopened cache crossed IPv6 identities")
+	}
+}
+
+func TestPersistentFamilyToggleRetainsLeasedIPv6Answer(t *testing.T) {
+	cache := openFamilyCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	defer cache.scope.Close()
+	manager, err := coldStart(t, cache, familyInet4, familyInet6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	v6 := familyCreate(t, manager, "leased.example", true)
+	answer, err := manager.ProtectAnswer(&mDNS.Msg{Answer: []mDNS.RR{&mDNS.AAAA{
+		Hdr:  mDNS.RR_Header{Name: "leased.example.", Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 3600},
+		AAAA: net.IP(v6.AsSlice()),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer.Delivered(time.Now())
+	candidate, commit := familyToggleCommit(t, manager, cache, netip.Prefix{})
+	commit.Publish()
+	candidate.ActivatePersistence()
+	if !manager.RecognitionStore().Contains(v6) || familyLookup(manager, v6) != "leased.example" {
+		t.Fatal("leased IPv6 answer lost recognition after removal")
+	}
+}
+
+func TestPersistentFamilyToggleCommitFailureKeepsOldState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	cache := openFamilyCache(t, path)
+	manager, err := coldStart(t, cache, familyInet4, familyInet6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4 := familyCreate(t, manager, "v4.example", false)
+	v6 := familyCreate(t, manager, "v6.example", true)
+	if err = cache.FlushFakeIP(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := familySnapshot(t, cache)
+	// An empty domain fails inside the transaction, after the IPv6 purge.
+	poison := netip.MustParseAddr("198.18.0.200")
+	cache.FakeIPStoreAsync(poison, "", nil)
+	failed, err := manager.PreparePersistentFamilyToggle(context.Background(), familyInet4, netip.Prefix{}, cache.CacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = failed.PrepareCommit(); err == nil {
+		t.Fatal("failed transaction committed")
+	}
+	failed.Abort()
+	cache.FakeIPStoreAsync(poison, "repaired.example", nil)
+	after := familySnapshot(t, cache)
+	delete(after.Mappings, poison)
+	if !reflect.DeepEqual(before.Metadata, after.Metadata) || !maps.Equal(before.Mappings, after.Mappings) {
+		t.Fatal("failed commit changed the durable image")
+	}
+	if inet4, inet6, _ := manager.RuntimeRangeIdentity(); inet4 != familyInet4 || inet6 != familyInet6 || familyLookup(manager, v6) != "v6.example" || familyCreate(t, manager, "next6.example", true) == v6 {
+		t.Fatal("failed commit changed the active allocator")
+	}
+	// A committed toggle whose publication aborts restores the exact image.
+	if err = cache.FlushFakeIP(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before = familySnapshot(t, cache)
+	queued := familyCreate(t, manager, "queued.example", true)
+	candidate, commit := familyToggleCommit(t, manager, cache, netip.Prefix{})
+	commit.Abort()
+	candidate.ActivatePersistence()
+	after = familySnapshot(t, cache)
+	delete(after.Mappings, queued)
+	if after.Metadata == nil || after.Metadata.Inet6Range != familyInet6 || !maps.Equal(before.Mappings, after.Mappings) {
+		t.Fatal("aborted publication did not restore the image", after.Metadata)
+	}
+	if familyLookup(manager, v4) != "v4.example" || familyLookup(manager, v6) != "v6.example" || familyLookup(manager, queued) != "queued.example" {
+		t.Fatal("aborted publication lost base mappings")
+	}
+	if err = manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = cache.scope.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openFamilyCache(t, path)
+	defer reopened.scope.Close()
+	cold, err := coldStart(t, reopened, familyInet4, familyInet6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.Close()
+	if familyLookup(cold, v6) != "v6.example" || familyLookup(cold, queued) != "queued.example" {
+		t.Fatal("restored image lost IPv6 mappings")
+	}
+}
+
+func TestPersistentFamilyToggleCrashAfterCommitColdStarts(t *testing.T) {
+	for _, removeIPv6 := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "cache.db")
+		before6, after6 := familyInet6, netip.Prefix{}
+		if !removeIPv6 {
+			before6, after6 = after6, before6
+		}
+		cache := openFamilyCache(t, path)
+		manager, err := coldStart(t, cache, familyInet4, before6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v4 := familyCreate(t, manager, "v4.example", false)
+		if removeIPv6 {
+			familyCreate(t, manager, "v6.example", true)
+		}
+		// Process death after the transaction, before publication.
+		familyToggleCommit(t, manager, cache, after6)
+		cache.crash(t)
+		reopened := openFamilyCache(t, path)
+		cold, err := coldStart(t, reopened, familyInet4, after6)
+		if err != nil {
+			t.Fatal("cold start rejected the committed image", removeIPv6, err)
+		}
+		if familyLookup(cold, v4) != "v4.example" {
+			t.Fatal("cold start lost IPv4 mapping", removeIPv6)
+		}
+		next := familyCreate(t, cold, "next.example", false)
+		if next == v4 {
+			t.Fatal("cold start reissued an IPv4 address", removeIPv6)
+		}
+		_ = cold.Close()
+		_ = reopened.scope.Close()
 	}
 }

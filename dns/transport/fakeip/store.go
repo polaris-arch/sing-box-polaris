@@ -163,6 +163,16 @@ func (s *Store) reserveMetadata() error {
 	if s.reservedCount != 0 {
 		return nil
 	}
+	err := s.storage.FakeIPSaveMetadata(s.reservationMetadata())
+	if err != nil {
+		return E.Cause(err, "save fakeip metadata")
+	}
+	s.reservedCount = reservedAddressCount
+	return nil
+}
+
+// reservationMetadata persists cursors one full reservation block ahead.
+func (s *Store) reservationMetadata() *adapter.FakeIPMetadata {
 	metadata := &adapter.FakeIPMetadata{
 		Inet4Range:   s.inet4Range,
 		Inet6Range:   s.inet6Range,
@@ -177,10 +187,5 @@ func (s *Store) reserveMetadata() error {
 			metadata.Inet6Current = nextAddress(s.inet6Range, s.inet6Last, metadata.Inet6Current)
 		}
 	}
-	err := s.storage.FakeIPSaveMetadata(metadata)
-	if err != nil {
-		return E.Cause(err, "save fakeip metadata")
-	}
-	s.reservedCount = reservedAddressCount
-	return nil
+	return metadata
 }
