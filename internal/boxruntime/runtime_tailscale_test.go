@@ -144,9 +144,12 @@ func TestRuntimeTailscaleAndroidPlanRequiresCapacityAndApplyUsesOriginalRegistra
 	}
 	advisoryCount := len(native.validation)
 	multiplePlan, err := f.box.planRuntimeConfig(ctx, "actor-a", before, multipleContent)
+	hasCapacityImpact := slices.ContainsFunc(multiplePlan.Impacts, func(impact RuntimeImpact) bool {
+		return impact.Path == "endpoints.new-child" && impact.UpdateClass == "RESTART_REQUIRED" && impact.ReconnectRequired
+	})
 	if err != nil || multiplePlan.Applicable || len(multiplePlan.Errors) != 1 ||
-		multiplePlan.Errors[0].Code != "ANDROID_TAILSCALE_RUNTIME_CAPACITY" || len(multiplePlan.Impacts) != 1 ||
-		multiplePlan.Impacts[0].UpdateClass != "RESTART_REQUIRED" || len(native.validation) != advisoryCount || len(reservations) != 0 {
+		multiplePlan.Errors[0].Code != "ANDROID_TAILSCALE_RUNTIME_CAPACITY" || !hasCapacityImpact ||
+		len(native.validation) != advisoryCount || len(reservations) != 0 {
 		t.Fatalf("two writers entered advisory validation with one available census slot: %+v, %v", multiplePlan, err)
 	}
 	plan, apply := f.plan(t, content)
