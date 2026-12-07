@@ -142,6 +142,7 @@ func (e *Endpoint) Initialize(memoryPressure func() tun.MemoryPressure) error {
 		Context:         options.Context,
 		Logger:          options.Logger,
 		System:          options.System,
+		ExclusiveDevice: options.ExclusiveDevice,
 		StartSuspended:  options.StartSuspended,
 		Handler:         options.Handler,
 		UDPTimeout:      options.UDPTimeout,

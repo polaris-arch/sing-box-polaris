@@ -62,7 +62,9 @@ type NativeTun struct {
 func New(options Options) (Tun, error) {
 	if options.FileDescriptor == 0 {
 		return execInNetworkNamespace(options.NetNs, func() (Tun, error) {
-			return newNativeTun(options, open, netlink.LinkByName, (*NativeTun).configure)
+			return newNativeTun(options, func(name string, vnetHdr, multiQueue bool) (int, bool, error) {
+				return open(name, vnetHdr, multiQueue, options.EXP_ExclusiveDevice)
+			}, netlink.LinkByName, (*NativeTun).configure)
 		})
 	}
 	nativeTun := &NativeTun{
@@ -135,8 +137,11 @@ func init() {
 
 // A persistent device created without IFF_MULTI_QUEUE refuses the flag with EINVAL
 // (tun_set_iff), so the plain flags are retried and such a device stays single-queue.
-func open(name string, vnetHdr bool, multiQueue bool) (int, bool, error) {
+func open(name string, vnetHdr, multiQueue, exclusive bool) (int, bool, error) {
 	flags := unix.IFF_TUN | unix.IFF_NO_PI
+	if exclusive {
+		flags |= unix.IFF_TUN_EXCL
+	}
 	if vnetHdr {
 		flags |= unix.IFF_VNET_HDR
 	}

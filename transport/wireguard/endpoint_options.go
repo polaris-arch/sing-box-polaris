@@ -25,6 +25,7 @@ type EndpointOptions struct {
 
 	InterfaceFinder   control.InterfaceFinder
 	EgressPoolOptions tun.UDPEgressPoolOptions
+	ExclusiveDevice   bool
 	Dialer            N.Dialer
 	CreateDialer      func(interfaceName string) N.Dialer
 	Tag               string

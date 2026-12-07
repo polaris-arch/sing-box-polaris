@@ -1,0 +1,86 @@
+package boxruntime
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	protocolWG "github.com/sagernet/sing-box/protocol/wireguard"
+)
+
+// Build the same finite inventory in Plan and Stage. Only exact published
+// owners selected for handoff may release a name or listen port for reuse.
+func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, options []option.Endpoint, replaced map[string]bool, current, retained []*runtimeResource, initial bool) ([]*protocolWG.Endpoint, error) {
+	byTag := make(map[string]*option.WireGuardEndpointOptions)
+	var tags []string
+	for i, input := range options {
+		if input.Type != C.TypeWireGuard {
+			continue
+		}
+		config, ok := input.Options.(*option.WireGuardEndpointOptions)
+		if !ok {
+			return nil, errors.New("invalid WireGuard endpoint options")
+		}
+		tag := input.Tag
+		if tag == "" {
+			tag = fmt.Sprint(i)
+		}
+		byTag[tag] = config
+		tags = append(tags, tag)
+	}
+	allowSystem := C.IsLinux && policy == RuntimeClientImpactPolicyExplicit
+	old := runtimeWireGuardParticipants(current)
+	slices.SortFunc(old, func(a, b *protocolWG.Endpoint) int { return strings.Compare(a.Tag(), b.Tag()) })
+	priorByTag := make(map[string]*protocolWG.Endpoint)
+	var previous []*protocolWG.Endpoint
+	released := make(map[*protocolWG.Endpoint]bool)
+	for _, prior := range old {
+		system, _, _ := prior.RuntimePhysicalIdentity()
+		tag := prior.Tag()
+		next := byTag[tag]
+		priorByTag[tag] = prior
+		if next != nil && !replaced["endpoint:"+tag] {
+			continue
+		}
+		if !system && (next == nil || !next.System) {
+			continue
+		}
+		if !allowSystem || prior.RuntimeValidate() != nil {
+			return nil, runtimeEndpointRestart(tag, "system WireGuard device handoff requires restart")
+		}
+		previous = append(previous, prior)
+		released[prior] = true
+	}
+	ports := make(map[uint16]bool)
+	for _, owner := range runtimeWireGuardParticipants(retained) {
+		_, _, port := owner.RuntimePhysicalIdentity()
+		if port != 0 && !released[owner] {
+			ports[port] = true
+		}
+	}
+	for _, tag := range tags {
+		if !replaced["endpoint:"+tag] {
+			continue
+		}
+		next := byTag[tag]
+		if next.System && !initial && !allowSystem {
+			return nil, runtimeEndpointRestart(tag, "system WireGuard devices require restart")
+		}
+		if prior := priorByTag[tag]; prior != nil && !released[prior] {
+			_, oldName, _ := prior.RuntimePhysicalIdentity()
+			if oldName != next.Name {
+				return nil, runtimeEndpointRestart(tag, "WireGuard device identity changes require restart")
+			}
+		}
+		if port := next.ListenPort; port != 0 {
+			if ports[port] {
+				return nil, runtimeEndpointRestart(tag, "WireGuard fixed listen-port overlap requires restart")
+			}
+			ports[port] = true
+		}
+	}
+	return previous, nil
+}

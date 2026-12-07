@@ -225,6 +225,9 @@ func (s *Box) recordRuntimeCompensation(record *runtimePlanRecord, g *preparedRu
 	s.runtime.access.Lock()
 	defer s.runtime.access.Unlock()
 	if g.compensationError != nil {
+		if g.endpointTransaction != nil && g.endpointTransaction.restoreErr != nil {
+			record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "SYSTEM_ENDPOINT_RESTORATION_INCOMPLETE", Path: "endpoints", Message: "candidate unpublished; previous system endpoint restoration is unconfirmed"})
+		}
 		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "COMPENSATION_INCOMPLETE", Message: "candidate unpublished; log, API handoff or endpoint compensation completion is unconfirmed"})
 	}
 	if g.fakeIPCompensationError != nil {

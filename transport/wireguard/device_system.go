@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/kernelports"
+	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -92,10 +93,11 @@ func (w *systemDevice) Start() error {
 		Inet6Address: common.Filter(w.options.Address, func(it netip.Prefix) bool {
 			return it.Addr().Is6()
 		}),
-		MTU:            w.options.MTU,
-		GSO:            true,
-		InterfaceScope: true,
-		DNSMode:        tun.DNSModeDisabled,
+		MTU:                 w.options.MTU,
+		GSO:                 true,
+		InterfaceScope:      true,
+		EXP_ExclusiveDevice: w.options.ExclusiveDevice,
+		DNSMode:             tun.DNSModeDisabled,
 		Inet4RouteAddress: common.Filter(w.options.AllowedAddress, func(it netip.Prefix) bool {
 			return it.Addr().Is4()
 		}),
@@ -113,8 +115,17 @@ func (w *systemDevice) Start() error {
 		return err
 	}
 	err = tunInterface.Start()
+	if err == nil && w.options.ExclusiveDevice {
+		// A same-name handoff has a new ifindex. The bound dialer must
+		// observe it before the candidate starts accepting connections.
+		if updateErr := networkManager.UpdateInterfaces(); updateErr != nil {
+			err = E.Cause(updateErr, "refresh WireGuard interface")
+		}
+	}
 	if err != nil {
-		tunInterface.Close()
+		if closeErr := tunInterface.Close(); closeErr != nil {
+			return tls.NewRuntimeCleanupError(E.Errors(err, closeErr))
+		}
 		return err
 	}
 	ports, err := kernelports.New()

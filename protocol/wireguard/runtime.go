@@ -277,6 +277,34 @@ func (w *Endpoint) RuntimeSuspendPhysical(ctx context.Context) error {
 	})
 }
 
+// Compensation may start after the Apply context times out. Join the exact
+// previous shutdown before attempting to reopen its device and listener.
+func (w *Endpoint) RuntimeRestorePhysical(ctx context.Context) error {
+	r := w.runtime
+	r.mu.Lock()
+	pending := r.operation
+	r.mu.Unlock()
+	if pending != nil {
+		select {
+		case <-pending.done:
+			if pending.err != nil {
+				return pending.err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := w.RuntimeStagePhysical(ctx); err != nil {
+		return err
+	}
+	publication, err := PrepareRuntimeEndpointPublication([]*Endpoint{w})
+	if err != nil {
+		return err
+	}
+	publication.Publish()
+	return nil
+}
+
 func (w *Endpoint) openRuntimePhysical(p *runtimeEndpointPhysical) error {
 	raw, err := NewEndpoint(p.ctx, w.router, outbound.WrapRuntimeLogger(w.logger, p.callbacks), w.Tag(), w.runtime.options)
 	if err != nil {

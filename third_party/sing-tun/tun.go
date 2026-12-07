@@ -128,6 +128,8 @@ type Options struct {
 	// For library usages.
 	EXP_DisableDNSHijack      bool
 	EXP_ExternalConfiguration bool
+	// On Linux, require TUNSETIFF to create a new interface.
+	EXP_ExclusiveDevice bool
 
 	// Safe at every MTU: the darwin pending packet limit is derived from the utun control socket
 	// receive buffer.

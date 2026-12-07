@@ -111,13 +111,39 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 				}
 			}
 
-			requireRestart(instance.preflightRuntimeEndpoints(config, changed))
+			_, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
+			requireRestart(err)
 			instance.runtime.options = config
-			if err := instance.preflightRuntimeEndpoints(config, unchanged); err != nil {
+			if _, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, unchanged); err != nil {
 				t.Fatalf("unrelated edit should retain the system device: %v", err)
 			}
-			requireRestart(instance.preflightRuntimeEndpoints(config, changed))
-			requireRestart(instance.preflightRuntimeEndpoints(option.Options{}, unchanged))
+			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
+			requireRestart(err)
+			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, option.Options{}, unchanged)
+			requireRestart(err)
 		})
+	}
+}
+
+func TestRuntimeWireGuardSystemAdditionRequiresExplicitLinuxPolicy(t *testing.T) {
+	options := option.Options{Endpoints: []option.Endpoint{{
+		Type: C.TypeWireGuard, Tag: "wg", Options: &option.WireGuardEndpointOptions{System: true},
+	}}}
+	instance := &Box{runtime: &runtimeCoordinator{ctx: context.Background()}}
+	replacements := func([]*runtimeResource) (map[string]bool, error) {
+		return map[string]bool{"endpoint:wg": true}, nil
+	}
+	_, err := instance.preflightRuntimeEndpoints(0, options, replacements)
+	var restart *runtimeEndpointRestartRequiredError
+	if !errors.As(err, &restart) {
+		t.Fatalf("legacy clients require restart, got %v", err)
+	}
+	impacts, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, options, replacements)
+	if C.IsLinux {
+		if err != nil || len(impacts) != 0 {
+			t.Fatalf("first system device should have no old sessions to reset: %v %v", impacts, err)
+		}
+	} else if !errors.As(err, &restart) {
+		t.Fatalf("unverified platform should require restart, got %v", err)
 	}
 }

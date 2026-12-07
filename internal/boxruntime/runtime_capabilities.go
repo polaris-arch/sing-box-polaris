@@ -107,6 +107,10 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 				"Android-warm-addition-requires-typed-original-main-writer-admission", "mobile-class-reports-the-registered-V1-original-provider;digest-covers-build-inventory-only")
 			continue
 		}
+		if item.name == C.TypeWireGuard && C.IsLinux {
+			variant("endpoints", item.name, item.tag, "system-device-handoff-requires-explicit-impact-policy", "physical-identity-overlap-preflight")
+			continue
+		}
 		variant("endpoints", item.name, item.tag, "userspace-node-only", "physical-identity-overlap-preflight")
 	}
 	for _, name := range []string{C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeHosts, C.DNSTypeFakeIP, C.DNSTypeLocal, C.DNSTypeMDNS} {

@@ -395,7 +395,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		}
 		return cloneRuntimePlan(plan), nil
 	}
-	if endpointErr := s.preflightRuntimeEndpoints(options, replacementNames); endpointErr != nil {
+	if impacts, endpointErr := s.preflightRuntimeEndpoints(version, options, replacementNames); endpointErr != nil {
 		var structured interface{ RuntimePlanError() RuntimePlanError }
 		if errors.As(endpointErr, &structured) {
 			problem := structured.RuntimePlanError()
@@ -405,6 +405,8 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 			plan.Errors = []RuntimePlanError{{Code: "ENDPOINT_PREFLIGHT_FAILED", Path: "endpoints", Message: "endpoint dependencies could not be prepared safely"}}
 		}
 		return cloneRuntimePlan(plan), nil
+	} else {
+		plan.Impacts = append(plan.Impacts, impacts...)
 	}
 	if len(selectorIntents) > 0 {
 		encoded, _ := json.Marshal(selectorIntents)
