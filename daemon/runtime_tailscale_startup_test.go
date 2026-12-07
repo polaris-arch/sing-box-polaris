@@ -331,6 +331,11 @@ func TestRuntimeTailscaleStartupCohortRetainsPhysicalChildrenAcrossStrictReload(
 
 func TestRuntimeTailscaleStartupCohortChecksCapacityBeforeDetachingOldCore(t *testing.T) {
 	host, config, _ := runtimeTailscaleStartupFixture(t)
+	t.Cleanup(func() {
+		if err := host.CloseService(); err != nil {
+			t.Error(err)
+		}
+	})
 	startWithTailscaleCohort(t, host, config)
 	original := host.instance
 	host.tailscaleRetirementAccess.Lock()

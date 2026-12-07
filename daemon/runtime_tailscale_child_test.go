@@ -240,6 +240,11 @@ func TestRuntimeTailscaleNativeStrictReloadRetainsOriginalWarmParent(t *testing.
 		}
 		t.Run(name, func(t *testing.T) {
 			host, _ := retirementPureHost(t)
+			t.Cleanup(func() {
+				if err := host.CloseService(); err != nil {
+					t.Error(err)
+				}
+			})
 			platform := &nativeTailscaleClaimsFixture{owners: make(map[string]adapter.RuntimeTailscaleWriterScope)}
 			host.ctx = service.ContextWith[adapter.PlatformInterface](host.ctx, platform)
 			host.ctx = service.ContextWith[option.EndpointOptionsRegistry](host.ctx,

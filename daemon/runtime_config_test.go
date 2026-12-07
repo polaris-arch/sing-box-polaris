@@ -371,6 +371,11 @@ func TestAuthorizePoolProbeUsesAdmittedGraphAndDoesNotSelect(t *testing.T) {
 
 func TestRuntimeAttachedServicePlansWithHostOOMPolicy(t *testing.T) {
 	host, _ := retirementPureHost(t)
+	t.Cleanup(func() {
+		if err := host.CloseService(); err != nil {
+			t.Error(err)
+		}
+	})
 	observeRuntimeHostOOMKiller(host)
 	host.SetOOMKillerOptions(true, true, 50<<20)
 	ctx := ContextWithRuntimeActor(t.Context(), "local-owner")

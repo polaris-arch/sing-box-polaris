@@ -57,7 +57,8 @@ func (e *retirementTestEndpoint) RetireTailscaleStateStore(time.Time) adapter.Ta
 
 func retirementPureHost(t *testing.T) (*StartedService, *[]*retirementTestEndpoint) {
 	t.Helper()
-	t.Chdir(t.TempDir())
+	directory := t.TempDir()
+	t.Chdir(directory)
 	dnsRegistry := dns.NewTransportRegistry()
 	local.RegisterTransport(dnsRegistry)
 	endpoints := endpoint.NewRegistry()
@@ -84,7 +85,19 @@ func retirementPureHost(t *testing.T) (*StartedService, *[]*retirementTestEndpoi
 		return nil, errors.New("original partial constructor failure")
 	})
 	host := NewStartedService(ServiceOptions{Context: ctx, StrictCleanup: true, KeepDefaultLogger: true})
-	t.Cleanup(func() { host.Close() })
+	t.Cleanup(func() {
+		host.Close()
+		// Close only releases subscribers; a started instance and its cache.db
+		// belong to CloseService. Windows cannot remove the TempDir while the
+		// file is open. A failed strict cleanup keeps stable resources charged
+		// by design, so only a host without a cleanup error must release it.
+		host.lifecycleAccess.Lock()
+		cleanupErr := host.cleanupErr
+		host.lifecycleAccess.Unlock()
+		if count := openFileCount(t, filepath.Join(directory, "cache.db")); cleanupErr == nil && count != 0 {
+			t.Errorf("host left %d cache.db descriptors open; stop it with CloseService", count)
+		}
+	})
 	return host, created
 }
 
