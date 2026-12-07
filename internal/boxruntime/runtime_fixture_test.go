@@ -51,6 +51,7 @@ func (h runtimeTestPortHandler) JudgeFlow(network uint8, source, destination net
 }
 
 func (*runtimeTestPlatform) UsePlatformAutoRedirect() bool { return false }
+func (*runtimeTestPlatform) UsePlatformInterface() bool    { return false }
 
 func (*runtimeTestPlatform) Initialize(adapter.NetworkManager) error  { return nil }
 func (*runtimeTestPlatform) UsePlatformDefaultInterfaceMonitor() bool { return true }

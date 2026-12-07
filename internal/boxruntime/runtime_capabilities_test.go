@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/service"
 )
 
@@ -126,6 +127,23 @@ func TestRuntimeClientTunCapabilityReportsRegisteredMobileBridge(t *testing.T) {
 		if runtimeClientTunCapabilityClass(goos, nil) != "LOCAL_REPLACE" {
 			t.Fatal(goos, "desktop local owner report changed")
 		}
+		// A desktop platform interface or NetworkExtension takes the native
+		// path; the report must follow the same registration Plan requires.
+		if runtimeClientTunCapabilityClass(goos, bridge(1)) != "LOCAL_REPLACE" {
+			t.Fatal(goos, "registered desktop native owner not reported")
+		}
+		for name, platform := range map[string]adapter.PlatformInterface{"old SDK": &clientShapeLegacyTunPlatform{}, "unregistered or quarantined": bridge(0), "NetworkExtension without bridge": &capabilityNetworkExtensionPlatform{}} {
+			if runtimeClientTunCapabilityClass(goos, platform) != "RUNTIME_UPDATE_UNSPECIFIED" {
+				t.Fatal(goos, name, "native path reported replaceable while Plan rejects it")
+			}
+			if runtime.GOOS == goos {
+				ctx := service.ContextWith[adapter.PlatformInterface](context.Background(), platform)
+				problems := runtimeClientTunDependencyProblems(ctx, option.Options{}, option.Options{}, nil, 1)
+				if len(problems) != 1 || problems[0].DependencyPath[0] != "tun.native_fd_settings_owner" {
+					t.Fatal(goos, name, "Plan and capability disagree", problems)
+				}
+			}
+		}
 	}
 	if runtimeClientTunCapabilityClass("freebsd", bridge(1)) != "RUNTIME_UPDATE_UNSPECIFIED" {
 		t.Fatal("registration granted TUN replacement without client geometry")
@@ -150,10 +168,14 @@ func TestRuntimeClientTunCapabilityReportsRegisteredMobileBridge(t *testing.T) {
 	registered, digest := class()
 	platform.version.Store(0)
 	quarantined, quarantinedDigest := class()
-	if registered != runtimeClientTunCapabilityClass(runtime.GOOS, bridge(1)) || quarantined != runtimeClientTunCapabilityClass(runtime.GOOS, nil) {
+	if registered != runtimeClientTunCapabilityClass(runtime.GOOS, bridge(1)) || quarantined != runtimeClientTunCapabilityClass(runtime.GOOS, bridge(0)) {
 		t.Fatal("Box report ignores its registered platform", registered, quarantined)
 	}
 	if digest != quarantinedDigest || digest != (*Box)(nil).RuntimeCapabilities().ImplementationManifestDigest {
 		t.Fatal("runtime registration changed the implementation digest")
 	}
 }
+
+type capabilityNetworkExtensionPlatform struct{ runtimeTestPlatform }
+
+func (*capabilityNetworkExtensionPlatform) UnderNetworkExtension() bool { return true }
