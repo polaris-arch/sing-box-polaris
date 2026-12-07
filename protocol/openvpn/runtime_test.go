@@ -19,6 +19,7 @@ import (
 	"github.com/sagernet/sing-box/transport/device"
 	ovpn "github.com/sagernet/sing-openvpn"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 )
@@ -124,6 +125,46 @@ func TestRuntimeSystemClientDeviceConflictStopsSession(t *testing.T) {
 	err := c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{})
 	if terminal, ok := E.Cast[interface{ Terminal() bool }](err); !ok || !terminal.Terminal() || !errors.Is(err, syscall.EBUSY) {
 		t.Fatalf("device conflict left the session retrying: %v", err)
+	}
+}
+
+type refusingDialer struct{}
+
+func (refusingDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, syscall.ECONNREFUSED
+}
+
+func (refusingDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, syscall.ECONNREFUSED
+}
+
+func TestRuntimeWaitHandoffStopsAfterEveryServerFailed(t *testing.T) {
+	c := &ClientEndpoint{outboundDialer: refusingDialer{}, statusUpdated: make(chan struct{}), remotesExhausted: make(chan struct{})}
+	c.unexhaustedRemotes.Store(1)
+	client, err := ovpn.NewClient(ovpn.ClientOptions{
+		Context: context.Background(),
+		Mode:    ovpn.ModeStaticKey,
+		Transport: ovpn.ClientTransportOptions{
+			Remotes:                     []ovpn.Remote{{Host: "127.0.0.1", Port: 1194}},
+			DialContextWithAddressIndex: c.transportDialContextWithAddressIndex,
+			Protocol:                    "tcp",
+		},
+		DataChannel: ovpn.ClientDataChannelOptions{Cipher: "AES-256-CBC"},
+		StaticKey:   ovpn.Material{Content: make([]byte, 256)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.client = client
+	defer client.Close()
+	if err = client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = c.RuntimeWaitHandoff(ctx)
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("candidate kept waiting after every server failed: %v", err)
 	}
 }
 

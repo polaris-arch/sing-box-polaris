@@ -66,6 +66,9 @@ type ClientEndpoint struct {
 	terminalError  string
 	handoff        *runtimeClientHandoff
 	logical        *ClientEndpoint
+
+	unexhaustedRemotes atomic.Int32
+	remotesExhausted   chan struct{}
 }
 
 type clientState struct {
@@ -135,6 +138,8 @@ func newPhysicalClient(ctx context.Context, router adapter.Router, logger log.Co
 		return nil, err
 	}
 	clientEndpoint.state.Store(&clientState{localAddresses: clientOptions.Tunnel.LocalAddress})
+	clientEndpoint.unexhaustedRemotes.Store(int32(len(clientOptions.Transport.Remotes)))
+	clientEndpoint.remotesExhausted = make(chan struct{})
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:          ctx,
 		Options:          options.DialerOptions,
@@ -556,11 +561,11 @@ func (c *ClientEndpoint) transportDialContextWithAddressIndex(ctx context.Contex
 			return nil, lookupErr
 		}
 		if addressIndex < 0 || addressIndex >= len(destinationAddresses) {
-			return nil, ovpn.ErrRemoteAddressExhausted
+			return nil, c.remoteExhausted()
 		}
 		destination = M.SocksaddrFrom(destinationAddresses[addressIndex], destination.Port)
 	} else if addressIndex != 0 {
-		return nil, ovpn.ErrRemoteAddressExhausted
+		return nil, c.remoteExhausted()
 	}
 	connection, err := c.outboundDialer.DialContext(ctx, network, destination)
 	if err != nil {
@@ -576,6 +581,16 @@ func (c *ClientEndpoint) transportDialContextWithAddressIndex(ctx context.Contex
 	})
 	c.stateAccess.Unlock()
 	return connection, nil
+}
+
+// The client dials the next address after each failed session and moves to
+// the next remote on ErrRemoteAddressExhausted, so every remote has failed
+// once when each of them has run out of addresses.
+func (c *ClientEndpoint) remoteExhausted() error {
+	if c.unexhaustedRemotes.Add(-1) == 0 {
+		close(c.remotesExhausted)
+	}
+	return ovpn.ErrRemoteAddressExhausted
 }
 
 func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfigurationEvent) error {

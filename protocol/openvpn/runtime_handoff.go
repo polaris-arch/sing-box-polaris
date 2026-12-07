@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 // The published endpoint and its DNS transport belong to a graph resource.
@@ -46,7 +47,27 @@ func (c *ClientEndpoint) RuntimePortRetiring() <-chan struct{} {
 	return c.runtime.ctx.Done()
 }
 
+// A candidate is not published once every server has failed a session. A
+// published endpoint and a restoration keep retrying them.
 func (c *ClientEndpoint) RuntimeWaitHandoff(ctx context.Context) error {
+	exhausted := c.activePhysical().remotesExhausted
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-exhausted:
+			cancel(E.New("every server failed before the candidate was ready"))
+		case <-ctx.Done():
+		}
+	}()
+	err := c.waitHandoff(ctx)
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return err
+}
+
+func (c *ClientEndpoint) waitHandoff(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
 	active := c.activePhysical()
@@ -100,7 +121,7 @@ func (c *ClientEndpoint) RuntimeRestorePhysical(ctx context.Context) error {
 	h.scope = scope
 	h.active.Store(active)
 	if err = active.RuntimeStagePhysical(ctx); err == nil {
-		err = c.RuntimeWaitHandoff(ctx)
+		err = c.waitHandoff(ctx)
 	}
 	if err != nil {
 		return errors.Join(err, scope.Close())
