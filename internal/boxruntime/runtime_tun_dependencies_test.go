@@ -157,6 +157,18 @@ func TestRuntimeClientTunMTUReplacementRechecksCapturedPhysicalFacts(t *testing.
 	}
 	host.bridges = []string{"bridge-old"}
 	next.InterfaceName = "foreign-device"
+	problems := runtimeClientTunDependencyProblems(ctx, before, after, captured, 1)
+	if runtime.GOOS == "windows" {
+		// A valid Windows name is a classified edit: the old adapter is
+		// suspended before the new one is staged under the new name.
+		if len(problems) != 0 {
+			t.Fatal("classified Windows adapter rename not admitted", problems)
+		}
+	} else if len(problems) == 0 {
+		t.Fatal("unrecognized device identity edit admitted")
+	}
+	// No platform classifies this name, so it stays an unrecognized identity.
+	next.InterfaceName = "foreign.device"
 	if problems := runtimeClientTunDependencyProblems(ctx, before, after, captured, 1); len(problems) == 0 {
 		t.Fatal("unrecognized device identity edit admitted")
 	}
