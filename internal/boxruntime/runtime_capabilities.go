@@ -224,6 +224,9 @@ func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
 	if SupportsWindowsTailscaleV2Child() {
 		result.TailscaleHotFeatures = append(result.TailscaleHotFeatures, WindowsTailscaleV2Child)
 	}
+	if len(runtimeTailscaleHotFeatures) != 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows") {
+		result.TailscaleHotFeatures = append(result.TailscaleHotFeatures, "ts-system-interface-v1")
+	}
 	reason := func(code, path string) {
 		result.Fields = append(result.Fields, RuntimeFieldCapability{
 			Path: "runtime.instance", Variant: code,

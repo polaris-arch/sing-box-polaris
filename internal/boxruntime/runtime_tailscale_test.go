@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	protocolTS "github.com/sagernet/sing-box/protocol/tailscale"
 	"github.com/sagernet/sing/common/json"
@@ -454,6 +456,79 @@ func runtimeTailscaleRetirement(f *runtimeTestFixture, request RuntimeConfigAppl
 	return record.operation.RetirementState
 }
 
+func TestRuntimeTailscaleFixedInterfacePlanWaitsForRetiredOwner(t *testing.T) {
+	f, _, candidate := newRuntimeTailscaleHotFixture(t, false)
+	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows") &&
+		!slices.Contains(f.box.RuntimeCapabilities().TailscaleHotFeatures, "ts-system-interface-v1") {
+		t.Fatal("desktop Core does not advertise system-interface hot apply")
+	}
+	// Use a logical endpoint and the real resource catalog so Plan can check
+	// the allocation without opening a privileged system device in this test.
+	ctx := adapter.ContextWithRuntimePreparation(f.ctx)
+	id := adapter.RuntimeResourceID{Incarnation: f.identity().Incarnation, Sequence: 100_000}
+	scope := adapter.NewScope(ctx, f.box.logFactory.NewLogger("system-interface-fixture"))
+	owner, err := runtimegraph.NewResourceOwner(ctx, id, nil, scope.Close)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := owner.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Seal()
+	defer func() {
+		if hold != nil {
+			hold.Release()
+		}
+	}()
+	ctx = adapter.ContextWithRuntimeResourceSource(adapter.ContextWithConstructionScope(ctx, scope), owner)
+	prior, err := protocolTS.NewEndpoint(ctx, nil, f.box.logFactory.NewLogger("system-interface-fixture"), "prior", option.TailscaleEndpointOptions{
+		SystemInterface: true, SystemInterfaceName: "polaris-ts",
+		StateDirectory: filepath.Join(t.TempDir(), "prior"), TaildropDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.box.runtime.access.Lock()
+	f.box.runtime.catalog[id] = &runtimeResource{id: id, owner: owner, networkReady: true, components: map[string]*runtimeComponent{
+		"endpoint:prior": {endpoint: prior},
+	}}
+	f.box.runtime.access.Unlock()
+	content := func(name string) []byte {
+		var configuration option.Options
+		if err := json.UnmarshalContext(f.ctx, candidate("node"), &configuration); err != nil {
+			t.Fatal(err)
+		}
+		options := configuration.Endpoints[0].Options.(*option.TailscaleEndpointOptions)
+		options.SystemInterface, options.SystemInterfaceName = true, name
+		encoded, err := json.MarshalContext(f.ctx, configuration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	fixed := content("polaris-ts")
+	assertConflict := func() {
+		t.Helper()
+		plan, err := f.box.planRuntimeConfig(f.ctx, "actor-a", f.identity(), fixed)
+		if err != nil || plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "RESTART_REQUIRED" || plan.Errors[0].Path != "endpoints.node" || !strings.Contains(plan.Errors[0].Message, "fixed system interface") {
+			t.Fatalf("fixed interface overlap did not reject the Plan: %+v, %v", plan.Errors, err)
+		}
+	}
+	assertConflict()
+	f.plan(t, content("")) // Automatically allocated utuns do not share a fixed name.
+	owner.Seal()
+	assertConflict()
+	hold.Release()
+	hold = nil
+	waitCtx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+	defer cancel()
+	if err := owner.WaitClosed(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	f.plan(t, fixed)
+}
+
 func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing.T) {
 	t.Run("desktop", func(t *testing.T) {
 		f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
@@ -531,6 +606,7 @@ func checkRuntimeTailscaleReAdd(t *testing.T, f *runtimeTestFixture, children *r
 	if !first.constructed || first.closed() {
 		t.Fatal("hot-added Tailscale child did not commit a live physical writer")
 	}
+	waitPhysical := runtimeTailscaleLogicalEndpoint(t, f, "node").RuntimePhysicalRetirement()
 
 	removal := runtimeTailscaleApply(t, f, candidate())
 	runtimeTestWait(t, first.abortEnter, "retired Tailscale physical close")
@@ -544,6 +620,11 @@ func checkRuntimeTailscaleReAdd(t *testing.T, f *runtimeTestFixture, children *r
 		t.Fatalf("held retirement reported %q", pending)
 	}
 	runtimeTailscaleRestartRequired(t, f, candidate("node"))
+	checked, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitPhysical(checked); !errors.Is(err, context.Canceled) {
+		t.Fatalf("held physical owner was already reported as closed: %v", err)
+	}
 
 	first.open()
 	if native {
@@ -559,6 +640,9 @@ func checkRuntimeTailscaleReAdd(t *testing.T, f *runtimeTestFixture, children *r
 	waitRetryState(t, f.box.runtime, func() bool { return runtimeTailscaleRetirement(f, removal) == "DRAINED" })
 	if !first.closed() || first.request.CloseResult() != nil {
 		t.Fatal("DRAINED before the retired physical writer closed cleanly")
+	}
+	if err := waitPhysical(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	runtimeTailscaleApply(t, f, candidate("node"))
 	second := children.registration(t, 1)

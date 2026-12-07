@@ -403,6 +403,25 @@ func (t *Endpoint) RuntimeCanRetireStartupWriter() bool {
 	return ok && startup.CanRetireOriginalTailscale()
 }
 
+// RuntimePhysicalRetirement observes the original device owner without
+// closing the device or releasing another generation's attachment.
+func (t *Endpoint) RuntimePhysicalRetirement() func(context.Context) error {
+	t.runtime.mu.Lock()
+	p := t.runtime.physical
+	t.runtime.mu.Unlock()
+	return func(ctx context.Context) error {
+		if p == nil {
+			return errors.New("original physical Tailscale writer is unavailable")
+		}
+		select {
+		case <-p.closeDone:
+			return p.closeResult()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // Mark only after publishing removal. An earlier graph can still hold a
 // logical attachment to this same physical writer.
 func (t *Endpoint) RuntimeRetireNativeWriter() func(context.Context) error {

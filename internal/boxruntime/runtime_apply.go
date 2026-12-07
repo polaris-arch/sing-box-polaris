@@ -529,7 +529,7 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 	var waitErr error
 	for {
 		waitContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		waitErr = errors.Join(waitRuntimeResources(waitContext, resources), tailscale.waitNativeRetirements(waitContext))
+		waitErr = errors.Join(waitRuntimeResources(waitContext, resources), tailscale.waitWriterRetirements(waitContext))
 		timedOut := errors.Is(waitContext.Err(), context.DeadlineExceeded) && errors.Is(waitErr, context.DeadlineExceeded)
 		cancel()
 		if !timedOut {
@@ -544,7 +544,7 @@ func (s *Box) observeRuntimeRetirement(record *runtimePlanRecord, resources []*r
 			}
 		}
 		s.logger.Warn("runtime retirement still draining: retired_revision=", retiredRevision, " open=", open, "/", len(resources), " elapsed=", time.Since(started).Round(time.Second), " ", runtimeMemoryReport())
-		if !tailscale.retiringNative() {
+		if !tailscale.retiringWriters() {
 			waitErr = waitRuntimeResources(context.Background(), resources)
 			break
 		}

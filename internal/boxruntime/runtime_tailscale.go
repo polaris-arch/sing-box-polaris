@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -24,20 +25,20 @@ var runtimeTailscaleHotFeatures = []string{"ts-plan-digest-all-v1", "ts-android-
 type runtimeTailscaleEndpointTransaction struct {
 	next        []*protocolTS.Endpoint
 	retire      []*protocolTS.Endpoint
-	nativeWaits []func(context.Context) error
+	writerWaits []func(context.Context) error
 	publication *protocolTS.RuntimeEndpointPublication
 }
 
-func (t *runtimeTailscaleEndpointTransaction) retiringNative() bool {
-	return t != nil && len(t.nativeWaits) != 0
+func (t *runtimeTailscaleEndpointTransaction) retiringWriters() bool {
+	return t != nil && len(t.writerWaits) != 0
 }
 
-func (t *runtimeTailscaleEndpointTransaction) waitNativeRetirements(ctx context.Context) error {
+func (t *runtimeTailscaleEndpointTransaction) waitWriterRetirements(ctx context.Context) error {
 	if t == nil {
 		return nil
 	}
 	var err error
-	for _, wait := range t.nativeWaits {
+	for _, wait := range t.writerWaits {
 		err = errors.Join(err, wait(ctx))
 	}
 	return err
@@ -144,6 +145,37 @@ func validateRuntimeTailscaleAdditions(ctx context.Context, platform adapter.Run
 	return true, nil
 }
 
+func runtimeTailscaleFixedInterface(options option.TailscaleEndpointOptions) string {
+	if !options.SystemInterface {
+		return ""
+	}
+	// Empty names are allocated by sing-tun, including the App's macOS utuns.
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(options.SystemInterfaceName)
+	}
+	return options.SystemInterfaceName
+}
+
+// A shared rebuild keeps its current device. A new physical child may not
+// open a fixed device still owned by any published or retiring resource.
+func validateRuntimeTailscaleInterfaces(inputs []runtimeTailscaleInput, matches map[string]*protocolTS.Endpoint, retained []*protocolTS.Endpoint) error {
+	names := make(map[string]bool)
+	for _, old := range retained {
+		if name := runtimeTailscaleFixedInterface(old.RuntimePhysicalOptions()); name != "" {
+			names[name] = true
+		}
+	}
+	for _, input := range inputs {
+		if name := runtimeTailscaleFixedInterface(input.options); name != "" && matches[input.tag] == nil {
+			if names[name] {
+				return runtimeEndpointRestart(input.tag, "Tailscale fixed system interface overlap requires restart")
+			}
+			names[name] = true
+		}
+	}
+	return nil
+}
+
 func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRuntimeGraph, current, retained []*runtimeResource) (*runtimeTailscaleEndpointTransaction, error) {
 	t := &runtimeTailscaleEndpointTransaction{next: runtimeTailscaleParticipants(g.created)}
 	prior := runtimeTailscaleParticipants(current)
@@ -171,13 +203,26 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 	if err != nil {
 		return t, err
 	}
+	for _, old := range selected {
+		kept[old] = true
+	}
 	if native {
-		for _, old := range selected {
-			kept[old] = true
-		}
 		for _, old := range prior {
 			if !kept[old] {
 				t.retire = append(t.retire, old)
+			}
+		}
+	}
+	retainedEndpoints := runtimeTailscaleParticipants(retained)
+	if platform == nil {
+		if err := validateRuntimeTailscaleInterfaces(inputs, selected, retainedEndpoints); err != nil {
+			return t, err
+		}
+		for _, old := range prior {
+			if !kept[old] && old.RuntimePhysicalOptions().SystemInterface {
+				// Older generations can still share the same device after the
+				// just-removed logical resource closes.
+				t.writerWaits = append(t.writerWaits, old.RuntimePhysicalRetirement())
 			}
 		}
 	}
@@ -191,7 +236,7 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 				return t, runtimeEndpointRestart(value.Tag(), "Tailscale candidate directory identities overlap")
 			}
 		}
-		for _, old := range runtimeTailscaleParticipants(retained) {
+		for _, old := range retainedEndpoints {
 			overlap, err := runtimeTailscaleOptionsOverlap(s.runtime.ctx, value.RuntimePhysicalOptions(), old.RuntimePhysicalOptions())
 			if err != nil {
 				return t, err
@@ -269,7 +314,7 @@ func (t *runtimeTailscaleEndpointTransaction) publish() {
 	if t != nil {
 		t.publication.Publish()
 		for _, old := range t.retire {
-			t.nativeWaits = append(t.nativeWaits, old.RuntimeRetireNativeWriter())
+			t.writerWaits = append(t.writerWaits, old.RuntimeRetireNativeWriter())
 		}
 	}
 }
@@ -376,8 +421,13 @@ func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replace
 	if err != nil {
 		return err
 	}
-	if domain := adapter.TailscaleDirectoryDomainFromContext(c.ctx); platform == nil && domain.Active() {
-		if err := validateRuntimeTailscaleManagedAdditions(domain, changed, selected); err != nil {
+	if platform == nil {
+		if domain := adapter.TailscaleDirectoryDomainFromContext(c.ctx); domain.Active() {
+			if err := validateRuntimeTailscaleManagedAdditions(domain, changed, selected); err != nil {
+				return err
+			}
+		}
+		if err := validateRuntimeTailscaleInterfaces(changed, selected, runtimeTailscaleParticipants(retained)); err != nil {
 			return err
 		}
 	}

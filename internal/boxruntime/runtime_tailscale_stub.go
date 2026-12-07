@@ -17,8 +17,8 @@ func (s *Box) stageRuntimeTailscaleEndpoints(context.Context, *preparedRuntimeGr
 }
 func (t *runtimeTailscaleEndpointTransaction) preparePublication() error { return nil }
 func (t *runtimeTailscaleEndpointTransaction) publish()                  {}
-func (t *runtimeTailscaleEndpointTransaction) retiringNative() bool      { return false }
-func (t *runtimeTailscaleEndpointTransaction) waitNativeRetirements(context.Context) error {
+func (t *runtimeTailscaleEndpointTransaction) retiringWriters() bool     { return false }
+func (t *runtimeTailscaleEndpointTransaction) waitWriterRetirements(context.Context) error {
 	return nil
 }
 func (t *runtimeTailscaleEndpointTransaction) compensate() error { return nil }
