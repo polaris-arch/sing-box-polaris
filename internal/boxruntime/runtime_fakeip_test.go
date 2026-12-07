@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,7 +236,7 @@ func (c *runtimeUndoFailureCache) FakeIPCommitFamilyChange(metadata *adapter.Fak
 	return func() error { return errors.New("injected undo failure") }, nil
 }
 
-// Apply joins this publication abort error into the graph compensation
+// Apply joins this publication abort error into the graph fake-IP compensation
 // error, which makes the receipt ABORTED_DEGRADED instead of UNAPPLIED.
 func TestRuntimeFakeIPPublicationAbortReportsFailedFamilyRestore(t *testing.T) {
 	logger := log.NewNOPFactory().Logger()
@@ -285,5 +286,30 @@ func TestRuntimeFakeIPPublicationAbortReportsFailedFamilyRestore(t *testing.T) {
 	toggle.abort()
 	if inet4, inet6, _ := manager.RuntimeRangeIdentity(); inet4 != netip.MustParsePrefix("198.18.0.0/15") || inet6.IsValid() {
 		t.Fatal("aborted toggle replaced the active allocator", inet4, inet6)
+	}
+}
+
+// A fake-IP restore failure names its own owner; log, API and endpoint owners
+// keep the generic entry only when they actually failed.
+func TestRuntimeFakeIPRestoreFailureNamesFakeIPCompensation(t *testing.T) {
+	box := &Box{runtime: &runtimeCoordinator{}}
+	for _, other := range []bool{false, true} {
+		g := &preparedRuntimeGraph{fakeIPCompensationError: fakeip.ErrFamilyRestoreIncomplete}
+		if other {
+			g.compensationError = errors.New("endpoint compensation")
+		}
+		record := &runtimePlanRecord{operation: &RuntimeConfigOperation{}}
+		box.recordRuntimeCompensation(record, g)
+		problems := record.operation.Errors
+		if len(problems) != map[bool]int{false: 1, true: 2}[other] {
+			t.Fatalf("compensation owners misreported: %+v", problems)
+		}
+		last := problems[len(problems)-1]
+		if last.Code != "COMPENSATION_INCOMPLETE" || last.Path != "dns.servers" || !strings.Contains(last.Message, "fake-IP") {
+			t.Fatalf("fake-IP restore failure not attributed: %+v", last)
+		}
+		if other && (problems[0].Code != "COMPENSATION_INCOMPLETE" || problems[0].Path != "") {
+			t.Fatalf("generic compensation entry lost: %+v", problems[0])
+		}
 	}
 }

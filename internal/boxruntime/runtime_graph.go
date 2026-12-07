@@ -175,6 +175,7 @@ type preparedRuntimeGraph struct {
 	externalEffectsAttempted bool
 	compensationError        error
 	certCompensationError    error
+	fakeIPCompensationError  error
 	serviceManager           *boxService.Manager
 	endpointManager          *endpoint.Manager
 	inboundManager           *inbound.Manager
@@ -215,14 +216,20 @@ func (g *preparedRuntimeGraph) releaseConstruction() {
 }
 
 // compensationError carries log, API handoff and endpoint compensation;
-// certificate compensation keeps its own code in certCompensationError.
+// fake-IP cache restore and certificate compensation are tracked separately
+// so diagnosis points at the owner that failed.
 func (s *Box) recordRuntimeCompensation(record *runtimePlanRecord, g *preparedRuntimeGraph) {
-	if g == nil || g.compensationError == nil {
+	if g == nil || g.compensationError == nil && g.fakeIPCompensationError == nil {
 		return
 	}
 	s.runtime.access.Lock()
 	defer s.runtime.access.Unlock()
-	record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "COMPENSATION_INCOMPLETE", Message: "candidate unpublished; log, API handoff or endpoint compensation completion is unconfirmed"})
+	if g.compensationError != nil {
+		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "COMPENSATION_INCOMPLETE", Message: "candidate unpublished; log, API handoff or endpoint compensation completion is unconfirmed"})
+	}
+	if g.fakeIPCompensationError != nil {
+		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "COMPENSATION_INCOMPLETE", Path: "dns.servers", Message: "candidate unpublished; restore of the previous fake-IP cache image is unconfirmed"})
+	}
 }
 
 func (g *preparedRuntimeGraph) abort() {

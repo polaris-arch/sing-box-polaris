@@ -277,7 +277,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		var publication runtimeFakeIPPublication
 		defer func() {
 			if err := publication.abort(); err != nil {
-				prepared.compensationError = errors.Join(prepared.compensationError, err)
+				prepared.fakeIPCompensationError = errors.Join(prepared.fakeIPCompensationError, err)
 			}
 		}()
 		if prepared != nil {
@@ -503,7 +503,7 @@ func (s *Box) observeRuntimeAbort(record *runtimePlanRecord, prepared *preparedR
 	s.runtime.access.Lock()
 	defer s.runtime.access.Unlock()
 	if err == nil {
-		if prepared != nil && ((prepared.listenerRestoration != nil && !prepared.listenerRestoration.Restored) || prepared.compensationError != nil || prepared.certCompensationError != nil || prepared.externalEffectsAttempted || prepared.tunRestorationError != nil || prepared.postBindError != nil) {
+		if prepared != nil && ((prepared.listenerRestoration != nil && !prepared.listenerRestoration.Restored) || prepared.compensationError != nil || prepared.certCompensationError != nil || prepared.fakeIPCompensationError != nil || prepared.externalEffectsAttempted || prepared.tunRestorationError != nil || prepared.postBindError != nil) {
 			record.operation.State = "ABORTED_DEGRADED"
 		} else {
 			record.operation.State = "ABORTED_UNAPPLIED"

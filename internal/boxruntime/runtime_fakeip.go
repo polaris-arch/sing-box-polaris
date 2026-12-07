@@ -89,7 +89,7 @@ func (g *preparedRuntimeGraph) fenceRuntimeFakeIP(contexts ...context.Context) (
 	}
 	commit, _, err := g.fakeIPMigration.PrepareCommit()
 	if errors.Is(err, fakeip.ErrFamilyRestoreIncomplete) {
-		g.compensationError = errors.Join(g.compensationError, err)
+		g.fakeIPCompensationError = errors.Join(g.fakeIPCompensationError, err)
 	}
 	return commit, err
 }
