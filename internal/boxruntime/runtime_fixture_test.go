@@ -22,6 +22,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
@@ -207,6 +208,7 @@ func newRuntimeTestConstruction(t *testing.T, content []byte, constructorHook fu
 	dnsTransports := dns.NewTransportRegistry()
 	transport.RegisterUDP(dnsTransports)
 	transport.RegisterTCP(dnsTransports)
+	local.RegisterTransport(dnsTransports)
 	ctx := Context(context.Background(), inbound.NewRegistry(), outbounds, endpoint.NewRegistry(), dnsTransports, boxService.NewRegistry(), boxCertificate.NewRegistry())
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, &runtimeTestPlatform{})
 	f.ctx = ctx

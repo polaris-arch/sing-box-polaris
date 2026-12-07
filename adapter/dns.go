@@ -78,6 +78,11 @@ type DNSTransportWithPreferredDomain interface {
 	PreferredDomain(domain string) bool
 }
 
+type DNSTransportWithNeighborLookup interface {
+	DNSTransport
+	LookupNeighbor(ctx context.Context, domain string) []netip.Addr
+}
+
 type DNSTransportWithConfiguration interface {
 	DNSTransport
 	ServerAddresses() []netip.Addr

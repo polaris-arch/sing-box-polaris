@@ -183,7 +183,10 @@ func collectDNSRuleReferences(rules []option.DNSRule, mode string, outbounds *[]
 			final = true
 		case C.RuleActionTypeEvaluate:
 			*transports = append(*transports, action.EvaluateOptions.Server)
-		case C.RuleActionTypeRespond, C.RuleActionTypeReject, C.RuleActionTypePredefined:
+		case C.RuleActionTypePredefined:
+			*transports = append(*transports, action.PredefinedOptions.NeighborServer)
+			final = true
+		case C.RuleActionTypeRespond, C.RuleActionTypeReject:
 			final = true
 		}
 		if final && match == staticMatchAlways {

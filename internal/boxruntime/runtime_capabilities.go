@@ -52,6 +52,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 	for _, path := range []string{"route.find_neighbor", "route.dhcp_lease_files"} {
 		add(path, "native-neighbor-and-lease-reader-v1", "LOCAL_REPLACE", "client-impact-policy=1", "Linux-or-Darwin-desktop-native-reader", "absolute-clean-bounded-lease-files", "fresh-private-sample-required", "one-second-refresh; native-I/O-joined-before-close", "new-platform-subscription-without-independent-owner-unavailable")
 	}
+	add("dns.rules", "predefined-neighbor-server-v1", "LOCAL_REPLACE", "single-neighbor-snapshot", "same-query-type-only", "no-upstream-or-cache")
 	for _, path := range []string{"route.rules.wifi_ssid", "route.rules.wifi_bssid", "dns.rules.wifi_ssid", "dns.rules.wifi_bssid"} {
 		add(path, "graph-owned-wifi-reader-v1", "LOCAL_REPLACE", "client-impact-policy=1", "Linux-or-Windows-native-reader-or-existing-platform-getter", "fresh-private-read", "one-second-refresh; native-I/O-joined-before-close", "no-new-platform-permission")
 	}

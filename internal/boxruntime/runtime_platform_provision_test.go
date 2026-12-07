@@ -4,7 +4,9 @@ import (
 	"context"
 	stdjson "encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -347,11 +349,35 @@ func TestRuntimeFirstNeighborDHCPPublicApplyCapturesRealLeaseSample(t *testing.T
 	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "provision.test"), nil)
 	f.start(t)
 	path := filepath.Join(t.TempDir(), "dnsmasq.leases")
-	if err := os.WriteFile(path, []byte("0 02:00:00:00:00:01 192.0.2.7 first-host *\n"), 0o600); err != nil {
+	initialLeases := "0 02:00:00:00:00:01 192.0.2.7 first-host *\n" +
+		"0 02:00:00:00:00:02 2001:db8::7 v6-host *\n"
+	if err := os.WriteFile(path, []byte(initialLeases), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	paths, _ := stdjson.Marshal([]string{path})
 	content := runtimeProvisionCandidate(t, map[string]stdjson.RawMessage{"find_neighbor": []byte("true"), "dhcp_lease_files": paths})
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	var configuration map[string]stdjson.RawMessage
+	if err := stdjson.Unmarshal(content, &configuration); err != nil {
+		t.Fatal(err)
+	}
+	configuration["dns"] = []byte(fmt.Sprintf(`{
+		"servers":[
+			{"type":"udp","tag":"resolver","server":"127.0.0.1","server_port":%d},
+			{"type":"local","tag":"dns-local","neighbor_domain":[".",".lan"]}
+		],
+		"rules":[{"domain_suffix":["lan","internal"],"domain_regex":["^[^.]+\\.?$"],
+			"action":"predefined","rcode":"SERVFAIL","neighbor_server":"dns-local"}],
+		"final":"resolver"
+	}`, upstream.LocalAddr().(*net.UDPAddr).Port))
+	content, err = stdjson.Marshal(configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, request := runtimeClientPlan(t, f, content)
 	operation, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", request)
 	if err != nil || operation.Active.Revision != request.Expected.Revision+1 {
@@ -365,6 +391,42 @@ func TestRuntimeFirstNeighborDHCPPublicApplyCapturesRealLeaseSample(t *testing.T
 	if name, ok := resolver.LookupHostname(address); !ok || name != "first-host" {
 		t.Fatal("initial DHCP sample absent", name, ok)
 	}
+	checkDNS := func(domain string, qtype uint16, rcode int, answer string) {
+		t.Helper()
+		lease, err := f.box.runtime.store.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		query := new(mdns.Msg).SetQuestion(domain, qtype)
+		reply, err := lease.View().(*runtimeView).DNSRouter().Exchange(runtimeTestContext(t), query, adapter.DNSQueryOptions{})
+		if err != nil || reply == nil || reply.Rcode != rcode {
+			t.Fatalf("%s type %d: response %v, error %v", domain, qtype, reply, err)
+		}
+		if answer == "" {
+			if len(reply.Answer) != 0 {
+				t.Fatalf("%s type %d: unexpected answers %v", domain, qtype, reply.Answer)
+			}
+		} else {
+			if len(reply.Answer) != 1 {
+				t.Fatalf("%s type %d: answers %v", domain, qtype, reply.Answer)
+			}
+			addresses := adapter.AppendDNSRecordAddresses(nil, reply.Answer[0])
+			if reply.Answer[0].Header().Ttl != 0 || reply.Answer[0].Header().Rrtype != qtype ||
+				len(addresses) != 1 || addresses[0].String() != answer {
+				t.Fatalf("%s type %d: answers %v", domain, qtype, reply.Answer)
+			}
+		}
+		t.Logf("%s type %d: %s %v", domain, qtype, mdns.RcodeToString[reply.Rcode], reply.Answer)
+	}
+	checkDNS("first-host.", mdns.TypeA, mdns.RcodeSuccess, "192.0.2.7")
+	checkDNS("first-host.lan.", mdns.TypeA, mdns.RcodeSuccess, "192.0.2.7")
+	checkDNS("first-host.lan.", mdns.TypeAAAA, mdns.RcodeServerFailure, "")
+	checkDNS("v6-host.lan.", mdns.TypeAAAA, mdns.RcodeSuccess, "2001:db8::7")
+	checkDNS("v6-host.lan.", mdns.TypeA, mdns.RcodeServerFailure, "")
+	checkDNS("first-host.lan.", mdns.TypeTXT, mdns.RcodeServerFailure, "")
+	checkDNS("first-host.internal.", mdns.TypeA, mdns.RcodeServerFailure, "")
+	checkDNS("missing.", mdns.TypeA, mdns.RcodeServerFailure, "")
 	if err := os.WriteFile(path, []byte("0 02:00:00:00:00:01 192.0.2.7 second-host *\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -377,4 +439,14 @@ func TestRuntimeFirstNeighborDHCPPublicApplyCapturesRealLeaseSample(t *testing.T
 	if name, ok := resolver.LookupHostname(address); !ok || name != "second-host" {
 		t.Fatal("refresh used the old callback cache", name, ok)
 	}
+	checkDNS("first-host.", mdns.TypeA, mdns.RcodeServerFailure, "")
+	checkDNS("second-host.lan.", mdns.TypeA, mdns.RcodeSuccess, "192.0.2.7")
+	if err := upstream.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	packet := make([]byte, 512)
+	if _, _, err := upstream.ReadFromUDP(packet); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("LAN guard sent a packet to the default upstream", err)
+	}
+	t.Logf("no packet reached the default UDP upstream after revision %d", operation.Active.Revision)
 }

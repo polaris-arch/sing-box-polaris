@@ -316,10 +316,11 @@ type RouteActionResolve struct {
 }
 
 type DNSRouteActionPredefined struct {
-	Rcode  *DNSRCode                            `json:"rcode,omitempty"`
-	Answer badoption.Listable[DNSRecordOptions] `json:"answer,omitempty"`
-	Ns     badoption.Listable[DNSRecordOptions] `json:"ns,omitempty"`
-	Extra  badoption.Listable[DNSRecordOptions] `json:"extra,omitempty"`
+	NeighborServer string                               `json:"neighbor_server,omitempty" reference:"dns_server"`
+	Rcode          *DNSRCode                            `json:"rcode,omitempty"`
+	Answer         badoption.Listable[DNSRecordOptions] `json:"answer,omitempty"`
+	Ns             badoption.Listable[DNSRecordOptions] `json:"ns,omitempty"`
+	Extra          badoption.Listable[DNSRecordOptions] `json:"extra,omitempty"`
 }
 
 type actionVariant struct {

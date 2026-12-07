@@ -149,10 +149,11 @@ func NewDNSRuleAction(logger logger.ContextLogger, action option.DNSRuleAction) 
 		}
 	case C.RuleActionTypePredefined:
 		return &RuleActionPredefined{
-			Rcode:  action.PredefinedOptions.Rcode.Build(),
-			Answer: common.Map(action.PredefinedOptions.Answer, option.DNSRecordOptions.Build),
-			Ns:     common.Map(action.PredefinedOptions.Ns, option.DNSRecordOptions.Build),
-			Extra:  common.Map(action.PredefinedOptions.Extra, option.DNSRecordOptions.Build),
+			NeighborServer: action.PredefinedOptions.NeighborServer,
+			Rcode:          action.PredefinedOptions.Rcode.Build(),
+			Answer:         common.Map(action.PredefinedOptions.Answer, option.DNSRecordOptions.Build),
+			Ns:             common.Map(action.PredefinedOptions.Ns, option.DNSRecordOptions.Build),
+			Extra:          common.Map(action.PredefinedOptions.Extra, option.DNSRecordOptions.Build),
 		}
 	default:
 		panic(F.ToString("unknown rule action: ", action.Action))
@@ -562,10 +563,11 @@ func (r *RuleActionResolve) String() string {
 }
 
 type RuleActionPredefined struct {
-	Rcode  int
-	Answer []dns.RR
-	Ns     []dns.RR
-	Extra  []dns.RR
+	NeighborServer string
+	Rcode          int
+	Answer         []dns.RR
+	Ns             []dns.RR
+	Extra          []dns.RR
 
 	NetworkCanaryFallback     bool
 	NetworkCanarySSIDFallback bool
@@ -577,6 +579,9 @@ func (r *RuleActionPredefined) Type() string {
 
 func (r *RuleActionPredefined) String() string {
 	var options []string
+	if r.NeighborServer != "" {
+		options = append(options, "neighbor-server="+r.NeighborServer)
+	}
 	options = append(options, dns.RcodeToString[r.Rcode])
 	options = append(options, common.Map(r.Answer, dns.RR.String)...)
 	options = append(options, common.Map(r.Ns, dns.RR.String)...)

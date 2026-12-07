@@ -842,7 +842,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 				return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
 			}
 			return exchangeWithRulesResult{
-				response: predefinedDNSResponse(action, message, metadata),
+				response: r.predefinedDNSResponse(ctx, action, message, metadata),
 			}, nil
 		}
 	}
@@ -1025,7 +1025,7 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 			}
 		case *R.RuleActionPredefined:
 			return exchangeWithRulesResult{
-				response: action.Response(message),
+				response: r.predefinedDNSResponse(ctx, action, message, nil),
 			}, nil, true
 		}
 	}
@@ -1334,8 +1334,35 @@ func echPublicName(record *mDNS.HTTPS) string {
 	return ""
 }
 
-func predefinedDNSResponse(action *R.RuleActionPredefined, message *mDNS.Msg, metadata *adapter.InboundContext) *mDNS.Msg {
+func (r *Router) lookupPredefinedNeighbor(ctx context.Context, server string, domain string) []netip.Addr {
+	if server == "" {
+		return nil
+	}
+	transport, _ := r.transports(ctx).Transport(server)
+	neighbor, ok := transport.(adapter.DNSTransportWithNeighborLookup)
+	if !ok {
+		return nil
+	}
+	return neighbor.LookupNeighbor(ctx, domain)
+}
+
+func (r *Router) predefinedDNSResponse(ctx context.Context, action *R.RuleActionPredefined, message *mDNS.Msg, metadata *adapter.InboundContext) *mDNS.Msg {
+	question := message.Question[0]
+	if question.Qclass == mDNS.ClassINET && (question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA) {
+		addresses := r.lookupPredefinedNeighbor(ctx, action.NeighborServer, question.Name)
+		if len(addresses) > 0 {
+			// Each query observes the current local snapshot. A different
+			// address family must not replace the original fallback.
+			response := FixedResponse(message.Id, question, addresses, 0)
+			if len(response.Answer) > 0 {
+				return response
+			}
+		}
+	}
 	response := action.Response(message)
+	if metadata == nil {
+		return response
+	}
 	if action.NetworkCanaryFallback && metadata.NetworkCanaryDNSUnconfirmed {
 		response.Rcode = mDNS.RcodeServerFailure
 	}
@@ -1371,7 +1398,7 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 					return nil, nil, R.ErrDrop
 				}
 			case *R.RuleActionPredefined:
-				return predefinedDNSResponse(action, message, exchangeCtx.metadata), nil, nil
+				return r.predefinedDNSResponse(ctx, action, message, exchangeCtx.metadata), nil, nil
 			}
 		}
 		responseCheck := addressLimitResponseCheck(rule, exchangeCtx.metadata)
@@ -1592,6 +1619,22 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 					return nil, &R.RejectedError{Cause: action.Error(ctx)}
 				case *R.RuleActionPredefined:
 					responseAddrs = nil
+					addresses := r.lookupPredefinedNeighbor(dnsCtx, action.NeighborServer, domain)
+					if len(addresses) > 0 {
+						strategy := r.resolveLookupStrategy(dnsOptions)
+						switch strategy {
+						case C.DomainStrategyIPv4Only:
+							responseAddrs = filterAddressesByQueryType(addresses, mDNS.TypeA)
+						case C.DomainStrategyIPv6Only:
+							responseAddrs = filterAddressesByQueryType(addresses, mDNS.TypeAAAA)
+						default:
+							responseAddrs = sortAddresses(filterAddressesByQueryType(addresses, mDNS.TypeA), filterAddressesByQueryType(addresses, mDNS.TypeAAAA), strategy)
+						}
+						if len(responseAddrs) > 0 {
+							err = nil
+							goto response
+						}
+					}
 					if action.Rcode != mDNS.RcodeSuccess {
 						err = RcodeError(action.Rcode)
 					} else {
@@ -1944,6 +1987,11 @@ func validateRuleActionServers(rules []option.DNSRule, transportManager adapter.
 		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate && transport.Type() == C.DNSTypeFakeIP {
 			return E.New("dns rule[", i, "]: evaluate action cannot use fakeip server: ", server)
 		}
+		if dnsRuleActionType(rule) == C.RuleActionTypePredefined {
+			if _, ok := transport.(adapter.DNSTransportWithNeighborLookup); !ok {
+				return E.New("dns rule[", i, "]: server has no local neighbor lookup: ", server)
+			}
+		}
 	}
 	return nil
 }
@@ -2057,19 +2105,20 @@ func dnsRuleActionType(rule option.DNSRule) string {
 }
 
 func dnsRuleActionServer(rule option.DNSRule) string {
+	var action option.DNSRuleAction
 	switch rule.Type {
 	case "", C.RuleTypeDefault:
-		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate {
-			return rule.DefaultOptions.EvaluateOptions.Server
-		}
-		return rule.DefaultOptions.RouteOptions.Server
+		action = rule.DefaultOptions.DNSRuleAction
 	case C.RuleTypeLogical:
-		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate {
-			return rule.LogicalOptions.EvaluateOptions.Server
-		}
-		return rule.LogicalOptions.RouteOptions.Server
+		action = rule.LogicalOptions.DNSRuleAction
+	}
+	switch action.Action {
+	case C.RuleActionTypeEvaluate:
+		return action.EvaluateOptions.Server
+	case C.RuleActionTypePredefined:
+		return action.PredefinedOptions.NeighborServer
 	default:
-		return ""
+		return action.RouteOptions.Server
 	}
 }
 
