@@ -604,7 +604,13 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 		err = c.device.Start()
 		if err != nil {
 			c.stateAccess.Unlock()
-			return E.Cause(err, "start device")
+			err = E.Cause(err, "start device")
+			if C.IsLinux && c.system && c.runtime != nil {
+				// Another owner holds the exclusive device name; reconnecting
+				// cannot release it, so the session must not retry.
+				return terminalDeviceError{err}
+			}
+			return err
 		}
 		c.deviceStarted = true
 		if C.IsLinux && c.system && c.runtime != nil {
@@ -656,6 +662,12 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 	}
 	return nil
 }
+
+// sing-openvpn stops reconnecting on session errors that report Terminal.
+type terminalDeviceError struct{ error }
+
+func (e terminalDeviceError) Unwrap() error { return e.error }
+func (terminalDeviceError) Terminal() bool  { return true }
 
 func (c *ClientEndpoint) updateState(update func(state *clientState)) {
 	newState := *c.state.Load()

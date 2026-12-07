@@ -7,13 +7,18 @@ import (
 	"net"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/tls"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/transport/device"
+	ovpn "github.com/sagernet/sing-openvpn"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 )
@@ -97,6 +102,25 @@ func TestRuntimeClientPortRetiresWithActivePhysical(t *testing.T) {
 	case <-logical.RuntimePortRetiring():
 		t.Fatal("restored physical client inherited the retired return path")
 	default:
+	}
+}
+
+type startFailureDevice struct{ device.Device }
+
+func (startFailureDevice) UpdateConfiguration(device.Configuration) error { return nil }
+func (startFailureDevice) Start() error                                   { return syscall.EBUSY }
+
+func TestRuntimeSystemClientDeviceConflictStopsSession(t *testing.T) {
+	if !C.IsLinux {
+		t.Skip("exclusive system devices are Linux-only")
+	}
+	r := fixtureRuntimeClient()
+	defer r.close()
+	c := &ClientEndpoint{endpointBase: endpointBase{logger: log.NewNOPFactory().Logger(), system: true, runtime: r}, device: startFailureDevice{}, statusUpdated: make(chan struct{})}
+	c.state.Store(&clientState{})
+	err := c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{})
+	if terminal, ok := E.Cast[interface{ Terminal() bool }](err); !ok || !terminal.Terminal() || !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("device conflict left the session retrying: %v", err)
 	}
 }
 
