@@ -633,3 +633,25 @@ func TestMasqueProbePauseJoinsBlockedSessionSetup(t *testing.T) {
 		t.Fatalf("successor after setup close = %v", err)
 	}
 }
+
+func TestRuntimeClientPortRetiresWithActivePhysical(t *testing.T) {
+	first, second := fixtureRuntimeClient(), fixtureRuntimeClient()
+	defer second.close()
+	logical := &ClientEndpoint{runtime: first, handoff: &runtimeClientHandoff{}}
+	retiring := logical.RuntimePortRetiring()
+	_ = first.close()
+	select {
+	case <-retiring:
+	default:
+		t.Fatal("closed physical client kept its return path")
+	}
+	if err := logical.DetachReturn(nil); err != nil {
+		t.Fatal("detaching from the closed physical client failed:", err)
+	}
+	logical.handoff.active.Store(&ClientEndpoint{runtime: second})
+	select {
+	case <-logical.RuntimePortRetiring():
+		t.Fatal("restored physical client inherited the retired return path")
+	default:
+	}
+}

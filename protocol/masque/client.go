@@ -60,6 +60,7 @@ type ClientEndpoint struct {
 	stateAccess   sync.Mutex
 	deviceStarted bool
 	state         atomic.Pointer[clientState]
+	handoff       *runtimeClientHandoff
 }
 
 type clientState struct {
@@ -69,6 +70,24 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEClientEndpointOptions) (adapter.Endpoint, error) {
+	client, err := newPhysicalClient(ctx, router, logger, tag, options)
+	if err != nil {
+		return nil, err
+	}
+	if C.IsLinux && client.runtime != nil {
+		client.handoff = &runtimeClientHandoff{
+			open: func(ctx context.Context) (*ClientEndpoint, error) {
+				return newPhysicalClient(ctx, router, logger, tag, options)
+			},
+		}
+		if err := adapter.DeferConstructionCleanup(ctx, client.RuntimeCloseAndWait); err != nil {
+			return nil, err
+		}
+	}
+	return client, nil
+}
+
+func newPhysicalClient(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEClientEndpointOptions) (*ClientEndpoint, error) {
 	if options.MTU == 0 {
 		options.MTU = masque.DefaultMTU
 	}
@@ -102,7 +121,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		scopedProbes: options.OnDemand && !options.System,
 	}
 	clientEndpoint.state.Store(&clientState{})
-	if err := clientEndpoint.initializeRuntime(ctx, options.System); err != nil {
+	if err := clientEndpoint.initializeRuntime(ctx); err != nil {
 		return nil, err
 	}
 	logger = clientEndpoint.logger
@@ -147,6 +166,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 
 	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), nil)
+	// A runtime handoff must not attach to a same-named device of another owner.
+	clientEndpoint.deviceOptions.ExclusiveDevice = C.IsLinux && clientEndpoint.runtime != nil
 	nativeContext := ctx
 	if clientEndpoint.runtime != nil {
 		var release func()
@@ -226,6 +247,11 @@ func (c *ClientEndpoint) UpdateConfiguration(configuration masque.Configuration)
 			return E.Cause(err, "start device")
 		}
 		c.deviceStarted = true
+		if C.IsLinux && c.system && c.runtime != nil {
+			if err := c.network.UpdateInterfaces(); err != nil {
+				return E.Cause(err, "refresh system endpoint interface")
+			}
+		}
 	}
 	if !slices.Equal(c.state.Load().localAddresses, configuration.Address) {
 		c.logger.Info("assigned ", strings.Join(common.Map(configuration.Address, netip.Prefix.String), " "))
@@ -286,6 +312,7 @@ func (c *ClientEndpoint) FrontHeadroom() int {
 }
 
 func (c *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -301,6 +328,7 @@ func (c *ClientEndpoint) OnDemand() bool {
 }
 
 func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -344,6 +372,7 @@ func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) ad
 }
 
 func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -355,6 +384,7 @@ func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
 }
 
 func (c *ClientEndpoint) PortMTU() uint32 {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -373,6 +403,7 @@ func (c *ClientEndpoint) UpstreamPort() any {
 }
 
 func (c *ClientEndpoint) AttachReturn(returnPath tun.Return) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -384,10 +415,12 @@ func (c *ClientEndpoint) AttachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
-			return err
+			// Only an open client accepts a return path; a closed client took it down with its device.
+			return nil
 		}
 		defer leave()
 	}
@@ -395,6 +428,7 @@ func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	c = c.activePhysical()
 	if c.runtime != nil && !c.runtime.ingress.Load() {
 		return tun.FlowVerdict{Action: tun.ActionDrop}
 	}
@@ -437,6 +471,7 @@ func (c *ClientEndpoint) NewDNSPacketEx(ctx context.Context, payload []byte, sou
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -524,6 +559,7 @@ func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.Packe
 }
 
 func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	c = c.activePhysical()
 	if c.runtime == nil {
 		return c.dialContext(ctx, network, destination)
 	}
@@ -571,6 +607,7 @@ func (c *ClientEndpoint) dialContext(ctx context.Context, network string, destin
 }
 
 func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	c = c.activePhysical()
 	if c.runtime == nil {
 		return c.listenPacketWithDestination(ctx, destination)
 	}
@@ -636,6 +673,7 @@ func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksad
 }
 
 func (c *ClientEndpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
@@ -647,6 +685,7 @@ func (c *ClientEndpoint) PreferredDomain(metadata *adapter.InboundContext, domai
 }
 
 func (c *ClientEndpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
+	c = c.activePhysical()
 	if c.runtime != nil {
 		leave, err := c.runtime.acquire()
 		if err != nil {
