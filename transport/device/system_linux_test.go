@@ -140,7 +140,7 @@ func TestSystemDeviceRepliesPassReversePathFilter(t *testing.T) {
 	if os.Getenv("SING_BOX_TUN_NETNS_TEST") == "" || os.Geteuid() != 0 {
 		t.Skip("requires SING_BOX_TUN_NETNS_TEST=1 as root in an isolated network namespace")
 	}
-	uplink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "uplink0"}}
+	uplink := &netlink.Dummy{Name: "uplink0"}
 	if err := netlink.LinkAdd(uplink); err != nil {
 		t.Fatal(err)
 	}
