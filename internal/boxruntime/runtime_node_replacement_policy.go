@@ -48,12 +48,6 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 		if !replaced[name] {
 			continue
 		}
-		switch value := node.Options.(type) {
-		case *option.MASQUEClientEndpointOptions:
-			if value.System {
-				add(fmt.Sprintf("endpoints[%d]", index), "system", "system device handoff requires restart")
-			}
-		}
 		if node.Type != C.TypeOpenConnect {
 			continue
 		}

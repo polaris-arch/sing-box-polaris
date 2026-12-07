@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/service"
 )
@@ -41,6 +43,22 @@ func TestRuntimeCapabilitiesKeepAppReadContract(t *testing.T) {
 	last := legacy.Fields[len(legacy.Fields)-1]
 	if legacy.Enabled || legacy.ImplementationManifestDigest != capability.ImplementationManifestDigest || last.Path != "runtime.instance" || last.Variant != "PENDING_ADAPTER" || !reflect.DeepEqual(last.Conditions, []string{"services"}) {
 		t.Fatalf("missing precise legacy reason: %+v", last)
+	}
+}
+
+func TestRuntimeCapabilitiesReportSystemDeviceHandoff(t *testing.T) {
+	want := "userspace-node-only"
+	if C.IsLinux {
+		want = "system-device-handoff-requires-explicit-impact-policy"
+	}
+	fields := (*Box)(nil).RuntimeCapabilities().Fields
+	for _, name := range []string{C.TypeWireGuard, C.TypeOpenVPNClient, C.TypeOpenConnect, C.TypeMASQUEClient} {
+		index := slices.IndexFunc(fields, func(field RuntimeFieldCapability) bool {
+			return field.Path == "endpoints" && field.Variant == name
+		})
+		if index < 0 || !slices.Contains(fields[index].Conditions, want) {
+			t.Fatalf("%s lacks %s", name, want)
+		}
 	}
 }
 
