@@ -83,9 +83,6 @@ func (w *Endpoint) initializeRuntime(options option.WireGuardEndpointOptions) er
 	if _, ok := any((*device.Device)(nil)).(interface{ RuntimeEndpointCompletion() }); !ok {
 		return errors.New("WireGuard native endpoint completion adapter is not selected")
 	}
-	if options.System {
-		return errors.New("WireGuard system device requires restart")
-	}
 	source, ok := adapter.RuntimeResourceSourceFromContext(w.ctx)
 	if !ok {
 		return errors.New("WireGuard runtime owner missing")

@@ -13,8 +13,8 @@ import (
 	"github.com/sagernet/sing/common"
 )
 
-// This transaction owns only newly constructed userspace children. Old children
-// remain runnable until normal graph retirement; no daily edit resets them.
+// This transaction owns newly constructed children. A system WireGuard child
+// can be staged only at startup. Unchanged children stay with their graph owner.
 type runtimeEndpointTransaction struct {
 	clients     runtimeClientEndpointTransaction
 	tailscale   *runtimeTailscaleEndpointTransaction
@@ -101,7 +101,7 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 			return t, err
 		}
 		system, name, port := value.RuntimePhysicalIdentity()
-		if system {
+		if system && !g.initial {
 			return t, runtimeEndpointRestart(value.Tag(), "system WireGuard devices require restart")
 		}
 		if prior := byTag[value.Tag()]; prior != nil {
@@ -209,9 +209,6 @@ func (s *Box) preflightRuntimeEndpoints(options option.Options, replacementNames
 			}
 		}
 	}
-	if !hasWireGuard {
-		return nil
-	}
 	c := s.runtime
 	c.access.Lock()
 	c.pruneRuntimeCatalogLocked()
@@ -227,12 +224,16 @@ func (s *Box) preflightRuntimeEndpoints(options option.Options, replacementNames
 		retained = append(retained, resource)
 	}
 	c.access.Unlock()
+	prior := runtimeWireGuardParticipants(current)
+	if !hasWireGuard && len(prior) == 0 {
+		return nil
+	}
 	replace, err := replacementNames(current)
 	if err != nil {
 		return err
 	}
-	priorByTag := make(map[string]*protocolWG.Endpoint)
-	for _, value := range runtimeWireGuardParticipants(current) {
+	priorByTag := make(map[string]*protocolWG.Endpoint, len(prior))
+	for _, value := range prior {
 		priorByTag[value.Tag()] = value
 	}
 	ports := make(map[uint16]bool)
@@ -254,23 +255,33 @@ func (s *Box) preflightRuntimeEndpoints(options option.Options, replacementNames
 		if !ok {
 			return errors.New("invalid WireGuard endpoint options")
 		}
+		previous := priorByTag[tag]
+		delete(priorByTag, tag)
+		if !replace["endpoint:"+tag] {
+			continue
+		}
 		if value.System {
 			return runtimeEndpointRestart(tag, "system WireGuard devices require restart")
 		}
-		if prior := priorByTag[tag]; prior != nil {
-			system, name, _ := prior.RuntimePhysicalIdentity()
+		if previous != nil {
+			system, name, _ := previous.RuntimePhysicalIdentity()
 			if system || name != value.Name {
 				return runtimeEndpointRestart(tag, "WireGuard device identity changes require restart")
 			}
-		}
-		if !replace["endpoint:"+tag] {
-			continue
 		}
 		if value.ListenPort != 0 {
 			if ports[value.ListenPort] {
 				return runtimeEndpointRestart(tag, "WireGuard fixed listen-port overlap requires restart")
 			}
 			ports[value.ListenPort] = true
+		}
+	}
+	for _, previous := range prior {
+		if priorByTag[previous.Tag()] == nil {
+			continue
+		}
+		if system, _, _ := previous.RuntimePhysicalIdentity(); system {
+			return runtimeEndpointRestart(previous.Tag(), "removing a system WireGuard device requires restart")
 		}
 	}
 	return nil

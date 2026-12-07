@@ -15,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	box "github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -121,6 +123,55 @@ func TestWireGuardEndpointDataPlane(t *testing.T) {
 			}
 			endpoint, loaded := manager.Get("client")
 			require.True(test, loaded)
+			if system {
+				require.True(test, connected, "the system endpoint must start in the runtime graph")
+				const actor = "wireguard-test"
+				status, err := instance.GetRuntimeConfigStatus(actor, "", "")
+				require.NoError(test, err)
+				candidate := options
+				candidate.Route = &option.RouteOptions{
+					Final: "direct",
+					Rules: []option.Rule{{
+						Type: C.RuleTypeDefault,
+						DefaultOptions: option.DefaultRule{
+							RawDefaultRule: option.RawDefaultRule{Domain: []string{"unrelated.invalid"}},
+							RuleAction: option.RuleAction{
+								Action:       C.RuleActionTypeRoute,
+								RouteOptions: option.RouteActionOptions{Outbound: "direct"},
+							},
+						},
+					}},
+				}
+				content, err := json.MarshalContext(globalCtx, candidate)
+				require.NoError(test, err)
+				plan, err := instance.PlanRuntimeConfig(test.Context(), actor, status.Active, content)
+				require.NoError(test, err)
+				require.True(test, plan.Applicable, "%+v", plan.Errors)
+				result, err := instance.ApplyRuntimeConfig(test.Context(), actor, box.RuntimeConfigApply{
+					ContractVersion: plan.ContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID,
+					Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+				})
+				require.NoError(test, err)
+				require.Equal(test, status.Active.Incarnation, result.Active.Incarnation)
+				require.Equal(test, status.Active.Revision+1, result.Active.Revision, "%+v", result.Errors)
+				active, _, ready, err := instance.AcquireRuntimeAPI()
+				require.NoError(test, err)
+				require.True(test, ready)
+				defer active.Release()
+				retained, found := active.View().EndpointManager().Get("client")
+				require.True(test, found)
+				require.Same(test, endpoint, retained)
+
+				candidate.Endpoints = candidate.Endpoints[:1]
+				content, err = json.MarshalContext(globalCtx, candidate)
+				require.NoError(test, err)
+				plan, err = instance.PlanRuntimeConfig(test.Context(), actor, result.Active, content)
+				require.NoError(test, err)
+				require.False(test, plan.Applicable)
+				require.Len(test, plan.Errors, 1)
+				require.Equal(test, "RESTART_REQUIRED", plan.Errors[0].Code)
+				require.Equal(test, "endpoints.client", plan.Errors[0].Path)
+			}
 			for index, address := range serverAddresses {
 				networks := []string{"tcp", "udp", "packet"}
 				if !system && index == 0 {
