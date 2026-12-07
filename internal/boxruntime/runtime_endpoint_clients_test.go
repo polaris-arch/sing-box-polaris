@@ -91,9 +91,7 @@ func TestRuntimeClientEndpointPublicationIsExplicit(t *testing.T) {
 func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 	endpoints := []option.Endpoint{
 		{Type: C.TypeOpenConnect, Tag: "vpn", Options: &option.OpenConnectEndpointOptions{System: true}},
-		{Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{
-			OpenVPNEndpointOptions: option.OpenVPNEndpointOptions{System: true},
-		}},
+		{Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{System: true}},
 	}
 	for _, endpoint := range endpoints {
 		t.Run(endpoint.Type, func(t *testing.T) {

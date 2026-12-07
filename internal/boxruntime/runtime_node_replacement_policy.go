@@ -146,9 +146,13 @@ func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyV
 		if handoff.hotp {
 			reason = "the changed OpenConnect endpoint authenticates a new session with the next HOTP counter"
 		}
-		impacts = append(impacts, RuntimeImpact{Path: handoff.path, UpdateClass: "AFFECTED_RECONNECT",
-			Reason: reason, ReconnectRequired: true,
-			AffectedSessionClasses: []string{"connections using the changed OpenConnect endpoint"}})
+		impacts = append(impacts, RuntimeImpact{
+			Path:                   handoff.path,
+			UpdateClass:            "AFFECTED_RECONNECT",
+			Reason:                 reason,
+			ReconnectRequired:      true,
+			AffectedSessionClasses: []string{"connections using the changed OpenConnect endpoint"},
+		})
 	}
 	slices.SortFunc(impacts, func(a, b RuntimeImpact) int { return strings.Compare(a.Path, b.Path) })
 	return runtimeNodeReplacementProblems(options, replaced, current, handoffs), impacts, nil

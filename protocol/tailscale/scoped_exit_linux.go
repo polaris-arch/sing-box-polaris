@@ -11,14 +11,17 @@ import (
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-tun"
+
 	"golang.org/x/sys/unix"
 )
 
 // The table is selected only for sockets explicitly bound to the Tailscale
 // interface. A detached rule outlives its TUN, so tag it for recovery by the
 // next owner of the same interface. Keep defaults out of the main table.
-const scopedExitTable = 7732
-const scopedExitProtocol = 246
+const (
+	scopedExitTable    = 7732
+	scopedExitProtocol = 246
+)
 
 type scopedExitFamily struct {
 	route      netlink.Route
