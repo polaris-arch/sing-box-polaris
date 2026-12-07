@@ -84,6 +84,7 @@ func (r *hotpReservation) reserve(ctx context.Context, minimum uint64) (uint64, 
 }
 
 func (e *Endpoint) RuntimeCanHandoffHOTP(next option.OpenConnectEndpointOptions) bool {
+	e = e.activePhysical()
 	previous := e.clientOptions
 	flavor := next.Flavor
 	if flavor == "" {
@@ -100,6 +101,7 @@ func (e *Endpoint) RuntimeCanHandoffHOTP(next option.OpenConnectEndpointOptions)
 // RuntimePauseHOTPHandoff stops issuing new codes to the old client. Its
 // established data session stays available while the candidate authenticates.
 func (e *Endpoint) RuntimePauseHOTPHandoff(next *Endpoint) (commit func(), rollback func(context.Context) error, err error) {
+	e = e.activePhysical()
 	current := e.hotp
 	if current == nil || next.hotp == nil || current.key != next.hotp.key {
 		return nil, nil, errors.New("OpenConnect HOTP credential changed during preparation")

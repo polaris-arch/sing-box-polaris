@@ -28,6 +28,7 @@ func (e *Endpoint) keepConnection(keep bool) bool {
 }
 
 func (e *Endpoint) RuntimeFixedDTLSPort() uint16 {
+	e = e.activePhysical()
 	if e.clientOptions.NoUDP || e.runtime == nil || e.runtime.portReleased.Load() {
 		return 0
 	}
@@ -35,6 +36,7 @@ func (e *Endpoint) RuntimeFixedDTLSPort() uint16 {
 }
 
 func (e *Endpoint) RuntimeCanHandoffDTLS(next option.OpenConnectEndpointOptions) bool {
+	e = e.activePhysical()
 	return !e.system && !next.System && e.flavor == openconnect.FlavorAnyConnect &&
 		e.detour == "" && next.Detour == "" &&
 		(next.Flavor == "" || next.Flavor == openconnect.FlavorAnyConnect) &&
@@ -47,6 +49,7 @@ func (e *Endpoint) RuntimeCanHandoffDTLS(next option.OpenConnectEndpointOptions)
 // old DTLS association while CSTP is up, even after the local UDP socket closes.
 // The returned compensation is only safe after the new owner has fully closed.
 func (e *Endpoint) RuntimeSuspendForDTLSHandoff() (func(context.Context) error, error) {
+	e = e.activePhysical()
 	r := e.runtime
 	if r == nil {
 		return nil, errors.New("OpenConnect endpoint is not managed")
@@ -97,6 +100,7 @@ func (e *Endpoint) RuntimeSuspendForDTLSHandoff() (func(context.Context) error, 
 }
 
 func (e *Endpoint) RuntimeMarkDTLSHandedOff() {
+	e = e.activePhysical()
 	e.runtime.portReleased.Store(true)
 }
 

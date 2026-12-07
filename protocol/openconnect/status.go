@@ -14,6 +14,7 @@ import (
 var _ adapter.OpenConnectEndpoint = (*Endpoint)(nil)
 
 func (e *Endpoint) OpenConnectStatus() adapter.OpenConnectStatus {
+	e = e.activePhysical()
 	if e.runtime != nil {
 		leave, err := e.runtime.acquire()
 		if err != nil {
@@ -96,6 +97,7 @@ func (e *Endpoint) StatusUpdated() <-chan struct{} {
 }
 
 func (e *Endpoint) CompleteAuthChallenge(challengeID string, response adapter.OpenConnectAuthResponse) error {
+	e = e.activePhysical()
 	if e.runtime != nil {
 		leave, err := e.runtime.acquire()
 		if err != nil {
@@ -126,6 +128,7 @@ func (e *Endpoint) CompleteAuthChallenge(challengeID string, response adapter.Op
 }
 
 func (e *Endpoint) CancelAuthChallenge(challengeID string) error {
+	e = e.activePhysical()
 	if e.runtime != nil {
 		leave, err := e.runtime.acquire()
 		if err != nil {
@@ -140,6 +143,9 @@ func (e *Endpoint) notifyStatusUpdated() {
 	e.statusAccess.Lock()
 	e.notifyStatusUpdatedLocked()
 	e.statusAccess.Unlock()
+	if e.logical != nil {
+		e.logical.notifyStatusUpdated()
+	}
 }
 
 func (e *Endpoint) notifyStatusUpdatedLocked() {
@@ -152,6 +158,9 @@ func (e *Endpoint) setTerminalError(err error) {
 	e.terminalError = err.Error()
 	e.notifyStatusUpdatedLocked()
 	e.statusAccess.Unlock()
+	if e.logical != nil {
+		e.logical.notifyStatusUpdated()
+	}
 }
 
 func (e *Endpoint) watchAuthForms(ctx context.Context) {

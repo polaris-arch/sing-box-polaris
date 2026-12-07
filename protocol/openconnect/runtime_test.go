@@ -60,6 +60,28 @@ func fixtureRuntimeClient() *runtimeClientState {
 	return r
 }
 
+func TestRuntimeEndpointPortRetiresWithActivePhysical(t *testing.T) {
+	first, second := fixtureRuntimeClient(), fixtureRuntimeClient()
+	defer second.close()
+	logical := &Endpoint{endpointBase: endpointBase{runtime: first}, handoff: &runtimeClientHandoff{}}
+	retiring := logical.RuntimePortRetiring()
+	_ = first.close()
+	select {
+	case <-retiring:
+	default:
+		t.Fatal("closed physical endpoint kept its return path")
+	}
+	if err := logical.DetachReturn(nil); err != nil {
+		t.Fatal("detaching from the closed physical endpoint failed:", err)
+	}
+	logical.handoff.active.Store(&Endpoint{endpointBase: endpointBase{runtime: second}})
+	select {
+	case <-logical.RuntimePortRetiring():
+		t.Fatal("restored physical endpoint inherited the retired return path")
+	default:
+	}
+}
+
 func TestRuntimeClientPublicationRequiresCompletedStage(t *testing.T) {
 	r := fixtureRuntimeClient()
 	defer r.close()

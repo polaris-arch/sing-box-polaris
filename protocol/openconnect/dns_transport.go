@@ -96,7 +96,9 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if t.resource != nil && (openConnectEndpoint.runtime == nil || openConnectEndpoint.runtime.source.ID() != t.resource.ID()) {
 		return E.New("endpoint DNS callback requires the same runtime resource cohort")
 	}
-	if openConnectEndpoint.runtime != nil {
+	if openConnectEndpoint.handoff != nil {
+		t.dnsLifecycle.LinkProducer(openConnectEndpoint.ctx)
+	} else if openConnectEndpoint.runtime != nil {
 		t.dnsLifecycle.LinkProducer(openConnectEndpoint.runtime.ctx)
 	}
 

@@ -233,6 +233,7 @@ func (e *Endpoint) RuntimePreparePublication() (func(), error) {
 }
 
 func (e *Endpoint) RuntimeStop() {
+	e = e.activePhysical()
 	if e.runtime != nil {
 		e.runtime.ingress.Store(false)
 	}
@@ -241,6 +242,14 @@ func (e *Endpoint) RuntimeStop() {
 func (e *Endpoint) RuntimeCloseAndWait() error {
 	if e.runtime == nil {
 		return errors.New("endpoint runtime owner missing")
+	}
+	if h := e.handoff; h != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.closed = true
+		if h.scope != nil {
+			return h.scope.Close()
+		}
 	}
 	return e.runtime.close()
 }
