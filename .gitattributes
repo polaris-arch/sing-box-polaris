@@ -35,6 +35,9 @@ third_party/metacubex-utls/testdata/ClientHello-JSON-Firefox105.json whitespace=
 /release/dependency-sources/sing-vmess-vision.patch -text
 /release/licenses/CURRENT44-NOTICE-CANDIDATE.txt -text
 
+# Retained module notices are hash-pinned to exact Go module zip bytes.
+/release/licenses/current-modules/** -text
+
 # Offline P2 Cronet overlay validation consumes exact committed bytes on every host.
 /third_party/cronet-go/** -text
 /release/dependency-sources/cronet-go-windows-native-observation.json -text
