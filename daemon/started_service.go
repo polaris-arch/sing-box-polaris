@@ -73,6 +73,8 @@ type StartedService struct {
 	tailscaleRetirementAccess sync.Mutex                // registry only; no native callbacks under this guard
 	tailscaleRetirementRuns   []*tailscaleRetirementRun // immutable original births; registry guard
 	tailscaleReservedRuns     int                       // unclassified opt-in births; registry guard
+	tailscaleScopedExitAccess sync.Mutex
+	tailscaleScopedExitTag    string
 	startInterrupted          bool
 	serviceStatus             *ServiceStatus
 	serviceStatusSubscriber   *observable.Subscriber[*ServiceStatus]

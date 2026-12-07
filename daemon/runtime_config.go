@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strconv"
 	"unicode/utf8"
@@ -91,6 +92,58 @@ func runtimeImpacts(values []box.RuntimeImpact) []*RuntimeImpact {
 
 func runtimeOperation(value box.RuntimeConfigOperation) *RuntimeConfigOperation {
 	return &RuntimeConfigOperation{PersistenceMode: value.PersistenceMode, OwnerReloadAcknowledged: value.OwnerReloadAcknowledged, DesiredStateDigest: value.DesiredStateDigest, DesiredStateRevision: value.DesiredStateRevision, ContractVersion: value.ContractVersion, TransactionId: value.TransactionID, State: RuntimeOperationState(RuntimeOperationState_value[value.State]), Before: runtimeIdentity(value.Before), Active: runtimeIdentity(value.Active), CandidateDigest: value.CandidateDigest, ImpactDigest: value.ImpactDigest, Impacts: runtimeImpacts(value.Impacts), Errors: runtimeErrors(value.Errors), Durable: value.Durable, RetirementState: value.RetirementState, ControlRevision: value.Active.ControlRevision}
+}
+
+func (s *StartedService) SetTailscaleScopedExit(ctx context.Context, request *SetTailscaleScopedExitRequest) (*emptypb.Empty, error) {
+	if _, err := runtimeActor(ctx); err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "linux" {
+		return nil, status.Error(codes.Unimplemented, "scoped exit routing is Linux-only")
+	}
+	s.tailscaleScopedExitAccess.Lock()
+	defer s.tailscaleScopedExitAccess.Unlock()
+	instance, release, err := s.startedGraphInstance(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx = instance.runtimeOperationContext(ctx)
+	type scopedExit interface {
+		SetScopedExitRoute(context.Context, bool, bool) error
+	}
+	tag := request.GetEndpointTag()
+	var selected scopedExit
+	if tag != "" {
+		endpoint, err := resolveTailscaleEndpoint(instance, tag)
+		if err != nil {
+			return nil, err
+		}
+		var supported bool
+		selected, supported = endpoint.(scopedExit)
+		if !supported {
+			return nil, status.Error(codes.Unimplemented, "scoped Tailscale exit unavailable")
+		}
+	}
+	if previous := s.tailscaleScopedExitTag; previous != "" && previous != tag {
+		// An endpoint missing from the active graph has its native scope
+		// closed by graph retirement, including its remaining policy rules.
+		endpoint, _ := instance.endpointManager.Get(previous)
+		if owner, ok := endpoint.(scopedExit); ok {
+			if err := owner.SetScopedExitRoute(ctx, false, false); err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "clear scoped Tailscale exit: %v", err)
+			}
+		}
+		s.tailscaleScopedExitTag = ""
+	}
+	if selected != nil {
+		// A failed install can leave cleanup custody with this physical writer.
+		s.tailscaleScopedExitTag = tag
+		if err := selected.SetScopedExitRoute(ctx, true, request.GetIpv6()); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "set scoped Tailscale exit: %v", err)
+		}
+	}
+	return &emptypb.Empty{}, nil
 }
 
 func (s *StartedService) GetRuntimeCapabilities(ctx context.Context, _ *emptypb.Empty) (*RuntimeCapabilities, error) {

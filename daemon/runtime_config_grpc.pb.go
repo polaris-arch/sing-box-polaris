@@ -29,6 +29,7 @@ const (
 	RuntimeConfigService_ProbeExitIP_FullMethodName                   = "/daemon.RuntimeConfigService/ProbeExitIP"
 	RuntimeConfigService_LookupPublicDns_FullMethodName               = "/daemon.RuntimeConfigService/LookupPublicDns"
 	RuntimeConfigService_AuthorizePoolProbe_FullMethodName            = "/daemon.RuntimeConfigService/AuthorizePoolProbe"
+	RuntimeConfigService_SetTailscaleScopedExit_FullMethodName        = "/daemon.RuntimeConfigService/SetTailscaleScopedExit"
 )
 
 // RuntimeConfigServiceClient is the client API for RuntimeConfigService service.
@@ -47,6 +48,7 @@ type RuntimeConfigServiceClient interface {
 	ProbeExitIP(ctx context.Context, in *ProbeExitIPRequest, opts ...grpc.CallOption) (*ProbeExitIPResponse, error)
 	LookupPublicDns(ctx context.Context, in *LookupPublicDnsRequest, opts ...grpc.CallOption) (*LookupPublicDnsResponse, error)
 	AuthorizePoolProbe(ctx context.Context, in *AuthorizePoolProbeRequest, opts ...grpc.CallOption) (*AuthorizePoolProbeResponse, error)
+	SetTailscaleScopedExit(ctx context.Context, in *SetTailscaleScopedExitRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
 type runtimeConfigServiceClient struct {
@@ -147,6 +149,16 @@ func (c *runtimeConfigServiceClient) AuthorizePoolProbe(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *runtimeConfigServiceClient) SetTailscaleScopedExit(ctx context.Context, in *SetTailscaleScopedExitRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, RuntimeConfigService_SetTailscaleScopedExit_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RuntimeConfigServiceServer is the server API for RuntimeConfigService service.
 // All implementations must embed UnimplementedRuntimeConfigServiceServer
 // for forward compatibility.
@@ -163,6 +175,7 @@ type RuntimeConfigServiceServer interface {
 	ProbeExitIP(context.Context, *ProbeExitIPRequest) (*ProbeExitIPResponse, error)
 	LookupPublicDns(context.Context, *LookupPublicDnsRequest) (*LookupPublicDnsResponse, error)
 	AuthorizePoolProbe(context.Context, *AuthorizePoolProbeRequest) (*AuthorizePoolProbeResponse, error)
+	SetTailscaleScopedExit(context.Context, *SetTailscaleScopedExitRequest) (*emptypb.Empty, error)
 	mustEmbedUnimplementedRuntimeConfigServiceServer()
 }
 
@@ -199,6 +212,9 @@ func (UnimplementedRuntimeConfigServiceServer) LookupPublicDns(context.Context, 
 }
 func (UnimplementedRuntimeConfigServiceServer) AuthorizePoolProbe(context.Context, *AuthorizePoolProbeRequest) (*AuthorizePoolProbeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AuthorizePoolProbe not implemented")
+}
+func (UnimplementedRuntimeConfigServiceServer) SetTailscaleScopedExit(context.Context, *SetTailscaleScopedExitRequest) (*emptypb.Empty, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetTailscaleScopedExit not implemented")
 }
 func (UnimplementedRuntimeConfigServiceServer) mustEmbedUnimplementedRuntimeConfigServiceServer() {}
 func (UnimplementedRuntimeConfigServiceServer) testEmbeddedByValue()                              {}
@@ -383,6 +399,24 @@ func _RuntimeConfigService_AuthorizePoolProbe_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RuntimeConfigService_SetTailscaleScopedExit_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetTailscaleScopedExitRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RuntimeConfigServiceServer).SetTailscaleScopedExit(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RuntimeConfigService_SetTailscaleScopedExit_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RuntimeConfigServiceServer).SetTailscaleScopedExit(ctx, req.(*SetTailscaleScopedExitRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RuntimeConfigService_ServiceDesc is the grpc.ServiceDesc for RuntimeConfigService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -425,6 +459,10 @@ var RuntimeConfigService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AuthorizePoolProbe",
 			Handler:    _RuntimeConfigService_AuthorizePoolProbe_Handler,
+		},
+		{
+			MethodName: "SetTailscaleScopedExit",
+			Handler:    _RuntimeConfigService_SetTailscaleScopedExit_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

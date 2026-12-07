@@ -1984,6 +1984,60 @@ func (x *RuntimePersistenceRetryRequest) GetPersistenceMode() string {
 	return ""
 }
 
+// An empty tag gives up the scoped exit. The Core owns the interface, table,
+// priority and default prefixes; callers only identify the running endpoint.
+type SetTailscaleScopedExitRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	EndpointTag   string                 `protobuf:"bytes,1,opt,name=endpoint_tag,json=endpointTag,proto3" json:"endpoint_tag,omitempty"`
+	Ipv6          bool                   `protobuf:"varint,2,opt,name=ipv6,proto3" json:"ipv6,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetTailscaleScopedExitRequest) Reset() {
+	*x = SetTailscaleScopedExitRequest{}
+	mi := &file_daemon_runtime_config_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetTailscaleScopedExitRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetTailscaleScopedExitRequest) ProtoMessage() {}
+
+func (x *SetTailscaleScopedExitRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_daemon_runtime_config_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetTailscaleScopedExitRequest.ProtoReflect.Descriptor instead.
+func (*SetTailscaleScopedExitRequest) Descriptor() ([]byte, []int) {
+	return file_daemon_runtime_config_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *SetTailscaleScopedExitRequest) GetEndpointTag() string {
+	if x != nil {
+		return x.EndpointTag
+	}
+	return ""
+}
+
+func (x *SetTailscaleScopedExitRequest) GetIpv6() bool {
+	if x != nil {
+		return x.Ipv6
+	}
+	return false
+}
+
 var File_daemon_runtime_config_proto protoreflect.FileDescriptor
 
 const file_daemon_runtime_config_proto_rawDesc = "" +
@@ -2151,7 +2205,10 @@ const file_daemon_runtime_config_proto_rawDesc = "" +
 	"\x0etransaction_id\x18\x02 \x01(\tR\rtransactionId\x12/\n" +
 	"\x06active\x18\x03 \x01(\v2\x17.daemon.RuntimeIdentityR\x06active\x12)\n" +
 	"\x10control_revision\x18\x04 \x01(\x04R\x0fcontrolRevision\x12)\n" +
-	"\x10persistence_mode\x18\x05 \x01(\tR\x0fpersistenceMode*\x98\x01\n" +
+	"\x10persistence_mode\x18\x05 \x01(\tR\x0fpersistenceMode\"V\n" +
+	"\x1dSetTailscaleScopedExitRequest\x12!\n" +
+	"\fendpoint_tag\x18\x01 \x01(\tR\vendpointTag\x12\x12\n" +
+	"\x04ipv6\x18\x02 \x01(\bR\x04ipv6*\x98\x01\n" +
 	"\x12RuntimeUpdateClass\x12\x1e\n" +
 	"\x1aRUNTIME_UPDATE_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bIN_PLACE\x10\x01\x12\x11\n" +
@@ -2172,7 +2229,7 @@ const file_daemon_runtime_config_proto_rawDesc = "" +
 	"\vACTIVE_ONLY\x10\x00\x12\t\n" +
 	"\x05FOUND\x10\x01\x12\x16\n" +
 	"\x12UNKNOWN_OR_EXPIRED\x10\x02\x12\x15\n" +
-	"\x11WRONG_INCARNATION\x10\x032\xba\x06\n" +
+	"\x11WRONG_INCARNATION\x10\x032\x93\a\n" +
 	"\x14RuntimeConfigService\x12M\n" +
 	"\x16GetRuntimeCapabilities\x12\x16.google.protobuf.Empty\x1a\x1b.daemon.RuntimeCapabilities\x12P\n" +
 	"\x11PlanRuntimeConfig\x12 .daemon.PlanRuntimeConfigRequest\x1a\x19.daemon.RuntimeConfigPlan\x12W\n" +
@@ -2182,7 +2239,8 @@ const file_daemon_runtime_config_proto_rawDesc = "" +
 	"\x1dAcknowledgeRuntimePersistence\x120.daemon.RuntimePersistenceAcknowledgementRequest\x1a\x1e.daemon.RuntimeConfigOperation\x12F\n" +
 	"\vProbeExitIP\x12\x1a.daemon.ProbeExitIPRequest\x1a\x1b.daemon.ProbeExitIPResponse\x12R\n" +
 	"\x0fLookupPublicDns\x12\x1e.daemon.LookupPublicDnsRequest\x1a\x1f.daemon.LookupPublicDnsResponse\x12[\n" +
-	"\x12AuthorizePoolProbe\x12!.daemon.AuthorizePoolProbeRequest\x1a\".daemon.AuthorizePoolProbeResponseB%Z#github.com/sagernet/sing-box/daemonb\x06proto3"
+	"\x12AuthorizePoolProbe\x12!.daemon.AuthorizePoolProbeRequest\x1a\".daemon.AuthorizePoolProbeResponse\x12W\n" +
+	"\x16SetTailscaleScopedExit\x12%.daemon.SetTailscaleScopedExitRequest\x1a\x16.google.protobuf.EmptyB%Z#github.com/sagernet/sing-box/daemonb\x06proto3"
 
 var (
 	file_daemon_runtime_config_proto_rawDescOnce sync.Once
@@ -2197,7 +2255,7 @@ func file_daemon_runtime_config_proto_rawDescGZIP() []byte {
 }
 
 var file_daemon_runtime_config_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_daemon_runtime_config_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_daemon_runtime_config_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_daemon_runtime_config_proto_goTypes = []any{
 	(RuntimeUpdateClass)(0),                          // 0: daemon.RuntimeUpdateClass
 	(RuntimeOperationState)(0),                       // 1: daemon.RuntimeOperationState
@@ -2223,7 +2281,8 @@ var file_daemon_runtime_config_proto_goTypes = []any{
 	(*RuntimeConfigStatus)(nil),                      // 21: daemon.RuntimeConfigStatus
 	(*RuntimePersistenceAcknowledgementRequest)(nil), // 22: daemon.RuntimePersistenceAcknowledgementRequest
 	(*RuntimePersistenceRetryRequest)(nil),           // 23: daemon.RuntimePersistenceRetryRequest
-	(*emptypb.Empty)(nil),                            // 24: google.protobuf.Empty
+	(*SetTailscaleScopedExitRequest)(nil),            // 24: daemon.SetTailscaleScopedExitRequest
+	(*emptypb.Empty)(nil),                            // 25: google.protobuf.Empty
 }
 var file_daemon_runtime_config_proto_depIdxs = []int32{
 	0,  // 0: daemon.RuntimeFieldCapability.update_class:type_name -> daemon.RuntimeUpdateClass
@@ -2249,7 +2308,7 @@ var file_daemon_runtime_config_proto_depIdxs = []int32{
 	2,  // 20: daemon.RuntimeConfigStatus.lookup_state:type_name -> daemon.RuntimeLookupState
 	3,  // 21: daemon.RuntimePersistenceAcknowledgementRequest.active:type_name -> daemon.RuntimeIdentity
 	3,  // 22: daemon.RuntimePersistenceRetryRequest.active:type_name -> daemon.RuntimeIdentity
-	24, // 23: daemon.RuntimeConfigService.GetRuntimeCapabilities:input_type -> google.protobuf.Empty
+	25, // 23: daemon.RuntimeConfigService.GetRuntimeCapabilities:input_type -> google.protobuf.Empty
 	13, // 24: daemon.RuntimeConfigService.PlanRuntimeConfig:input_type -> daemon.PlanRuntimeConfigRequest
 	18, // 25: daemon.RuntimeConfigService.ApplyRuntimeConfig:input_type -> daemon.ApplyRuntimeConfigRequest
 	20, // 26: daemon.RuntimeConfigService.GetRuntimeConfigStatus:input_type -> daemon.RuntimeConfigStatusRequest
@@ -2258,17 +2317,19 @@ var file_daemon_runtime_config_proto_depIdxs = []int32{
 	8,  // 29: daemon.RuntimeConfigService.ProbeExitIP:input_type -> daemon.ProbeExitIPRequest
 	10, // 30: daemon.RuntimeConfigService.LookupPublicDns:input_type -> daemon.LookupPublicDnsRequest
 	6,  // 31: daemon.RuntimeConfigService.AuthorizePoolProbe:input_type -> daemon.AuthorizePoolProbeRequest
-	5,  // 32: daemon.RuntimeConfigService.GetRuntimeCapabilities:output_type -> daemon.RuntimeCapabilities
-	15, // 33: daemon.RuntimeConfigService.PlanRuntimeConfig:output_type -> daemon.RuntimeConfigPlan
-	19, // 34: daemon.RuntimeConfigService.ApplyRuntimeConfig:output_type -> daemon.RuntimeConfigOperation
-	21, // 35: daemon.RuntimeConfigService.GetRuntimeConfigStatus:output_type -> daemon.RuntimeConfigStatus
-	19, // 36: daemon.RuntimeConfigService.RetryRuntimePersistence:output_type -> daemon.RuntimeConfigOperation
-	19, // 37: daemon.RuntimeConfigService.AcknowledgeRuntimePersistence:output_type -> daemon.RuntimeConfigOperation
-	9,  // 38: daemon.RuntimeConfigService.ProbeExitIP:output_type -> daemon.ProbeExitIPResponse
-	11, // 39: daemon.RuntimeConfigService.LookupPublicDns:output_type -> daemon.LookupPublicDnsResponse
-	7,  // 40: daemon.RuntimeConfigService.AuthorizePoolProbe:output_type -> daemon.AuthorizePoolProbeResponse
-	32, // [32:41] is the sub-list for method output_type
-	23, // [23:32] is the sub-list for method input_type
+	24, // 32: daemon.RuntimeConfigService.SetTailscaleScopedExit:input_type -> daemon.SetTailscaleScopedExitRequest
+	5,  // 33: daemon.RuntimeConfigService.GetRuntimeCapabilities:output_type -> daemon.RuntimeCapabilities
+	15, // 34: daemon.RuntimeConfigService.PlanRuntimeConfig:output_type -> daemon.RuntimeConfigPlan
+	19, // 35: daemon.RuntimeConfigService.ApplyRuntimeConfig:output_type -> daemon.RuntimeConfigOperation
+	21, // 36: daemon.RuntimeConfigService.GetRuntimeConfigStatus:output_type -> daemon.RuntimeConfigStatus
+	19, // 37: daemon.RuntimeConfigService.RetryRuntimePersistence:output_type -> daemon.RuntimeConfigOperation
+	19, // 38: daemon.RuntimeConfigService.AcknowledgeRuntimePersistence:output_type -> daemon.RuntimeConfigOperation
+	9,  // 39: daemon.RuntimeConfigService.ProbeExitIP:output_type -> daemon.ProbeExitIPResponse
+	11, // 40: daemon.RuntimeConfigService.LookupPublicDns:output_type -> daemon.LookupPublicDnsResponse
+	7,  // 41: daemon.RuntimeConfigService.AuthorizePoolProbe:output_type -> daemon.AuthorizePoolProbeResponse
+	25, // 42: daemon.RuntimeConfigService.SetTailscaleScopedExit:output_type -> google.protobuf.Empty
+	33, // [33:43] is the sub-list for method output_type
+	23, // [23:33] is the sub-list for method input_type
 	23, // [23:23] is the sub-list for extension type_name
 	23, // [23:23] is the sub-list for extension extendee
 	0,  // [0:23] is the sub-list for field type_name
@@ -2286,7 +2347,7 @@ func file_daemon_runtime_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_daemon_runtime_config_proto_rawDesc), len(file_daemon_runtime_config_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   21,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

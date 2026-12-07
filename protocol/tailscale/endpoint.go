@@ -135,6 +135,7 @@ type Endpoint struct {
 	keyAuth             bool
 	started             atomic.Bool
 	systemDialer        *dialer.DefaultDialer
+	systemExitRoute     func(bool, bool) error
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
@@ -441,6 +442,10 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
+		t.systemExitRoute, err = newSystemExitRoute(scope, systemTun)
+		if err != nil {
+			return E.Cause(err, "initialize scoped Tailscale exit routes")
+		}
 		wgTunDevice, err := newTunDeviceAdapter(systemTun, int(mtu), t.logger)
 		if err != nil {
 			return err
@@ -667,6 +672,29 @@ func (t *Endpoint) applyExitNode() error {
 	}
 	_, err = t.server.ExportLocalBackend().EditPrefs(perfs)
 	return err
+}
+
+// SetScopedExitRoute controls only the native routes of this physical endpoint.
+// The graph lease keeps the endpoint alive while publishing or removing them.
+func (t *Endpoint) SetScopedExitRoute(ctx context.Context, enabled, ipv6 bool) error {
+	if t.runtime != nil {
+		child, owned, leave, err := t.runtimeBoundChild(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.SetScopedExitRoute(owned, enabled, ipv6)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.systemExitRoute == nil {
+		if !enabled {
+			return nil
+		}
+		return E.New("scoped Tailscale exit routes require a Linux system interface")
+	}
+	return t.systemExitRoute(enabled, ipv6)
 }
 
 func (t *Endpoint) SetTailscaleExitNode(ctx context.Context, stableID string) error {
