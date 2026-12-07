@@ -3,6 +3,7 @@ package boxruntime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -343,7 +344,9 @@ func TestRuntimeEmptyLocalSourcesConstructConnectedGraph(t *testing.T) {
 						t.Error(closeErr)
 					}
 					t.Error("cold construction admitted a source above its configured limit")
-				} else if err == nil || err.Error() != "initial runtime source preparation failed" || !report.Attempted || report.CleanupError != nil {
+				} else if !errors.Is(err, errRuntimeInitialSourcePreparation) ||
+					err.Error() != "initial runtime source preparation failed: INVALID_SOURCE route.rule_set[0]" ||
+					!report.Attempted || report.CleanupError != nil {
 					t.Fatalf("wrong cold construction result: %v, %+v", err, report)
 				}
 				before := f.identity()

@@ -1,6 +1,7 @@
 package libbox
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,12 +11,15 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/srs"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/service"
 )
@@ -35,6 +39,61 @@ func TestValidationParseRejectHasNoConstruction(t *testing.T) {
 	}
 	if err := CheckConfig(config); err == nil || err.Error() != result.validationError {
 		t.Fatalf("legacy error changed: %v / %s", err, result.validationError)
+	}
+}
+
+func TestValidationReportsCorruptLocalRuleSetOrdinal(t *testing.T) {
+	var binary bytes.Buffer
+	rules := option.PlainRuleSet{Rules: []option.HeadlessRule{{
+		Type:           C.RuleTypeDefault,
+		DefaultOptions: option.DefaultHeadlessRule{DomainSuffix: []string{"example.test"}},
+	}}}
+	if err := srs.Write(&binary, rules, C.RuleSetVersion3); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	healthy := filepath.Join(root, "healthy.srs")
+	if err := os.WriteFile(healthy, binary.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(root, "private-path.srs")
+	if err := os.WriteFile(second, binary.Bytes()[:13], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`{"route":{"rule_set":[
+		{"type":"local","tag":"healthy","format":"binary","path":%q},
+		{"type":"local","tag":"private-tag","format":"binary","path":%q}
+	]}}`, healthy, second)
+	bad := CheckConfigWithResult(config, "bad-local-rule-set", 2000)
+	const diagnostic = "initialize router: parse rule-set[1]: read rule[0]: unexpected EOF"
+	if bad.GetValidation() != "Rejected" || bad.GetValidationError() != diagnostic || bad.GetCleanup() != "CleanupUnknown" {
+		t.Fatalf("wrong validation result: %+v", bad)
+	}
+	if err := CheckConfig(config); err == nil || err.Error() != diagnostic {
+		t.Fatalf("legacy validation lost the ordinal: %v", err)
+	}
+	t.Run("original start", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("mocked Linux platform fixture")
+		}
+		transientTestSetup(t)
+		server, err := NewStrictCommandServer(nil, transientTestPlatform{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		_, err = server.StartOrReloadServiceWithTailscaleStartup(config, nil, new(sourceRuntimeRegenerationOwner))
+		const want = "start or reload service: construct service instance: initial runtime source preparation failed: INVALID_SOURCE route.rule_set[1]"
+		if err == nil || err.Error() != want {
+			t.Fatalf("original start lost the scoped diagnostic: %v", err)
+		}
+	})
+	if err := os.WriteFile(second, binary.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := CheckConfigWithResult(config, "healthy-local-rule-set", 2000)
+	if good.GetValidation() != "Accepted" || good.GetValidationError() != "" {
+		t.Fatalf("healthy source was rejected: %+v", good)
 	}
 }
 

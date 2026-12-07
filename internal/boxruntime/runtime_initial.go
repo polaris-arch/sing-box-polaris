@@ -290,6 +290,20 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	}
 	frozen, sources, _, sourceErrors := runtimeSnapshotSources(ctx, ctx, options.Options, initialRemote)
 	if len(sourceErrors) != 0 {
+		if len(sourceErrors) == 1 && options.Route != nil {
+			failure := sourceErrors[0]
+			switch failure.Code {
+			case "INVALID_SOURCE", "INVALID_SOURCE_VERSION", "SOURCE_READ_FAILED":
+				// Preserve the generated ordinal only. Do not expose rule data,
+				// a user-supplied tag, a local path or a download URL.
+				for index, source := range options.Route.RuleSet {
+					path := fmt.Sprintf("route.rule_set[%d]", index)
+					if source.Type == C.RuleSetTypeLocal && failure.Path == path {
+						return nil, fmt.Errorf("%w: %s %s", errRuntimeInitialSourcePreparation, failure.Code, path)
+					}
+				}
+			}
+		}
 		return nil, errRuntimeInitialSourcePreparation
 	}
 	coordinator.canonical = canonical
