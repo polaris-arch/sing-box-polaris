@@ -119,6 +119,7 @@ func (d *systemDevice) buildTunOptions() tun.Options {
 		InterfaceFinder:      nil,
 		Logger:               d.options.Logger,
 		EXP_DisableDNSHijack: true,
+		EXP_ExclusiveDevice:  d.options.ExclusiveDevice,
 	}
 	if networkManager != nil {
 		tunOptions.InterfaceMonitor = networkManager.InterfaceMonitor()
