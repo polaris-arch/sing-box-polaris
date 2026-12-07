@@ -119,7 +119,7 @@ func TestRuntimeSystemClientDeviceConflictStopsSession(t *testing.T) {
 	}
 	r := fixtureRuntimeClient()
 	defer r.close()
-	c := &ClientEndpoint{endpointBase: endpointBase{logger: log.NewNOPFactory().Logger(), system: true, runtime: r}, device: startFailureDevice{}, statusUpdated: make(chan struct{})}
+	c := &ClientEndpoint{logger: log.NewNOPFactory().Logger(), system: true, runtime: r, device: startFailureDevice{}, statusUpdated: make(chan struct{})}
 	c.state.Store(&clientState{})
 	err := c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{})
 	if terminal, ok := E.Cast[interface{ Terminal() bool }](err); !ok || !terminal.Terminal() || !errors.Is(err, syscall.EBUSY) {
