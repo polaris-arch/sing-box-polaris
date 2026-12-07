@@ -48,6 +48,29 @@ jobs:
           third_party/metacubex-utls/go.sum
           third_party/sing-vmess/go.mod
           third_party/sing-vmess/go.sum
+    - name: Resolve lint baseline
+      id: baseline
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        DISPATCH_BASE: ${{ inputs.new_from_rev }}
+      run: |
+        # Upstream code carries findings from newer linters; gate only what a change introduces.
+        if [ "$EVENT_NAME" = pull_request ]; then
+          base="$PR_BASE"
+        else
+          base="$DISPATCH_BASE"
+        fi
+        if [ -z "$base" ]; then
+          echo "args=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if ! printf '%s' "$base" | grep -Eq '^[0-9a-f]{7,40}$'; then
+          echo "::error::lint baseline must be a commit SHA"
+          exit 1
+        fi
+        git cat-file -e "$base^{commit}"
+        echo "args=--new-from-rev=$base" >> "$GITHUB_OUTPUT"
     - name: golangci-lint
       uses: golangci/golangci-lint-action@v8
       env:
@@ -55,11 +78,16 @@ jobs:
         GOARCH: ${{ matrix.goarch }}
       with:
         version: v2.15.0
-        args: --timeout=30m --max-same-issues=0 --max-issues-per-linter=0
+        args: --timeout=30m --max-same-issues=0 --max-issues-per-linter=0 ${{ steps.baseline.outputs.args }}
         install-mode: binary
         verify: false
 'on':
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      new_from_rev:
+        description: 'Report only issues introduced after this commit SHA (empty reports every issue)'
+        required: false
+        default: ''
   pull_request:
     branches:
     - polaris-main
