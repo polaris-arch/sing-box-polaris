@@ -68,6 +68,7 @@ type Endpoint struct {
 	statusUpdated      chan struct{}
 	terminalError      string
 	hotpCounter        atomic.Uint64
+	hotp               *hotpReservation
 }
 
 type clientState struct {
@@ -209,6 +210,10 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	openConnectEndpoint.clientOptions = clientOptions
 	openConnectEndpoint.client = client
+	if err := openConnectEndpoint.bindHOTPCounter(client); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
 	if openConnectEndpoint.runtime != nil {
 		if err := openConnectEndpoint.runtime.installNative(client.Close); err != nil {
 			return nil, err
@@ -466,6 +471,9 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				client, err := openconnect.NewClient(e.clientOptions)
 				if err != nil {
 					return err
+				}
+				if err := e.bindHOTPCounter(client); err != nil {
+					return E.Errors(err, client.Close())
 				}
 				err = e.client.Close()
 				if err != nil {

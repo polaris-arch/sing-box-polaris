@@ -32,9 +32,9 @@ type runtimeClientEndpointTransaction struct {
 }
 
 type runtimePausedOpenConnect struct {
-	next     *protocolOC.Endpoint
-	previous *protocolOC.Endpoint
-	restore  func(context.Context) error
+	next    *protocolOC.Endpoint
+	publish func()
+	restore func(context.Context) error
 }
 
 func runtimeClientEndpointParticipants(resources []*runtimeResource) []runtimePreparedClientEndpoint {
@@ -95,13 +95,23 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var previous *protocolOC.Endpoint
+		var wait func(context.Context) error
 		if next, ok := value.(*protocolOC.Endpoint); ok {
-			previous = t.handoffs[next.Tag()].previous
-			if previous != nil {
-				t.paused = append(t.paused, runtimePausedOpenConnect{next: next, previous: previous})
-				restore, err := previous.RuntimeSuspendForDTLSHandoff()
-				t.paused[len(t.paused)-1].restore = restore
+			handoff := t.handoffs[next.Tag()]
+			if previous := handoff.previous; previous != nil {
+				paused := runtimePausedOpenConnect{next: next}
+				var err error
+				if handoff.hotp {
+					paused.publish, paused.restore, err = previous.RuntimePauseHOTPHandoff(next)
+					wait = next.RuntimeWaitHOTP
+				} else {
+					paused.publish = previous.RuntimeMarkDTLSHandedOff
+					paused.restore, err = previous.RuntimeSuspendForDTLSHandoff()
+					wait = next.RuntimeWaitDTLS
+				}
+				if !handoff.hotp || paused.restore != nil {
+					t.paused = append(t.paused, paused)
+				}
 				if err != nil {
 					return err
 				}
@@ -110,8 +120,8 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 		if err := value.RuntimeStagePhysical(ctx); err != nil {
 			return err
 		}
-		if previous != nil {
-			if err := t.paused[len(t.paused)-1].next.RuntimeWaitDTLS(ctx); err != nil {
+		if wait != nil {
+			if err := wait(ctx); err != nil {
 				return err
 			}
 		}
@@ -132,7 +142,7 @@ func (t *runtimeClientEndpointTransaction) preparePublication() error {
 		t.publish = append(t.publish, publish)
 	}
 	for _, handoff := range t.paused {
-		t.publish = append(t.publish, handoff.previous.RuntimeMarkDTLSHandedOff)
+		t.publish = append(t.publish, handoff.publish)
 	}
 	return nil
 }
@@ -151,7 +161,7 @@ func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error
 	}
 	for _, handoff := range slices.Backward(t.paused) {
 		if handoff.restore == nil || closeFailed[handoff.next] {
-			result = errors.Join(result, errors.New("OpenConnect fixed DTLS handoff could not be rolled back"))
+			result = errors.Join(result, errors.New("OpenConnect credential or port handoff could not be rolled back"))
 			continue
 		}
 		result = errors.Join(result, handoff.restore(ctx))

@@ -68,7 +68,7 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 			}
 			// A newly added HOTP owner starts from its configured counter. Only reuse
 			// of an existing identity needs transfer of the already consumed counter.
-			if field == "token.counter" && !existingEndpoints[name] {
+			if field == "token.counter" && (!existingEndpoints[name] || handoffs[tag].hotp) {
 				continue
 			}
 			add(fmt.Sprintf("endpoints[%d]", index), field, reason)
@@ -80,6 +80,7 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 type runtimeOpenConnectHandoff struct {
 	previous *protocolOC.Endpoint
 	path     string
+	hotp     bool
 }
 
 func runtimeOpenConnectHandoffs(policy RuntimeClientImpactPolicyVersion, options option.Options, replaced map[string]bool, current, retained []*runtimeResource) map[string]runtimeOpenConnectHandoff {
@@ -112,10 +113,12 @@ func runtimeOpenConnectHandoffs(policy RuntimeClientImpactPolicyVersion, options
 		}
 		previous := currentByTag[tag]
 		value, ok := input.Options.(*option.OpenConnectEndpointOptions)
-		if !ok || !replaced["endpoint:"+tag] || previous == nil || !previous.RuntimeCanHandoffDTLS(*value) {
+		if !ok || !replaced["endpoint:"+tag] || previous == nil {
 			continue
 		}
-		if oldOwners[value.DTLSLocalPort] == 1 && nextOwners[value.DTLSLocalPort] == 1 {
+		if previous.RuntimeCanHandoffHOTP(*value) {
+			result[tag] = runtimeOpenConnectHandoff{previous: previous, path: fmt.Sprintf("endpoints[%d].token.counter", i), hotp: true}
+		} else if previous.RuntimeCanHandoffDTLS(*value) && oldOwners[value.DTLSLocalPort] == 1 && nextOwners[value.DTLSLocalPort] == 1 {
 			result[tag] = runtimeOpenConnectHandoff{previous: previous, path: fmt.Sprintf("endpoints[%d].dtls_local_port", i)}
 		}
 	}
@@ -139,8 +142,12 @@ func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyV
 	handoffs := runtimeOpenConnectHandoffs(policy, options, replaced, current, retained)
 	var impacts []RuntimeImpact
 	for _, handoff := range handoffs {
+		reason := "fixed DTLS port handoff reconnects this OpenConnect endpoint"
+		if handoff.hotp {
+			reason = "the changed OpenConnect endpoint authenticates a new session with the next HOTP counter"
+		}
 		impacts = append(impacts, RuntimeImpact{Path: handoff.path, UpdateClass: "AFFECTED_RECONNECT",
-			Reason: "fixed DTLS port handoff reconnects this OpenConnect endpoint", ReconnectRequired: true,
+			Reason: reason, ReconnectRequired: true,
 			AffectedSessionClasses: []string{"connections using the changed OpenConnect endpoint"}})
 	}
 	slices.SortFunc(impacts, func(a, b RuntimeImpact) int { return strings.Compare(a.Path, b.Path) })
