@@ -33,7 +33,7 @@ func (s *StartedService) runtimeTailscaleContext(ctx context.Context, parent *ta
 }
 
 // Plan may inspect capacity without reserving or pruning original runs.
-func (s *StartedService) runtimeTailscaleChildHasCapacity() bool {
+func (s *StartedService) runtimeTailscaleChildHasCapacity(count int) bool {
 	s.tailscaleRetirementAccess.Lock()
 	defer s.tailscaleRetirementAccess.Unlock()
 	retained := s.tailscaleReservedRuns
@@ -42,7 +42,7 @@ func (s *StartedService) runtimeTailscaleChildHasCapacity() bool {
 			retained++
 		}
 	}
-	return retained < maxTailscaleRetirementRuns
+	return retained+count <= maxTailscaleRetirementRuns
 }
 
 type runtimeChildDirectoryPlan interface {

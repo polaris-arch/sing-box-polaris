@@ -19,7 +19,7 @@ import (
 
 // Tailscale hot-apply behaviors implemented by this build. Hosts gate their
 // own hot paths on these names; one name per independently merged batch.
-var runtimeTailscaleHotFeatures = []string{"ts-plan-digest-all-v1", "ts-android-delete-runtime-v1"}
+var runtimeTailscaleHotFeatures = []string{"ts-plan-digest-all-v1", "ts-android-delete-runtime-v1", "ts-android-multi-add-v1"}
 
 type runtimeTailscaleEndpointTransaction struct {
 	next        []*protocolTS.Endpoint
@@ -108,20 +108,27 @@ func matchRuntimeTailscaleWriters(inputs []runtimeTailscaleInput, prior []*proto
 }
 
 func validateRuntimeTailscaleAdditions(ctx context.Context, platform adapter.RuntimeTailscaleWriterPlatform, inputs []runtimeTailscaleInput, matches map[string]*protocolTS.Endpoint) (bool, error) {
-	var first runtimeTailscaleInput
-	additions := 0
+	var additions []runtimeTailscaleInput
 	for _, input := range inputs {
 		if matches[input.tag] == nil {
-			if additions == 0 {
-				first = input
-			}
-			additions++
+			additions = append(additions, input)
 		}
 	}
-	if additions == 0 {
+	if len(additions) == 0 {
 		return false, nil
 	}
-	return true, validateRuntimeTailscaleWriter(ctx, platform, additions, first.tag, first.options)
+	if available, known := adapter.RuntimeTailscaleChildCapacity(ctx, len(additions)); !available {
+		if known {
+			return false, runtimeTailscaleCapacityError(additions[0].tag)
+		}
+		return false, runtimeEndpointRestart(additions[0].tag, "Android warm Tailscale writer admission is unavailable")
+	}
+	for _, input := range additions {
+		if err := validateRuntimeTailscaleWriter(ctx, platform, input.tag, input.options); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRuntimeGraph, current, retained []*runtimeResource) (*runtimeTailscaleEndpointTransaction, error) {
@@ -207,6 +214,9 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 			return t, err
 		}
 		if err := value.RuntimeReservePhysical(ctx); err != nil {
+			if native && errors.Is(err, adapter.ErrRuntimeTailscaleChildCapacity) {
+				return t, runtimeTailscaleCapacityError(value.Tag())
+			}
 			return t, err
 		}
 	}
@@ -223,6 +233,12 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 		}
 	}
 	return t, nil
+}
+
+func runtimeTailscaleCapacityError(tag string) error {
+	return &runtimeEndpointRestartRequiredError{RuntimePlanError{
+		Code: "ANDROID_TAILSCALE_RUNTIME_CAPACITY", Path: "endpoints." + tag, Message: adapter.ErrRuntimeTailscaleChildCapacity.Error(),
+	}}
 }
 
 func (t *runtimeTailscaleEndpointTransaction) preparePublication() error {
@@ -415,16 +431,15 @@ func validateRuntimeTailscaleManagedAdditions(domain *adapter.TailscaleDirectory
 	return nil
 }
 
-func validateRuntimeTailscaleWriter(ctx context.Context, platform adapter.RuntimeTailscaleWriterPlatform, additions int, tag string, options option.TailscaleEndpointOptions) error {
-	if additions != 1 || options.SystemInterface || !runtimeTailscaleScopedWriter(options) {
-		return runtimeEndpointRestart(tag, "Android warm Tailscale requires one new scoped userspace endpoint with an explicit state directory")
+func validateRuntimeTailscaleWriter(ctx context.Context, platform adapter.RuntimeTailscaleWriterPlatform, tag string, options option.TailscaleEndpointOptions) error {
+	if options.SystemInterface || !runtimeTailscaleScopedWriter(options) {
+		return runtimeEndpointRestart(tag, "Android warm Tailscale requires a scoped userspace endpoint with an explicit state directory")
 	}
 	state, taildrop, err := protocolTS.RuntimePhysicalDirectories(ctx, options)
 	if err != nil {
 		return err
 	}
-	if !adapter.RuntimeTailscaleChildHasCapacity(ctx) ||
-		!platform.ValidateRuntimeTailscaleWriter(tag, adapter.RuntimeTailscaleDirectories{State: state, Taildrop: taildrop}) {
+	if !platform.ValidateRuntimeTailscaleWriter(tag, adapter.RuntimeTailscaleDirectories{State: state, Taildrop: taildrop}) {
 		return runtimeEndpointRestart(tag, "Android warm Tailscale writer admission is unavailable")
 	}
 	return nil

@@ -97,6 +97,8 @@ type (
 	runtimeTailscaleStartupChildKey   struct{}
 )
 
+var ErrRuntimeTailscaleChildCapacity = errors.New("tailscale retirement census capacity reached")
+
 // Only the original initial graph builder marks a constructor with this key.
 func ContextWithRuntimeTailscaleStartupChild(ctx context.Context) context.Context {
 	return context.WithValue(ctx, runtimeTailscaleStartupChildKey{}, true)
@@ -111,13 +113,16 @@ func ContextWithRuntimeTailscaleChildRegistrar(ctx context.Context, registrar Ru
 	return context.WithValue(ctx, runtimeTailscaleChildRegistrarKey{}, registrar)
 }
 
-func ContextWithRuntimeTailscaleChildCapacity(ctx context.Context, check func() bool) context.Context {
+func ContextWithRuntimeTailscaleChildCapacity(ctx context.Context, check func(int) bool) context.Context {
 	return context.WithValue(ctx, runtimeTailscaleChildCapacityKey{}, check)
 }
 
-func RuntimeTailscaleChildHasCapacity(ctx context.Context) bool {
-	check, _ := ctx.Value(runtimeTailscaleChildCapacityKey{}).(func() bool)
-	return check != nil && check()
+func RuntimeTailscaleChildCapacity(ctx context.Context, count int) (available, known bool) {
+	check, _ := ctx.Value(runtimeTailscaleChildCapacityKey{}).(func(int) bool)
+	if check == nil {
+		return false, false
+	}
+	return check(count), true
 }
 
 func ContextWithRuntimeTailscaleNativeWriter(ctx context.Context) context.Context {

@@ -72,8 +72,8 @@ func TestRuntimeTailscaleAndroidPlanRequiresCapacityAndApplyUsesOriginalRegistra
 	native := &runtimeTailscaleAdvisoryFixture{}
 	ctx := service.ContextWith[adapter.PlatformInterface](f.ctx, native)
 	protocolTS.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](ctx).(*endpoint.Registry))
-	capacity := false
-	ctx = adapter.ContextWithRuntimeTailscaleChildCapacity(ctx, func() bool { return capacity })
+	capacity := 0
+	ctx = adapter.ContextWithRuntimeTailscaleChildCapacity(ctx, func(count int) bool { return count <= capacity })
 	var reservations []adapter.RuntimeTailscaleChildRequest
 	var observedPlanDigest string
 	var frozenConstruction []byte
@@ -118,20 +118,37 @@ func TestRuntimeTailscaleAndroidPlanRequiresCapacityAndApplyUsesOriginalRegistra
 	if err != nil {
 		t.Fatal(err)
 	}
-	reject := func() {
+	reject := func(code string) {
 		t.Helper()
 		plan, err := f.box.planRuntimeConfig(ctx, "actor-a", before, content)
-		if err != nil || plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "RESTART_REQUIRED" || len(reservations) != 0 {
+		if err != nil || plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != code || len(reservations) != 0 {
 			t.Fatalf("ineligible writer had an applicable Plan: %+v, %v", plan.Errors, err)
 		}
 	}
-	reject()
+	reject("ANDROID_TAILSCALE_RUNTIME_CAPACITY")
 	if len(native.validation) != 0 {
 		t.Fatal("full original census entered native advisory validation")
 	}
-	capacity = true
-	reject()
+	capacity = 1
+	reject("RESTART_REQUIRED")
 	native.allowed = true
+	multiple := candidate
+	multiple.Endpoints = append(slices.Clone(candidate.Endpoints), option.Endpoint{
+		Type: C.TypeTailscale, Tag: "other-child", Options: &option.TailscaleEndpointOptions{
+			OnDemand: true, StateDirectory: filepath.Join(root, "other-state"), TaildropDirectory: filepath.Join(root, "other-drop"),
+		},
+	})
+	multipleContent, err := json.MarshalContext(ctx, multiple)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisoryCount := len(native.validation)
+	multiplePlan, err := f.box.planRuntimeConfig(ctx, "actor-a", before, multipleContent)
+	if err != nil || multiplePlan.Applicable || len(multiplePlan.Errors) != 1 ||
+		multiplePlan.Errors[0].Code != "ANDROID_TAILSCALE_RUNTIME_CAPACITY" || len(multiplePlan.Impacts) != 1 ||
+		multiplePlan.Impacts[0].UpdateClass != "RESTART_REQUIRED" || len(native.validation) != advisoryCount || len(reservations) != 0 {
+		t.Fatalf("two writers entered advisory validation with one available census slot: %+v, %v", multiplePlan, err)
+	}
 	plan, apply := f.plan(t, content)
 	if len(reservations) != 0 || f.identity() != before {
 		t.Fatal("Plan began a native reservation or changed R")
@@ -330,7 +347,7 @@ func newRuntimeTailscaleHotFixtureIn(t *testing.T, failedClose bool, domain *ada
 	}
 	if native != nil {
 		ctx = service.ContextWith[adapter.PlatformInterface](ctx, native)
-		ctx = adapter.ContextWithRuntimeTailscaleChildCapacity(ctx, func() bool { return true })
+		ctx = adapter.ContextWithRuntimeTailscaleChildCapacity(ctx, func(int) bool { return true })
 	}
 	protocolTS.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](ctx).(*endpoint.Registry))
 	f.ctx, options.Context = ctx, ctx

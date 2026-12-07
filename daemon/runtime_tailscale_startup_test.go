@@ -60,8 +60,8 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 	original := start.InitialChildren[0]
 	ctx := ContextWithRuntimeActor(context.Background(), "owner")
 	active, err := host.GetRuntimeCapabilities(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !slices.Contains(active.TailscaleHotFeatures, "ts-android-multi-add-v1") {
+		t.Fatalf("running Core did not advertise Android multi-add: %v %v", active, err)
 	}
 	planConfig := func() *RuntimeConfigPlan {
 		t.Helper()
@@ -157,12 +157,15 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 		t.Fatalf("an overlapping new writer was admitted: %v", overlap.Errors)
 	}
 	added["state_directory"] = addedState
-	config["endpoints"] = append(children, added, map[string]any{
-		"type": "tailscale", "tag": "extra", "state_directory": filepath.Join(filepath.Dir(originalState), "extra-state"),
-		"taildrop_directory": filepath.Join(filepath.Dir(originalState), "extra-drop"), "on_demand": true,
-	})
-	expectRestart("endpoints.new-child")
-	config["endpoints"] = append(children, added)
+	extraState := filepath.Join(filepath.Dir(originalState), "extra-state")
+	extra := map[string]any{
+		"type": "tailscale", "tag": "extra", "state_directory": extraState,
+		"taildrop_directory": filepath.Join(filepath.Dir(originalState), "extra-drop"),
+		"hostname":           "extra-node", "control_url": "http://127.0.0.1:1", "on_demand": true, "system_interface": true,
+	}
+	config["endpoints"] = append(children, added, extra)
+	expectRestart("endpoints.extra")
+	delete(extra, "system_interface")
 
 	plan := planConfig()
 	platform.mu.Lock()
@@ -175,14 +178,18 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 	runs := host.snapshotTailscaleRetirementRuns()
 	platform.mu.Lock()
 	scope, hasWriter := platform.owners[addedState]
+	extraScope, hasExtra := platform.owners[extraState]
 	writerCount := len(platform.owners)
 	platform.mu.Unlock()
 	_, afterAddition := retained()
-	if len(runs) != 3 || !hasWriter || writerCount != 1 || scope.Binding.ConfigDigest != plan.CandidateDigest ||
+	if len(runs) != 4 || !hasWriter || !hasExtra || writerCount != 2 ||
+		scope.Binding.ConfigDigest != plan.CandidateDigest || extraScope.Binding.ConfigDigest != plan.CandidateDigest ||
 		afterAddition != physical ||
 		runs[1].snapshot().RunNonce != original.RunNonce || runs[1].snapshot().Terminal != "Unknown" ||
-		runs[2].snapshot().RunNonce != scope.Binding.RunNonce {
-		t.Fatal("Apply recreated the original physical child or failed to admit only the exact new writer")
+		scope.ResourceID == extraScope.ResourceID || scope.Binding.RunNonce == extraScope.Binding.RunNonce ||
+		!slices.ContainsFunc(runs[2:], func(run *tailscaleRetirementRun) bool { return run.binding == scope.Binding }) ||
+		!slices.ContainsFunc(runs[2:], func(run *tailscaleRetirementRun) bool { return run.binding == extraScope.Binding }) {
+		t.Fatal("Apply recreated the original physical child or failed to admit both exact new writers")
 	}
 	if err := host.CloseService(); err != nil {
 		t.Fatal(err)
@@ -194,8 +201,8 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 	}
 	platform.mu.Lock()
 	defer platform.mu.Unlock()
-	if len(platform.owners) != 0 || !reflect.DeepEqual(platform.releases, []bool{true}) {
-		t.Fatal("Close did not release the exact warm writer once")
+	if len(platform.owners) != 0 || !reflect.DeepEqual(platform.releases, []bool{true, true}) {
+		t.Fatal("Close did not release each exact warm writer once")
 	}
 }
 
@@ -359,6 +366,16 @@ func TestRuntimeTailscaleHotAdditionRowCarriesPlanDigest(t *testing.T) {
 // physical close returns the claim to the host before the receipt settles
 // ABORTED_UNAPPLIED, so the App never withdraws a still-claimed directory.
 func TestRuntimeTailscaleNativeAdditionAbortReturnsClaimBeforeReceipt(t *testing.T) {
+	t.Run("cancel before directory entry", func(t *testing.T) {
+		checkRuntimeTailscaleNativeAdditionAbort(t, false)
+	})
+	t.Run("second claim refused", func(t *testing.T) {
+		checkRuntimeTailscaleNativeAdditionAbort(t, true)
+	})
+}
+
+func checkRuntimeTailscaleNativeAdditionAbort(t *testing.T, rejectSecond bool) {
+	t.Helper()
 	host, raw, originalState := runtimeTailscaleStartupFixture(t)
 	platform := &nativeTailscaleClaimsFixture{owners: make(map[string]adapter.RuntimeTailscaleWriterScope)}
 	host.ctx = service.ContextWith[adapter.PlatformInterface](host.ctx, platform)
@@ -372,6 +389,12 @@ func TestRuntimeTailscaleNativeAdditionAbortReturnsClaimBeforeReceipt(t *testing
 		"type": "tailscale", "tag": "added", "state_directory": filepath.Join(root, "added-state"),
 		"taildrop_directory": filepath.Join(root, "added-drop"), "hostname": "added", "control_url": "http://127.0.0.1:1", "on_demand": true,
 	})
+	if rejectSecond {
+		config["endpoints"] = append(config["endpoints"].([]any), map[string]any{
+			"type": "tailscale", "tag": "second", "state_directory": filepath.Join(root, "second-state"),
+			"taildrop_directory": filepath.Join(root, "second-drop"), "hostname": "second", "control_url": "http://127.0.0.1:1", "on_demand": true,
+		})
+	}
 	content, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
@@ -388,12 +411,24 @@ func TestRuntimeTailscaleNativeAdditionAbortReturnsClaimBeforeReceipt(t *testing
 	if err != nil || !plan.Applicable {
 		t.Fatalf("native addition was not applicable: %v %v", plan, err)
 	}
-	// The claim succeeds, then the request is cancelled before directory entry.
 	applyContext, cancel := context.WithCancel(ctx)
 	defer cancel()
 	releaseEntered, allowRelease := make(chan struct{}), make(chan struct{})
-	var enterOnce sync.Once
-	platform.onClaim = cancel
+	var enterOnce, allowOnce sync.Once
+	defer allowOnce.Do(func() { close(allowRelease) })
+	var refused adapter.RuntimeTailscaleWriterScope
+	if rejectSecond {
+		platform.allowClaim = func(scope adapter.RuntimeTailscaleWriterScope) bool {
+			if len(platform.owners) == 0 {
+				return true
+			}
+			refused = scope
+			return false
+		}
+	} else {
+		// The first claim succeeds; cancellation precedes directory entry.
+		platform.onClaim = cancel
+	}
 	platform.onRelease = func() {
 		enterOnce.Do(func() { close(releaseEntered) })
 		<-allowRelease
@@ -428,7 +463,7 @@ func TestRuntimeTailscaleNativeAdditionAbortReturnsClaimBeforeReceipt(t *testing
 			t.Fatal("receipt settled ABORTED_UNAPPLIED while the native claim was still held")
 		}
 	}
-	close(allowRelease)
+	allowOnce.Do(func() { close(allowRelease) })
 	if err := <-applied; err != nil {
 		t.Fatal(err)
 	}
@@ -440,10 +475,17 @@ func TestRuntimeTailscaleNativeAdditionAbortReturnsClaimBeforeReceipt(t *testing
 		time.Sleep(time.Millisecond)
 	}
 	platform.mu.Lock()
-	owners, releases := len(platform.owners), append([]bool(nil), platform.releases...)
+	owners, releases, declined := len(platform.owners), append([]bool(nil), platform.releases...), refused
 	platform.mu.Unlock()
-	if owners != 0 || !reflect.DeepEqual(releases, []bool{false}) {
+	if owners != 0 || !reflect.DeepEqual(releases, []bool{rejectSecond}) ||
+		(rejectSecond && (declined.Tag == "" || declined.Binding.ConfigDigest != plan.CandidateDigest)) {
 		t.Fatalf("aborted addition left native claims %d with releases %v", owners, releases)
+	}
+	after, err := host.GetRuntimeCapabilities(ctx, nil)
+	if err != nil || after.Active.Incarnation != active.Active.Incarnation ||
+		after.Active.AppliedRevision != active.Active.AppliedRevision || after.Active.EffectiveDigest != active.Active.EffectiveDigest ||
+		after.ControlRevision != active.ControlRevision {
+		t.Fatalf("failed native admission changed the live runtime: %v %v", after, err)
 	}
 	if err := host.CloseService(); err != nil {
 		t.Fatal(err)

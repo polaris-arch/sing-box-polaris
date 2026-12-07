@@ -398,7 +398,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		if errors.As(endpointErr, &structured) {
 			problem := structured.RuntimePlanError()
 			plan.Errors = []RuntimePlanError{problem}
-			plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: problem.Path, UpdateClass: problem.Code, Reason: problem.Message, ReconnectRequired: true})
+			plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: problem.Path, UpdateClass: "RESTART_REQUIRED", Reason: problem.Message, ReconnectRequired: true})
 		} else {
 			plan.Errors = []RuntimePlanError{{Code: "ENDPOINT_PREFLIGHT_FAILED", Path: "endpoints", Message: "endpoint dependencies could not be prepared safely"}}
 		}

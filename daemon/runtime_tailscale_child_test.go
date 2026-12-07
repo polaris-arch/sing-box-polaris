@@ -102,12 +102,13 @@ func TestRuntimeCloseObserverPanicKeepsUnknownEvidence(t *testing.T) {
 
 type nativeTailscaleClaimsFixture struct {
 	runtimeURLTestPlatform
-	mu        sync.Mutex
-	owners    map[string]adapter.RuntimeTailscaleWriterScope
-	releases  []bool
-	uncertain bool
-	onClaim   func()
-	onRelease func()
+	mu         sync.Mutex
+	owners     map[string]adapter.RuntimeTailscaleWriterScope
+	releases   []bool
+	uncertain  bool
+	allowClaim func(adapter.RuntimeTailscaleWriterScope) bool
+	onClaim    func()
+	onRelease  func()
 }
 
 func (*nativeTailscaleClaimsFixture) RequiresRuntimeTailscaleWriter() bool { return true }
@@ -123,6 +124,9 @@ func (p *nativeTailscaleClaimsFixture) ClaimRuntimeTailscaleWriter(scope adapter
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, exists := p.owners[scope.Directories.State]; exists {
+		return false, nil
+	}
+	if p.allowClaim != nil && !p.allowClaim(scope) {
 		return false, nil
 	}
 	p.owners[scope.Directories.State] = scope
@@ -305,14 +309,14 @@ func TestRuntimeTailscaleNativePlanChecksCapacityWithoutPruning(t *testing.T) {
 	for index := range host.tailscaleRetirementRuns {
 		host.tailscaleRetirementRuns[index] = &tailscaleRetirementRun{}
 	}
-	if host.runtimeTailscaleChildHasCapacity() {
+	if host.runtimeTailscaleChildHasCapacity(1) {
 		t.Fatal("retained unknown births were excluded from Plan capacity")
 	}
 	unused := terminalRuntimeChild(false, runtimeNoAcquisitionFixture{}, nil)
 	unused.observeActualClose()
 	host.tailscaleRetirementRuns[0] = unused.run
-	if !host.runtimeTailscaleChildHasCapacity() {
-		t.Fatal("a certified unused birth will not fit the next physical reservation")
+	if !host.runtimeTailscaleChildHasCapacity(1) || host.runtimeTailscaleChildHasCapacity(2) {
+		t.Fatal("a certified unused birth must free one slot, not two")
 	}
 	runs := host.snapshotTailscaleRetirementRuns()
 	if len(runs) != maxTailscaleRetirementRuns || runs[0] != unused.run {
@@ -339,7 +343,7 @@ func TestRuntimeTailscaleNativeUnclassifiedCapacityReleasedOnlyByOriginalNoAcqui
 			root := t.TempDir()
 			ctx := host.runtimeTailscaleContext(standaloneTailscaleContext(), parent)
 			child := registerNativeTailscaleFixtureInContext(t, ctx, adapter.RuntimeTailscaleDirectories{State: filepath.Join(root, "state"), Taildrop: filepath.Join(root, "taildrop")})
-			if host.runtimeTailscaleChildHasCapacity() || host.appendTailscaleRetirementRun(&tailscaleRetirementRun{}) == nil {
+			if host.runtimeTailscaleChildHasCapacity(1) || host.appendTailscaleRetirementRun(&tailscaleRetirementRun{}) == nil {
 				t.Fatal("an unclassified child did not reserve the last original census slot")
 			}
 			if len(host.snapshotTailscaleRetirementRuns()) != maxTailscaleRetirementRuns-1 {
@@ -349,7 +353,7 @@ func TestRuntimeTailscaleNativeUnclassifiedCapacityReleasedOnlyByOriginalNoAcqui
 			if err := child.WaitOriginalNativeClose(false); (err != nil) != (test.closeErr != nil) {
 				t.Fatalf("original close acknowledgement = %v", err)
 			}
-			if host.runtimeTailscaleChildHasCapacity() != (test.closeErr == nil) {
+			if host.runtimeTailscaleChildHasCapacity(1) != (test.closeErr == nil) {
 				t.Fatal("admission capacity did not follow exact no-acquisition evidence")
 			}
 			runs := host.snapshotTailscaleRetirementRuns()
@@ -376,7 +380,7 @@ func TestRuntimeTailscaleNativeSameDirectoryConflictThenOriginalCloseReleases(t 
 	ctx := service.ContextWith[adapter.PlatformInterface](context.Background(), platform)
 	main, other := &StartedService{ctx: ctx}, &StartedService{ctx: ctx}
 	for range 2 {
-		if !platform.ValidateRuntimeTailscaleWriter("child", dirs) || !main.runtimeTailscaleChildHasCapacity() || len(main.snapshotTailscaleRetirementRuns()) != 0 {
+		if !platform.ValidateRuntimeTailscaleWriter("child", dirs) || !main.runtimeTailscaleChildHasCapacity(1) || len(main.snapshotTailscaleRetirementRuns()) != 0 {
 			t.Fatal("advisory validation reserved a writer or mutated the census")
 		}
 	}

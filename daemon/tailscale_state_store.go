@@ -313,7 +313,7 @@ func (s *StartedService) checkTailscaleRetirementAdmissionLocked(live *tailscale
 	clear(s.tailscaleRetirementRuns[len(retained):])
 	s.tailscaleRetirementRuns = retained
 	if len(retained)+s.tailscaleReservedRuns+required > maxTailscaleRetirementRuns {
-		return fmt.Errorf("tailscale retirement census capacity reached")
+		return adapter.ErrRuntimeTailscaleChildCapacity
 	}
 	return nil
 }
