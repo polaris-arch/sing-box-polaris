@@ -3,6 +3,7 @@
 package tailscale
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sagernet/sing-box/adapter"
 	"golang.org/x/sys/windows"
 )
 
@@ -118,6 +120,58 @@ func TestWindowsDirectoryPoisonAndFailedDrainPersist(t *testing.T) {
 	if next, err := acquireDirectoryLease(path); err == nil {
 		_ = next.Close()
 		t.Fatal("revoked domain reopened")
+	}
+}
+
+// A retiring Windows writer under the managed domain: a clean drain issues
+// SealedDrained and releases the lease for the same directory; a failed drain
+// stays Unknown and durably revokes the domain, so the directory never reopens.
+func TestWindowsManagedDirectoryRetirementSealsOrRevokes(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		domain, err := adapter.NewTailscaleWindowsDirectoryDomain(t.TempDir(), strings.Repeat("a", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = domain.SetFailureHandler(func(error) error { return PoisonDirectoryDomain(domain.PhysicalRoot()) }); err != nil {
+			t.Fatal(err)
+		}
+		if err = domain.Activate(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(domain.PhysicalRoot(), "node")
+		lease, err := acquireDirectoryLease(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !lease.Managed {
+			_ = lease.Close()
+			t.Fatal("fresh physical directory was not managed")
+		}
+		ctx := adapter.ContextWithTailscaleDirectoryDomain(context.Background(), domain)
+		d := newDirectoryOwner(ctx, "node", path)
+		d.leaseOnce.Do(func() {
+			d.lease, d.admitted = lease, true
+			d.node.DirectoryIdentity, d.node.Incarnation, d.node.DirectoryEpoch = lease.Identity, lease.Incarnation, lease.Epoch
+		})
+		endpoint := &Endpoint{directory: d, taildrop: newTaildropManager(ctx, nil, "node", filepath.Join(path, "Taildrop"), nil)}
+		if failed {
+			d.scope.Fail(errors.New("controlled SDK close failure"))
+		}
+		closeErr := endpoint.closeDirectory()
+		receipt := endpoint.TailscaleDirectoryScope()
+		if failed != (closeErr != nil) || failed != (receipt.WriterState != "SealedDrained") || receipt.StateDirectory != path {
+			t.Fatalf("failed=%v retirement returned %v with receipt %+v", failed, closeErr, receipt)
+		}
+		if lease.target != 0 || lease.lifetime != 0 {
+			t.Fatal("retired lease kept the directory handles")
+		}
+		next, err := acquireDirectoryLease(path)
+		if err == nil {
+			_ = next.Close()
+		}
+		if failed != (err != nil) {
+			t.Fatalf("failed=%v re-acquisition of the retired directory returned %v", failed, err)
+		}
 	}
 }
 
