@@ -8,7 +8,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
@@ -166,5 +169,251 @@ func TestRuntimeTailscaleAndroidEmptyCandidateChecksOnlyActiveEndpointInventory(
 	var restart *runtimeEndpointRestartRequiredError
 	if !errors.As(err, &restart) || restart.detail.Path != "endpoints.existing" {
 		t.Fatalf("removing the active native writer did not produce a typed restart: %v", err)
+	}
+}
+
+// runtimeTailscaleChildFixture stands in for the daemon registrar. Each
+// registration's Abort runs inside the physical close before CloseDone, so its
+// gate decides when the old writer has finished closing and whether it failed.
+type runtimeTailscaleChildFixture struct {
+	access         sync.Mutex
+	registrations  []*runtimeTailscaleChildRegistrationFixture
+	prepareErr     error
+	constructedErr error
+	abortErr       error
+	holdAbort      bool
+}
+
+type runtimeTailscaleChildRegistrationFixture struct {
+	ctx         context.Context
+	request     adapter.RuntimeTailscaleChildRequest
+	prepareErr  error
+	builtErr    error
+	abortErr    error
+	abortGate   chan struct{}
+	gateOnce    sync.Once
+	abortEnter  chan struct{}
+	abortOnce   sync.Once
+	constructed bool
+}
+
+func (f *runtimeTailscaleChildFixture) register(ctx context.Context, request adapter.RuntimeTailscaleChildRequest) (adapter.RuntimeTailscaleChildRegistration, error) {
+	base, ok := adapter.RuntimeTailscaleChildBase(ctx)
+	if !ok {
+		return nil, errors.New("missing physical child base")
+	}
+	f.access.Lock()
+	defer f.access.Unlock()
+	registration := &runtimeTailscaleChildRegistrationFixture{
+		ctx:        service.ContextWithPtr(service.ExtendContext(base), &adapter.TailscaleStoreRunBinding{RunNonce: "k0-run", ConfigDigest: "k0-config"}),
+		request:    request,
+		prepareErr: f.prepareErr,
+		builtErr:   f.constructedErr,
+		abortErr:   f.abortErr,
+		abortGate:  make(chan struct{}),
+		abortEnter: make(chan struct{}),
+	}
+	if !f.holdAbort {
+		registration.open()
+	}
+	f.registrations = append(f.registrations, registration)
+	return registration, nil
+}
+
+func (f *runtimeTailscaleChildFixture) registration(t *testing.T, index int) *runtimeTailscaleChildRegistrationFixture {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.access.Lock()
+		if len(f.registrations) > index {
+			defer f.access.Unlock()
+			return f.registrations[index]
+		}
+		f.access.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatalf("missing Tailscale child registration %d", index)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (f *runtimeTailscaleChildFixture) openAll() {
+	f.access.Lock()
+	defer f.access.Unlock()
+	for _, registration := range f.registrations {
+		registration.open()
+	}
+}
+
+func (r *runtimeTailscaleChildRegistrationFixture) open() {
+	r.gateOnce.Do(func() { close(r.abortGate) })
+}
+
+func (r *runtimeTailscaleChildRegistrationFixture) Context() context.Context { return r.ctx }
+
+func (r *runtimeTailscaleChildRegistrationFixture) Prepare(ctx context.Context) error {
+	if r.prepareErr != nil {
+		return r.prepareErr
+	}
+	return ctx.Err()
+}
+
+func (r *runtimeTailscaleChildRegistrationFixture) Constructed() error {
+	if r.builtErr != nil {
+		return r.builtErr
+	}
+	r.constructed = true
+	return nil
+}
+
+func (r *runtimeTailscaleChildRegistrationFixture) Abort() error {
+	r.abortOnce.Do(func() { close(r.abortEnter) })
+	<-r.abortGate
+	return r.abortErr
+}
+
+func (r *runtimeTailscaleChildRegistrationFixture) closed() bool {
+	select {
+	case <-r.request.CloseDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// newRuntimeTailscaleHotFixture starts a desktop-shaped Box (no native writer
+// platform) whose Tailscale children are born through the fixture registrar.
+// The control URL is a closed loopback port, so no tailnet is ever contacted.
+func newRuntimeTailscaleHotFixture(t *testing.T, failedClose bool) (*runtimeTestFixture, *runtimeTailscaleChildFixture, func(...string) []byte) {
+	t.Helper()
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
+	children := &runtimeTailscaleChildFixture{}
+	ctx := adapter.ContextWithRuntimeTailscaleChildRegistrar(f.ctx, children.register)
+	protocolTS.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](ctx).(*endpoint.Registry))
+	f.ctx, options.Context = ctx, ctx
+	var err error
+	f.box, err = New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failedClose {
+		// A failed physical close keeps its stable base lease charged, so shutdown
+		// cannot certify the runtime. Only bound the join; do not close the outer Box.
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if f.box.closeRuntimeResourcesContext(ctx) == nil {
+				t.Error("shutdown certified a runtime that retains a failed Tailscale writer")
+			}
+		})
+	} else {
+		clientShapeFinish(t, f)
+	}
+	t.Cleanup(children.openAll) // runs before clientShapeFinish closes the graph
+	f.start(t)
+	root := t.TempDir()
+	candidate := func(tags ...string) []byte {
+		t.Helper()
+		value := options.Options
+		value.Endpoints = nil
+		for _, tag := range tags {
+			value.Endpoints = append(value.Endpoints, option.Endpoint{Type: C.TypeTailscale, Tag: tag, Options: &option.TailscaleEndpointOptions{
+				StateDirectory:    filepath.Join(root, tag, "state"),
+				TaildropDirectory: filepath.Join(root, tag, "drop"),
+				ControlURL:        "http://127.0.0.1:1",
+				Hostname:          "k0-" + tag,
+			}})
+		}
+		content, err := json.MarshalContext(ctx, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return content
+	}
+	return f, children, candidate
+}
+
+func runtimeTailscaleApply(t *testing.T, f *runtimeTestFixture, content []byte) RuntimeConfigApply {
+	t.Helper()
+	_, request := f.plan(t, content)
+	operation, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
+	if err != nil || !strings.HasPrefix(operation.State, "COMMITTED") {
+		t.Fatalf("candidate did not commit: %+v, %v", operation, err)
+	}
+	return request
+}
+
+func runtimeTailscaleRestartRequired(t *testing.T, f *runtimeTestFixture, content []byte) {
+	t.Helper()
+	plan, err := f.box.planRuntimeConfig(context.Background(), "actor-a", f.identity(), content)
+	if err != nil || plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "RESTART_REQUIRED" || plan.Errors[0].Path != "endpoints.node" {
+		t.Fatalf("re-adding a directory still owned by a retiring writer was not a restart: %+v, %v", plan.Errors, err)
+	}
+}
+
+func runtimeTailscaleRetirement(f *runtimeTestFixture, request RuntimeConfigApply) string {
+	record := f.box.runtime.plans[request.TransactionID]
+	if record == nil || record.operation == nil {
+		return ""
+	}
+	return record.operation.RetirementState
+}
+
+func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing.T) {
+	f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+	children.holdAbort = true
+	runtimeTailscaleApply(t, f, candidate("node"))
+	first := children.registration(t, 0)
+	if !first.constructed || first.closed() {
+		t.Fatal("hot-added Tailscale child did not commit a live physical writer")
+	}
+
+	removal := runtimeTailscaleApply(t, f, candidate())
+	runtimeTestWait(t, first.abortEnter, "retired Tailscale physical close")
+	if first.closed() {
+		t.Fatal("held physical close already reported CloseDone")
+	}
+	f.box.runtime.access.Lock()
+	pending := runtimeTailscaleRetirement(f, removal)
+	f.box.runtime.access.Unlock()
+	if pending != "PENDING" {
+		t.Fatalf("held retirement reported %q", pending)
+	}
+	runtimeTailscaleRestartRequired(t, f, candidate("node"))
+
+	first.open()
+	waitRetryState(t, f.box.runtime, func() bool { return runtimeTailscaleRetirement(f, removal) == "DRAINED" })
+	if !first.closed() || first.request.CloseResult() != nil {
+		t.Fatal("DRAINED before the retired physical writer closed cleanly")
+	}
+	runtimeTailscaleApply(t, f, candidate("node"))
+	second := children.registration(t, 1)
+	if second.request.StateDirectory != first.request.StateDirectory || second.closed() {
+		t.Fatal("re-added writer did not reuse the same directory")
+	}
+}
+
+func TestRuntimeTailscaleReAddSameDirectoryAfterFailedCloseAlwaysRestarts(t *testing.T) {
+	f, children, candidate := newRuntimeTailscaleHotFixture(t, true)
+	children.abortErr = errors.New("controlled physical close failure")
+	runtimeTailscaleApply(t, f, candidate("node"))
+	first := children.registration(t, 0)
+
+	removal := runtimeTailscaleApply(t, f, candidate())
+	waitRetryState(t, f.box.runtime, func() bool { return runtimeTailscaleRetirement(f, removal) == "UNKNOWN" })
+	if !first.closed() || first.request.CloseResult() == nil {
+		t.Fatal("failed physical close was not sticky on the child")
+	}
+	runtimeTailscaleRestartRequired(t, f, candidate("node"))
+	// A later committed apply re-prunes the catalog; the failed writer stays charged.
+	children.abortErr = nil
+	runtimeTailscaleApply(t, f, candidate("other"))
+	runtimeTailscaleRestartRequired(t, f, candidate("other", "node"))
+	runtimeTailscaleRestartRequired(t, f, candidate("node"))
+	f.box.runtime.access.Lock()
+	state := runtimeTailscaleRetirement(f, removal)
+	f.box.runtime.access.Unlock()
+	if state != "UNKNOWN" {
+		t.Fatalf("failed retirement later reported %q", state)
 	}
 }
