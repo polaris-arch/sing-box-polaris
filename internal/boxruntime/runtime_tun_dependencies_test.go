@@ -67,28 +67,42 @@ func TestRuntimeTunTCPFlowCapabilityIsNotProxyMembership(t *testing.T) {
 }
 
 func TestRuntimeTunLinuxGSOFingerprintCapturesFirstFlowEndpoint(t *testing.T) {
-	if !C.IsLinux {
+	if !C.IsLinux || C.IsAndroid {
 		t.Skip("native Linux TUN capability")
 	}
 	options := option.Options{}
-	before, err := runtimeTunPhysicalInputs(context.Background(), options, &option.TunInboundOptions{})
+	before, err := runtimeTunPhysicalInputs(context.Background(), options, "tun", &option.TunInboundOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	options.Endpoints = []option.Endpoint{{Type: C.TypeWireGuard}}
-	after, err := runtimeTunPhysicalInputs(context.Background(), options, &option.TunInboundOptions{})
+	after, err := runtimeTunPhysicalInputs(context.Background(), options, "tun", &option.TunInboundOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if before.LinuxGSO || !after.LinuxGSO {
 		t.Fatal("startup capability transition not captured")
 	}
-	already, err := runtimeTunPhysicalInputs(context.Background(), option.Options{}, &option.TunInboundOptions{MTU: 1500})
+	already, err := runtimeTunPhysicalInputs(context.Background(), option.Options{}, "tun", &option.TunInboundOptions{MTU: 1500})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !already.LinuxGSO {
 		t.Fatal("constructor-derived GSO omitted")
+	}
+
+	options = option.Options{Inbounds: []option.Inbound{{Type: C.TypeTun, Tag: "tun-in", Options: &option.TunInboundOptions{InterfaceName: "polaris-tun0"}}}}
+	captured, err := runtimeTunDependencySignatures(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.Endpoints = []option.Endpoint{{Type: C.TypeTailscale, Tag: "ts", Options: &option.TailscaleEndpointOptions{}}}
+	candidate, err := runtimeTunDependencySignatures(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtimeTunDependencyChanges(captured, candidate) {
+		t.Fatal("a managed default-MTU TUN must retain its forwarding capability when the first Tailscale endpoint comes or goes")
 	}
 }
 
@@ -104,7 +118,7 @@ func TestRuntimeTunStableBridgeFingerprintAndUnknownTopologyGap(t *testing.T) {
 	host := &tunDependencyHostFixture{bridges: []string{"br-b", "br-a"}}
 	ctx := service.ContextWithDefaultRegistry(context.Background())
 	service.MustRegister[adapter.NetworkManager](ctx, host)
-	before, err := runtimeTunPhysicalInputs(ctx, option.Options{}, &option.TunInboundOptions{})
+	before, err := runtimeTunPhysicalInputs(ctx, option.Options{}, "tun", &option.TunInboundOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,14 +126,14 @@ func TestRuntimeTunStableBridgeFingerprintAndUnknownTopologyGap(t *testing.T) {
 		t.Fatal("bridge fingerprint aliased live inventory")
 	}
 	host.bridges = []string{"br-c"}
-	after, err := runtimeTunPhysicalInputs(ctx, option.Options{}, &option.TunInboundOptions{})
+	after, err := runtimeTunPhysicalInputs(ctx, option.Options{}, "tun", &option.TunInboundOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if before.BridgeInterfaces[0] == after.BridgeInterfaces[0] {
 		t.Fatal("actual stable host bridge change omitted")
 	}
-	_, err = runtimeTunPhysicalInputs(ctx, option.Options{Outbounds: []option.Outbound{{Type: C.TypeBridge}}}, &option.TunInboundOptions{})
+	_, err = runtimeTunPhysicalInputs(ctx, option.Options{Outbounds: []option.Outbound{{Type: C.TypeBridge}}}, "tun", &option.TunInboundOptions{})
 	if err == nil || !strings.Contains(err.Error(), "bridge topology") {
 		t.Fatal("generated bridge topology was guessed", err)
 	}

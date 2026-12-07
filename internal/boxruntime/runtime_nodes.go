@@ -21,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/naive"
+	protocolTun "github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/route"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common"
@@ -196,7 +197,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		capturesDefaults := false
 		var tunPhysical []byte
 		if tunOptions, ok := input.Options.(*option.TunInboundOptions); ok {
-			physical, physicalErr := runtimeTunPhysicalInputs(ctx, options, tunOptions)
+			physical, physicalErr := runtimeTunPhysicalInputs(ctx, options, input.Tag, tunOptions)
 			if physicalErr != nil {
 				return nil, nil, physicalErr
 			}
@@ -1055,7 +1056,7 @@ type runtimeTunPhysicalInput struct {
 	LinuxGSO                                                                                bool
 }
 
-func runtimeTunPhysicalInputs(ctx context.Context, options option.Options, tunOptions *option.TunInboundOptions) (runtimeTunPhysicalInput, error) {
+func runtimeTunPhysicalInputs(ctx context.Context, options option.Options, tag string, tunOptions *option.TunInboundOptions) (runtimeTunPhysicalInput, error) {
 	var result runtimeTunPhysicalInput
 	if options.Route != nil {
 		result.OverrideAndroidVPN = options.Route.OverrideAndroidVPN
@@ -1102,6 +1103,9 @@ func runtimeTunPhysicalInputs(ctx context.Context, options option.Options, tunOp
 		case "", "go", "gvisor":
 			result.LinuxGSO = mtu < 49152
 		}
+	}
+	if !result.Platform && protocolTun.ReservesLinuxRuntimeFlow(tag, tunOptions) {
+		result.LinuxGSO = true
 	}
 	// The concrete TUN Start scans TCP FlowOutbound only when there is no
 	// platform interface object and constructor-derived GSO is still disabled.

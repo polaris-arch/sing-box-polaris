@@ -37,6 +37,13 @@ func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TunInboundOptions](registry, C.TypeTun, NewInbound)
 }
 
+// ReservesLinuxRuntimeFlow enables GSO on the managed TUN before its first mesh
+// endpoint joins, so later edits can retain the original interface and flows.
+func ReservesLinuxRuntimeFlow(tag string, options *option.TunInboundOptions) bool {
+	return C.IsLinux && !C.IsAndroid && tag == "tun-in" &&
+		options.InterfaceName == "polaris-tun0" && options.NetNs == ""
+}
+
 type Inbound struct {
 	runtime                 *runtimeTunState
 	runtimePhysical         *runtimeTunPhysical
@@ -142,6 +149,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		case "", "go", "gvisor":
 			enableGSO = tunMTU < 49152
 		}
+	}
+	if platformInterface == nil && adapter.IsRuntimePreparation(ctx) && ReservesLinuxRuntimeFlow(tag, &options) {
+		enableGSO = true
 	}
 	if options.MultiQueue {
 		if !C.IsLinux || usePlatformInterface {
