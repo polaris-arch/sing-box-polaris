@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+
 	"golang.org/x/sys/windows"
 )
 
