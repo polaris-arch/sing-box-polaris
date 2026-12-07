@@ -479,3 +479,61 @@ func TestRuntimeTailscaleAbortedReceiptFollowsChildCloseDone(t *testing.T) {
 		})
 	}
 }
+
+func runtimeTailscaleLogicalEndpoint(t *testing.T, f *runtimeTestFixture, tag string) *protocolTS.Endpoint {
+	t.Helper()
+	f.box.runtime.access.Lock()
+	defer f.box.runtime.access.Unlock()
+	for _, value := range runtimeTailscaleParticipants(f.box.runtime.resources) {
+		if value.Tag() == tag {
+			return value
+		}
+	}
+	t.Fatalf("missing active Tailscale endpoint %q", tag)
+	return nil
+}
+
+func runtimeTailscaleStackDetached(child *protocolTS.Endpoint, wait time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	return child.WaitDetached(ctx)
+}
+
+func TestRuntimeTailscaleDrainedRetirementEndsPhysicalStoreDirectoryAndStack(t *testing.T) {
+	f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+	runtimeTailscaleApply(t, f, candidate("node"))
+	registration := children.registration(t, 0)
+	child, _ := runtimeTailscaleLogicalEndpoint(t, f, "node").NATIdentity().(*protocolTS.Endpoint)
+	if child == nil {
+		t.Fatal("committed logical endpoint has no physical child")
+	}
+	stores, directories := registration.request.StoreScopes(), registration.request.DirectoryScopes()
+	if len(stores) != 1 || stores[0].WriterState == "SealedDrained" || len(directories) != 1 || directories[0].WriterState == "SealedDrained" {
+		t.Fatalf("live child already reported terminal evidence: %+v %+v", stores, directories)
+	}
+	if err := child.WithDirectoryAccess(func() error { return nil }); err != nil {
+		t.Fatalf("live child directory scope refused access: %v", err)
+	}
+	// A live stack refuses the detach observation until its lifecycle closes.
+	if runtimeTailscaleStackDetached(child, 50*time.Millisecond) == nil {
+		t.Fatal("live child network stack already reported detached")
+	}
+
+	removal := runtimeTailscaleApply(t, f, candidate())
+	waitRetryState(t, f.box.runtime, func() bool { return runtimeTailscaleRetirement(f, removal) == "DRAINED" })
+	if !registration.closed() || registration.request.CloseResult() != nil {
+		t.Fatal("DRAINED before the physical close completed cleanly")
+	}
+	stores = registration.request.StoreScopes()
+	if len(stores) != 1 || stores[0].WriterState != "SealedDrained" {
+		t.Fatalf("DRAINED left the state store writer open: %+v", stores)
+	}
+	// Without a native-managed directory domain (desktop Linux here) the census
+	// row stays Unknown by design; the scope itself must refuse new access.
+	if err := child.WithDirectoryAccess(func() error { return nil }); err == nil {
+		t.Fatal("DRAINED left the directory scope open")
+	}
+	if err := runtimeTailscaleStackDetached(child, time.Second); err != nil {
+		t.Fatalf("DRAINED left the network stack attached: %v", err)
+	}
+}
