@@ -48,7 +48,7 @@ func (r RuleSet) MarshalJSON() ([]byte, error) {
 		case C.RuleSetTypeLocal:
 			defaultFormat = ruleSetDefaultFormat(r.LocalOptions.Path)
 		case C.RuleSetTypeRemote:
-			defaultFormat = ruleSetDefaultFormat(r.RemoteOptions.URL)
+			defaultFormat = ruleSetRemoteDefaultFormat(r.RemoteOptions.URL)
 		}
 		if r.Format == defaultFormat {
 			r.Format = ""
@@ -114,7 +114,7 @@ func (r *RuleSet) UnmarshalJSON(bytes []byte) error {
 			case C.RuleSetTypeLocal:
 				r.Format = ruleSetDefaultFormat(r.LocalOptions.Path)
 			case C.RuleSetTypeRemote:
-				r.Format = ruleSetDefaultFormat(r.RemoteOptions.URL)
+				r.Format = ruleSetRemoteDefaultFormat(r.RemoteOptions.URL)
 			}
 		}
 		switch r.Format {
@@ -147,10 +147,10 @@ func (r *RuleSet) UnmarshalJSON(bytes []byte) error {
 	return nil
 }
 
+// ruleSetDefaultFormat infers the format from a local filesystem path. Local
+// paths are not URLs: url.Parse reads "C:\x\rules.json" as scheme "c" with an
+// opaque body and an empty path.
 func ruleSetDefaultFormat(path string) string {
-	if pathURL, err := url.Parse(path); err == nil {
-		path = pathURL.Path
-	}
 	switch filepath.Ext(path) {
 	case ".json":
 		return C.RuleSetFormatSource
@@ -159,6 +159,13 @@ func ruleSetDefaultFormat(path string) string {
 	default:
 		return ""
 	}
+}
+
+func ruleSetRemoteDefaultFormat(rawURL string) string {
+	if pathURL, err := url.Parse(rawURL); err == nil {
+		rawURL = pathURL.Path
+	}
+	return ruleSetDefaultFormat(rawURL)
 }
 
 func (r RuleSet) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
