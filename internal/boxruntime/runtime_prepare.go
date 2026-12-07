@@ -327,11 +327,13 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			ctx = adapter.ContextWithRuntimeTailscaleConfiguration(ctx, canonical)
 			if prepared.initial {
 				ctx = adapter.ContextWithRuntimeTailscaleStartupChild(ctx)
-			} else if adapter.RuntimeTailscaleWriterFromContext(c.ctx) != nil {
+			} else {
+				// Every runtime-born child, native or not, names the accepted Plan
+				// so hosts can attribute its census row to this exact transaction.
 				if tailscalePlanDigest == "" {
 					tailscalePlanDigest = runtimeDigest(planCanonical)
 					if len(planCanonical) == 0 || tailscalePlanDigest != identity.EffectiveDigest {
-						return nil, errors.New("native Tailscale writer lacks the accepted runtime Plan configuration")
+						return nil, errors.New("runtime Tailscale child lacks the accepted runtime Plan configuration")
 					}
 				}
 				ctx = adapter.ContextWithRuntimeTailscalePlanDigest(ctx, tailscalePlanDigest)

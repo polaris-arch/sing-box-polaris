@@ -110,12 +110,12 @@ func (s *StartedService) registerRuntimeTailscaleChild(ctx context.Context, requ
 	}
 	runOptions := option.Options{Endpoints: []option.Endpoint{selected}}
 	var run *tailscaleRetirementRun
-	if request.NativeWriter != nil {
-		digest, ok := adapter.RuntimeTailscalePlanDigest(ctx)
-		if !ok {
-			return nil, errors.New("original native Tailscale child lacks the authenticated Plan digest")
-		}
+	// A runtime-born child's census row carries the accepted Plan digest; only
+	// startup children, which have no Plan, keep the captured-bytes digest.
+	if digest, ok := adapter.RuntimeTailscalePlanDigest(ctx); ok {
 		run, err = newTailscaleRetirementRunWithDigest(digest, runOptions)
+	} else if request.NativeWriter != nil {
+		return nil, errors.New("original native Tailscale child lacks the authenticated Plan digest")
 	} else {
 		run, err = newTailscaleRetirementRun(string(canonical), runOptions)
 	}

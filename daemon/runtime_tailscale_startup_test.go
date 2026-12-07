@@ -197,6 +197,55 @@ func TestRuntimeTailscaleNativeAdditionKeepsOriginalPhysicalChildInDNSCohort(t *
 	}
 }
 
+// A desktop-shaped (non-native) hot addition: its census row carries the
+// accepted Plan digest rather than a digest of the construction bytes.
+func TestRuntimeTailscaleHotAdditionRowCarriesPlanDigest(t *testing.T) {
+	host, raw, originalState := runtimeTailscaleStartupFixture(t)
+	startWithTailscaleCohort(t, host, raw)
+	ctx := ContextWithRuntimeActor(context.Background(), "owner")
+	active, err := host.GetRuntimeCapabilities(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err = json.Unmarshal([]byte(raw), &config); err != nil {
+		t.Fatal(err)
+	}
+	config["endpoints"] = append(config["endpoints"].([]any), map[string]any{
+		"type": "tailscale", "tag": "new-child", "state_directory": filepath.Join(filepath.Dir(originalState), "new-state"),
+		"taildrop_directory": filepath.Join(filepath.Dir(originalState), "new-drop"),
+		"hostname":           "new-node", "control_url": "http://127.0.0.1:1", "on_demand": true,
+	})
+	content, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := host.PlanRuntimeConfig(ctx, &PlanRuntimeConfigRequest{
+		ContractVersion: box.RuntimeConfigContractVersion, Expected: active.Active, ExpectedControlRevision: active.ControlRevision,
+		ConfigContent: string(content), ClientImpactPolicyVersion: uint32(box.RuntimeClientImpactPolicyExplicit),
+	})
+	if err != nil || !plan.Applicable {
+		t.Fatalf("desktop hot addition was not applicable: %v %v", plan.GetErrors(), err)
+	}
+	operation, err := host.ApplyRuntimeConfig(ctx, &ApplyRuntimeConfigRequest{
+		ContractVersion: box.RuntimeConfigContractVersion, Expected: active.Active, ExpectedControlRevision: active.ControlRevision,
+		PlanId: plan.PlanId, TransactionId: plan.TransactionId, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+	})
+	if err != nil || operation.State != RuntimeOperationState_COMMITTED && operation.State != RuntimeOperationState_COMMITTED_DURABILITY_PENDING {
+		t.Fatalf("desktop hot addition did not commit: %v %v", operation.GetErrors(), err)
+	}
+	runs := host.snapshotTailscaleRetirementRuns()
+	if len(runs) != 3 {
+		t.Fatalf("hot addition did not append exactly one census row: %d", len(runs))
+	}
+	if added, startup := runs[2].snapshot(), runs[1].snapshot(); added.ConfigDigest != plan.CandidateDigest || startup.ConfigDigest == plan.CandidateDigest {
+		t.Fatalf("census rows do not distinguish the Plan-born child: startup %s, added %s, plan %s", startup.ConfigDigest, added.ConfigDigest, plan.CandidateDigest)
+	}
+	if err = host.CloseService(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Android hot addition that fails after the native claim: the original
 // physical close returns the claim to the host before the receipt settles
 // ABORTED_UNAPPLIED, so the App never withdraws a still-claimed directory.
