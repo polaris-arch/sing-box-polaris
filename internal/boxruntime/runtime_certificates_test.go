@@ -61,7 +61,7 @@ func TestRuntimeCertificateCompensationPanicDoesNotSkipEarlierEffect(t *testing.
 	panics := &runtimeCertificateEffectFixture{name: "panic", events: &events, compensationPanic: true}
 	graph := &preparedRuntimeGraph{stagedProviders: []adapter.RuntimeStagedEffect{first, panics}}
 	graph.compensateRuntimeCertificates()
-	if graph.compensationError == nil {
+	if graph.certCompensationError == nil || graph.compensationError != nil {
 		t.Fatal("panic must retain uncertainty")
 	}
 	if !reflect.DeepEqual(events, []string{"compensate:panic", "compensate:first"}) {

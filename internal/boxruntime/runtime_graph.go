@@ -174,6 +174,7 @@ type preparedRuntimeGraph struct {
 	inlineEffects            []adapter.RuntimeStagedEffect
 	externalEffectsAttempted bool
 	compensationError        error
+	certCompensationError    error
 	serviceManager           *boxService.Manager
 	endpointManager          *endpoint.Manager
 	inboundManager           *inbound.Manager
@@ -211,6 +212,17 @@ func (g *preparedRuntimeGraph) releaseConstruction() {
 		lease.Release()
 	}
 	g.construction = nil
+}
+
+// compensationError carries log, API handoff and endpoint compensation;
+// certificate compensation keeps its own code in certCompensationError.
+func (s *Box) recordRuntimeCompensation(record *runtimePlanRecord, g *preparedRuntimeGraph) {
+	if g == nil || g.compensationError == nil {
+		return
+	}
+	s.runtime.access.Lock()
+	defer s.runtime.access.Unlock()
+	record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "COMPENSATION_INCOMPLETE", Message: "candidate unpublished; log, API handoff or endpoint compensation completion is unconfirmed"})
 }
 
 func (g *preparedRuntimeGraph) abort() {

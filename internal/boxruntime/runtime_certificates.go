@@ -78,7 +78,7 @@ func (g *preparedRuntimeGraph) compensateRuntimeCertificates() {
 			return provider.CompensateRuntime()
 		}()
 		if err != nil {
-			g.compensationError = errors.Join(g.compensationError, fmt.Errorf("certificate effect compensation: %w", err))
+			g.certCompensationError = errors.Join(g.certCompensationError, fmt.Errorf("certificate effect compensation: %w", err))
 		}
 	}
 }
@@ -92,7 +92,7 @@ func (s *Box) recordRuntimeCertificateEffects(record *runtimePlanRecord, g *prep
 	if g.externalEffectsAttempted {
 		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "EXTERNAL_EFFECTS_MAY_REMAIN", Path: "certificate_providers", Message: "candidate was not published; certificate issuance, account or challenge/cache effects may remain"})
 	}
-	if g.compensationError != nil {
+	if g.certCompensationError != nil {
 		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "CERTIFICATE_COMPENSATION_INCOMPLETE", Path: "certificate_providers", Message: "certificate compensation completion is unconfirmed"})
 	}
 }

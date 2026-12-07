@@ -435,7 +435,7 @@ func TestRuntimeTailscaleAbortedReceiptFollowsChildCloseDone(t *testing.T) {
 	}{
 		{name: "prepare", prepare: errors.New("controlled child preparation failure"), state: "ABORTED_UNAPPLIED", codes: []string{"PREPARATION_FAILED"}},
 		{name: "constructed", built: errors.New("controlled child construction commit failure"), state: "ABORTED_UNAPPLIED", codes: []string{"PREPARATION_FAILED"}},
-		{name: "failed close", prepare: errors.New("controlled child preparation failure"), abort: errors.New("controlled physical close failure"), state: "ABORTING_UNAPPLIED", codes: []string{"PREPARATION_FAILED", "CERTIFICATE_COMPENSATION_INCOMPLETE"}},
+		{name: "failed close", prepare: errors.New("controlled child preparation failure"), abort: errors.New("controlled physical close failure"), state: "ABORTING_UNAPPLIED", codes: []string{"PREPARATION_FAILED", "COMPENSATION_INCOMPLETE"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, children, candidate := newRuntimeTailscaleHotFixture(t, test.abort != nil)

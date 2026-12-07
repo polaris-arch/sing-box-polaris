@@ -202,6 +202,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			} else {
 				if pending != nil {
 					pending.abort()
+					s.recordRuntimeCompensation(record, pending)
 					s.recordRuntimeCertificateEffects(record, pending)
 					s.recordRuntimeTunRestoration(record, pending)
 				}
@@ -380,6 +381,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		if prepared != nil {
 			prepared.abort()
 			s.recordRuntimeListenerRestoration(record, prepared)
+			s.recordRuntimeCompensation(record, prepared)
 			s.recordRuntimeCertificateEffects(record, prepared)
 			s.recordRuntimeTunRestoration(record, prepared)
 			s.recordRuntimePostBindEffects(record, prepared)
@@ -497,7 +499,7 @@ func (s *Box) observeRuntimeAbort(record *runtimePlanRecord, prepared *preparedR
 	s.runtime.access.Lock()
 	defer s.runtime.access.Unlock()
 	if err == nil {
-		if prepared != nil && ((prepared.listenerRestoration != nil && !prepared.listenerRestoration.Restored) || prepared.compensationError != nil || prepared.externalEffectsAttempted || prepared.tunRestorationError != nil || prepared.postBindError != nil) {
+		if prepared != nil && ((prepared.listenerRestoration != nil && !prepared.listenerRestoration.Restored) || prepared.compensationError != nil || prepared.certCompensationError != nil || prepared.externalEffectsAttempted || prepared.tunRestorationError != nil || prepared.postBindError != nil) {
 			record.operation.State = "ABORTED_DEGRADED"
 		} else {
 			record.operation.State = "ABORTED_UNAPPLIED"
