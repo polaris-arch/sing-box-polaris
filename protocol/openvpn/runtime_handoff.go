@@ -35,6 +35,17 @@ func (c *ClientEndpoint) RuntimeCanHandoffSystem() bool {
 	return c.handoff != nil
 }
 
+// The forward dispatcher attaches its return path to the physical device
+// behind this logical port. Retiring that attachment with the physical client
+// lets the next flow attach to the restored device.
+func (c *ClientEndpoint) RuntimePortRetiring() <-chan struct{} {
+	c = c.activePhysical()
+	if c.runtime == nil {
+		return nil
+	}
+	return c.runtime.ctx.Done()
+}
+
 func (c *ClientEndpoint) RuntimeWaitHandoff(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()

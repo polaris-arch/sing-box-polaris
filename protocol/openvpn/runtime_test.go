@@ -81,6 +81,25 @@ func TestRuntimeClientPublicationRequiresCompletedStage(t *testing.T) {
 	}
 }
 
+func TestRuntimeClientPortRetiresWithActivePhysical(t *testing.T) {
+	first, second := fixtureRuntimeClient(), fixtureRuntimeClient()
+	defer second.close()
+	logical := &ClientEndpoint{runtime: first, handoff: &runtimeClientHandoff{}}
+	retiring := logical.RuntimePortRetiring()
+	_ = first.close()
+	select {
+	case <-retiring:
+	default:
+		t.Fatal("closed physical client kept its return path")
+	}
+	logical.handoff.active.Store(&ClientEndpoint{runtime: second})
+	select {
+	case <-logical.RuntimePortRetiring():
+		t.Fatal("restored physical client inherited the retired return path")
+	default:
+	}
+}
+
 func TestRuntimeClientJoinsCallbacksBeforeDeviceCleanup(t *testing.T) {
 	r := fixtureRuntimeClient()
 	leave, err := r.callbacks.Acquire()
