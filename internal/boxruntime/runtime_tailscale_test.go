@@ -417,3 +417,65 @@ func TestRuntimeTailscaleReAddSameDirectoryAfterFailedCloseAlwaysRestarts(t *tes
 		t.Fatalf("failed retirement later reported %q", state)
 	}
 }
+
+// Every abort after a child registration currently settles as ABORTED_DEGRADED,
+// not ABORTED_UNAPPLIED: compensation closes the logical endpoint first, so the
+// later RuntimeReleasePhysicalReservation returns net.ErrClosed and is recorded
+// as compensation failure (runtime_tailscale.go compensate, runtime_endpoints.go
+// Compensate, runtime_apply.go observeRuntimeAbort). The child close itself is
+// clean and completes before the terminal receipt.
+func TestRuntimeTailscaleAbortedReceiptFollowsChildCloseDone(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		prepare, built error
+	}{
+		{name: "prepare", prepare: errors.New("controlled child preparation failure")},
+		{name: "constructed", built: errors.New("controlled child construction commit failure")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+			children.holdAbort = true
+			children.prepareErr, children.constructedErr = test.prepare, test.built
+			before := f.identity()
+			_, request := f.plan(t, candidate("node"))
+			result := runtimeTestApplyAsync(f, context.Background(), request)
+			child := children.registration(t, 0)
+			runtimeTestWait(t, child.abortEnter, "failed Tailscale child physical close")
+			terminal := func() string {
+				record := f.box.runtime.plans[request.TransactionID]
+				if record == nil || record.operation == nil || record.inFlight {
+					return ""
+				}
+				switch record.operation.State {
+				case "ABORTED_UNAPPLIED", "ABORTED_DEGRADED":
+					return record.operation.State
+				}
+				return ""
+			}
+			f.box.runtime.access.Lock()
+			early := terminal()
+			f.box.runtime.access.Unlock()
+			if early != "" || child.closed() {
+				t.Fatalf("abort receipt %q or CloseDone completed while the child close was held", early)
+			}
+			child.open()
+			operation := runtimeTestReceiveApply(t, result)
+			if operation.Active != before || strings.HasPrefix(operation.State, "COMMITTED") {
+				t.Fatalf("failed child changed the active graph: %+v", operation)
+			}
+			waitRetryState(t, f.box.runtime, func() bool { return terminal() != "" })
+			if !child.closed() || child.request.CloseResult() != nil {
+				t.Fatal("terminal abort receipt was reported before the child CloseDone closed cleanly")
+			}
+			f.box.runtime.access.Lock()
+			state, reported := terminal(), f.box.runtime.plans[request.TransactionID].operation.Errors
+			f.box.runtime.access.Unlock()
+			if state != "ABORTED_DEGRADED" || len(reported) != 2 || reported[0].Code != "PREPARATION_FAILED" || reported[1].Code != "CERTIFICATE_COMPENSATION_INCOMPLETE" {
+				t.Fatalf("failed Tailscale addition settled as %q %+v", state, reported)
+			}
+			if f.identity() != before {
+				t.Fatal("aborted Tailscale child changed the active identity")
+			}
+		})
+	}
+}
