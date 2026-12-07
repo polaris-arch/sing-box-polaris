@@ -81,6 +81,7 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 	s.runtime.access.Lock()
 	s.runtime.pruneRuntimeCatalogLocked()
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
+	currentOptions := s.runtime.options.Endpoints
 	created := make(map[*runtimeResource]bool, len(g.created))
 	for _, resource := range g.created {
 		created[resource] = true
@@ -98,6 +99,13 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 	}
 	for _, endpoint := range t.next {
 		replaced["endpoint:"+endpoint.Tag()] = true
+	}
+	if !g.initial {
+		var err error
+		t.clients.openvpn, err = planRuntimeOpenVPNSystemHandoffs(g.clientImpactPolicy, currentOptions, g.options.Endpoints, replaced, current)
+		if err != nil {
+			return t, err
+		}
 	}
 	if !g.initial && len(t.clients.next) != 0 {
 		t.clients.handoffs = runtimeOpenConnectHandoffs(g.clientImpactPolicy, g.options, replaced, current, retained)
@@ -184,6 +192,7 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 	var result error
 	result = errors.Join(result, t.tailscale.compensate())
 	result = errors.Join(result, t.clients.compensate(ctx))
+	t.restoreErr = t.clients.restoreErr
 	// Terminal close joins an outstanding Stage operation, including a caller
 	// timeout. It cannot report completion merely because ctx was cancelled.
 	var wireGuardCloseErr error
@@ -195,7 +204,7 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 	}
 	if len(t.suspended) != 0 {
 		if wireGuardCloseErr != nil {
-			t.restoreErr = wireGuardCloseErr
+			t.restoreErr = errors.Join(t.restoreErr, wireGuardCloseErr)
 		} else {
 			for _, previous := range t.suspended {
 				t.restoreErr = errors.Join(t.restoreErr, previous.RuntimeRestorePhysical(ctx))
@@ -244,7 +253,8 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	prior := runtimeWireGuardParticipants(current)
 	oldDevices := runtimeClientSystemDevices(currentOptions)
 	newDevices := runtimeClientSystemDevices(options.Endpoints)
-	if !hasWireGuard && len(prior)+len(oldDevices)+len(newDevices) == 0 {
+	if !hasWireGuard && len(prior)+len(oldDevices)+len(newDevices) == 0 &&
+		len(runtimeOpenVPNClientOptions(currentOptions))+len(runtimeOpenVPNClientOptions(options.Endpoints)) == 0 {
 		return nil, nil
 	}
 	replace, err := replacementNames(current)
@@ -261,6 +271,10 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 			return nil, runtimeEndpointRestart(tag, "system endpoint devices require restart")
 		}
 	}
+	openVPN, err := planRuntimeOpenVPNSystemHandoffs(policy, currentOptions, options.Endpoints, replace, current)
+	if err != nil {
+		return nil, err
+	}
 	handoffs, err := runtimeWireGuardDeviceHandoffs(policy, options.Endpoints, replace, current, retained, false)
 	if err != nil {
 		return nil, err
@@ -270,6 +284,15 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 		impacts = append(impacts, RuntimeImpact{
 			Path: "endpoints." + previous.Tag() + ".system", UpdateClass: "AFFECTED_RECONNECT",
 			Reason: "replacing the WireGuard device reconnects this endpoint", ReconnectRequired: true,
+			AffectedSessionClasses: []string{"connections using the changed VPN endpoint"},
+		})
+	}
+	for _, previous := range openVPN.previous {
+		impacts = append(impacts, RuntimeImpact{
+			Path:                   "endpoints." + previous.Tag() + ".system",
+			UpdateClass:            "AFFECTED_RECONNECT",
+			Reason:                 "replacing the OpenVPN device reconnects this endpoint",
+			ReconnectRequired:      true,
 			AffectedSessionClasses: []string{"connections using the changed VPN endpoint"},
 		})
 	}

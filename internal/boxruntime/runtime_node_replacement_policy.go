@@ -49,10 +49,6 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 			continue
 		}
 		switch value := node.Options.(type) {
-		case *option.OpenVPNClientEndpointOptions:
-			if value.System {
-				add(fmt.Sprintf("endpoints[%d]", index), "system", "system device handoff requires restart")
-			}
 		case *option.MASQUEClientEndpointOptions:
 			if value.System {
 				add(fmt.Sprintf("endpoints[%d]", index), "system", "system device handoff requires restart")
