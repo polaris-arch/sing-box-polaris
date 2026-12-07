@@ -77,6 +77,11 @@ func runtimeTunDependencyChanges(before, after map[string]string) bool {
 	return false
 }
 
+func runtimeNativeTunOwnerRegistered(platform adapter.PlatformInterface) bool {
+	bridge, ok := platform.(adapter.RuntimeTunPlatform)
+	return ok && bridge.RuntimeTunVersion() == 1
+}
+
 // Mask only classified client TUN fields. Never recapture both old and new
 // physical closures against today's host: that would hide external drift.
 func runtimeClientTunDependencyProblems(ctx context.Context, before, after option.Options, captured map[string]string, policy uint32) []RuntimePlanError {
@@ -87,11 +92,8 @@ func runtimeClientTunDependencyProblems(ctx context.Context, before, after optio
 
 	platform := service.FromContext[adapter.PlatformInterface](ctx)
 	nativeRequired := runtime.GOOS == "android" || runtime.GOOS == "ios" || platform != nil && (platform.UsePlatformInterface() || platform.UnderNetworkExtension())
-	if nativeRequired {
-		bridge, ok := platform.(adapter.RuntimeTunPlatform)
-		if !ok || bridge.RuntimeTunVersion() != 1 {
-			return []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "inbounds", DependencyPath: []string{"tun.native_fd_settings_owner"}, Message: "native TUN FD/settings migration requires an actually registered V1 original provider owner"}}
-		}
+	if nativeRequired && !runtimeNativeTunOwnerRegistered(platform) {
+		return []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "inbounds", DependencyPath: []string{"tun.native_fd_settings_owner"}, Message: "native TUN FD/settings migration requires an actually registered V1 original provider owner"}}
 	}
 
 	encode := func(options option.Options) stdjson.RawMessage {

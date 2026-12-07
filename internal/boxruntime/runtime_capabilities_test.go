@@ -1,9 +1,14 @@
 package boxruntime
 
 import (
+	"context"
 	"encoding/hex"
 	"reflect"
+	"runtime"
 	"testing"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/service"
 )
 
 // Only the fields that Android, iOS and desktop App decoders accept are pinned here.
@@ -98,5 +103,57 @@ func TestRuntimeLegacyCapabilityRequiresActualStartCompletion(t *testing.T) {
 	instance.closeStarted.Store(true)
 	if state() != "RUNTIME_STOPPED" {
 		t.Fatal("closed legacy instance claimed ready")
+	}
+}
+
+func TestRuntimeClientTunCapabilityReportsRegisteredMobileBridge(t *testing.T) {
+	bridge := func(version int32) adapter.PlatformInterface {
+		platform := &clientShapeNativeTunPlatform{clientShapeLegacyTunPlatform: &clientShapeLegacyTunPlatform{}}
+		platform.version.Store(version)
+		return platform
+	}
+	for _, goos := range []string{"android", "ios"} {
+		if runtimeClientTunCapabilityClass(goos, bridge(1)) != "LOCAL_REPLACE" {
+			t.Fatal(goos, "registered V1 original provider not reported")
+		}
+		for name, platform := range map[string]adapter.PlatformInterface{"absent": nil, "old SDK": &clientShapeLegacyTunPlatform{}, "unregistered or quarantined": bridge(0), "unknown version": bridge(2)} {
+			if runtimeClientTunCapabilityClass(goos, platform) != "RUNTIME_UPDATE_UNSPECIFIED" {
+				t.Fatal(goos, name, "bridge reported as replaceable")
+			}
+		}
+	}
+	for _, goos := range []string{"linux", "windows", "darwin"} {
+		if runtimeClientTunCapabilityClass(goos, nil) != "LOCAL_REPLACE" {
+			t.Fatal(goos, "desktop local owner report changed")
+		}
+	}
+	if runtimeClientTunCapabilityClass("freebsd", bridge(1)) != "RUNTIME_UPDATE_UNSPECIFIED" {
+		t.Fatal("registration granted TUN replacement without client geometry")
+	}
+
+	// The Box reads its own platform at call time; quarantine changes the
+	// report but never the build-inventory digest.
+	platform := &clientShapeNativeTunPlatform{clientShapeLegacyTunPlatform: &clientShapeLegacyTunPlatform{}}
+	platform.version.Store(1)
+	instance := &Box{runtime: &runtimeCoordinator{ctx: service.ContextWith[adapter.PlatformInterface](context.Background(), platform)}}
+	class := func() (string, string) {
+		t.Helper()
+		capability := instance.RuntimeCapabilities()
+		for _, field := range capability.Fields {
+			if field.Path == "inbounds" && field.Variant == runtimeClientTunCapabilityVariant {
+				return field.UpdateClass, capability.ImplementationManifestDigest
+			}
+		}
+		t.Fatal("missing client TUN capability")
+		return "", ""
+	}
+	registered, digest := class()
+	platform.version.Store(0)
+	quarantined, quarantinedDigest := class()
+	if registered != runtimeClientTunCapabilityClass(runtime.GOOS, bridge(1)) || quarantined != runtimeClientTunCapabilityClass(runtime.GOOS, nil) {
+		t.Fatal("Box report ignores its registered platform", registered, quarantined)
+	}
+	if digest != quarantinedDigest || digest != (*Box)(nil).RuntimeCapabilities().ImplementationManifestDigest {
+		t.Fatal("runtime registration changed the implementation digest")
 	}
 }

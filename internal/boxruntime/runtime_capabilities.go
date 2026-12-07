@@ -7,8 +7,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/certificate"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/service"
 )
 
 // This is a protocol/implementation inventory, not a source signature. Hosts
@@ -95,7 +97,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 	} {
 		if item.name == C.TypeTailscale && runtime.GOOS == "android" {
 			add("endpoints", item.name, "RUNTIME_UPDATE_UNSPECIFIED", "required-build-tag="+item.tag, "build-tag-state="+features[item.tag],
-				"Android-warm-addition-requires-typed-original-main-writer-admission", "implementation-inventory-only;mobile-readiness-is-not-advertised-by-build")
+				"Android-warm-addition-requires-typed-original-main-writer-admission", "mobile-class-reports-the-registered-V1-original-provider;digest-covers-build-inventory-only")
 			continue
 		}
 		variant("endpoints", item.name, item.tag, "userspace-node-only", "physical-identity-overlap-preflight")
@@ -139,11 +141,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 	variant("services", "api-loopback-handoff-v1", "", "one-API-service;stable-tag;listen-port-secret-only", "no-TLS-ReuseAddr-interface-netns-detour-or-dashboard-change", "server-owned-socket-custody-through-publication-and-ack", "original-captured-carrier-key;new-channel-HMAC-challenge;separate-handoff-ack", "prepublish-unary-and-stream-task-join;header-safe-secret", "unknown-result-status-only;never-repeat-Apply", "pending-handoff-or-close-failure-retains-claims")
 	add("runtime.persistence", "owner-contract", "RUNTIME_UPDATE_UNSPECIFIED", "unbound-or-failed-owner-remains-durability-pending", "retry-requires-original-repeat-safe-owner", "regeneration-requires-separate-owner-ack")
 	add("inbounds", "polaris-client-listener-policy1", "LOCAL_REPLACE", "stored-client-impact-policy=1;capability-is-not-consent", "fixed-mixed-in-port;127.0.0.1-loopback-or-::-allowLAN;legacy-0.0.0.0-preserved", "np-probe-in-UDP-loopback-with-closed-hijack-and-REFUSED-DNS-prefix", "main-carrier-count-and-tag-unchanged", "full-occupancy-reservation-exclusive-bind-and-compensation", "accepted-impact-digest;affected-UDP-associations-may-reset")
-	tunClass := "RUNTIME_UPDATE_UNSPECIFIED"
-	if runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		tunClass = "LOCAL_REPLACE"
-	}
-	add("inbounds", "polaris-client-tun-policy1", tunClass, "stored-client-impact-policy=1;capability-is-not-consent", "closed-client-shape;fixed-addresses;no-stack-or-foreign-TUN-options", "desktop-local-owner-or-actually-registered-original-provider-V1;GOOS-is-not-registration", "native-path-requires-original-owner-session;old-SDK-absent-or-quarantined-bridge-rejected-by-Plan", "implementation-inventory-only;mobile-readiness-is-not-advertised-by-build", "Android-fixed-/16;ios-fixed-/16-default-or-explicit-/30;optional-fixed-IPv6", "mobile-no-interface-name-dns-mode-MAC-auto-redirect-strict-route-or-platform-proxy", "Windows-only-interface-name-rename-creates-new-adapter", "Android-only-bounded-exclude-package;include-package-unimplemented", "captured-physical-dependencies-rechecked-after-stage-before-publication", "accepted-impact-digest;existing-TUN-TCP-and-UDP-sessions-reset", "MAC-filter-only-Linux-auto-route-auto-redirect", "darwin-strict-route-value-unchanged;main-carrier-count-and-tag-unchanged", "compensation-retains-unknown-physical-owner-and-does-not-resurrect-sessions")
+	add("inbounds", runtimeClientTunCapabilityVariant, runtimeClientTunCapabilityClass(runtime.GOOS, nil), "stored-client-impact-policy=1;capability-is-not-consent", "closed-client-shape;fixed-addresses;no-stack-or-foreign-TUN-options", "desktop-local-owner-or-actually-registered-original-provider-V1;GOOS-is-not-registration", "native-path-requires-original-owner-session;old-SDK-absent-or-quarantined-bridge-rejected-by-Plan", "mobile-class-reports-the-registered-V1-original-provider;digest-covers-build-inventory-only", "Android-fixed-/16;ios-fixed-/16-default-or-explicit-/30;optional-fixed-IPv6", "mobile-no-interface-name-dns-mode-MAC-auto-redirect-strict-route-or-platform-proxy", "Windows-only-interface-name-rename-creates-new-adapter", "Android-only-bounded-exclude-package;include-package-unimplemented", "captured-physical-dependencies-rechecked-after-stage-before-publication", "accepted-impact-digest;existing-TUN-TCP-and-UDP-sessions-reset", "MAC-filter-only-Linux-auto-route-auto-redirect", "darwin-strict-route-value-unchanged;main-carrier-count-and-tag-unchanged", "compensation-retains-unknown-physical-owner-and-does-not-resurrect-sessions")
 	add("dns.servers", "polaris-fixed-fakeip-ipv6-policy1", "LOCAL_REPLACE", "stored-client-impact-policy=1;capability-is-not-consent", "fixed-198.18.0.0/15-and-conditional-2001:2::/48-only", "original-config-persistence-owner-required", "store_fakeip-ranges-use-persistent-variant", "in-memory-mapping-handoff-through-one-Box-manager", "old-valid-answer-recognition-retained")
 	add("dns.servers", "polaris-fixed-fakeip-ipv6-persistent-policy1", "LOCAL_REPLACE", "stored-client-impact-policy=1;capability-is-not-consent", "store_fakeip;fixed-198.18.0.0/15-unchanged;only-2001:2::/48-added-or-removed", "original-config-persistence-owner-required", "IPv4-range-cursor-and-mappings-kept-in-place", "one-cache-transaction-writes-metadata-and-purges-IPv6-on-removal", "aborted-publication-restores-previous-cache-image", "leased-IPv6-answers-recognized-until-expiry;re-added-IPv6-resumes-cursor")
 	add("log", "stable-options-policy1", "IN_PLACE", "stored-client-impact-policy=1;capability-is-not-consent", "disabled-toggle-with-factory-bound-original-output-and-format", "hot-file-output-must-already-exist;no-path-creation-or-change", "stable-logger-and-observable-owner", "prepare-abort-and-publication-Finish-on-every-exit", "retirement-joins-old-emission-before-close;timeout-is-not-drained")
@@ -187,6 +185,17 @@ func runtimeCapabilityBuildFeatures(tags string, known, quic, cgo bool) map[stri
 
 func runtimePendingAdapters() []string {
 	return []string{"inbounds[hysteria2.realm]", "services[non-api-or-api-dependent-listener]", "certificate_providers[acme]", "ntp[write_to_system]"}
+}
+
+const runtimeClientTunCapabilityVariant = "polaris-client-tun-policy1"
+
+// Mobile TUN replacement exists only through an actually registered V1
+// original provider, the same registration Plan checks. GOOS is not evidence.
+func runtimeClientTunCapabilityClass(goos string, platform adapter.PlatformInterface) string {
+	if goos == "linux" || goos == "windows" || goos == "darwin" || (goos == "android" || goos == "ios") && runtimeNativeTunOwnerRegistered(platform) {
+		return "LOCAL_REPLACE"
+	}
+	return "RUNTIME_UPDATE_UNSPECIFIED"
 }
 
 func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
@@ -244,6 +253,14 @@ func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
 	// Startup owners need this identity before Start to bind persistence. Never
 	// hide it merely because new transactions are not yet admitted.
 	result.Identity = s.runtime.active
+	// The registration may be quarantined later; like the instance reasons it
+	// is a runtime report outside the build-inventory digest.
+	tunClass := runtimeClientTunCapabilityClass(runtime.GOOS, service.FromContext[adapter.PlatformInterface](s.runtime.ctx))
+	for i := range result.Fields {
+		if result.Fields[i].Path == "inbounds" && result.Fields[i].Variant == runtimeClientTunCapabilityVariant {
+			result.Fields[i].UpdateClass = tunClass
+		}
+	}
 	stopped := s.runtime.stopped || s.closeStarted.Load()
 	result.Enabled = s.runtime.initialPhase == 2 && !stopped && s.runtime.active.Incarnation != "" && s.runtime.active.Revision != 0 && s.runtime.active.EffectiveDigest != ""
 	if stopped {
