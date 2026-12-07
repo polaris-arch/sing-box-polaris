@@ -42,8 +42,14 @@ type NativeTun struct {
 	options             Options
 	inet4Address        [4]byte
 	inet6Address        [16]byte
-	routeSet            bool
+	routes              []darwinRoute
 	sendMsgX            bool
+}
+
+type darwinRoute struct {
+	destination    netip.Prefix
+	gateway        netip.Addr
+	interfaceIndex int
 }
 
 type iovecBuffer struct {
@@ -538,14 +544,14 @@ func (t *NativeTun) setRoutes() error {
 					}
 					interfaceIndex = iff.Index
 				}
-				err = execRoute(unix.RTM_ADD, t.options.InterfaceScope, interfaceIndex, destination, gateway)
+				err = execRoute(unix.RTM_ADD, interfaceIndex, destination, gateway)
 				if err != nil {
 					if errors.Is(err, unix.EEXIST) {
-						err = execRoute(unix.RTM_DELETE, false, 0, destination, gateway)
+						err = execRoute(unix.RTM_DELETE, interfaceIndex, destination, gateway)
 						if err != nil {
 							return E.Cause(err, "remove existing route: ", destination)
 						}
-						err = execRoute(unix.RTM_ADD, t.options.InterfaceScope, interfaceIndex, destination, gateway)
+						err = execRoute(unix.RTM_ADD, interfaceIndex, destination, gateway)
 						if err != nil {
 							return E.Cause(err, "re-add route: ", destination)
 						}
@@ -553,35 +559,23 @@ func (t *NativeTun) setRoutes() error {
 						return E.Cause(err, "add route: ", destination)
 					}
 				}
+				t.routes = append(t.routes, darwinRoute{destination, gateway, interfaceIndex})
 			}
 			flushDNSCache()
-			t.routeSet = true
 		}
 	}
 	return nil
 }
 
 func (t *NativeTun) unsetRoutes() error {
-	if !t.routeSet {
-		return nil
-	}
-	routeRanges, err := t.options.BuildAutoRouteRanges(false)
-	if err != nil {
-		return err
-	}
-	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-	for _, destination := range routeRanges {
-		var gateway netip.Addr
-		if destination.Addr().Is4() {
-			gateway = gateway4
-		} else {
-			gateway = gateway6
-		}
-		err = execRoute(unix.RTM_DELETE, false, 0, destination, gateway)
-		if err != nil {
-			err = E.Errors(err, E.Cause(err, "delete route: ", destination))
+	var err error
+	for _, installed := range t.routes {
+		deleteErr := execRoute(unix.RTM_DELETE, installed.interfaceIndex, installed.destination, installed.gateway)
+		if deleteErr != nil {
+			err = E.Errors(err, E.Cause(deleteErr, "delete route: ", installed.destination))
 		}
 	}
+	t.routes = nil
 	return err
 }
 
@@ -594,8 +588,20 @@ func useSocket(domain, typ, proto int, block func(socketFd int) error) error {
 	return block(socketFd)
 }
 
-func execRoute(rtmType int, interfaceScope bool, interfaceIndex int, destination netip.Prefix, gateway netip.Addr) error {
-	routeMessage := route.RouteMessage{
+func execRoute(rtmType int, interfaceIndex int, destination netip.Prefix, gateway netip.Addr) error {
+	request, err := newRouteMessage(rtmType, interfaceIndex, destination, gateway).Marshal()
+	if err != nil {
+		return err
+	}
+	return useSocket(unix.AF_ROUTE, unix.SOCK_RAW, 0, func(socketFd int) error {
+		return common.Error(unix.Write(socketFd, request))
+	})
+}
+
+// newRouteMessage scopes both RTM_ADD and RTM_DELETE to interfaceIndex when it
+// is non-zero; an unscoped delete would target the primary route instead.
+func newRouteMessage(rtmType int, interfaceIndex int, destination netip.Prefix, gateway netip.Addr) *route.RouteMessage {
+	routeMessage := &route.RouteMessage{
 		Type:    rtmType,
 		Version: unix.RTM_VERSION,
 		Flags:   unix.RTF_STATIC | unix.RTF_GATEWAY,
@@ -603,10 +609,10 @@ func execRoute(rtmType int, interfaceScope bool, interfaceIndex int, destination
 	}
 	if rtmType == unix.RTM_ADD {
 		routeMessage.Flags |= unix.RTF_UP
-		if interfaceScope {
-			routeMessage.Flags |= unix.RTF_IFSCOPE
-			routeMessage.Index = interfaceIndex
-		}
+	}
+	if interfaceIndex != 0 {
+		routeMessage.Flags |= unix.RTF_IFSCOPE
+		routeMessage.Index = interfaceIndex
 	}
 	if gateway.Is4() {
 		routeMessage.Addrs = []route.Addr{
@@ -621,13 +627,7 @@ func execRoute(rtmType int, interfaceScope bool, interfaceIndex int, destination
 			syscall.RTAX_GATEWAY: &route.Inet6Addr{IP: gateway.As16()},
 		}
 	}
-	request, err := routeMessage.Marshal()
-	if err != nil {
-		return err
-	}
-	return useSocket(unix.AF_ROUTE, unix.SOCK_RAW, 0, func(socketFd int) error {
-		return common.Error(unix.Write(socketFd, request))
-	})
+	return routeMessage
 }
 
 func flushDNSCache() {
