@@ -154,6 +154,10 @@ func (s *Box) recordRuntimeListenerRestoration(record *runtimePlanRecord, g *pre
 // Classification grants no OS authority. Typed decode, eligibility, Plan/CAS,
 // policy consent, full occupancy reservation and actual bind still run.
 func runtimeClientInboundChanges(before, after stdjson.RawMessage, policy uint32) bool {
+	return runtimeClientInboundChangesFor(runtime.GOOS, before, after, policy)
+}
+
+func runtimeClientInboundChangesFor(platform string, before, after stdjson.RawMessage, policy uint32) bool {
 	if policy != 1 {
 		return false
 	}
@@ -200,11 +204,16 @@ func runtimeClientInboundChanges(before, after stdjson.RawMessage, policy uint32
 			}
 			fields = []string{"listen", "listen_port"}
 		case "tun-in":
-			if !runtimeClientTunShape(old, runtime.GOOS) || !runtimeClientTunShape(next, runtime.GOOS) {
+			if !runtimeClientTunShape(old, platform) || !runtimeClientTunShape(next, platform) {
 				return false
 			}
 			fields = runtimeClientTunFields
-			if runtime.GOOS == "darwin" {
+			if platform == "windows" {
+				// Wintun creates a new adapter under the new name; the old one is
+				// suspended first, so the physical transaction covers a rename.
+				fields = append([]string{"interface_name"}, fields...)
+			}
+			if platform == "darwin" {
 				// The macOS control is unavailable. Preserve its startup value;
 				// a same-shape MTU update does not implement a strict-route toggle.
 				fields = append([]string(nil), fields...)

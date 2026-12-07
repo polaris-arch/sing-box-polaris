@@ -169,6 +169,33 @@ func TestRuntimeClientTunShapesPreservePlatformBoundaries(t *testing.T) {
 	}
 }
 
+// Only Wintun replacement covers a rename; Linux keeps its fixed name and
+// macOS forbids the field, so a rename there is still a restart decision.
+func TestRuntimeClientTunRenameIsWindowsOnly(t *testing.T) {
+	tun := func(name, address string) []byte {
+		return []byte(fmt.Sprintf(`[{"type":"tun","tag":"tun-in","interface_name":%q,"address":%q,"mtu":1500,"auto_route":true}]`, name, address))
+	}
+	for _, test := range []struct {
+		platform, address, before, after string
+		want                             bool
+	}{
+		{"windows", "172.19.0.1/16", "Polaris", "Polaris_2", true},
+		{"linux", "172.19.0.1/16", "polaris-tun0", "polaris-tun1", false},
+		{"darwin", "172.19.0.1/30", "utun9", "utun10", false},
+	} {
+		before, after := tun(test.before, test.address), tun(test.after, test.address)
+		if got := runtimeClientInboundChangesFor(test.platform, before, after, 1); got != test.want {
+			t.Fatalf("%s rename classified %v, want %v", test.platform, got, test.want)
+		}
+		if runtimeClientInboundChangesFor(test.platform, before, after, 0) {
+			t.Fatal("rename admitted without client impact policy", test.platform)
+		}
+	}
+	if runtimeClientInboundChangesFor("windows", tun("Polaris", "172.19.0.1/16"), tun("bad name", "172.19.0.1/16"), 1) {
+		t.Fatal("invalid Windows interface name admitted")
+	}
+}
+
 func runtimeClientFreePort(t *testing.T) int {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
