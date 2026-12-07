@@ -108,15 +108,28 @@ func matchRuntimeTailscaleWriters(inputs []runtimeTailscaleInput, prior []*proto
 }
 
 func validateRuntimeTailscaleAdditions(ctx context.Context, platform adapter.RuntimeTailscaleWriterPlatform, inputs []runtimeTailscaleInput, matches map[string]*protocolTS.Endpoint) (bool, error) {
-	var additions []runtimeTailscaleInput
+	type writerInput struct {
+		tag         string
+		directories adapter.RuntimeTailscaleDirectories
+	}
+	var additions []writerInput
 	for _, input := range inputs {
-		if matches[input.tag] == nil {
-			additions = append(additions, input)
+		if matches[input.tag] != nil {
+			continue
 		}
+		if input.options.SystemInterface || !runtimeTailscaleScopedWriter(input.options) {
+			return false, runtimeEndpointRestart(input.tag, "Android warm Tailscale requires a scoped userspace endpoint with an explicit state directory")
+		}
+		state, taildrop, err := protocolTS.RuntimePhysicalDirectories(ctx, input.options)
+		if err != nil {
+			return false, err
+		}
+		additions = append(additions, writerInput{input.tag, adapter.RuntimeTailscaleDirectories{State: state, Taildrop: taildrop}})
 	}
 	if len(additions) == 0 {
 		return false, nil
 	}
+	// Report rebuildable capacity only after the candidate passes its own checks.
 	if available, known := adapter.RuntimeTailscaleChildCapacity(ctx, len(additions)); !available {
 		if known {
 			return false, runtimeTailscaleCapacityError(additions[0].tag)
@@ -124,8 +137,8 @@ func validateRuntimeTailscaleAdditions(ctx context.Context, platform adapter.Run
 		return false, runtimeEndpointRestart(additions[0].tag, "Android warm Tailscale writer admission is unavailable")
 	}
 	for _, input := range additions {
-		if err := validateRuntimeTailscaleWriter(ctx, platform, input.tag, input.options); err != nil {
-			return false, err
+		if !platform.ValidateRuntimeTailscaleWriter(input.tag, input.directories) {
+			return false, runtimeEndpointRestart(input.tag, "Android warm Tailscale writer admission is unavailable")
 		}
 	}
 	return true, nil
@@ -167,13 +180,6 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 				t.retire = append(t.retire, old)
 			}
 		}
-		addition, err := validateRuntimeTailscaleAdditions(s.runtime.ctx, platform, inputs, selected)
-		if err != nil {
-			return t, err
-		}
-		if addition {
-			ctx = adapter.ContextWithRuntimeTailscaleNativeWriter(ctx)
-		}
 	}
 	for index, value := range t.next {
 		for _, other := range t.next[:index] {
@@ -197,6 +203,15 @@ func (s *Box) stageRuntimeTailscaleEndpoints(ctx context.Context, g *preparedRun
 				continue
 			}
 			return t, runtimeEndpointRestart(value.Tag(), "Tailscale state or Taildrop directory is still owned by an incompatible physical identity")
+		}
+	}
+	if native {
+		addition, err := validateRuntimeTailscaleAdditions(s.runtime.ctx, platform, inputs, selected)
+		if err != nil {
+			return t, err
+		}
+		if addition {
+			ctx = adapter.ContextWithRuntimeTailscaleNativeWriter(ctx)
 		}
 	}
 	for _, value := range t.next {
@@ -361,11 +376,7 @@ func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replace
 	if err != nil {
 		return err
 	}
-	if platform != nil {
-		if _, err := validateRuntimeTailscaleAdditions(c.ctx, platform, changed, selected); err != nil {
-			return err
-		}
-	} else if domain := adapter.TailscaleDirectoryDomainFromContext(c.ctx); domain.Active() {
+	if domain := adapter.TailscaleDirectoryDomainFromContext(c.ctx); platform == nil && domain.Active() {
 		if err := validateRuntimeTailscaleManagedAdditions(domain, changed, selected); err != nil {
 			return err
 		}
@@ -402,6 +413,10 @@ func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replace
 			return runtimeEndpointRestart(value.tag, "Tailscale state or Taildrop directory is still owned by an incompatible physical identity")
 		}
 	}
+	if platform != nil {
+		_, err := validateRuntimeTailscaleAdditions(c.ctx, platform, changed, selected)
+		return err
+	}
 	return nil
 }
 
@@ -427,20 +442,6 @@ func validateRuntimeTailscaleManagedAdditions(domain *adapter.TailscaleDirectory
 		if !domain.Admits(adapter.TailscaleDirectoryMappingInput{StateDirectory: input.options.StateDirectory, TaildropDirectory: input.options.TaildropDirectory}) {
 			return runtimeEndpointRestart(input.tag, "Tailscale state or Taildrop directory is outside the managed directory domain")
 		}
-	}
-	return nil
-}
-
-func validateRuntimeTailscaleWriter(ctx context.Context, platform adapter.RuntimeTailscaleWriterPlatform, tag string, options option.TailscaleEndpointOptions) error {
-	if options.SystemInterface || !runtimeTailscaleScopedWriter(options) {
-		return runtimeEndpointRestart(tag, "Android warm Tailscale requires a scoped userspace endpoint with an explicit state directory")
-	}
-	state, taildrop, err := protocolTS.RuntimePhysicalDirectories(ctx, options)
-	if err != nil {
-		return err
-	}
-	if !platform.ValidateRuntimeTailscaleWriter(tag, adapter.RuntimeTailscaleDirectories{State: state, Taildrop: taildrop}) {
-		return runtimeEndpointRestart(tag, "Android warm Tailscale writer admission is unavailable")
 	}
 	return nil
 }

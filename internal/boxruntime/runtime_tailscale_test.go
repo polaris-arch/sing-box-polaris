@@ -72,8 +72,11 @@ func TestRuntimeTailscaleAndroidPlanRequiresCapacityAndApplyUsesOriginalRegistra
 	native := &runtimeTailscaleAdvisoryFixture{}
 	ctx := service.ContextWith[adapter.PlatformInterface](f.ctx, native)
 	protocolTS.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](ctx).(*endpoint.Registry))
-	capacity := 0
-	ctx = adapter.ContextWithRuntimeTailscaleChildCapacity(ctx, func(count int) bool { return count <= capacity })
+	capacity, capacityChecks := 0, 0
+	ctx = adapter.ContextWithRuntimeTailscaleChildCapacity(ctx, func(count int) bool {
+		capacityChecks++
+		return count <= capacity
+	})
 	var reservations []adapter.RuntimeTailscaleChildRequest
 	var observedPlanDigest string
 	var frozenConstruction []byte
@@ -151,6 +154,30 @@ func TestRuntimeTailscaleAndroidPlanRequiresCapacityAndApplyUsesOriginalRegistra
 		multiplePlan.Errors[0].Code != "ANDROID_TAILSCALE_RUNTIME_CAPACITY" || !hasCapacityImpact ||
 		len(native.validation) != advisoryCount || len(reservations) != 0 {
 		t.Fatalf("two writers entered advisory validation with one available census slot: %+v, %v", multiplePlan, err)
+	}
+	for _, test := range []struct {
+		path   string
+		change func(*option.TailscaleEndpointOptions)
+	}{
+		{"endpoints.other-child", func(options *option.TailscaleEndpointOptions) { options.SystemInterface = true }},
+		{"endpoints.new-child", func(options *option.TailscaleEndpointOptions) { options.StateDirectory = directories.State }},
+	} {
+		invalid := multiple
+		invalid.Endpoints = slices.Clone(multiple.Endpoints)
+		settings := *invalid.Endpoints[1].Options.(*option.TailscaleEndpointOptions)
+		test.change(&settings)
+		invalid.Endpoints[1].Options = &settings
+		invalidContent, err := json.MarshalContext(ctx, invalid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checks := capacityChecks
+		invalidPlan, err := f.box.planRuntimeConfig(ctx, "actor-a", before, invalidContent)
+		if err != nil || invalidPlan.Applicable || len(invalidPlan.Errors) != 1 ||
+			invalidPlan.Errors[0].Code != "RESTART_REQUIRED" || invalidPlan.Errors[0].Path != test.path ||
+			capacityChecks != checks || len(native.validation) != advisoryCount || len(reservations) != 0 {
+			t.Fatalf("candidate defect at %s did not precede the full census: %+v, %v", test.path, invalidPlan, err)
+		}
 	}
 	plan, apply := f.plan(t, content)
 	if len(reservations) != 0 || f.identity() != before {
