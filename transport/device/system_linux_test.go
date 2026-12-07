@@ -12,8 +12,33 @@ import (
 	"testing"
 
 	"github.com/sagernet/netlink"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/service"
 )
+
+type exclusiveTestNetworkManager struct {
+	adapter.NetworkManager
+	monitor tun.DefaultInterfaceMonitor
+}
+
+func (m exclusiveTestNetworkManager) InterfaceMonitor() tun.DefaultInterfaceMonitor {
+	return m.monitor
+}
+
+func (exclusiveTestNetworkManager) InterfaceFinder() control.InterfaceFinder {
+	return control.NewDefaultInterfaceFinder()
+}
+
+func (exclusiveTestNetworkManager) DefaultOptions() adapter.NetworkOptions {
+	return adapter.NetworkOptions{}
+}
+
+func (exclusiveTestNetworkManager) AutoDetectInterface() bool { return false }
+
+func (exclusiveTestNetworkManager) AutoRedirectOutputMarkFunc() control.Func { return nil }
 
 // Run as root inside a throwaway network namespace, e.g.
 // SING_BOX_TUN_NETNS_TEST=1 unshare -rn ./device.test -test.run ExclusiveSystemDevice
@@ -61,9 +86,14 @@ func TestExclusiveSystemDeviceKeepsForeignTUN(t *testing.T) {
 		return fmt.Sprint(link.Attrs().Index, link.Attrs().MTU, link.Attrs().Flags&net.FlagUp, addressText, routeText)
 	}
 	before := snapshot()
+	logger := log.NewNOPFactory().Logger()
+	monitor, err := tun.NewDefaultInterfaceMonitor(nil, logger, tun.DefaultInterfaceMonitorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	options := Options{
-		Context:         context.Background(),
-		Logger:          log.NewNOPFactory().Logger(),
+		Context:         service.ContextWith[adapter.NetworkManager](context.Background(), exclusiveTestNetworkManager{monitor: monitor}),
+		Logger:          logger,
 		System:          true,
 		ExclusiveDevice: true,
 		Name:            name,
@@ -93,7 +123,13 @@ func TestExclusiveSystemDeviceKeepsForeignTUN(t *testing.T) {
 	if err = tunnelDevice.Start(); err != nil {
 		t.Fatalf("exclusive device on a free name: %v", err)
 	}
+	if _, err = netlink.LinkByName(options.Name); err != nil {
+		t.Fatalf("exclusive device not created: %v", err)
+	}
 	if err = tunnelDevice.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = netlink.LinkByName(options.Name); err == nil {
+		t.Fatal("exclusive device left behind after close")
 	}
 }
