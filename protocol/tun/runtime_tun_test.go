@@ -848,6 +848,24 @@ func runtimeTunRouteOwners(t *testing.T) (*Inbound, *runtimeTunRouteDeviceFixtur
 func TestRuntimeTunRoutesOnlyKeepsDeviceAcrossAutoRedirectToggles(t *testing.T) {
 	current, device, platform, newOwner := runtimeTunRouteOwners(t)
 	physical := current.activeRuntimePhysical()
+	// Conntrack tracks forwarded flows throughout: the hold is taken while the
+	// previous auto-redirect still runs and released once the next one runs.
+	var held int
+	previousHold := holdConntrackHooks
+	holdConntrackHooks = func(string) (func() error, error) {
+		if platform.created-platform.closed != 1 {
+			t.Error("conntrack hold taken after the previous auto-redirect closed")
+		}
+		held++
+		return func() error {
+			if platform.created-platform.closed != 1 {
+				t.Error("conntrack hold released before the next auto-redirect started")
+			}
+			held--
+			return nil
+		}, nil
+	}
+	t.Cleanup(func() { holdConntrackHooks = previousHold })
 	var cancelCurrent context.CancelFunc
 	for step, full := range []bool{true, false, true} {
 		next, cancelNext := newOwner(full)
@@ -885,6 +903,9 @@ func TestRuntimeTunRoutesOnlyKeepsDeviceAcrossAutoRedirectToggles(t *testing.T) 
 		redirecting := physical.inbound.autoRedirect != nil
 		if redirecting != full || platform.created-platform.closed != map[bool]int{true: 1, false: 0}[full] {
 			t.Fatalf("%d: auto-redirect active=%v created=%d closed=%d", step, redirecting, platform.created, platform.closed)
+		}
+		if held != map[bool]int{true: 0, false: 1}[full] {
+			t.Fatalf("%d: %d conntrack holds", step, held)
 		}
 		current, cancelCurrent = next, cancelNext
 	}

@@ -982,14 +982,29 @@ func (r *autoRedirect) nftablesProbe(chainType nftables.ChainType, exprs ...expr
 // auto-redirect table is rebuilt or removed: conntrack applies their NAT only
 // while some nat chain and some conntrack user exist in the namespace.
 func HoldNATHooks(tableName string) (func() error, error) {
+	// The nat chain keeps the NAT hooks; the ct expression keeps the conntrack
+	// hooks, which the removed redirect rules held.
+	return holdConntrackHooks(tableName, &nftables.Chain{Name: "output", Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityNATDest, Type: nftables.ChainTypeNAT})
+}
+
+// HoldConntrack keeps conntrack tracking the flows the host forwards while no
+// auto-redirect table does, so that one started later finds the LAN clients
+// among their sources. Its filter chain only reads the state of each packet
+// and leaves the verdict to the other tables.
+func HoldConntrack(tableName string) (func() error, error) {
+	return holdConntrackHooks(tableName, &nftables.Chain{Name: "forward", Hooknum: nftables.ChainHookForward, Priority: nftables.ChainPriorityFilter, Type: nftables.ChainTypeFilter})
+}
+
+// holdConntrackHooks adds an owned table holding chain with a ct expression,
+// a conntrack user, until the returned function releases it.
+func holdConntrackHooks(tableName string, chain *nftables.Chain) (func() error, error) {
 	nft, err := nftables.New(nftables.AsLasting())
 	if err != nil {
 		return nil, err
 	}
 	table := nft.AddTable(&nftables.Table{Name: tableName, Family: nftables.TableFamilyINet, Flags: nftTableFlagOwner})
-	chain := nft.AddChain(&nftables.Chain{Name: "output", Table: table, Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityNATDest, Type: nftables.ChainTypeNAT})
-	// The nat chain keeps the NAT hooks; the ct expression keeps the conntrack
-	// hooks, which the removed redirect rules held.
+	chain.Table = table
+	nft.AddChain(chain)
 	nft.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: []expr.Any{&expr.Ct{Key: expr.CtKeySTATE, Register: 1}, &expr.Counter{}}})
 	err = nft.Flush()
 	if err != nil {

@@ -13,3 +13,7 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 func HoldNATHooks(tableName string) (func() error, error) {
 	return nil, os.ErrInvalid
 }
+
+func HoldConntrack(tableName string) (func() error, error) {
+	return nil, os.ErrInvalid
+}

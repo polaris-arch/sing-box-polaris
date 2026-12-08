@@ -75,6 +75,7 @@ type Inbound struct {
 	natHold                 func() error
 	natHoldUsers            int
 	natHoldRoutes           []func() error
+	conntrackHold           func() error
 	routeRuleSet            []adapter.RuleSet
 	routeExcludeRuleSet     []adapter.RuleSet
 	routeAddressSetAccess   sync.RWMutex
@@ -291,6 +292,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		inbound.routeExcludeRuleSet = append(inbound.routeExcludeRuleSet, ruleSet)
 	}
+	disableNFTables, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
+	inbound.disableNFTables = parseErr == nil && disableNFTables
 	if options.AutoRedirect {
 		if !options.AutoRoute {
 			return nil, E.New("`auto_route` is required by `auto_redirect`")
@@ -298,10 +301,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if !C.IsLinux {
 			return nil, E.New("`auto_redirect` is only supported on Linux")
 		}
-		disableNFTables, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
 		inbound.enableAutoRedirect = true
 		inbound.usePlatformAutoRedirect = platformInterface != nil && platformInterface.UsePlatformAutoRedirect()
-		inbound.disableNFTables = parseErr == nil && disableNFTables
 		inbound.tunOptions.AutoRedirectMarkMode = true
 		if !inbound.usePlatformAutoRedirect && options.NetNs == "" {
 			err = networkManager.RegisterAutoRedirectOutputMark(inbound.tunOptions.AutoRedirectOutputMarkOrDefault())
@@ -548,6 +549,11 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if routedPort, isRoutedPort := t.tunStack.(tun.RoutedPort); isRoutedPort && t.runtimePhysical == nil {
 			t.networkManager.RegisterHostPort(routedPort)
 		}
+		// Route-only handovers take and release the hold on this device.
+		scope.Add(t.releaseConntrackHold)
+		if t.tracksForwardedFlows() {
+			t.holdConntrack()
+		}
 		if t.autoRedirect != nil {
 			scope.Add(func() error { return t.autoRedirectClose() })
 			monitor.Start("initialize auto-redirect")
@@ -638,6 +644,12 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 		previous := t.tunOptions
 		redirected = &previous
 	}
+	// Conntrack keeps tracking forwarded flows across the handover: the hold
+	// starts before the auto-redirect it replaces closes and ends after the one
+	// replacing it starts.
+	if source.tracksForwardedFlows() {
+		t.holdConntrack()
+	}
 	keep := t.autoRedirect != nil && t.keepsAutoRedirect(source)
 	if t.autoRedirect != nil && !keep {
 		if err := closeAutoRedirect(); err != nil {
@@ -690,6 +702,9 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 			return err
 		}
 	}
+	if err := t.releaseConntrackHold(); err != nil {
+		t.logger.Warn("release forwarded flow tracking: ", err)
+	}
 	if resetter, ok := t.autoRedirect.(interface{ ResetReclassified(*tun.Options) }); ok {
 		resetter.ResetReclassified(redirected)
 	}
@@ -702,6 +717,39 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 func (t *Inbound) keepsAutoRedirect(source *Inbound) bool {
 	return t.enableAutoRedirect && source.enableAutoRedirect && !t.usePlatformAutoRedirect && !source.usePlatformAutoRedirect &&
 		t.disableNFTables == source.disableNFTables && t.tunOptions.AutoRedirectMarkMode == source.tunOptions.AutoRedirectMarkMode
+}
+
+// tracksForwardedFlows reports whether t routes LAN devices without
+// auto-redirect where an nftables one may take over, which resets the devices
+// it reclassifies by their tracked flows.
+func (t *Inbound) tracksForwardedFlows() bool {
+	return C.IsLinux && !t.usePlatformInterface && t.tunOptions.AutoRoute && t.tunOptions.NetNs == "" && !t.enableAutoRedirect && !t.disableNFTables
+}
+
+var holdConntrackHooks = tun.HoldConntrack
+
+// holdConntrack keeps conntrack tracking forwarded flows until
+// releaseConntrackHold. The device routes without it, so a failure is only
+// logged.
+func (t *Inbound) holdConntrack() {
+	if t.conntrackHold != nil {
+		return
+	}
+	release, err := holdConntrackHooks("sing-box-conntrack")
+	if err != nil {
+		t.logger.Warn("track forwarded flows: ", err)
+		return
+	}
+	t.conntrackHold = release
+}
+
+func (t *Inbound) releaseConntrackHold() error {
+	if t.conntrackHold == nil {
+		return nil
+	}
+	err := t.conntrackHold()
+	t.conntrackHold = nil
+	return err
 }
 
 var holdNATHooks = tun.HoldNATHooks
