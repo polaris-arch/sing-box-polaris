@@ -121,3 +121,38 @@ func TestInterfaceScopeRouteRemovalKeepsPrimaryRoute(t *testing.T) {
 		t.Fatalf("primary route on %s removed by closing %s", primary.options.Name, scoped.options.Name)
 	}
 }
+
+// A handoff recreates a utun name while the shared finder still caches the
+// previous interface; the scoped route must follow the live index.
+//
+// sudo SING_TUN_DARWIN_ROUTE_TEST=1 ./tun.test -test.run InterfaceScopeRouteUsesLiveIndex -test.v
+func TestInterfaceScopeRouteUsesLiveIndex(t *testing.T) {
+	if os.Getenv("SING_TUN_DARWIN_ROUTE_TEST") == "" || os.Geteuid() != 0 {
+		t.Skip("requires SING_TUN_DARWIN_ROUTE_TEST=1 as root on a disposable macOS machine")
+	}
+	name := CalculateInterfaceName("")
+	finder := control.NewDefaultInterfaceFinder()
+	finder.UpdateInterfaces([]control.Interface{{Name: name, Index: 65000}})
+	tunInterface, err := New(Options{
+		Name:             name,
+		Inet4Address:     []netip.Prefix{netip.MustParsePrefix("198.18.78.2/24")},
+		MTU:              1500,
+		InterfaceScope:   true,
+		InterfaceFinder:  finder,
+		InterfaceMonitor: routeTestMonitor{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunInterface.Close()
+	if err = tunInterface.Start(); err != nil {
+		t.Fatal(err)
+	}
+	live, err := net.InterfaceByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags, found := routeFlags(t, netip.MustParseAddr("198.18.78.0"), live.Index); !found || flags&unix.RTF_IFSCOPE == 0 {
+		t.Fatalf("missing scoped route on %s (flags %#x)", name, flags)
+	}
+}

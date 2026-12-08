@@ -538,7 +538,9 @@ func (t *NativeTun) setRoutes() error {
 				}
 				var interfaceIndex int
 				if t.options.InterfaceScope {
-					iff, err := t.options.InterfaceFinder.ByName(t.options.Name)
+					// A runtime handoff can recreate this name under a new index
+					// before the cached finder refreshes.
+					iff, err := net.InterfaceByName(t.options.Name)
 					if err != nil {
 						return err
 					}
