@@ -364,8 +364,8 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // redirected: an established flow keeps the verdict of its first packet. It
 // closes their redirected connections and deletes the conntrack entries from
 // or to them, so their next packets meet the current rules as new flows; the
-// joined flow sets reset the flows of the newly redirected ones that a server
-// resumes. Failures are only logged: the rules are already in place.
+// reclassified sets reset the flows that a server or the tun device resumes.
+// Failures are only logged: the rules are already in place.
 func (r *autoRedirect) ResetReclassified(previous *Options) {
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
@@ -387,8 +387,8 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			neighbors = append(neighbors, linkNeighbors...)
 		}
-		changed, joined := reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
-		if len(changed) == 0 {
+		joined, left := reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
+		if len(joined)+len(left) == 0 {
 			return nil
 		}
 		addresses, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
@@ -409,14 +409,16 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 		}
 		sources := forwardedSources(flows, local)
 		notClient := func(address net.IP) bool { return !sources[string(address.To16())] }
-		changed, joined = slices.DeleteFunc(changed, notClient), slices.DeleteFunc(joined, notClient)
+		joined, left = slices.DeleteFunc(joined, notClient), slices.DeleteFunc(left, notClient)
+		changed := slices.Concat(joined, left)
 		if len(changed) == 0 {
 			return nil
 		}
 		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
-		if r.useNFTables && len(joined) > 0 {
-			if addErr := r.nftablesAddJoinedFlows(joinedFlowKeys(flows, joined)); addErr != nil {
-				err = E.Cause(addErr, "add joined flows")
+		if r.useNFTables {
+			keys4, keys6 := joinedFlowKeys(flows, joined)
+			if addErr := r.nftablesAddReclassified(joined, left, keys4, keys6); addErr != nil {
+				err = E.Cause(addErr, "add reclassified neighbors")
 			}
 		}
 		r.redirectServer.closeConnectionsFrom(changed)
@@ -434,10 +436,10 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 }
 
 // reclassifiedNeighbors returns the addresses of the neighbors whose packets,
-// received on their link in linkNames, next redirects differently from
-// previous, and of those next newly redirects. Incomplete neighbors have no
-// MAC.
-func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, previous, next *Options) (changed, joined []net.IP) {
+// received on their link in linkNames, next newly redirects compared to
+// previous, and of those next no longer redirects. Incomplete neighbors have
+// no MAC.
+func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, previous, next *Options) (joined, left []net.IP) {
 	for _, neighbor := range neighbors {
 		if len(neighbor.HardwareAddr) == 0 {
 			continue
@@ -445,31 +447,32 @@ func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, 
 		link := linkNames[neighbor.LinkIndex]
 		redirected := redirects(next, link, neighbor.HardwareAddr)
 		if redirects(previous, link, neighbor.HardwareAddr) != redirected {
-			changed = append(changed, neighbor.IP)
 			if redirected {
 				joined = append(joined, neighbor.IP)
+			} else {
+				left = append(left, neighbor.IP)
 			}
 		}
 	}
 	return
 }
 
-// joinedFlowKeys returns the joined flow set keys, IPv4 and IPv6, of the TCP
-// and UDP flows from or to the joined addresses: the packets a server sends
-// to the device on each, protocol . server address . server port . device
-// address . device port, every field padded to 4 bytes.
+// joinedFlowKeys returns the joined flow set keys, IPv4 and IPv6, of the UDP
+// flows from or to the joined addresses: the packets a server sends to the
+// device on each, server address . server port . device address . device
+// port, every field padded to 4 bytes.
 func joinedFlowKeys(flows []*netlink.ConntrackFlow, joined []net.IP) (keys4, keys6 [][]byte) {
 	for _, flow := range flows {
 		tuple := flow.Forward
-		if tuple.Protocol != unix.IPPROTO_TCP && tuple.Protocol != unix.IPPROTO_UDP {
+		if tuple.Protocol != unix.IPPROTO_UDP {
 			continue
 		}
 		for _, device := range joined {
 			var key []byte
 			if device.Equal(tuple.SrcIP) {
-				key = joinedFlowKey(tuple.Protocol, tuple.DstIP, tuple.DstPort, tuple.SrcIP, tuple.SrcPort)
+				key = joinedFlowKey(tuple.DstIP, tuple.DstPort, tuple.SrcIP, tuple.SrcPort)
 			} else if device.Equal(tuple.DstIP) {
-				key = joinedFlowKey(tuple.Protocol, tuple.SrcIP, tuple.SrcPort, tuple.DstIP, tuple.DstPort)
+				key = joinedFlowKey(tuple.SrcIP, tuple.SrcPort, tuple.DstIP, tuple.DstPort)
 			} else {
 				continue
 			}
@@ -483,16 +486,15 @@ func joinedFlowKeys(flows []*netlink.ConntrackFlow, joined []net.IP) (keys4, key
 	return
 }
 
-func joinedFlowKey(protocol uint8, server net.IP, serverPort uint16, device net.IP, devicePort uint16) []byte {
+func joinedFlowKey(server net.IP, serverPort uint16, device net.IP, devicePort uint16) []byte {
 	address := func(it net.IP) []byte {
 		if it4 := it.To4(); it4 != nil {
 			return it4
 		}
 		return it.To16()
 	}
-	key := append([]byte{protocol, 0, 0, 0}, address(server)...)
-	key = append(binary.BigEndian.AppendUint16(key, serverPort), 0, 0)
-	key = append(key, address(device)...)
+	key := binary.BigEndian.AppendUint16(address(server), serverPort)
+	key = append(append(key, 0, 0), address(device)...)
 	return append(binary.BigEndian.AppendUint16(key, devicePort), 0, 0)
 }
 

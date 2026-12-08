@@ -28,30 +28,30 @@ func TestRedirectReclassifiedNeighbors(t *testing.T) {
 	// The forwarding-off form captures only local ingress.
 	local := func(options *Options) *Options { options.IncludeInterface = []string{"lo"}; return options }
 	for _, test := range []struct {
-		name                 string
-		previous, next       *Options
-		wantReset, wantJoins string
+		name                string
+		previous, next      *Options
+		wantJoins, wantLeft string
 	}{
-		{"include", include(a), include(b), "[10.10.0.10 fe80::a 10.10.0.11]", "[10.10.0.11]"},
-		{"include more", include(a), include(a, c), "[10.10.0.12]", "[10.10.0.12]"},
-		{"exclude", exclude(a), exclude(a, b), "[10.10.0.11]", "[]"},
-		{"include to exclude", include(b), exclude(a), "[10.10.0.12]", "[10.10.0.12]"},
-		{"exclude to include", exclude(a), include(a), "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]", "[10.10.0.10 fe80::a]"},
-		{"degraded to include", nil, include(a), "[10.10.0.10 fe80::a]", "[10.10.0.10 fe80::a]"},
-		{"degraded to all", nil, &Options{}, "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]", "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]"},
+		{"include", include(a), include(b), "[10.10.0.11]", "[10.10.0.10 fe80::a]"},
+		{"include more", include(a), include(a, c), "[10.10.0.12]", "[]"},
+		{"exclude", exclude(a), exclude(a, b), "[]", "[10.10.0.11]"},
+		{"include to exclude", include(b), exclude(a), "[10.10.0.12]", "[]"},
+		{"exclude to include", exclude(a), include(a), "[10.10.0.10 fe80::a]", "[10.10.0.11 10.10.0.12]"},
+		{"degraded to include", nil, include(a), "[10.10.0.10 fe80::a]", "[]"},
+		{"degraded to all", nil, &Options{}, "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]", "[]"},
 		{"unchanged", include(a), include(a), "[]", "[]"},
 		{"unchanged exclude", exclude(b), exclude(b), "[]", "[]"},
-		{"include to local ingress", include(a), local(include(a)), "[10.10.0.10 fe80::a]", "[]"},
-		{"local ingress to include", local(include(a)), include(a), "[10.10.0.10 fe80::a]", "[10.10.0.10 fe80::a]"},
-		{"exclude to local ingress", exclude(a), local(exclude(a)), "[10.10.0.11 10.10.0.12]", "[]"},
-		{"exclude an interface", exclude(a), &Options{ExcludeMACAddress: []net.HardwareAddr{a}, ExcludeInterface: []string{"lan1"}}, "[10.10.0.12]", "[]"},
+		{"include to local ingress", include(a), local(include(a)), "[]", "[10.10.0.10 fe80::a]"},
+		{"local ingress to include", local(include(a)), include(a), "[10.10.0.10 fe80::a]", "[]"},
+		{"exclude to local ingress", exclude(a), local(exclude(a)), "[]", "[10.10.0.11 10.10.0.12]"},
+		{"exclude an interface", exclude(a), &Options{ExcludeMACAddress: []net.HardwareAddr{a}, ExcludeInterface: []string{"lan1"}}, "[]", "[10.10.0.12]"},
 	} {
-		changed, joined := reclassifiedNeighbors(neighbors, links, test.previous, test.next)
-		if got := fmt.Sprint(changed); got != test.wantReset {
-			t.Errorf("%s: reset %s, want %s", test.name, got, test.wantReset)
-		}
+		joined, left := reclassifiedNeighbors(neighbors, links, test.previous, test.next)
 		if got := fmt.Sprint(joined); got != test.wantJoins {
 			t.Errorf("%s: joined %s, want %s", test.name, got, test.wantJoins)
+		}
+		if got := fmt.Sprint(left); got != test.wantLeft {
+			t.Errorf("%s: left %s, want %s", test.name, got, test.wantLeft)
 		}
 	}
 }
@@ -85,10 +85,11 @@ func TestRedirectJoinedFlowKeys(t *testing.T) {
 		source, destination string
 		sourcePort, dstPort uint16
 	}{
-		{unix.IPPROTO_TCP, "10.10.0.10", "203.0.113.10", 40000, 7001}, // from the device
+		{unix.IPPROTO_UDP, "10.10.0.10", "203.0.113.10", 40000, 7001}, // from the device
 		{unix.IPPROTO_UDP, "203.0.113.10", "10.10.0.10", 7002, 40001}, // resumed by its server
 		{unix.IPPROTO_UDP, "fe80::a", "2001:db8::10", 40002, 53},
-		{unix.IPPROTO_TCP, "10.10.0.11", "203.0.113.10", 40003, 7001}, // unchanged device
+		{unix.IPPROTO_UDP, "10.10.0.11", "203.0.113.10", 40003, 7001}, // unchanged device
+		{unix.IPPROTO_TCP, "10.10.0.10", "203.0.113.10", 40004, 7001}, // the joined address set resets TCP
 		{unix.IPPROTO_ICMP, "10.10.0.10", "203.0.113.10", 0, 0},
 	} {
 		flow := &netlink.ConntrackFlow{}
@@ -97,11 +98,11 @@ func TestRedirectJoinedFlowKeys(t *testing.T) {
 		flows = append(flows, flow)
 	}
 	keys4, keys6 := joinedFlowKeys(flows, joined)
-	// protocol . server address . server port . device address . device port
+	// server address . server port . device address . device port
 	want4 := "[" +
-		"[6 0 0 0 203 0 113 10 27 89 0 0 10 10 0 10 156 64 0 0] " +
-		"[17 0 0 0 203 0 113 10 27 90 0 0 10 10 0 10 156 65 0 0]]"
-	want6 := "[[17 0 0 0 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 16 0 53 0 0 254 128 0 0 0 0 0 0 0 0 0 0 0 0 0 10 156 66 0 0]]"
+		"[203 0 113 10 27 89 0 0 10 10 0 10 156 64 0 0] " +
+		"[203 0 113 10 27 90 0 0 10 10 0 10 156 65 0 0]]"
+	want6 := "[[32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 16 0 53 0 0 254 128 0 0 0 0 0 0 0 0 0 0 0 0 0 10 156 66 0 0]]"
 	if got := fmt.Sprint(keys4); got != want4 {
 		t.Errorf("IPv4 keys %s, want %s", got, want4)
 	}

@@ -318,7 +318,7 @@ func TestNFTJoinedFlowSets(t *testing.T) {
 			for _, msg := range messages {
 				switch uint16(msg.Header.Type) {
 				case newSet:
-					if name := setName(msg, unix.NFTA_SET_NAME); strings.Contains(name, "joined") {
+					if name := setName(msg, unix.NFTA_SET_NAME); strings.Contains(name, "joined") || strings.Contains(name, "left") {
 						created = append(created, name)
 					}
 				case newSetElement:
@@ -336,12 +336,13 @@ func TestNFTJoinedFlowSets(t *testing.T) {
 			t.Fatal(err)
 		}
 		written = nil
-		if err = r.nftablesAddJoinedFlows([][]byte{make([]byte, 20)}, [][]byte{make([]byte, 44)}); err != nil {
+		joined, left := []net.IP{net.IPv4(10, 10, 0, 10).To4(), net.ParseIP("fe80::a")}, []net.IP{net.IPv4(10, 10, 0, 11).To4(), net.ParseIP("fe80::b")}
+		if err = r.nftablesAddReclassified(joined, left, [][]byte{make([]byte, 16)}, [][]byte{make([]byte, 40)}); err != nil {
 			t.Fatal(err)
 		}
-		want := "[inet4_joined_flow_set]"
+		want := "[inet4_joined_address_set inet4_joined_flow_set inet4_left_address_set]"
 		if enableIPv6 {
-			want = "[inet4_joined_flow_set inet6_joined_flow_set]"
+			want = "[inet4_joined_address_set inet4_joined_flow_set inet4_left_address_set inet6_joined_address_set inet6_joined_flow_set inet6_left_address_set]"
 		}
 		if got := fmt.Sprint(created); got != want {
 			t.Errorf("ipv6=%v: created %s, want %s", enableIPv6, got, want)
