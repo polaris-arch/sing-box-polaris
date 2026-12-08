@@ -196,6 +196,34 @@ func TestRuntimeClientTunRenameIsWindowsOnly(t *testing.T) {
 	}
 }
 
+// The Linux client runs a saved MAC filter as local-only capture while host
+// forwarding is off, and swaps back in place when forwarding returns.
+func TestRuntimeClientTunIncludeInterfaceIsLinuxOnly(t *testing.T) {
+	const degraded = `[{"type":"tun","tag":"tun-in","interface_name":"polaris-tun0","address":["172.19.0.1/16","fdfe:dcba:9876::1/126"],"mtu":9000,"auto_route":true,"strict_route":true,"include_interface":["lo"]}]`
+	for _, full := range []string{
+		`[{"type":"tun","tag":"tun-in","interface_name":"polaris-tun0","address":["172.19.0.1/16","fdfe:dcba:9876::1/126"],"mtu":9000,"auto_route":true,"strict_route":true,"auto_redirect":true,"include_mac_address":["02:00:00:00:00:0a"]}]`,
+		`[{"type":"tun","tag":"tun-in","interface_name":"polaris-tun0","address":["172.19.0.1/16","fdfe:dcba:9876::1/126"],"mtu":9000,"auto_route":true,"strict_route":true,"auto_redirect":true,"exclude_mac_address":["02:00:00:00:00:0a"]}]`,
+	} {
+		if !runtimeClientInboundChangesFor("linux", []byte(degraded), []byte(full), 1) || !runtimeClientInboundChangesFor("linux", []byte(full), []byte(degraded), 1) {
+			t.Fatal("Linux forwarding fallback requires restart", full)
+		}
+	}
+	if runtimeClientInboundChangesFor("linux", []byte(degraded), []byte(strings.Replace(degraded, `"lo"`, `"eth0"`, 1)), 1) {
+		t.Fatal("arbitrary include_interface admitted")
+	}
+	for _, platform := range []string{"linux", "windows", "darwin", "android", "ios"} {
+		v4 := "172.19.0.1/16"
+		if platform == "darwin" {
+			v4 = "172.19.0.1/30"
+		}
+		before := fmt.Sprintf(`[{"type":"tun","tag":"tun-in","address":%q,"mtu":1500,"auto_route":true}]`, v4)
+		after := strings.Replace(before, `}]`, `,"include_interface":["lo"]}]`, 1)
+		if got := runtimeClientInboundChangesFor(platform, []byte(before), []byte(after), 1); got != (platform == "linux") {
+			t.Fatalf("%s include_interface classified %v", platform, got)
+		}
+	}
+}
+
 func runtimeClientFreePort(t *testing.T) int {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

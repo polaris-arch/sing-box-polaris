@@ -337,7 +337,7 @@ func runtimeClientCanaryInbound(item option.Inbound) bool {
 	return err == nil && stdjson.Unmarshal(encoded, &fields) == nil && runtimeClientCanaryShape(fields)
 }
 
-var runtimeClientTunFields = []string{"mtu", "address", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package"}
+var runtimeClientTunFields = []string{"mtu", "address", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package", "include_interface"}
 
 func runtimeClientTunShape(item map[string]stdjson.RawMessage, platform string) bool {
 	if runtimeResourceString(item["type"]) != "tun" || runtimeResourceString(item["tag"]) != "tun-in" ||
@@ -351,12 +351,19 @@ func runtimeClientTunShape(item map[string]stdjson.RawMessage, platform string) 
 	// another TUN feature cannot acquire migration support merely by this tag.
 	for key := range item {
 		switch key {
-		case "type", "tag", "interface_name", "address", "mtu", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package", "platform":
+		case "type", "tag", "interface_name", "address", "mtu", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package", "include_interface", "platform":
 			if mobile && (key == "interface_name" || key == "dns_mode" || key == "auto_redirect" || key == "strict_route" || key == "include_mac_address" || key == "exclude_mac_address" || key == "platform") {
 				return false
 			}
 			if key == "exclude_package" && platform != "android" {
 				return false
+			}
+			// Linux forwarding-off fallback: the client captures only local ingress.
+			if key == "include_interface" {
+				names, ok := runtimeResourceList(item[key])
+				if platform != "linux" || !ok || len(names) != 1 || names[0] != "lo" {
+					return false
+				}
 			}
 		default:
 			return false
