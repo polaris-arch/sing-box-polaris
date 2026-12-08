@@ -56,8 +56,10 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 		}
 		if value, ok := node.Options.(*option.OpenConnectEndpointOptions); ok {
 			field, reason := protocolOC.RuntimeReplacementProblem(*value)
-			if field == "dtls_local_port" && handoffs[tag].previous != nil {
-				continue
+			if _, admitted := handoffs[tag]; admitted && field == "dtls_local_port" {
+				next := *value
+				next.DTLSLocalPort = 0
+				field, reason = protocolOC.RuntimeReplacementProblem(next)
 			}
 			// A newly added HOTP owner starts from its configured counter. Only reuse
 			// of an existing identity needs transfer of the already consumed counter.
@@ -144,10 +146,14 @@ func (g *preparedRuntimeGraph) runtimeTorReplacements() []*protocolTor.Outbound 
 	return result
 }
 
+// An entry without previous admits a fixed DTLS port that no live client
+// owns. A serial entry stops the previous client before its replacement starts
+// and rebuilds it when the replacement fails, as the Tor handoff does.
 type runtimeOpenConnectHandoff struct {
 	previous *protocolOC.Endpoint
 	path     string
 	hotp     bool
+	serial   bool
 }
 
 func runtimeOpenConnectHandoffs(policy RuntimeClientImpactPolicyVersion, options option.Options, replaced map[string]bool, current, retained []*runtimeResource) map[string]runtimeOpenConnectHandoff {
@@ -180,13 +186,26 @@ func runtimeOpenConnectHandoffs(policy RuntimeClientImpactPolicyVersion, options
 		}
 		previous := currentByTag[tag]
 		value, ok := input.Options.(*option.OpenConnectEndpointOptions)
-		if !ok || !replaced["endpoint:"+tag] || previous == nil {
+		if !ok || !replaced["endpoint:"+tag] {
 			continue
 		}
-		if previous.RuntimeCanHandoffHOTP(*value) {
+		if previous != nil && previous.RuntimeCanHandoffHOTP(*value) {
 			result[tag] = runtimeOpenConnectHandoff{previous: previous, path: fmt.Sprintf("endpoints[%d].token.counter", i), hotp: true}
-		} else if previous.RuntimeCanHandoffDTLS(*value) && oldOwners[value.DTLSLocalPort] == 1 && nextOwners[value.DTLSLocalPort] == 1 {
-			result[tag] = runtimeOpenConnectHandoff{previous: previous, path: fmt.Sprintf("endpoints[%d].dtls_local_port", i)}
+			continue
+		}
+		port := value.DTLSLocalPort
+		if value.NoUDP || port == 0 || nextOwners[port] != 1 {
+			continue
+		}
+		path := fmt.Sprintf("endpoints[%d].dtls_local_port", i)
+		switch {
+		case oldOwners[port] == 0:
+			result[tag] = runtimeOpenConnectHandoff{path: path}
+		case previous == nil || oldOwners[port] != 1 || previous.RuntimeFixedDTLSPort() != port:
+		case previous.RuntimeCanHandoffDTLS(*value):
+			result[tag] = runtimeOpenConnectHandoff{previous: previous, path: path}
+		case previous.RuntimeCanHandoffSystem():
+			result[tag] = runtimeOpenConnectHandoff{previous: previous, path: path, serial: true}
 		}
 	}
 	return result
@@ -210,9 +229,14 @@ func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyV
 	torHandoffs := runtimeTorHandoffs(policy, options, replaced, current)
 	var impacts []RuntimeImpact
 	for _, handoff := range handoffs {
+		if handoff.previous == nil {
+			continue
+		}
 		reason := "fixed DTLS port handoff reconnects this OpenConnect endpoint"
 		if handoff.hotp {
 			reason = "the changed OpenConnect endpoint authenticates a new session with the next HOTP counter"
+		} else if handoff.serial {
+			reason = "the OpenConnect client stops before its replacement takes the fixed DTLS port"
 		}
 		impacts = append(impacts, RuntimeImpact{
 			Path:                   handoff.path,

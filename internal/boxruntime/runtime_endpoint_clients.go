@@ -88,7 +88,16 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 		}
 		if next, ok := value.(*protocolOC.Endpoint); ok {
 			handoff := t.handoffs[next.Tag()]
-			if previous := handoff.previous; previous != nil {
+			if previous := handoff.previous; previous != nil && handoff.serial {
+				// A system device handoff has already stopped this client.
+				if !slices.Contains(t.system.previous, runtimeSystemHandoffEndpoint(previous)) {
+					t.stopped = append(t.stopped, previous)
+					if err := previous.RuntimeSuspendPhysical(ctx); err != nil {
+						return err
+					}
+				}
+				wait = next.RuntimeWaitHandoff
+			} else if previous != nil {
 				paused := runtimePausedOpenConnect{next: next}
 				var err error
 				if handoff.hotp {
@@ -133,6 +142,11 @@ func (t *runtimeClientEndpointTransaction) preparePublication() error {
 	}
 	for _, handoff := range t.paused {
 		t.publish = append(t.publish, handoff.publish)
+	}
+	for _, handoff := range t.handoffs {
+		if handoff.serial {
+			t.publish = append(t.publish, handoff.previous.RuntimeMarkDTLSHandedOff)
+		}
 	}
 	return nil
 }

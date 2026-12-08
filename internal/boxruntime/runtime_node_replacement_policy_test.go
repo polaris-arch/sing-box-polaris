@@ -5,7 +5,9 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	protocolOC "github.com/sagernet/sing-box/protocol/openconnect"
 	protocolTor "github.com/sagernet/sing-box/protocol/tor"
+	"github.com/sagernet/sing-openconnect"
 )
 
 func TestRuntimePersistentTorPresenceDoesNotRequireReplacement(t *testing.T) {
@@ -61,11 +63,37 @@ func TestRuntimeSystemOpenConnectKeepsCredentialAndPortPolicy(t *testing.T) {
 	if problems := runtimeNodeReplacementProblems(options, replaced, nil, nil, nil); len(problems) != 0 {
 		t.Fatal("system device replacement belongs to the device handoff plan", problems)
 	}
-	// Stopping the old device does not carry a fixed DTLS port or a consumed
-	// HOTP counter across; those combinations keep their restart.
+	// The fixed DTLS port needs its own handoff entry; without one it keeps
+	// its restart.
 	value.DTLSLocalPort = 4443
 	problems := runtimeNodeReplacementProblems(options, replaced, nil, nil, nil)
 	if len(problems) != 1 || problems[0].Path != "endpoints[0].dtls_local_port" {
 		t.Fatal(problems)
+	}
+}
+
+func TestRuntimeOpenConnectFixedDTLSPortWithoutLiveOwner(t *testing.T) {
+	value := &option.OpenConnectEndpointOptions{DTLSLocalPort: 4443}
+	options := option.Options{Endpoints: []option.Endpoint{{Type: C.TypeOpenConnect, Tag: "oc", Options: value}}}
+	replaced := map[string]bool{"endpoint:oc": true}
+	handoffs := runtimeOpenConnectHandoffs(RuntimeClientImpactPolicyExplicit, options, replaced, nil, nil)
+	if problems := runtimeNodeReplacementProblems(options, replaced, nil, handoffs, nil); len(problems) != 0 || handoffs["oc"].previous != nil {
+		t.Fatal("a fixed DTLS port no live client owns needs no restart", handoffs, problems)
+	}
+	// The admitted port does not hide the consumed HOTP counter of an existing tag.
+	value.Token = &option.OpenConnectTokenOptions{Mode: openconnect.TokenModeHOTP}
+	current := []*runtimeResource{{components: map[string]*runtimeComponent{"endpoint:oc": {endpoint: &protocolOC.Endpoint{}}}}}
+	handoffs = runtimeOpenConnectHandoffs(RuntimeClientImpactPolicyExplicit, options, replaced, current, nil)
+	problems := runtimeNodeReplacementProblems(options, replaced, current, handoffs, nil)
+	if len(problems) != 1 || problems[0].Path != "endpoints[0].token.counter" {
+		t.Fatal(problems)
+	}
+	// Two candidates cannot bind one port.
+	value.Token = nil
+	options.Endpoints = append(options.Endpoints, option.Endpoint{Type: C.TypeOpenConnect, Tag: "other", Options: value})
+	replaced["endpoint:other"] = true
+	handoffs = runtimeOpenConnectHandoffs(RuntimeClientImpactPolicyExplicit, options, replaced, nil, nil)
+	if problems := runtimeNodeReplacementProblems(options, replaced, nil, handoffs, nil); len(problems) != 2 {
+		t.Fatal(handoffs, problems)
 	}
 }
