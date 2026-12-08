@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sagernet/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // The executable fake is the only available iptables implementation. It keeps
@@ -216,6 +219,37 @@ func TestRedirectServerCloseKeepsOnlyLocalConnections(t *testing.T) {
 		if i == len(local)-1 && released != 1 {
 			t.Fatal("last kept flow did not release", released)
 		}
+	}
+}
+
+// Kept local flows from sockets bound to an interface, such as a dialer with
+// auto-detect-interface, reach the closed server only through the redirect
+// routes: Close leaves them to the release of the hold.
+func TestAutoRedirectCloseKeepsRedirectRoutesOfKeptFlows(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	client, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	conn, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	r := &autoRedirect{
+		redirectServer:          &RedirectServer{listener: listener, connections: map[*net.TCPConn]struct{}{conn: {}}},
+		redirectRouteTableIndex: 0x7ffffff0,
+	}
+	r.redirectOwnedRules.rules = []*netlink.Rule{{Priority: redirectRouteRulePriority, Table: r.redirectRouteTableIndex, Family: unix.AF_INET}}
+	r.KeepLocalConnections(func() {})
+	t.Cleanup(func() { r.KeepLocalConnections(nil) })
+	if err := r.cleanupRedirectRoutes(); err != nil || len(r.redirectOwnedRules.rules) != 1 {
+		t.Fatalf("close removed the redirect routes of kept flows: err=%v rules=%d", err, len(r.redirectOwnedRules.rules))
 	}
 }
 

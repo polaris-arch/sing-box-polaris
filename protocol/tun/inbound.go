@@ -74,6 +74,7 @@ type Inbound struct {
 	natHoldAccess           sync.Mutex
 	natHold                 func() error
 	natHoldUsers            int
+	natHoldRoutes           []func() error
 	routeRuleSet            []adapter.RuleSet
 	routeExcludeRuleSet     []adapter.RuleSet
 	routeAddressSetAccess   sync.RWMutex
@@ -610,13 +611,15 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 // addresses and stack stay in place.
 func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) error {
 	closeAutoRedirect := func() error {
-		// Local redirected flows survive while their NAT does: hold it until the
-		// last flow the closing redirect server keeps ends. Platform
-		// auto-redirect keeps none and resets them.
-		if keeper, ok := t.autoRedirect.(interface{ KeepLocalConnections(func()) bool }); ok && keeper.KeepLocalConnections(t.unholdNAT) {
-			if err := t.holdNAT(); err != nil {
-				keeper.KeepLocalConnections(nil)
-				t.logger.Warn("hold auto-redirect NAT, local connections will be reset: ", err)
+		// Local redirected flows survive while their NAT and redirect routes do:
+		// hold them until the last flow the closing redirect server keeps ends.
+		// Platform auto-redirect keeps none and resets them.
+		if keeper, ok := t.autoRedirect.(interface{ KeepLocalConnections(func()) func() error }); ok {
+			if releaseRoutes := keeper.KeepLocalConnections(t.unholdNAT); releaseRoutes != nil {
+				if err := t.holdNAT(releaseRoutes); err != nil {
+					keeper.KeepLocalConnections(nil)
+					t.logger.Warn("hold auto-redirect NAT, local connections will be reset: ", err)
+				}
 			}
 		}
 		t.autoRedirect = nil
@@ -698,9 +701,9 @@ func (t *Inbound) keepsAutoRedirect(source *Inbound) bool {
 
 var holdNATHooks = tun.HoldNATHooks
 
-// holdNAT adds a closed redirect server that keeps local flows, taking the
-// hold for the first one.
-func (t *Inbound) holdNAT() error {
+// holdNAT adds a closed redirect server that keeps local flows and the release
+// of its redirect routes, taking the hold for the first one.
+func (t *Inbound) holdNAT(releaseRoutes func() error) error {
 	t.natHoldAccess.Lock()
 	defer t.natHoldAccess.Unlock()
 	if t.natHold == nil {
@@ -711,6 +714,7 @@ func (t *Inbound) holdNAT() error {
 		t.natHold = release
 	}
 	t.natHoldUsers++
+	t.natHoldRoutes = append(t.natHoldRoutes, releaseRoutes)
 	return nil
 }
 
@@ -723,10 +727,9 @@ func (t *Inbound) unholdNAT() {
 	}
 	t.natHoldUsers--
 	if t.natHoldUsers == 0 {
-		if err := t.natHold(); err != nil {
+		if err := t.releaseNATHoldLocked(); err != nil {
 			t.logger.Warn("release auto-redirect NAT hold: ", err)
 		}
-		t.natHold = nil
 	}
 }
 
@@ -736,9 +739,16 @@ func (t *Inbound) releaseNATHold() error {
 	if t.natHold == nil {
 		return nil
 	}
-	release := t.natHold
-	t.natHold, t.natHoldUsers = nil, 0
-	return release()
+	return t.releaseNATHoldLocked()
+}
+
+func (t *Inbound) releaseNATHoldLocked() error {
+	err := t.natHold()
+	for _, release := range t.natHoldRoutes {
+		err = E.Errors(err, release())
+	}
+	t.natHold, t.natHoldUsers, t.natHoldRoutes = nil, 0, nil
+	return err
 }
 
 type routeAddressFilter struct {

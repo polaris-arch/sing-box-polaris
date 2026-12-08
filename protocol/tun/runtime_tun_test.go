@@ -997,7 +997,7 @@ func TestRuntimeTunRoutesOnlyFailedCompensationClosesWithCandidate(t *testing.T)
 		t.Fatal(err)
 	}
 	_, released := runtimeTunNATHoldFixture(t)
-	if err := physical.inbound.holdNAT(); err != nil {
+	if err := physical.inbound.holdNAT(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	// Stop closes the previous owner before the candidate is aborted.
@@ -1035,13 +1035,17 @@ func runtimeTunNATHoldFixture(t *testing.T) (taken, released *int) {
 // local flows to keep.
 type runtimeTunKeeperFixture struct {
 	nativeTun.AutoRedirect
-	local  bool
-	closed func()
+	local          bool
+	closed         func()
+	routesReleased int
 }
 
-func (k *runtimeTunKeeperFixture) KeepLocalConnections(closed func()) bool {
+func (k *runtimeTunKeeperFixture) KeepLocalConnections(closed func()) func() error {
 	k.closed = closed
-	return k.local && closed != nil
+	if !k.local || closed == nil {
+		return nil
+	}
+	return func() error { k.routesReleased++; return nil }
 }
 
 func TestRuntimeTunRoutesOnlyHoldsNATOnlyForKeptFlows(t *testing.T) {
@@ -1076,21 +1080,21 @@ func TestRuntimeTunRoutesOnlyHoldsNATOnlyForKeptFlows(t *testing.T) {
 				current = next
 			}
 			want := map[bool]int{true: 1, false: 0}[test.local]
-			if *taken != want || *released != 0 {
-				t.Fatalf("hold taken=%d released=%d", *taken, *released)
+			if *taken != want || *released != 0 || keeper.routesReleased != 0 {
+				t.Fatalf("hold taken=%d released=%d routes released=%d", *taken, *released, keeper.routesReleased)
 			}
 			if !test.local {
 				return
 			}
 			if test.shutdown {
-				if err := current.RuntimeShutdownPhysical(context.Background()); err != nil || *released != 1 {
+				if err := current.RuntimeShutdownPhysical(context.Background()); err != nil || *released != 1 || keeper.routesReleased != 1 {
 					t.Fatal("shutdown kept the NAT hold:", err)
 				}
 			}
 			// The closed redirect server reports its last kept flow ending.
 			keeper.closed()
-			if *released != 1 || physical.inbound.natHold != nil {
-				t.Fatalf("hold released=%d after the last kept flow", *released)
+			if *released != 1 || keeper.routesReleased != 1 || physical.inbound.natHold != nil {
+				t.Fatalf("hold released=%d routes released=%d after the last kept flow", *released, keeper.routesReleased)
 			}
 		})
 	}

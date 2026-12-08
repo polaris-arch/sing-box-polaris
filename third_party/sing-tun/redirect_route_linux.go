@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing/common"
@@ -17,6 +18,10 @@ import (
 )
 
 const redirectRouteRulePriority = 1
+
+// heldRedirectTables are the redirect route tables that closed instances keep
+// for their kept local connections: not stale.
+var heldRedirectTables sync.Map
 
 func (r *autoRedirect) setupRedirectRoutes(addresses routeAddresses) (err error) {
 	err = r.interfaceFinder.Update()
@@ -162,6 +167,9 @@ func (r *autoRedirect) cleanupRedirectRoutes() error {
 	r.redirectRouteAccess.Lock()
 	defer r.redirectRouteAccess.Unlock()
 	r.redirectRoutesActive = false
+	if r.keepRedirectRoutes {
+		return errors.Join(removeTunFallbackRoute(&r.tunFallbackIPv4), removeTunFallbackRoute(&r.tunFallbackIPv6))
+	}
 	return r.cleanupRedirectRoutesLocked()
 }
 
@@ -461,7 +469,7 @@ func (r *autoRedirect) cleanupStaleRouteRules(priority int, mark uint32) {
 		}
 		for index := range rules {
 			staleRule := &rules[index]
-			if staleRule.Mark != mark || staleRule.Table <= 255 || staleRule.Protocol != ownedRuleProtocol {
+			if _, held := heldRedirectTables.Load(staleRule.Table); held || staleRule.Mark != mark || staleRule.Table <= 255 || staleRule.Protocol != ownedRuleProtocol {
 				continue
 			}
 			flushRouteTable(staleRule.Table)

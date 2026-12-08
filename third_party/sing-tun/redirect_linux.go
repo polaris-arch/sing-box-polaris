@@ -85,6 +85,7 @@ type autoRedirect struct {
 	redirectRoutesActive         bool
 	redirectOwnedRoutes          ownedLinuxRoutes
 	redirectOwnedRules           ownedLinuxRules
+	keepRedirectRoutes           bool
 	tunFallbackIPv4              *netlink.Route
 	tunFallbackIPv6              *netlink.Route
 	androidVPNServiceRuleAccess  sync.Mutex
@@ -771,10 +772,28 @@ func (r *autoRedirect) updateIPTablesNetwork() error {
 }
 
 // KeepLocalConnections makes the next Close leave accepted local flows open,
-// if there are any, and run closed once after the last of them ends. It
-// reports whether there are; a nil closed restores the reset of every flow.
-func (r *autoRedirect) KeepLocalConnections(closed func()) bool {
-	return r.redirectServer != nil && r.redirectServer.keepLocalConnections(closed)
+// if there are any, and run closed once after the last of them ends. Close
+// also leaves the redirect routes through which flows from sockets bound to an
+// interface reach the server; it returns their release, nil when it keeps no
+// flow. A nil closed restores the reset of every flow.
+func (r *autoRedirect) KeepLocalConnections(closed func()) func() error {
+	kept := r.redirectServer != nil && r.redirectServer.keepLocalConnections(closed)
+	r.redirectRouteAccess.Lock()
+	defer r.redirectRouteAccess.Unlock()
+	r.keepRedirectRoutes = kept
+	if !kept {
+		heldRedirectTables.Delete(r.redirectRouteTableIndex)
+		return nil
+	}
+	heldRedirectTables.Store(r.redirectRouteTableIndex, struct{}{})
+	return func() error {
+		return runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+			r.redirectRouteAccess.Lock()
+			defer r.redirectRouteAccess.Unlock()
+			heldRedirectTables.Delete(r.redirectRouteTableIndex)
+			return r.clearOwnedRedirectRoutes(netlink.RouteDel, netlink.RuleDel)
+		})
+	}
 }
 
 func (r *autoRedirect) Close() (closeErr error) {
