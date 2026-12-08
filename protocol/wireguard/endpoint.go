@@ -110,7 +110,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		Context:         ctx,
 		Logger:          logger,
 		System:          options.System,
-		ExclusiveDevice: C.IsLinux && ep.runtimePhysical != nil,
+		ExclusiveDevice: (C.IsLinux || C.IsDarwin && !C.IsIos) && ep.runtimePhysical != nil,
 		Handler:         ep,
 		UDPTimeout:      udpTimeout,
 		ICMPTimeout:     C.ICMPTimeout,

@@ -145,7 +145,7 @@ func TestRuntimeWireGuardSystemAdditionRequiresExplicitLinuxPolicy(t *testing.T)
 		t.Fatalf("legacy clients require restart, got %v", err)
 	}
 	impacts, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, options, replacements)
-	if C.IsLinux {
+	if C.IsLinux || C.IsDarwin && !C.IsIos {
 		if err != nil || len(impacts) != 0 {
 			t.Fatalf("first system device should have no old sessions to reset: %v %v", impacts, err)
 		}
