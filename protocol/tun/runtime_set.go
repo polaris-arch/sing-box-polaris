@@ -9,10 +9,12 @@ import (
 // RuntimeSetTransaction replaces only physical TUN participants. Existing
 // non-TUN resources and the current Box graph remain alive throughout staging.
 // Physical replacement resets affected TUN sessions and cannot undo that reset.
+// A Linux route-only change hands the live device over and keeps its sessions.
 type RuntimeSetTransaction struct {
 	previous          []*Inbound
 	next              []*Inbound
 	attempted         []*Inbound
+	routesOnly        bool
 	staged            bool
 	stageComplete     bool
 	compensated       bool
@@ -42,6 +44,17 @@ func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	if len(t.previous) == 1 && len(t.next) == 1 && (t.previous[0].runtime.options.LinuxResolvedExternal || t.next[0].runtime.options.LinuxResolvedExternal) {
+		if !runtimeRoutesOnly(t.previous[0].runtime.options, t.next[0].runtime.options) {
+			return errors.New("TUN with external resolved DNS can change only routing in place")
+		}
+		t.staged, t.routesOnly = true, true
+		if err := t.next[0].runtimeTakeRoutes(ctx, t.previous[0]); err != nil {
+			return err
+		}
+		t.stageComplete = true
+		return nil
 	}
 	// Bind native original owners before touching any old physical resource.
 	for _, next := range t.next {
@@ -98,6 +111,20 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 		return t.compensationError
 	}
 	t.compensated = true
+	if t.routesOnly {
+		previous := t.previous[0]
+		t.compensationError = previous.runtimeTakeRoutes(ctx, t.next[0])
+		if t.compensationError != nil {
+			return t.compensationError
+		}
+		publication, err := PrepareRuntimeTunPublication([]*Inbound{previous})
+		if err != nil {
+			t.compensationError = err
+			return err
+		}
+		publication.Publish()
+		return nil
+	}
 	// Do not reopen old devices while a new/uncertain owner may still own the
 	// interface, routes or platform VPN handle.
 	for _, next := range slices.Backward(t.next) {

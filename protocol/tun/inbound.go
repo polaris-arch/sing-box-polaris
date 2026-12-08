@@ -409,38 +409,9 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		var err error
 		if t.enableAutoRedirect {
-			if t.usePlatformAutoRedirect {
-				t.autoRedirect, err = newPlatformAutoRedirect(t)
-			} else {
-				var routeAddressSetCallback func() ([]netip.Prefix, []netip.Prefix, error)
-				if len(t.routeRuleSet) > 0 || len(t.routeExcludeRuleSet) > 0 {
-					routeAddressSetCallback = func() ([]netip.Prefix, []netip.Prefix, error) {
-						include, exclude := t.routeAddressSetPrefixes()
-						return include, exclude, nil
-					}
-				}
-				t.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
-					TunOptions:      &t.tunOptions,
-					Context:         t.ctx,
-					Handler:         (*autoRedirectHandler)(t),
-					Logger:          t.logger,
-					NetworkMonitor:  t.networkManager.NetworkMonitor(),
-					InterfaceFinder: t.networkManager.InterfaceFinder(),
-					TableName:       "sing-box",
-					DisableNFTables: t.disableNFTables,
-					RouteAddressSet: routeAddressSetCallback,
-				})
+			if err = t.newAutoRedirect(scope); err != nil {
+				return err
 			}
-			if err != nil {
-				return E.Cause(err, "initialize auto-redirect")
-			}
-			var closeOnce sync.Once
-			var closeErr error
-			t.autoRedirectClose = func() error {
-				closeOnce.Do(func() { closeErr = E.New("auto-redirect cleanup did not complete"); closeErr = t.autoRedirect.Close() })
-				return closeErr
-			}
-			scope.Add(t.autoRedirectClose)
 		}
 		var (
 			routeAddressSet        []*netipx.IPSet
@@ -587,6 +558,78 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	}
 	return nil
+}
+
+func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
+	var err error
+	if t.usePlatformAutoRedirect {
+		t.autoRedirect, err = newPlatformAutoRedirect(t)
+	} else {
+		var routeAddressSetCallback func() ([]netip.Prefix, []netip.Prefix, error)
+		if len(t.routeRuleSet) > 0 || len(t.routeExcludeRuleSet) > 0 {
+			routeAddressSetCallback = func() ([]netip.Prefix, []netip.Prefix, error) {
+				include, exclude := t.routeAddressSetPrefixes()
+				return include, exclude, nil
+			}
+		}
+		t.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
+			TunOptions:      &t.tunOptions,
+			Context:         t.ctx,
+			Handler:         (*autoRedirectHandler)(t),
+			Logger:          t.logger,
+			NetworkMonitor:  t.networkManager.NetworkMonitor(),
+			InterfaceFinder: t.networkManager.InterfaceFinder(),
+			TableName:       "sing-box",
+			DisableNFTables: t.disableNFTables,
+			RouteAddressSet: routeAddressSetCallback,
+		})
+	}
+	if err != nil {
+		return E.Cause(err, "initialize auto-redirect")
+	}
+	redirect := t.autoRedirect
+	var closeOnce sync.Once
+	var closeErr error
+	t.autoRedirectClose = func() error {
+		closeOnce.Do(func() { closeErr = E.New("auto-redirect cleanup did not complete"); closeErr = redirect.Close() })
+		return closeErr
+	}
+	scope.Add(t.autoRedirectClose)
+	return nil
+}
+
+// applyRuntimeRoutes moves the running device to source's routing policy:
+// routes, rules, auto-redirect and its exclusion filter. The interface, its
+// addresses and stack stay in place.
+func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) error {
+	if t.autoRedirect != nil {
+		if err := t.autoRedirectClose(); err != nil {
+			return err
+		}
+		t.autoRedirect = nil
+	}
+	options := t.tunOptions
+	options.AutoRedirectMarkMode = source.tunOptions.AutoRedirectMarkMode
+	options.StrictRoute = source.tunOptions.StrictRoute
+	options.IncludeInterface = source.tunOptions.IncludeInterface
+	options.IncludeMACAddress = source.tunOptions.IncludeMACAddress
+	options.ExcludeMACAddress = source.tunOptions.ExcludeMACAddress
+	options.Inet4RouteExcludeAddress = source.tunOptions.Inet4RouteExcludeAddress
+	options.Inet6RouteExcludeAddress = source.tunOptions.Inet6RouteExcludeAddress
+	if err := t.tunIf.UpdateRouteOptions(options); err != nil {
+		return err
+	}
+	t.tunOptions = options
+	t.enableAutoRedirect, t.usePlatformAutoRedirect, t.disableNFTables = source.enableAutoRedirect, source.usePlatformAutoRedirect, source.disableNFTables
+	if !t.enableAutoRedirect {
+		t.routeAddressFilter.Store(nil)
+		return nil
+	}
+	t.storeRouteAddressSet(nil, nil)
+	if err := t.newAutoRedirect(scope); err != nil {
+		return err
+	}
+	return t.autoRedirect.Start()
 }
 
 type routeAddressFilter struct {

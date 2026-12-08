@@ -208,6 +208,11 @@ func runtimeClientInboundChangesFor(platform string, before, after stdjson.RawMe
 				return false
 			}
 			fields = runtimeClientTunFields
+			if platform == "linux" && string(old["linux_resolved_external"]) == "true" {
+				// An external owner holds DNS on this device identity; only
+				// routing can change while the device stays in place.
+				fields = runtimeClientTunRouteFields
+			}
 			if platform == "windows" {
 				// Wintun creates a new adapter under the new name; the old one is
 				// suspended first, so the physical transaction covers a rename.
@@ -337,7 +342,10 @@ func runtimeClientCanaryInbound(item option.Inbound) bool {
 	return err == nil && stdjson.Unmarshal(encoded, &fields) == nil && runtimeClientCanaryShape(fields)
 }
 
-var runtimeClientTunFields = []string{"mtu", "address", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package", "include_interface"}
+var (
+	runtimeClientTunFields      = []string{"mtu", "address", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package", "include_interface"}
+	runtimeClientTunRouteFields = []string{"auto_redirect", "strict_route", "route_exclude_address", "include_mac_address", "exclude_mac_address", "include_interface"}
+)
 
 func runtimeClientTunShape(item map[string]stdjson.RawMessage, platform string) bool {
 	if runtimeResourceString(item["type"]) != "tun" || runtimeResourceString(item["tag"]) != "tun-in" ||
@@ -351,11 +359,15 @@ func runtimeClientTunShape(item map[string]stdjson.RawMessage, platform string) 
 	// another TUN feature cannot acquire migration support merely by this tag.
 	for key := range item {
 		switch key {
-		case "type", "tag", "interface_name", "address", "mtu", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package", "include_interface", "platform":
+		case "type", "tag", "interface_name", "address", "mtu", "auto_route", "dns_mode", "auto_redirect", "strict_route", "udp_mapping", "udp_filtering", "route_exclude_address", "include_mac_address", "exclude_mac_address", "exclude_package", "include_interface", "linux_resolved_external", "platform":
 			if mobile && (key == "interface_name" || key == "dns_mode" || key == "auto_redirect" || key == "strict_route" || key == "include_mac_address" || key == "exclude_mac_address" || key == "platform") {
 				return false
 			}
 			if key == "exclude_package" && platform != "android" {
+				return false
+			}
+			// The Linux client's root helper owns resolved DNS on this device.
+			if key == "linux_resolved_external" && (platform != "linux" || string(item[key]) != "true") {
 				return false
 			}
 			// Linux forwarding-off fallback: the client captures only local ingress.

@@ -765,8 +765,18 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		// Publish only after a complete installation. A failed update leaves
 		// old options and any precise cleanup debt, not a claimed new state.
 		t.ruleAccess.Lock()
+		previous := t.options
 		t.options = tunOptions
+		err = t.ownedRules.reset(t.rules, netlink.RuleAdd, netlink.RuleDel)
+		if err != nil {
+			t.options = previous
+		}
 		t.ruleAccess.Unlock()
+		if err != nil {
+			return E.Errors(err, t.ownedRoutes.replace(func() ([]netlink.Route, error) {
+				return routesForOptions(previous, tunLink)
+			}, netlink.RouteAdd, netlink.RouteDel))
+		}
 		return nil
 	})
 }

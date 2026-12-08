@@ -224,6 +224,44 @@ func TestRuntimeClientTunIncludeInterfaceIsLinuxOnly(t *testing.T) {
 	}
 }
 
+// The Linux client's root helper owns resolved DNS on polaris-tun0, so only
+// routing may change in place; anything that recreates the device restarts.
+func TestRuntimeClientTunResolvedExternalAdmitsOnlyRouting(t *testing.T) {
+	const degraded = `[{"type":"tun","tag":"tun-in","interface_name":"polaris-tun0","address":["172.19.0.1/16"],"auto_route":true,"linux_resolved_external":true,"strict_route":true,"include_interface":["lo"]}]`
+	const full = `[{"type":"tun","tag":"tun-in","interface_name":"polaris-tun0","address":["172.19.0.1/16"],"auto_route":true,"linux_resolved_external":true,"strict_route":true,"auto_redirect":true,"include_mac_address":["02:00:00:00:00:0a"]}]`
+	for _, c := range []struct {
+		before, after string
+		want          bool
+	}{
+		{degraded, full, true},
+		{full, degraded, true},
+		{full, strings.Replace(full, "include_mac_address", "exclude_mac_address", 1), true},
+		{degraded, strings.Replace(degraded, `"strict_route":true`, `"strict_route":false`, 1), true},
+		{degraded, strings.Replace(degraded, `}]`, `,"route_exclude_address":["10.0.0.0/8"]}]`, 1), true},
+		{degraded, strings.Replace(degraded, `}]`, `,"mtu":1500}]`, 1), false},
+		{degraded, strings.Replace(degraded, `["172.19.0.1/16"]`, `["172.19.0.1/16","fdfe:dcba:9876::1/126"]`, 1), false},
+		{degraded, strings.Replace(degraded, `"auto_route":true`, `"auto_route":false`, 1), false},
+		{degraded, strings.Replace(degraded, `}]`, `,"udp_mapping":"endpoint_independent"}]`, 1), false},
+		{degraded, strings.Replace(degraded, `"linux_resolved_external":true,`, ``, 1), false},
+		{degraded, strings.Replace(degraded, `"linux_resolved_external":true`, `"linux_resolved_external":false`, 1), false},
+	} {
+		if got := runtimeClientInboundChangesFor("linux", []byte(c.before), []byte(c.after), 1); got != c.want {
+			t.Fatalf("classified %v, want %v: %s -> %s", got, c.want, c.before, c.after)
+		}
+	}
+	// Without the external resolved owner, device fields keep in-place replacement.
+	plain := strings.Replace(degraded, `"linux_resolved_external":true,`, ``, 1)
+	if !runtimeClientInboundChangesFor("linux", []byte(plain), []byte(strings.Replace(plain, `}]`, `,"mtu":1500}]`, 1)), 1) {
+		t.Fatal("plain Linux TUN lost in-place device replacement")
+	}
+	for _, platform := range []string{"windows", "darwin", "android", "ios"} {
+		before := `[{"type":"tun","tag":"tun-in","address":["172.19.0.1/16"],"auto_route":true,"linux_resolved_external":true}]`
+		if runtimeClientInboundChangesFor(platform, []byte(before), []byte(strings.Replace(before, `}]`, `,"strict_route":true}]`, 1)), 1) {
+			t.Fatal("linux_resolved_external admitted on", platform)
+		}
+	}
+}
+
 func runtimeClientFreePort(t *testing.T) int {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

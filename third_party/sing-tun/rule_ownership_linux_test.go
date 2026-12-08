@@ -260,3 +260,33 @@ func TestReclaimStaleRules(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnedRulesFailedResetRestoresPreviousRules(t *testing.T) {
+	var owned ownedLinuxRules
+	installed := make(map[int]int)
+	add := func(rule *netlink.Rule) error {
+		installed[rule.Priority] = rule.Table
+		return nil
+	}
+	if err := owned.install([]*netlink.Rule{ownershipRule(9000, 200), ownershipRule(9001, 200)}, add); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("add failed")
+	err := owned.reset(func() []*netlink.Rule {
+		return []*netlink.Rule{ownershipRule(9100, 201), ownershipRule(9101, 201)}
+	}, func(rule *netlink.Rule) error {
+		if rule.Priority == 9101 {
+			return failure
+		}
+		return add(rule)
+	}, func(rule *netlink.Rule) error {
+		delete(installed, rule.Priority)
+		return nil
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("lost add failure: %v", err)
+	}
+	if len(installed) != 2 || installed[9000] != 200 || installed[9001] != 200 || len(owned.rules) != 2 {
+		t.Fatalf("failed reset did not restore previous rules: installed=%v owned=%d", installed, len(owned.rules))
+	}
+}

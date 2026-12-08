@@ -3,6 +3,7 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
@@ -63,15 +64,18 @@ func (o *ownedLinuxRules) clear(remove func(*netlink.Rule) error) error {
 	return errors.Join(failures...)
 }
 
+// A failed install restores the exact previous rules, so a rejected update
+// never leaves the device without its policy routing.
 func (o *ownedLinuxRules) reset(build func() []*netlink.Rule, add, remove func(*netlink.Rule) error) error {
 	if o.closed {
 		return errors.New("routing rule owner is closed")
 	}
+	previous := slices.Clone(o.rules)
 	if err := o.clear(remove); err != nil {
 		return err
 	}
 	if err := o.install(build(), add); err != nil {
-		return errors.Join(err, o.clear(remove))
+		return errors.Join(err, o.clear(remove), o.install(previous, add))
 	}
 	return nil
 }

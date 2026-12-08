@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"reflect"
 	"sync"
 	"sync/atomic"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/tls"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 )
@@ -24,6 +26,7 @@ type (
 		scope       *adapter.Scope
 		callbacks   *outbound.RuntimeIOFence
 		cancel      context.CancelFunc
+		release     func() bool
 		gate        atomic.Bool
 		once        sync.Once
 		done        chan struct{}
@@ -325,11 +328,13 @@ func (t *Inbound) RuntimeStagePhysical(ctx context.Context) error {
 				return errors.New("TUN physical instance already exists")
 			}
 		}
-		physicalContext, cancel := context.WithCancel(t.ctx)
+		// Cancellation follows the current owner, which a route-only update
+		// may hand to the next graph while the device stays in place.
+		physicalContext, cancel := context.WithCancel(context.WithoutCancel(t.ctx))
 		callbacks := outbound.NewRuntimeIOFence(nil)
 		logger := outbound.WrapRuntimeLogger(t.logger, callbacks)
 		scope := adapter.NewScope(physicalContext, logger)
-		physical := &runtimeTunPhysical{scope: scope, callbacks: callbacks, cancel: cancel, done: make(chan struct{}), nativeOwner: t}
+		physical := &runtimeTunPhysical{scope: scope, callbacks: callbacks, cancel: cancel, release: context.AfterFunc(t.ctx, cancel), done: make(chan struct{}), nativeOwner: t}
 		// Retain failed/partial physical state before invoking constructors or OS I/O.
 		r.mu.Lock()
 		r.physical = physical
@@ -372,6 +377,58 @@ func (t *Inbound) runtimeSuspendPhysical(ctx context.Context, waitForPending boo
 }
 
 var errRuntimeTunOwnerClosing = errors.New("TUN owner closing")
+
+// runtimeRoutesOnly admits a Linux change that must keep the device: with
+// linux_resolved_external another owner holds DNS on this interface identity,
+// so recreating the interface would silently drop that DNS.
+func runtimeRoutesOnly(previous, next option.TunInboundOptions) bool {
+	if !C.IsLinux || C.IsAndroid || !previous.LinuxResolvedExternal || len(previous.RouteAddressSet) != 0 || len(previous.RouteExcludeAddressSet) != 0 {
+		return false
+	}
+	for _, options := range []*option.TunInboundOptions{&previous, &next} {
+		options.AutoRedirect, options.StrictRoute = false, false
+		options.IncludeInterface, options.IncludeMACAddress, options.ExcludeMACAddress, options.RouteExcludeAddress = nil, nil, nil, nil
+	}
+	return reflect.DeepEqual(previous, next)
+}
+
+// runtimeTakeRoutes moves from's live device to t and applies t's routing
+// policy. Admission stays closed until t publishes: a graph without the new
+// auto-redirect output mark must not be redirected back into the device.
+// Taking from an owner without a device is a no-op, so compensation can run
+// after a stage that never moved it.
+func (t *Inbound) runtimeTakeRoutes(ctx context.Context, from *Inbound) error {
+	return t.runtime.runPhysical(ctx, false, func() error {
+		from.runtime.mu.Lock()
+		p := from.runtime.physical
+		var err error
+		if from.runtime.closing {
+			err = errRuntimeTunOwnerClosing
+		} else if operation := from.runtime.operation; operation != nil {
+			select {
+			case <-operation.done:
+			default:
+				err = errors.New("TUN physical operation still in progress")
+			}
+		}
+		if err == nil && p != nil && !p.release() {
+			err = errors.New("TUN physical instance is closed")
+		}
+		if err == nil && p != nil {
+			p.gate.Store(false)
+			from.runtime.physical = nil
+		}
+		from.runtime.mu.Unlock()
+		if err != nil || p == nil {
+			return err
+		}
+		p.release = context.AfterFunc(t.ctx, p.cancel)
+		t.runtime.mu.Lock()
+		t.runtime.physical = p
+		t.runtime.mu.Unlock()
+		return p.inbound.applyRuntimeRoutes(t, p.scope)
+	})
+}
 
 // RuntimeShutdownPhysical stops the physical TUN before the graph drains at
 // shutdown. Its accepted flows hold generation leases until the stack closes,

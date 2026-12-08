@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	nativeTun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/control"
 )
 
 func runtimeTunFixture(open func(*runtimeTunPhysical) error) *Inbound {
@@ -752,5 +754,142 @@ func TestRuntimeNativeUnknownAbortCannotReopenOldOrPublishCandidate(t *testing.T
 	}
 	if err := next.RuntimeCloseAndWait(); err == nil {
 		t.Fatal("cleanup erased native uncertainty")
+	}
+}
+
+type runtimeTunRouteDeviceFixture struct {
+	nativeTun.Tun
+	applied []nativeTun.Options
+	fail    bool
+}
+
+func (d *runtimeTunRouteDeviceFixture) UpdateRouteOptions(options nativeTun.Options) error {
+	if d.fail && options.AutoRedirectMarkMode {
+		return errors.New("route update failure")
+	}
+	d.applied = append(d.applied, options)
+	return nil
+}
+
+type runtimeTunRedirectPlatformFixture struct {
+	adapter.PlatformInterface
+	created, closed int
+}
+
+func (p *runtimeTunRedirectPlatformFixture) CreateAutoRedirect(adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
+	p.created++
+	return runtimeTunRedirectSessionFixture{p}, nil
+}
+
+type runtimeTunRedirectSessionFixture struct {
+	platform *runtimeTunRedirectPlatformFixture
+}
+
+func (s runtimeTunRedirectSessionFixture) Close() error               { s.platform.closed++; return nil }
+func (runtimeTunRedirectSessionFixture) UpdateRouteAddressSet() error { return nil }
+
+type runtimeTunNetworkFixture struct{ adapter.NetworkManager }
+
+func (runtimeTunNetworkFixture) InterfaceFinder() control.InterfaceFinder { return nil }
+
+// runtimeTunRouteOwners publishes a degraded (lo-only) owner whose device
+// helper-managed resolved DNS would be lost by recreating the interface.
+func runtimeTunRouteOwners(t *testing.T) (*Inbound, *runtimeTunRouteDeviceFixture, *runtimeTunRedirectPlatformFixture, func(bool) (*Inbound, context.CancelFunc)) {
+	if !C.IsLinux || C.IsAndroid {
+		t.Skip("route-only TUN handover is Linux only")
+	}
+	device, platform := new(runtimeTunRouteDeviceFixture), new(runtimeTunRedirectPlatformFixture)
+	newOwner := func(full bool) (*Inbound, context.CancelFunc) {
+		owner := runtimeTunFixture(func(*runtimeTunPhysical) error { return errors.New("route-only change reopened the device") })
+		ctx, cancel := context.WithCancel(context.Background())
+		owner.ctx = ctx
+		owner.runtime.options = option.TunInboundOptions{InterfaceName: "polaris-tun0", AutoRoute: true, StrictRoute: true, LinuxResolvedExternal: true, IncludeInterface: []string{"lo"}}
+		owner.tunOptions = nativeTun.Options{Name: "polaris-tun0", AutoRoute: true, StrictRoute: true, IncludeInterface: []string{"lo"}}
+		if full {
+			owner.runtime.options.IncludeInterface, owner.runtime.options.AutoRedirect = nil, true
+			owner.tunOptions.IncludeInterface, owner.tunOptions.AutoRedirectMarkMode = nil, true
+			owner.enableAutoRedirect, owner.usePlatformAutoRedirect = true, true
+		}
+		t.Cleanup(func() { _ = owner.RuntimeCloseAndWait() })
+		return owner, cancel
+	}
+	first, _ := newOwner(false)
+	first.runtime.openPhysical = func(physical *runtimeTunPhysical) error {
+		physical.inbound = &Inbound{
+			ctx: physical.scope.Context(), logger: first.logger, runtimePhysical: physical, tunIf: device,
+			platformInterface: platform, networkManager: runtimeTunNetworkFixture{}, tunOptions: first.tunOptions,
+		}
+		return nil
+	}
+	if err := first.RuntimeStagePhysical(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	publication, err := PrepareRuntimeTunPublication([]*Inbound{first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication.Publish()
+	return first, device, platform, newOwner
+}
+
+func TestRuntimeTunRoutesOnlyKeepsDeviceAcrossAutoRedirectToggles(t *testing.T) {
+	current, device, platform, newOwner := runtimeTunRouteOwners(t)
+	physical := current.activeRuntimePhysical()
+	for step, full := range []bool{true, false, true} {
+		next, _ := newOwner(full)
+		transaction := NewRuntimeSetTransaction([]*Inbound{current}, []*Inbound{next})
+		if err := transaction.Stage(context.Background()); err != nil {
+			t.Fatal(step, err)
+		}
+		if physical.gate.Load() {
+			t.Fatal(step, "admission opened before the next graph published")
+		}
+		publication, err := transaction.PreparePublication()
+		if err != nil {
+			t.Fatal(step, err)
+		}
+		publication.Publish()
+		if next.activeRuntimePhysical() != physical || transaction.AffectedSessionsReset() {
+			t.Fatal(step, "route-only change replaced the device")
+		}
+		// Retiring the previous graph must neither close nor cancel the device.
+		if err := current.RuntimeCloseAndWait(); err != nil || physical.scope.Context().Err() != nil {
+			t.Fatal(step, "previous owner retirement closed the device", err)
+		}
+		applied := device.applied[len(device.applied)-1]
+		if applied.AutoRedirectMarkMode != full || (len(applied.IncludeInterface) == 0) != full || !applied.StrictRoute {
+			t.Fatalf("%d: applied %+v", step, applied)
+		}
+		redirecting := physical.inbound.autoRedirect != nil
+		if redirecting != full || platform.created-platform.closed != map[bool]int{true: 1, false: 0}[full] {
+			t.Fatalf("%d: auto-redirect active=%v created=%d closed=%d", step, redirecting, platform.created, platform.closed)
+		}
+		current = next
+	}
+}
+
+func TestRuntimeTunRoutesOnlyFailureRestoresPreviousRoutes(t *testing.T) {
+	previous, device, platform, newOwner := runtimeTunRouteOwners(t)
+	physical := previous.activeRuntimePhysical()
+	device.fail = true
+	next, cancelNext := newOwner(true)
+	transaction := NewRuntimeSetTransaction([]*Inbound{previous}, []*Inbound{next})
+	if err := transaction.Stage(context.Background()); err == nil {
+		t.Fatal("expected route update failure")
+	}
+	if _, err := transaction.PreparePublication(); err == nil {
+		t.Fatal("failed route update is publishable")
+	}
+	if err := transaction.Compensate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The discarded candidate's owner no longer cancels the restored device.
+	cancelNext()
+	if previous.activeRuntimePhysical() != physical || physical.scope.Context().Err() != nil || transaction.AffectedSessionsReset() {
+		t.Fatal("compensation did not return the live device to the previous owner")
+	}
+	applied := device.applied[len(device.applied)-1]
+	if applied.AutoRedirectMarkMode || len(applied.IncludeInterface) != 1 || platform.created != 0 {
+		t.Fatalf("previous routes not restored: %+v created=%d", applied, platform.created)
 	}
 }
