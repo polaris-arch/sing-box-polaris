@@ -111,10 +111,10 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 			}
 
 			_, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
-			if C.IsLinux || C.IsDarwin && !C.IsIos {
+			if C.IsLinux || C.IsDarwin && !C.IsIos || C.IsWindows && endpoint.Type != C.TypeMASQUEClient {
 				// A new system device has no previous owner to reconnect.
 				if err != nil {
-					t.Fatalf("explicit Linux or macOS addition should hand off the device: %v", err)
+					t.Fatalf("explicit addition should hand off the device: %v", err)
 				}
 				_, err = instance.preflightRuntimeEndpoints(0, config, changed)
 			}
@@ -128,6 +128,51 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, option.Options{}, unchanged)
 			requireRestart(err)
 		})
+	}
+}
+
+func TestRuntimeSystemDeviceHandoffPlatforms(t *testing.T) {
+	endpoints := map[string]option.Endpoint{
+		C.TypeOpenConnect:   {Type: C.TypeOpenConnect, Tag: "vpn", Options: &option.OpenConnectEndpointOptions{System: true}},
+		C.TypeOpenVPNClient: {Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{System: true}},
+		C.TypeMASQUEClient:  {Type: C.TypeMASQUEClient, Tag: "vpn", Options: &option.MASQUEClientEndpointOptions{System: true}},
+	}
+	replaced := map[string]bool{"endpoint:vpn": true}
+	for _, test := range []struct {
+		goos, endpointType string
+		policy             RuntimeClientImpactPolicyVersion
+		handoff            bool
+	}{
+		{"linux", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, true},
+		{"darwin", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeOpenConnect, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeOpenVPNClient, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeOpenVPNClient, 0, false},
+		{"windows", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, false},
+		{"ios", C.TypeOpenVPNClient, RuntimeClientImpactPolicyExplicit, false},
+	} {
+		plan, err := planRuntimeSystemHandoffs(test.goos, test.policy, nil, []option.Endpoint{endpoints[test.endpointType]}, replaced, nil)
+		var restart *runtimeEndpointRestartRequiredError
+		if test.handoff && (err != nil || !plan.wait["vpn"]) || !test.handoff && !errors.As(err, &restart) {
+			t.Fatalf("%s %s policy %d: handoff %v, got wait %v err %v", test.goos, test.endpointType, test.policy, test.handoff, plan.wait, err)
+		}
+	}
+	// A Windows OpenVPN device may hand off to a userspace MASQUE candidate,
+	// but never to a MASQUE system device.
+	before := []option.Endpoint{endpoints[C.TypeOpenVPNClient]}
+	userspace := option.Endpoint{Type: C.TypeMASQUEClient, Tag: "vpn", Options: &option.MASQUEClientEndpointOptions{}}
+	for _, test := range []struct {
+		after  option.Endpoint
+		reason string
+	}{
+		{userspace, "system device has no restorable owner"},
+		{endpoints[C.TypeMASQUEClient], "system device handoff requires restart"},
+	} {
+		_, err := planRuntimeSystemHandoffs("windows", RuntimeClientImpactPolicyExplicit, before, []option.Endpoint{test.after}, replaced, nil)
+		var restart *runtimeEndpointRestartRequiredError
+		if !errors.As(err, &restart) || restart.detail.Message != test.reason {
+			t.Fatalf("expected %q, got %v", test.reason, err)
+		}
 	}
 }
 

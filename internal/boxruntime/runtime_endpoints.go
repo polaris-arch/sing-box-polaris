@@ -3,6 +3,7 @@ package boxruntime
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 
 	"github.com/sagernet/sing-box/common/tls"
@@ -93,7 +94,7 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 	}
 	if !g.initial {
 		var err error
-		t.clients.system, err = planRuntimeSystemHandoffs(g.clientImpactPolicy, currentOptions, g.options.Endpoints, replaced, current)
+		t.clients.system, err = planRuntimeSystemHandoffs(runtime.GOOS, g.clientImpactPolicy, currentOptions, g.options.Endpoints, replaced, current)
 		if err != nil {
 			return t, err
 		}
@@ -250,7 +251,7 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	if err != nil {
 		return nil, err
 	}
-	system, err := planRuntimeSystemHandoffs(policy, currentOptions, options.Endpoints, replace, current)
+	system, err := planRuntimeSystemHandoffs(runtime.GOOS, policy, currentOptions, options.Endpoints, replace, current)
 	if err != nil {
 		return nil, err
 	}

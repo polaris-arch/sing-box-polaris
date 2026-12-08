@@ -27,7 +27,7 @@ type runtimeSystemHandoffs struct {
 // Recompute the same transition at Plan and Stage. The old carrier matters
 // even on a userspace-to-system transition: the server may allow only one
 // connection for the local certificate or username.
-func planRuntimeSystemHandoffs(policy RuntimeClientImpactPolicyVersion, before, after []option.Endpoint, replaced map[string]bool, current []*runtimeResource) (runtimeSystemHandoffs, error) {
+func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVersion, before, after []option.Endpoint, replaced map[string]bool, current []*runtimeResource) (runtimeSystemHandoffs, error) {
 	old := runtimeSystemHandoffOptions(before)
 	next := runtimeSystemHandoffOptions(after)
 	owned := make(map[string]runtimeSystemHandoffEndpoint)
@@ -48,15 +48,17 @@ func planRuntimeSystemHandoffs(policy RuntimeClientImpactPolicyVersion, before, 
 	slices.Sort(tags)
 	plan := runtimeSystemHandoffs{wait: make(map[string]bool)}
 	for _, tag := range tags {
-		fromSystem, from := old[tag]
-		toSystem, to := next[tag]
+		previous, from := old[tag]
+		candidate, to := next[tag]
 		if to && !replaced["endpoint:"+tag] {
 			continue
 		}
-		if !fromSystem && !toSystem {
+		if !previous.system && !candidate.system {
 			continue
 		}
-		if !(C.IsLinux || C.IsDarwin && !C.IsIos) || policy != RuntimeClientImpactPolicyExplicit {
+		if previous.system && !runtimeSystemDeviceHandoff(goos, previous.endpointType) ||
+			candidate.system && !runtimeSystemDeviceHandoff(goos, candidate.endpointType) ||
+			policy != RuntimeClientImpactPolicyExplicit {
 			return plan, runtimeEndpointRestart(tag, "system device handoff requires restart")
 		}
 		if from {
@@ -73,10 +75,30 @@ func planRuntimeSystemHandoffs(policy RuntimeClientImpactPolicyVersion, before, 
 	return plan, nil
 }
 
+// Reports whether a runtime edit hands off the system device of an endpoint
+// type on goos. A wintun adapter admits one session and its creator removes
+// it on close, so Windows hands off the OpenVPN and OpenConnect adapters the
+// App manages like a Linux TUN or a macOS utun; its WireGuard and MASQUE
+// devices and every iOS device keep the restart.
+func runtimeSystemDeviceHandoff(goos, endpointType string) bool {
+	switch goos {
+	case "linux", "android", "darwin":
+		return true
+	case "windows":
+		return endpointType == C.TypeOpenVPNClient || endpointType == C.TypeOpenConnect
+	}
+	return false
+}
+
+type runtimeSystemHandoffOption struct {
+	endpointType string
+	system       bool
+}
+
 // Maps OpenVPN client, OpenConnect and MASQUE client endpoint tags to their
-// system option.
-func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]bool {
-	result := make(map[string]bool)
+// type and system option.
+func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]runtimeSystemHandoffOption {
+	result := make(map[string]runtimeSystemHandoffOption)
 	for i, endpoint := range endpoints {
 		var system bool
 		switch options := endpoint.Options.(type) {
@@ -93,7 +115,7 @@ func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]bool {
 		if tag == "" {
 			tag = fmt.Sprint(i)
 		}
-		result[tag] = system
+		result[tag] = runtimeSystemHandoffOption{endpointType: endpoint.Type, system: system}
 	}
 	return result
 }
