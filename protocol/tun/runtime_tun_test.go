@@ -1102,6 +1102,11 @@ type runtimeTunReplacerFixture struct {
 	nativeTun.AutoRedirect
 	replaced int
 	fail     bool
+	previous []*nativeTun.Options
+}
+
+func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options) {
+	r.previous = append(r.previous, previous)
 }
 
 func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
@@ -1158,6 +1163,11 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			}
 			if applied := device.applied[len(device.applied)-1]; len(applied.ExcludeMACAddress) != wantMAC {
 				t.Fatalf("device routes %+v", applied)
+			}
+			// Only the applied rules reset: a failed replacement left the
+			// previous ones, which compensation compares with themselves.
+			if len(replacer.previous) != 1 || len(replacer.previous[0].ExcludeMACAddress) != 0 {
+				t.Fatalf("resets compared with %d previous options, excluded %v", len(replacer.previous), replacer.previous)
 			}
 		})
 	}
