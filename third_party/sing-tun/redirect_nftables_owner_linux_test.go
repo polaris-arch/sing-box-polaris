@@ -294,61 +294,123 @@ func TestNFTOwnerReplacesTableInOneBatch(t *testing.T) {
 	}
 }
 
-func TestNFTJoinedFlowSets(t *testing.T) {
+// The reclassified sets follow the latest classification of each neighbor
+// and keep it across table replacements until the owner closes.
+func TestNFTReclassifiedSetsFollowLatestClassification(t *testing.T) {
 	newSet := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSET)
 	newSetElement := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSETELEM)
-	setName := func(msg netlink.Message, nameType uint16) string {
-		attrs, err := netlink.UnmarshalAttributes(msg.Data[4:])
+	delSetElement := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_DELSETELEM)
+	// attributes returns the values of the attributes of type in data, all of
+	// them for type 0: the elements of a list are numbered.
+	attributes := func(data []byte, attrType uint16) [][]byte {
+		attrs, err := netlink.UnmarshalAttributes(data)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var values [][]byte
 		for _, attr := range attrs {
-			if attr.Type == nameType {
-				return strings.TrimRight(string(attr.Data), "\x00")
+			if attrType == 0 || attr.Type&^(unix.NLA_F_NESTED|unix.NLA_F_NET_BYTEORDER) == attrType {
+				values = append(values, attr.Data)
 			}
 		}
-		return ""
+		return values
 	}
-	for _, enableIPv6 := range []bool{false, true} {
-		var created, written []string
-		nft, err := nftables.New(nftables.AsLasting(), nftables.WithTestDial(func(messages []netlink.Message) ([]netlink.Message, error) {
-			if len(messages) == 1 && uint16(messages[0].Header.Type) == unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETTABLE {
-				return nil, syscall.ENOENT // no fw4
-			}
-			for _, msg := range messages {
-				switch uint16(msg.Header.Type) {
-				case newSet:
-					if name := setName(msg, unix.NFTA_SET_NAME); strings.Contains(name, "joined") || strings.Contains(name, "left") {
-						created = append(created, name)
-					}
-				case newSetElement:
-					written = append(written, setName(msg, unix.NFTA_SET_ELEM_LIST_SET))
+	setName := func(msg netlink.Message, nameType uint16) string {
+		return strings.TrimRight(string(slices.Concat(attributes(msg.Data[4:], nameType)...)), "\x00")
+	}
+	var created []string
+	written := make(map[string][]string) // set: hex keys
+	var flushed int
+	reclassifiedSet := func(name string) bool { return strings.Contains(name, "joined") || strings.Contains(name, "left") }
+	nft, err := nftables.New(nftables.AsLasting(), nftables.WithTestDial(func(messages []netlink.Message) ([]netlink.Message, error) {
+		if len(messages) == 1 && uint16(messages[0].Header.Type) == unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETTABLE {
+			return nil, syscall.ENOENT // no fw4
+		}
+		for _, msg := range messages {
+			switch uint16(msg.Header.Type) {
+			case newSet:
+				if name := setName(msg, unix.NFTA_SET_NAME); reclassifiedSet(name) {
+					created = append(created, name)
 				}
+			case newSetElement:
+				name := setName(msg, unix.NFTA_SET_ELEM_LIST_SET)
+				if !reclassifiedSet(name) {
+					continue
+				}
+				for _, list := range attributes(msg.Data[4:], unix.NFTA_SET_ELEM_LIST_ELEMENTS) {
+					for _, element := range attributes(list, 0) {
+						for _, key := range attributes(element, unix.NFTA_SET_ELEM_KEY) {
+							for _, value := range attributes(key, unix.NFTA_DATA_VALUE) {
+								written[name] = append(written[name], fmt.Sprintf("%x", value))
+							}
+						}
+					}
+				}
+			case delSetElement:
+				flushed++
 			}
-			return []netlink.Message{{Header: netlink.Header{Type: netlink.Error}, Data: []byte{0, 0, 0, 0}}}, nil
-		}))
-		if err != nil {
+		}
+		return []netlink.Message{{Header: netlink.Header{Type: netlink.Error}, Data: []byte{0, 0, 0, 0}}}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finder := &ownerTestFinder{interfaces: []control.Interface{{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}}}
+	r := &autoRedirect{tableName: "test-reclassified", customRedirectPort: 1234, enableIPv4: true, enableIPv6: true, tunOptions: &Options{Name: "tun-test", NetNs: "synthetic"}, interfaceFinder: finder, logger: logger.NOP()}
+	if err = r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { return nft, nil }); err != nil {
+		t.Fatal(err)
+	}
+	want := "[inet4_joined_address_set inet4_joined_flow_set inet4_left_address_set inet6_joined_address_set inet6_joined_flow_set inet6_left_address_set]"
+	if got := fmt.Sprint(created); got != want {
+		t.Fatalf("created %s, want %s", got, want)
+	}
+	d, e, f := net.IPv4(10, 10, 0, 10).To4(), net.IPv4(10, 10, 0, 11).To4(), net.ParseIP("fe80::a")
+	keyE := []byte{203, 0, 113, 10, 27, 90, 0, 0, 10, 10, 0, 11, 156, 65, 0, 0}
+	expect := func(stage string, wantFlushed int, want map[string][]string) {
+		t.Helper()
+		for _, keys := range written {
+			slices.Sort(keys)
+		}
+		if fmt.Sprint(written) != fmt.Sprint(want) || flushed != wantFlushed {
+			t.Errorf("%s: wrote %v flushing %d sets, want %v flushing %d", stage, written, flushed, want, wantFlushed)
+		}
+		written, flushed = make(map[string][]string), 0
+	}
+	replace := func(stage string, want map[string][]string) {
+		t.Helper()
+		if err := r.nftablesReplaceTable(routeAddresses{}); err != nil {
 			t.Fatal(err)
 		}
-		finder := &ownerTestFinder{interfaces: []control.Interface{{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}}}
-		r := &autoRedirect{tableName: "test-joined", customRedirectPort: 1234, enableIPv4: true, enableIPv6: enableIPv6, tunOptions: &Options{Name: "tun-test", NetNs: "synthetic"}, interfaceFinder: finder, logger: logger.NOP()}
-		if err = r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { return nft, nil }); err != nil {
+		expect(stage, 0, want)
+	}
+	reclassify := func(stage string, reclassified []net.IP, joined map[string][][]byte, left []net.IP, want map[string][]string) {
+		t.Helper()
+		if err := r.nftablesReclassify(reclassified, joined, left); err != nil {
 			t.Fatal(err)
 		}
-		written = nil
-		joined, left := []net.IP{net.IPv4(10, 10, 0, 10).To4(), net.ParseIP("fe80::a")}, []net.IP{net.IPv4(10, 10, 0, 11).To4(), net.ParseIP("fe80::b")}
-		if err = r.nftablesAddReclassified(joined, left, [][]byte{make([]byte, 16)}, [][]byte{make([]byte, 40)}); err != nil {
-			t.Fatal(err)
-		}
-		want := "[inet4_joined_address_set inet4_joined_flow_set inet4_left_address_set]"
-		if enableIPv6 {
-			want = "[inet4_joined_address_set inet4_joined_flow_set inet4_left_address_set inet6_joined_address_set inet6_joined_flow_set inet6_left_address_set]"
-		}
-		if got := fmt.Sprint(created); got != want {
-			t.Errorf("ipv6=%v: created %s, want %s", enableIPv6, got, want)
-		}
-		if got := fmt.Sprint(written); got != want {
-			t.Errorf("ipv6=%v: wrote %s, want %s", enableIPv6, got, want)
-		}
+		expect(stage, 6, want)
+	}
+	replace("no reclassification", map[string][]string{})
+	left := map[string][]string{"inet4_left_address_set": {"0a0a000a"}, "inet6_left_address_set": {"fe80000000000000000000000000000a"}}
+	reclassify("d and f leave", []net.IP{d, f}, nil, []net.IP{d, f}, left)
+	replace("replacement after d and f left", left)
+	both := map[string][]string{
+		"inet4_joined_address_set": {"0a0a000b"}, "inet4_joined_flow_set": {fmt.Sprintf("%x", keyE)},
+		"inet4_left_address_set": {"0a0a000a"}, "inet6_left_address_set": {"fe80000000000000000000000000000a"},
+	}
+	reclassify("e joins", []net.IP{e}, map[string][][]byte{string(e.To16()): {keyE}}, nil, both)
+	replace("replacement after e joined", both)
+	reclassify("d joins again", []net.IP{d}, map[string][][]byte{string(d.To16()): nil}, nil, map[string][]string{
+		"inet4_joined_address_set": {"0a0a000a", "0a0a000b"}, "inet4_joined_flow_set": {fmt.Sprintf("%x", keyE)},
+		"inet6_left_address_set": {"fe80000000000000000000000000000a"},
+	})
+	// A neighbor leaves with its flow keys; one that is no client is only
+	// forgotten.
+	reclassify("e leaves, f joins without flows", []net.IP{e, f}, nil, []net.IP{e}, map[string][]string{
+		"inet4_joined_address_set": {"0a0a000a"}, "inet4_left_address_set": {"0a0a000b"},
+	})
+	_ = r.cleanupNFTables()
+	if r.joinedAddresses != nil || r.leftAddresses != nil {
+		t.Fatalf("closed owner kept joined %v and left %v", r.joinedAddresses, r.leftAddresses)
 	}
 }

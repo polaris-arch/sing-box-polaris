@@ -1323,8 +1323,9 @@ func (r *autoRedirect) nftablesCreateReclassifiedReset(nft *nftables.Conn, table
 			continue
 		}
 		joinedAddresses, joinedFlows, leftAddresses := nftablesReclassifiedSets(table, family)
-		for _, set := range []*nftables.Set{joinedAddresses, joinedFlows, leftAddresses} {
-			err := nft.AddSet(set, nil)
+		elements := r.nftablesReclassifiedElements(family)
+		for i, set := range []*nftables.Set{joinedAddresses, joinedFlows, leftAddresses} {
+			err := nft.AddSet(set, elements[i])
 			if err != nil {
 				return err
 			}
@@ -1361,7 +1362,7 @@ func (r *autoRedirect) nftablesCreateReclassifiedReset(nft *nftables.Conn, table
 }
 
 // nftablesReclassifiedSets are the sets of family written by ResetReclassified
-// and emptied by each table replacement: the joined addresses, the joined UDP
+// and refilled by each table replacement: the joined addresses, the joined UDP
 // flows, server address . server port . device address . device port, and the
 // left addresses.
 func nftablesReclassifiedSets(table *nftables.Table, family nftables.TableFamily) (joinedAddresses, joinedFlows, leftAddresses *nftables.Set) {

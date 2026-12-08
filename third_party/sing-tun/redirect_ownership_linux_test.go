@@ -97,7 +97,7 @@ func TestRedirectJoinedFlowKeys(t *testing.T) {
 		flow.Forward.SrcPort, flow.Forward.DstPort = it.sourcePort, it.dstPort
 		flows = append(flows, flow)
 	}
-	keys4, keys6 := joinedFlowKeys(flows, joined)
+	keys4, keys6 := joinedFlowKeys(flows, joined[0]), joinedFlowKeys(flows, joined[1])
 	// server address . server port . device address . device port
 	want4 := "[" +
 		"[203 0 113 10 27 89 0 0 10 10 0 10 156 64 0 0] " +

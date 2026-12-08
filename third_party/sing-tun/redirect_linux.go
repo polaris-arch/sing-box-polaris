@@ -36,6 +36,11 @@ type autoRedirect struct {
 	nftAccess   sync.Mutex
 	nftConn     *nftables.Conn
 	nftClosed   bool
+	// The reclassified sets, written back with each table: the joined
+	// addresses with their UDP flow keys and the left addresses, in their
+	// 16-byte form.
+	joinedAddresses map[string][][]byte
+	leftAddresses   map[string]bool
 	// NFT tables are owned by a lasting socket; attempt flags only gate other cleanup.
 	firewallSetupAttempted       atomic.Bool
 	fw4RulesPath                 string
@@ -373,7 +378,8 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // closes their redirected connections and deletes the conntrack entries from
 // or to them, so their next packets meet the current rules as new flows; the
 // reclassified sets reset the flows that a server or the tun device resumes.
-// Failures are only logged: the rules are already in place.
+// The sets follow the latest classification of each neighbor. Failures are
+// only logged: the rules are already in place.
 func (r *autoRedirect) ResetReclassified(previous *Options) {
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
@@ -415,20 +421,24 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			flows = append(flows, familyFlows...)
 		}
+		reclassified := slices.Concat(joined, left)
 		sources := forwardedSources(flows, local)
 		notClient := func(address net.IP) bool { return !sources[string(address.To16())] }
 		joined, left = slices.DeleteFunc(joined, notClient), slices.DeleteFunc(left, notClient)
-		changed := slices.Concat(joined, left)
-		if len(changed) == 0 {
-			return nil
-		}
-		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
 		if r.useNFTables {
-			keys4, keys6 := joinedFlowKeys(flows, joined)
-			if addErr := r.nftablesAddReclassified(joined, left, keys4, keys6); addErr != nil {
-				err = E.Cause(addErr, "add reclassified neighbors")
+			joinedFlows := make(map[string][][]byte)
+			for _, device := range joined {
+				joinedFlows[string(device.To16())] = joinedFlowKeys(flows, device)
+			}
+			if setErr := r.nftablesReclassify(reclassified, joinedFlows, left); setErr != nil {
+				err = E.Cause(setErr, "write reclassified neighbors")
 			}
 		}
+		changed := slices.Concat(joined, left)
+		if len(changed) == 0 {
+			return err
+		}
+		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
 		r.redirectServer.closeConnectionsFrom(changed)
 		filter := reclassifiedFlows{neighbors: changed, local: local}
 		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
@@ -465,30 +475,20 @@ func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, 
 	return
 }
 
-// joinedFlowKeys returns the joined flow set keys, IPv4 and IPv6, of the UDP
-// flows from or to the joined addresses: the packets a server sends to the
-// device on each, server address . server port . device address . device
-// port, every field padded to 4 bytes.
-func joinedFlowKeys(flows []*netlink.ConntrackFlow, joined []net.IP) (keys4, keys6 [][]byte) {
+// joinedFlowKeys returns the joined flow set keys of the UDP flows from or to
+// the joined device: the packets a server sends to the device on each,
+// server address . server port . device address . device port, every field
+// padded to 4 bytes.
+func joinedFlowKeys(flows []*netlink.ConntrackFlow, device net.IP) (keys [][]byte) {
 	for _, flow := range flows {
 		tuple := flow.Forward
 		if tuple.Protocol != unix.IPPROTO_UDP {
 			continue
 		}
-		for _, device := range joined {
-			var key []byte
-			if device.Equal(tuple.SrcIP) {
-				key = joinedFlowKey(tuple.DstIP, tuple.DstPort, tuple.SrcIP, tuple.SrcPort)
-			} else if device.Equal(tuple.DstIP) {
-				key = joinedFlowKey(tuple.SrcIP, tuple.SrcPort, tuple.DstIP, tuple.DstPort)
-			} else {
-				continue
-			}
-			if tuple.SrcIP.To4() != nil {
-				keys4 = append(keys4, key)
-			} else {
-				keys6 = append(keys6, key)
-			}
+		if device.Equal(tuple.SrcIP) {
+			keys = append(keys, joinedFlowKey(tuple.DstIP, tuple.DstPort, tuple.SrcIP, tuple.SrcPort))
+		} else if device.Equal(tuple.DstIP) {
+			keys = append(keys, joinedFlowKey(tuple.SrcIP, tuple.SrcPort, tuple.DstIP, tuple.DstPort))
 		}
 	}
 	return
