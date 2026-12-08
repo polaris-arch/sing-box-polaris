@@ -80,6 +80,7 @@ type runtimeCoordinator struct {
 	sourceIntentEpoch       uint64
 	sourceDriver            *runtimeSourcePersistenceDriver
 	resources               []*runtimeResource
+	retiredSelectors        []runtimeRetiredSelector // guarded by access; only publication writes it
 	plans                   map[string]*runtimePlanRecord
 	planStorage             int
 	sequence                uint64
@@ -112,6 +113,12 @@ type runtimeCoordinator struct {
 	shutdownError           error
 	shutdownDiagnosticPhase atomic.Uint32
 	now                     func() time.Time
+}
+
+// runtimeRetiredSelector keeps flows that outlive the retired selector's resource.
+type runtimeRetiredSelector interface {
+	adapter.Outbound
+	RuntimeInterruptReplaced(adapter.Outbound) bool
 }
 
 func newRuntimeCoordinator(ctx context.Context) (*runtimeCoordinator, error) {

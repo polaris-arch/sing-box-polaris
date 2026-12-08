@@ -9,7 +9,6 @@ import (
 	"runtime/metrics"
 	"time"
 
-	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
@@ -426,6 +425,9 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		current[resource] = true
 	}
 	var retired []*runtimeResource
+	coordinator.access.Lock()
+	replaced := coordinator.retiredSelectors
+	coordinator.access.Unlock()
 	for _, resource := range previous {
 		if current[resource] {
 			continue
@@ -436,13 +438,22 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		resource.owner.Seal()
 		retired = append(retired, resource)
 		for _, component := range resource.components {
-			if replaced, ok := component.outbound.(interface{ RuntimeInterruptReplaced(adapter.Outbound) }); ok {
-				if next, exists := prepared.view.outbounds.Outbound(component.outbound.Tag()); exists {
-					replaced.RuntimeInterruptReplaced(next)
-				}
+			if selector, ok := component.outbound.(runtimeRetiredSelector); ok {
+				replaced = append(replaced, selector)
 			}
 		}
 	}
+	// Retired flows follow the published selection, and later selections,
+	// until they end.
+	var retainedSelectors []runtimeRetiredSelector
+	for _, selector := range replaced {
+		if next, exists := prepared.view.outbounds.Outbound(selector.Tag()); exists && selector.RuntimeInterruptReplaced(next) {
+			retainedSelectors = append(retainedSelectors, selector)
+		}
+	}
+	coordinator.access.Lock()
+	coordinator.retiredSelectors = retainedSelectors
+	coordinator.access.Unlock()
 	s.logger.Info("runtime candidate published: revision=", next.Revision, " created=", len(prepared.created), " reused=", len(prepared.resources)-len(prepared.created), " retired=", len(retired), " ", runtimeMemoryReport())
 	coordinator.access.Lock()
 	persist := coordinator.persist

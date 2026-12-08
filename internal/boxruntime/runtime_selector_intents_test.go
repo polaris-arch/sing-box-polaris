@@ -561,6 +561,73 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 	}
 }
 
+func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
+	for _, interrupt := range []bool{true, false} {
+		t.Run(fmt.Sprintf("interrupt_exist_connections=%t", interrupt), func(t *testing.T) {
+			content := runtimeTestConfig(1080, "example.com")
+			content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(fmt.Sprintf(`"default":"a","interrupt_exist_connections":%t}`, interrupt)), 1)
+			f := newRuntimeTestFixture(t, content, nil)
+			f.start(t)
+			runtimeTestPublishBootstrapPlatformClosure(t, f)
+			lease, view := f.acquire(t)
+			previous, _ := view.OutboundManager().Outbound("select")
+			oldLeaf, _ := view.OutboundManager().Outbound("a")
+			lease.Release()
+			remote, internalPeer := net.Pipe()
+			defer internalPeer.Close()
+			oldLeaf.(*runtimeTestSocks).dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
+			internal, err := previous.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer internal.Close()
+			peer, upstream, externalClosed := f.routeTCPPipe(t, t.Context(), oldLeaf.(*runtimeTestSocks))
+			content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
+			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
+			if err != nil || !plan.Applicable {
+				t.Fatalf("plan rejected: %+v, %v", plan, err)
+			}
+			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+				t.Fatalf("candidate not published: %+v, %v", operation, err)
+			}
+			active, activeView := f.acquire(t)
+			current, _ := activeView.OutboundManager().Outbound("select")
+			id := activeView.componentIDs["outbound:select"]
+			active.Release()
+			if current == previous {
+				t.Fatal("selector was not replaced")
+			}
+			if !f.box.runtime.SelectRuntimeOutbound(id, "select", "b") {
+				t.Fatal("selection rejected")
+			}
+			deadline, _ := runtimeTestContext(t).Deadline()
+			_ = internalPeer.SetDeadline(deadline)
+			if _, err = internalPeer.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("retired internal flow survived the selection change: %v", err)
+			}
+			if interrupt {
+				runtimeTestWait(t, externalClosed, "retired external flow interruption")
+				return
+			}
+			_ = peer.SetDeadline(deadline)
+			_ = upstream.SetDeadline(deadline)
+			sent := make(chan error, 1)
+			go func() { _, err := peer.Write([]byte("x")); sent <- err }()
+			var payload [1]byte
+			if _, err = io.ReadFull(upstream, payload[:]); err != nil || payload[0] != 'x' {
+				t.Fatalf("retired external flow was interrupted with the switch off: %q, %v", payload, err)
+			}
+			if err = <-sent; err != nil {
+				t.Fatal(err)
+			}
+			_ = peer.Close()
+			_ = upstream.Close()
+			runtimeTestWait(t, externalClosed, "old flow completion")
+		})
+	}
+}
+
 func TestRuntimePortFlowKeepsOnlyBoundResourceClosure(t *testing.T) {
 	content := bytes.Replace(runtimeTestConfig(1080, "example.com"), []byte(`"outbounds":[`), []byte(`"outbounds":[{"type":"direct","tag":"d"},`), 1)
 	content = bytes.Replace(content, []byte(`"final":"select"`), []byte(`"final":"d"`), 1)

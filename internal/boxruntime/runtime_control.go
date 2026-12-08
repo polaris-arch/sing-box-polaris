@@ -75,6 +75,14 @@ func (c *runtimeCoordinator) selectRuntimeOutbound(ctx context.Context, expected
 	c.access.Unlock()
 	if current {
 		effect()
+		c.access.Lock()
+		retiredSelectors := c.retiredSelectors
+		c.access.Unlock()
+		for _, retired := range retiredSelectors {
+			if retired.Tag() == group {
+				retired.RuntimeInterruptReplaced(outbound)
+			}
+		}
 	}
 	return accepted, nil
 }

@@ -279,16 +279,17 @@ func (s *Selector) RuntimeSelectInitial(tag string) bool {
 
 // RuntimeInterruptReplaced applies a published replacement's changed selection
 // to flows retained by this retired selector; the replacement's switch decides
-// external flows, as SelectOutbound does.
-func (s *Selector) RuntimeInterruptReplaced(next adapter.Outbound) {
+// external flows, as SelectOutbound does. It reports whether flows remain.
+func (s *Selector) RuntimeInterruptReplaced(next adapter.Outbound) bool {
 	replacement, ok := next.(*Selector)
 	if !ok || s.ephemeralPoolProbe {
-		return
+		return false
 	}
 	previous, selected := s.selectedOutbound(), replacement.selectedOutbound()
 	if previous != nil && selected != nil && previous.Tag() != selected.Tag() {
 		s.interruptGroup.Interrupt(replacement.interruptExternalConnections)
 	}
+	return s.interruptGroup.Len() > 0
 }
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

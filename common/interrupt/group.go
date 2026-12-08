@@ -72,6 +72,13 @@ func (g *Group) newPacketConn(conn net.PacketConn, isExternal, closeRequest bool
 	return wrapper
 }
 
+// Len reports the connections still tracked by the group.
+func (g *Group) Len() int {
+	g.access.Lock()
+	defer g.access.Unlock()
+	return g.connections.Len()
+}
+
 func (g *Group) Interrupt(interruptExternalConnections bool) {
 	g.access.Lock()
 	var closers []io.Closer
