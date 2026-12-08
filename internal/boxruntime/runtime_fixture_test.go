@@ -174,6 +174,8 @@ type runtimeTestFixture struct {
 	access          sync.Mutex
 	objects         map[string][]*runtimeTestSocks
 	constructorHook func(*runtimeTestSocks) error
+	// content is the configuration the fixture actually started with.
+	content []byte
 }
 
 func newRuntimeTestConstruction(t *testing.T, content []byte, constructorHook func(*runtimeTestSocks) error) (*runtimeTestFixture, Options) {
@@ -259,7 +261,12 @@ func runtimeTestConfig(port int, domain string) []byte {
 
 func (f *runtimeTestFixture) start(t *testing.T) {
 	t.Helper()
-	if err := f.box.Start(); err != nil {
+	f.checkStart(t, f.box.Start())
+}
+
+func (f *runtimeTestFixture) checkStart(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
 		// Diagnostic traversal is best effort; the original Start error remains fatal.
 		func() {
 			defer func() {

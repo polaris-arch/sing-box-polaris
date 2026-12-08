@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -119,7 +120,7 @@ func r3SourceCanaryConfig(t *testing.T, content []byte) []byte {
 	if err := stdjson.Unmarshal(content, &root); err != nil {
 		t.Fatal(err)
 	}
-	root["inbounds"] = []byte(fmt.Sprintf("[{\"type\":\"direct\",\"tag\":\"np-probe-in\",\"listen\":\"127.0.0.1\",\"listen_port\":%d,\"network\":\"udp\"}]", runtimeClientFreePort(t)))
+	root["inbounds"] = []byte(fmt.Sprintf("[{\"type\":\"direct\",\"tag\":\"np-probe-in\",\"listen\":\"127.0.0.1\",\"listen_port\":%d,\"network\":\"udp\"}]", r3SourceCanaryPort(t)))
 	for _, key := range []string{"route", "dns"} {
 		var object map[string]stdjson.RawMessage
 		var previous []stdjson.RawMessage
@@ -159,7 +160,68 @@ func r3SourceRoute(t *testing.T, content []byte, fields map[string]stdjson.RawMe
 	return result
 }
 
+// The canary is a direct inbound that only accepts a configured non-zero port,
+// so the fixture cannot hand over an open socket or let the runtime bind :0.
+// The probed port can still be taken before Start binds it; a fresh port is
+// tried a bounded number of times, and every other Start failure stays fatal.
+const r3SourceCanaryAttempts = 3
+
+func r3SourceCanaryPort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+// r3SourceCanaryRebind returns content with a fresh canary port when err is the
+// canary listener failing to bind the port this fixture chose.
+func r3SourceCanaryRebind(t *testing.T, content []byte, err error) ([]byte, bool) {
+	t.Helper()
+	opErr, ok := errors.AsType[*net.OpError](err)
+	if !ok || opErr.Op != "listen" || opErr.Addr == nil {
+		return nil, false
+	}
+	host, port, splitErr := net.SplitHostPort(opErr.Addr.String())
+	if splitErr != nil || host != "127.0.0.1" {
+		return nil, false
+	}
+	const canary = `"listen":"127.0.0.1","listen_port":%v,"network":"udp"`
+	old := []byte(fmt.Sprintf(canary, port))
+	if !bytes.Contains(content, old) {
+		return nil, false
+	}
+	t.Logf("canary port %s taken before bind, retrying with a fresh port: %v", port, err)
+	return bytes.Replace(content, old, []byte(fmt.Sprintf(canary, r3SourceCanaryPort(t))), 1), true
+}
+
 func r3SourceFixture(t *testing.T, content []byte, platform adapter.PlatformInterface, persist func(RuntimeIdentity, []byte) error, safe bool, beforeStart ...func(*runtimeTestFixture)) *runtimeTestFixture {
+	t.Helper()
+	for attempt := 1; ; attempt++ {
+		f := r3SourceFixtureAttempt(t, content, platform, persist, safe, beforeStart...)
+		err := f.box.Start()
+		if err != nil && attempt < r3SourceCanaryAttempts {
+			if next, ok := r3SourceCanaryRebind(t, content, err); ok {
+				// Stop the failed attempt's source driver before the next one shares persist.
+				if err := f.box.closeRuntimeResourcesContext(runtimeTestContext(t)); err != nil {
+					t.Fatal(err)
+				}
+				content = next
+				continue
+			}
+		}
+		f.checkStart(t, err)
+		f.content = content
+		return f
+	}
+}
+
+func r3SourceFixtureAttempt(t *testing.T, content []byte, platform adapter.PlatformInterface, persist func(RuntimeIdentity, []byte) error, safe bool, beforeStart ...func(*runtimeTestFixture)) *runtimeTestFixture {
 	t.Helper()
 	// Build the registries before decoding the actual canary configuration.
 	f, options := newRuntimeTestConstruction(t, []byte("{}"), nil)
@@ -198,7 +260,6 @@ func r3SourceFixture(t *testing.T, content []byte, platform adapter.PlatformInte
 	for _, hook := range beforeStart {
 		hook(f)
 	}
-	f.start(t)
 	return f
 }
 
@@ -289,13 +350,13 @@ func TestRuntimeSourceProducerRefreshAfterFirstPrivateWIFIPublication(t *testing
 	platform := &runtimeProvisionWIFIPlatform{state: adapter.WIFIState{SSID: "fresh-ssid", BSSID: "02:00:00:00:00:01"}}
 	f := r3SourceFixture(t, config, platform, func(id RuntimeIdentity, _ []byte) error { committed <- id; return nil }, true)
 	var root, route map[string]stdjson.RawMessage
-	_ = stdjson.Unmarshal(config, &root)
+	_ = stdjson.Unmarshal(f.content, &root)
 	_ = stdjson.Unmarshal(root["route"], &route)
 	var rules []stdjson.RawMessage
 	_ = stdjson.Unmarshal(route["rules"], &rules)
 	rules = append(rules, []byte("{\"wifi_ssid\":[\"fresh-ssid\"],\"action\":\"route\",\"outbound\":\"select\"}"))
 	encoded, _ := stdjson.Marshal(rules)
-	candidate := r3SourceRoute(t, config, map[string]stdjson.RawMessage{"rules": encoded})
+	candidate := r3SourceRoute(t, f.content, map[string]stdjson.RawMessage{"rules": encoded})
 	_, request := runtimeClientPlan(t, f, candidate)
 	op, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", request)
 	if err != nil || op.Active.Revision != 2 {
@@ -335,7 +396,7 @@ func TestRuntimeSourceProducerRefreshAfterFirstPrivateNeighborPublicCommit(t *te
 	committed := make(chan RuntimeIdentity, 8)
 	f := r3SourceFixture(t, config, nil, func(id RuntimeIdentity, _ []byte) error { committed <- id; return nil }, true)
 	files, _ := stdjson.Marshal([]string{leases})
-	candidate := r3SourceRoute(t, config, map[string]stdjson.RawMessage{"find_neighbor": []byte("true"), "dhcp_lease_files": files})
+	candidate := r3SourceRoute(t, f.content, map[string]stdjson.RawMessage{"find_neighbor": []byte("true"), "dhcp_lease_files": files})
 	_, request := runtimeClientPlan(t, f, candidate)
 	op, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", request)
 	if err != nil || op.Active.Revision != 2 {
@@ -464,7 +525,7 @@ func TestRuntimeSourceProducerStalePlanCannotPublishAfterPublicCAS(t *testing.T)
 	if err != nil || !plan.Applicable {
 		t.Fatal(plan, err)
 	}
-	candidate := bytes.Replace(config, []byte("\"server_port\":1080"), []byte("\"server_port\":1081"), 1)
+	candidate := bytes.Replace(f.content, []byte("\"server_port\":1080"), []byte("\"server_port\":1081"), 1)
 	_, request := runtimeClientPlan(t, f, candidate)
 	op, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", request)
 	if err != nil || op.Active.Revision != before.Revision+1 {
