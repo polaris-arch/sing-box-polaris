@@ -460,3 +460,98 @@ func TestNFTReclassifiedSetsFollowLatestClassification(t *testing.T) {
 		t.Fatalf("closed owner kept joined %v and left %v", r.joinedAddresses, r.leftAddresses)
 	}
 }
+
+// The forwarded flow hold only reads each packet's conntrack state: no
+// verdict, mark or other statement may change how the host forwards.
+func TestHoldConntrackOnlyReadsState(t *testing.T) {
+	var sent []netlink.Message
+	previous := openHoldNFTables
+	openHoldNFTables = func() (*nftables.Conn, error) {
+		return nftables.New(nftables.AsLasting(), nftables.WithTestDial(func(messages []netlink.Message) ([]netlink.Message, error) {
+			sent = append(sent, messages...)
+			return []netlink.Message{{Header: netlink.Header{Type: netlink.Error}, Data: []byte{0, 0, 0, 0}}}, nil
+		}))
+	}
+	t.Cleanup(func() { openHoldNFTables = previous })
+	release, err := HoldConntrack("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var chains, rules int
+	for _, msg := range sent {
+		attrs, err := netlink.UnmarshalAttributes(msg.Data[4:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch uint16(msg.Header.Type) {
+		case unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWCHAIN:
+			chains++
+			for _, attr := range attrs {
+				switch attr.Type {
+				case unix.NFTA_CHAIN_POLICY:
+					t.Error("chain sets a policy")
+				case unix.NFTA_CHAIN_TYPE:
+					if string(attr.Data) != "filter\x00" {
+						t.Errorf("chain type %q", attr.Data)
+					}
+				case unix.NLA_F_NESTED | unix.NFTA_CHAIN_HOOK:
+					hook, err := netlink.UnmarshalAttributes(attr.Data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, hookAttr := range hook {
+						if hookAttr.Type == unix.NFTA_HOOK_HOOKNUM && binaryutil.BigEndian.Uint32(hookAttr.Data) != unix.NF_INET_FORWARD {
+							t.Errorf("chain hook %d", binaryutil.BigEndian.Uint32(hookAttr.Data))
+						}
+					}
+				}
+			}
+		case unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWRULE:
+			rules++
+			var names []string
+			for _, attr := range attrs {
+				if attr.Type != unix.NLA_F_NESTED|unix.NFTA_RULE_EXPRESSIONS {
+					continue
+				}
+				elements, err := netlink.UnmarshalAttributes(attr.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, element := range elements {
+					fields, err := netlink.UnmarshalAttributes(element.Data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var name string
+					for _, field := range fields {
+						switch field.Type {
+						case unix.NFTA_EXPR_NAME:
+							name = strings.TrimRight(string(field.Data), "\x00")
+							names = append(names, name)
+						case unix.NLA_F_NESTED | unix.NFTA_EXPR_DATA:
+							if name != "ct" {
+								continue
+							}
+							data, err := netlink.UnmarshalAttributes(field.Data)
+							if err != nil {
+								t.Fatal(err)
+							}
+							for _, item := range data {
+								if item.Type == unix.NFTA_CT_KEY && binaryutil.BigEndian.Uint32(item.Data) != unix.NFT_CT_STATE {
+									t.Errorf("ct key %d", binaryutil.BigEndian.Uint32(item.Data))
+								}
+							}
+						}
+					}
+				}
+			}
+			if !slices.Equal(names, []string{"ct", "counter"}) {
+				t.Errorf("rule expressions %v", names)
+			}
+		}
+	}
+	if chains != 1 || rules != 1 {
+		t.Fatalf("%d chains, %d rules", chains, rules)
+	}
+}

@@ -76,6 +76,7 @@ type Inbound struct {
 	natHoldUsers            int
 	natHoldRoutes           []func() error
 	conntrackHold           func() error
+	keepsDevice             bool
 	routeRuleSet            []adapter.RuleSet
 	routeExcludeRuleSet     []adapter.RuleSet
 	routeAddressSetAccess   sync.RWMutex
@@ -277,6 +278,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		platformInterface:    platformInterface,
 		usePlatformInterface: usePlatformInterface,
 		platformOptions:      common.PtrValueOrDefault(options.Platform),
+		keepsDevice:          runtimeKeepsDevice(options),
 	}
 	for _, routeAddressSet := range options.RouteAddressSet {
 		ruleSet, loaded := router.RuleSet(routeAddressSet)
@@ -720,10 +722,11 @@ func (t *Inbound) keepsAutoRedirect(source *Inbound) bool {
 }
 
 // tracksForwardedFlows reports whether t routes LAN devices without
-// auto-redirect where an nftables one may take over, which resets the devices
-// it reclassifies by their tracked flows.
+// auto-redirect on a device that route-only changes keep, where a change to an
+// nftables auto-redirect resets the devices it reclassifies by their tracked
+// flows.
 func (t *Inbound) tracksForwardedFlows() bool {
-	return C.IsLinux && !t.usePlatformInterface && t.tunOptions.AutoRoute && t.tunOptions.NetNs == "" && !t.enableAutoRedirect && !t.disableNFTables
+	return t.keepsDevice && !t.usePlatformInterface && t.tunOptions.AutoRoute && t.tunOptions.NetNs == "" && !t.enableAutoRedirect && !t.disableNFTables
 }
 
 var holdConntrackHooks = tun.HoldConntrack

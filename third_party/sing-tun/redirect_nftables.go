@@ -1004,10 +1004,12 @@ func HoldConntrack(tableName string) (func() error, error) {
 	return holdConntrackHooks(tableName, &nftables.Chain{Name: "forward", Hooknum: nftables.ChainHookForward, Priority: nftables.ChainPriorityFilter, Type: nftables.ChainTypeFilter})
 }
 
+var openHoldNFTables = func() (*nftables.Conn, error) { return nftables.New(nftables.AsLasting()) }
+
 // holdConntrackHooks adds an owned table holding chain with a ct expression,
 // a conntrack user, until the returned function releases it.
 func holdConntrackHooks(tableName string, chain *nftables.Chain) (func() error, error) {
-	nft, err := nftables.New(nftables.AsLasting())
+	nft, err := openHoldNFTables()
 	if err != nil {
 		return nil, err
 	}

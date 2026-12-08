@@ -823,6 +823,7 @@ func runtimeTunRouteOwners(t *testing.T) (*Inbound, *runtimeTunRouteDeviceFixtur
 			owner.tunOptions.IncludeInterface, owner.tunOptions.AutoRedirectMarkMode = nil, true
 			owner.enableAutoRedirect, owner.usePlatformAutoRedirect = true, true
 		}
+		owner.keepsDevice = runtimeKeepsDevice(owner.runtime.options)
 		t.Cleanup(func() { _ = owner.RuntimeCloseAndWait() })
 		return owner, cancel
 	}

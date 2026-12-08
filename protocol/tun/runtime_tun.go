@@ -378,11 +378,17 @@ func (t *Inbound) runtimeSuspendPhysical(ctx context.Context, waitForPending boo
 
 var errRuntimeTunOwnerClosing = errors.New("TUN owner closing")
 
-// runtimeRoutesOnly admits a Linux change that must keep the device: with
-// linux_resolved_external another owner holds DNS on this interface identity,
-// so recreating the interface would silently drop that DNS.
+// runtimeKeepsDevice reports whether changes to a TUN with options keep its
+// device and move only its routing: with linux_resolved_external another owner
+// holds DNS on this interface identity, so recreating the interface would
+// silently drop that DNS.
+func runtimeKeepsDevice(options option.TunInboundOptions) bool {
+	return C.IsLinux && !C.IsAndroid && options.LinuxResolvedExternal && len(options.RouteAddressSet) == 0 && len(options.RouteExcludeAddressSet) == 0
+}
+
+// runtimeRoutesOnly admits a change that must keep the device.
 func runtimeRoutesOnly(previous, next option.TunInboundOptions) bool {
-	if !C.IsLinux || C.IsAndroid || !previous.LinuxResolvedExternal || len(previous.RouteAddressSet) != 0 || len(previous.RouteExcludeAddressSet) != 0 {
+	if !runtimeKeepsDevice(previous) {
 		return false
 	}
 	for _, options := range []*option.TunInboundOptions{&previous, &next} {
