@@ -358,7 +358,7 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 	})
 }
 
-// ResetReclassified resets the forwarded flows of the neighbors that the
+// ResetReclassified resets the forwarded flows of the LAN clients that the
 // current options redirect differently from previous, nil when nothing was
 // redirected: an established flow keeps the verdict of its first packet. It
 // closes their redirected connections and deletes the conntrack entries from
@@ -384,15 +384,29 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			neighbors = append(neighbors, linkNeighbors...)
 		}
-		routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{}, 0)
+		changed, joined := reclassifiedNeighbors(neighbors, previous, r.tunOptions)
+		if len(changed) == 0 {
+			return nil
+		}
+		addresses, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
 		if err != nil {
-			return E.Cause(err, "list routes")
+			return E.Cause(err, "list local addresses")
 		}
-		var gateways []net.IP
-		for _, route := range routes {
-			gateways = append(gateways, route.Gw)
+		var local []net.IP
+		for _, address := range addresses {
+			local = append(local, address.IP)
 		}
-		changed, joined := reclassifiedNeighbors(neighbors, gateways, previous, r.tunOptions)
+		var flows []*netlink.ConntrackFlow
+		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
+			familyFlows, err := netlink.ConntrackTableList(netlink.ConntrackTable, family)
+			if err != nil {
+				return E.Cause(err, "list conntrack entries")
+			}
+			flows = append(flows, familyFlows...)
+		}
+		sources := forwardedSources(flows, local)
+		notClient := func(address net.IP) bool { return !sources[string(address.To16())] }
+		changed, joined = slices.DeleteFunc(changed, notClient), slices.DeleteFunc(joined, notClient)
 		if len(changed) == 0 {
 			return nil
 		}
@@ -403,14 +417,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 		}
 		r.redirectServer.closeConnectionsFrom(changed)
-		addresses, listErr := netlink.AddrList(nil, netlink.FAMILY_ALL)
-		if listErr != nil {
-			return E.Errors(err, E.Cause(listErr, "list local addresses"))
-		}
-		filter := reclassifiedFlows{neighbors: changed}
-		for _, address := range addresses {
-			filter.local = append(filter.local, address.IP)
-		}
+		filter := reclassifiedFlows{neighbors: changed, local: local}
 		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
 			if _, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, filter); deleteErr != nil {
 				err = E.Errors(err, E.Cause(deleteErr, "delete conntrack entries"))
@@ -425,13 +432,10 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 
 // reclassifiedNeighbors returns the addresses of the neighbors whose MAC next
 // redirects differently from previous, and of those next newly redirects.
-// Incomplete neighbors have no MAC. Routers, the next hops of the routes and
-// the IPv6 neighbors flagged as routers, are no LAN clients: in exclude mode
-// they would count as reclassified, and resetting the flows to them would cut
-// those of the clients the rules still redirect alike.
-func reclassifiedNeighbors(neighbors []netlink.Neigh, gateways []net.IP, previous, next *Options) (changed, joined []net.IP) {
+// Incomplete neighbors have no MAC.
+func reclassifiedNeighbors(neighbors []netlink.Neigh, previous, next *Options) (changed, joined []net.IP) {
 	for _, neighbor := range neighbors {
-		if len(neighbor.HardwareAddr) == 0 || neighbor.Flags&netlink.NTF_ROUTER != 0 || slices.ContainsFunc(gateways, neighbor.IP.Equal) {
+		if len(neighbor.HardwareAddr) == 0 {
 			continue
 		}
 		redirected := redirectsMAC(next, neighbor.HardwareAddr)
@@ -443,6 +447,22 @@ func reclassifiedNeighbors(neighbors []netlink.Neigh, gateways []net.IP, previou
 		}
 	}
 	return
+}
+
+// forwardedSources returns, in their 16-byte form, the sources of the flows
+// the host forwards, those neither from nor to a local address: the LAN
+// clients. The servers, routers and multicast groups among the neighbors
+// only answer them, and in exclude mode they would count as reclassified:
+// resetting the flows to them, or dropping those joining them, would cut
+// the flows of the clients the rules still redirect alike.
+func forwardedSources(flows []*netlink.ConntrackFlow, local []net.IP) map[string]bool {
+	sources := make(map[string]bool)
+	for _, flow := range flows {
+		if !slices.ContainsFunc(local, flow.Forward.SrcIP.Equal) && !slices.ContainsFunc(local, flow.Forward.DstIP.Equal) {
+			sources[string(flow.Forward.SrcIP.To16())] = true
+		}
+	}
+	return sources
 }
 
 // redirectsMAC mirrors the include_mac_address and exclude_mac_address rules;

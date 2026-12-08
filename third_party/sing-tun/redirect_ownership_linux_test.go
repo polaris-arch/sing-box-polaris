@@ -14,17 +14,14 @@ import (
 )
 
 func TestRedirectReclassifiedNeighbors(t *testing.T) {
-	a, b, c, router := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}, net.HardwareAddr{2, 0, 0, 0, 0, 0x01}
+	a, b, c := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}
 	neighbors := []netlink.Neigh{
 		{IP: net.ParseIP("10.10.0.10"), HardwareAddr: a},
 		{IP: net.ParseIP("fe80::a"), HardwareAddr: a},
 		{IP: net.ParseIP("10.10.0.11"), HardwareAddr: b},
 		{IP: net.ParseIP("10.10.0.12"), HardwareAddr: c},
-		{IP: net.ParseIP("10.10.0.13")},                                               // no link-layer address
-		{IP: net.ParseIP("192.0.2.2"), HardwareAddr: router},                          // gateway
-		{IP: net.ParseIP("fe80::1"), HardwareAddr: router, Flags: netlink.NTF_ROUTER}, // IPv6 router
+		{IP: net.ParseIP("10.10.0.13")}, // no link-layer address
 	}
-	gateways := []net.IP{net.ParseIP("192.0.2.2"), nil}
 	include := func(macs ...net.HardwareAddr) *Options { return &Options{IncludeMACAddress: macs} }
 	exclude := func(macs ...net.HardwareAddr) *Options { return &Options{ExcludeMACAddress: macs} }
 	for _, test := range []struct {
@@ -42,7 +39,7 @@ func TestRedirectReclassifiedNeighbors(t *testing.T) {
 		{"unchanged", include(a), include(a), "[]", "[]"},
 		{"unchanged exclude", exclude(b), exclude(b), "[]", "[]"},
 	} {
-		changed, joined := reclassifiedNeighbors(neighbors, gateways, test.previous, test.next)
+		changed, joined := reclassifiedNeighbors(neighbors, test.previous, test.next)
 		if got := fmt.Sprint(changed); got != test.wantReset {
 			t.Errorf("%s: reset %s, want %s", test.name, got, test.wantReset)
 		}
@@ -68,6 +65,43 @@ func TestRedirectReclassifiedFlows(t *testing.T) {
 		flow.Forward.SrcIP, flow.Forward.DstIP = net.ParseIP(test.source), net.ParseIP(test.destination)
 		if got := filter.MatchConntrackFlow(flow); got != test.want {
 			t.Errorf("%s->%s: matched %v, want %v", test.source, test.destination, got, test.want)
+		}
+	}
+}
+
+func TestRedirectForwardedSources(t *testing.T) {
+	// 10.10.0.1 and 192.0.2.1 are local; 192.0.2.2 is the gateway, 192.0.2.3
+	// a DNS server next to it.
+	local := []net.IP{net.ParseIP("10.10.0.1"), net.ParseIP("192.0.2.1")}
+	var flows []*netlink.ConntrackFlow
+	for _, it := range [][2]string{
+		{"10.10.0.10", "203.0.113.10"}, // a device
+		{"fe80::a", "2001:db8::10"},    // a device over IPv6
+		{"10.10.0.11", "192.0.2.3"},    // a device querying the server
+		{"10.10.0.12", "10.10.0.1"},    // a device to the host
+		{"192.0.2.2", "192.0.2.1"},     // the gateway to the host
+		{"192.0.2.1", "192.0.2.3"},     // the host to the server
+	} {
+		flow := &netlink.ConntrackFlow{}
+		flow.Forward.SrcIP, flow.Forward.DstIP = net.ParseIP(it[0]), net.ParseIP(it[1])
+		flows = append(flows, flow)
+	}
+	sources := forwardedSources(flows, local)
+	for _, test := range []struct {
+		address net.IP
+		want    bool
+	}{
+		{net.IPv4(10, 10, 0, 10).To4(), true}, // neighbors list IPv4 in 4 bytes
+		{net.ParseIP("fe80::a"), true},
+		{net.ParseIP("10.10.0.11"), true},
+		{net.ParseIP("10.10.0.12"), false},
+		{net.ParseIP("192.0.2.2"), false},
+		{net.ParseIP("192.0.2.3"), false},
+		{net.ParseIP("224.0.0.22"), false},
+		{net.ParseIP("ff02::16"), false},
+	} {
+		if got := sources[string(test.address.To16())]; got != test.want {
+			t.Errorf("%s: source %v, want %v", test.address, got, test.want)
 		}
 	}
 }
