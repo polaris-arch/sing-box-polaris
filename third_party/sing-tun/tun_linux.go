@@ -8,7 +8,9 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -756,20 +758,35 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		if err != nil {
 			return E.Cause(err, "find tun interface")
 		}
-		err = t.ownedRoutes.replace(func() ([]netlink.Route, error) {
-			return routesForOptions(tunOptions, tunLink)
-		}, netlink.RouteAdd, netlink.RouteDel)
+		routes, err := routesForOptions(tunOptions, tunLink)
 		if err != nil {
 			return err
+		}
+		t.ruleAccess.Lock()
+		previous := t.options
+		t.options = tunOptions
+		rules := t.rules()
+		t.options = previous
+		t.ruleAccess.Unlock()
+		// Reinstalling an identical part would only open a window without it,
+		// strict_route's unreachable rules included.
+		if !slices.EqualFunc(routes, t.ownedRoutes.routes, func(route, installed netlink.Route) bool { return reflect.DeepEqual(route, installed) }) {
+			err = t.ownedRoutes.replace(func() ([]netlink.Route, error) {
+				return routes, nil
+			}, netlink.RouteAdd, netlink.RouteDel)
+			if err != nil {
+				return err
+			}
 		}
 		// Publish only after a complete installation. A failed update leaves
 		// old options and any precise cleanup debt, not a claimed new state.
 		t.ruleAccess.Lock()
-		previous := t.options
 		t.options = tunOptions
-		err = t.ownedRules.reset(t.rules, netlink.RuleAdd, netlink.RuleDel)
-		if err != nil {
-			t.options = previous
+		if !t.ownedRules.holds(rules) {
+			err = t.ownedRules.reset(func() []*netlink.Rule { return rules }, netlink.RuleAdd, netlink.RuleDel)
+			if err != nil {
+				t.options = previous
+			}
 		}
 		t.ruleAccess.Unlock()
 		if err != nil {

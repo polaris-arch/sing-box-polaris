@@ -3,6 +3,7 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/sagernet/netlink"
@@ -62,6 +63,15 @@ func (o *ownedLinuxRules) clear(remove func(*netlink.Rule) error) error {
 	clear(o.rules[len(remaining):])
 	o.rules = remaining
 	return errors.Join(failures...)
+}
+
+// holds reports whether exactly these rules, in order, are installed.
+func (o *ownedLinuxRules) holds(rules []*netlink.Rule) bool {
+	return slices.EqualFunc(rules, o.rules, func(rule, installed *netlink.Rule) bool {
+		candidate := *rule
+		candidate.Protocol = ownedRuleProtocol
+		return reflect.DeepEqual(candidate, *installed)
+	})
 }
 
 // A failed install restores the exact previous rules, so a rejected update

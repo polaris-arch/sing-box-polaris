@@ -290,3 +290,24 @@ func TestOwnedRulesFailedResetRestoresPreviousRules(t *testing.T) {
 		t.Fatalf("failed reset did not restore previous rules: installed=%v owned=%d", installed, len(owned.rules))
 	}
 }
+
+func TestOwnedRulesHoldsOnlyExactInstalledRules(t *testing.T) {
+	var owned ownedLinuxRules
+	if err := owned.install([]*netlink.Rule{ownershipRule(9000, 200), ownershipRule(9001, 200)}, func(*netlink.Rule) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !owned.holds([]*netlink.Rule{ownershipRule(9000, 200), ownershipRule(9001, 200)}) {
+		t.Fatal("regenerated identical rules were not recognized")
+	}
+	changed := ownershipRule(9001, 200)
+	changed.Invert = true
+	for _, rules := range [][]*netlink.Rule{
+		{ownershipRule(9000, 200)},
+		{ownershipRule(9000, 200), changed},
+		{ownershipRule(9001, 200), ownershipRule(9000, 200)},
+	} {
+		if owned.holds(rules) {
+			t.Fatalf("different rules treated as installed: %+v", rules)
+		}
+	}
+}

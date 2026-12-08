@@ -761,9 +761,15 @@ type runtimeTunRouteDeviceFixture struct {
 	nativeTun.Tun
 	applied []nativeTun.Options
 	fail    bool
+	entered chan struct{}
+	release chan struct{}
 }
 
 func (d *runtimeTunRouteDeviceFixture) UpdateRouteOptions(options nativeTun.Options) error {
+	if d.release != nil {
+		d.entered <- struct{}{}
+		<-d.release
+	}
 	if d.fail && options.AutoRedirectMarkMode {
 		return errors.New("route update failure")
 	}
@@ -774,6 +780,7 @@ func (d *runtimeTunRouteDeviceFixture) UpdateRouteOptions(options nativeTun.Opti
 type runtimeTunRedirectPlatformFixture struct {
 	adapter.PlatformInterface
 	created, closed int
+	failClose       bool
 }
 
 func (p *runtimeTunRedirectPlatformFixture) CreateAutoRedirect(adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
@@ -785,7 +792,13 @@ type runtimeTunRedirectSessionFixture struct {
 	platform *runtimeTunRedirectPlatformFixture
 }
 
-func (s runtimeTunRedirectSessionFixture) Close() error               { s.platform.closed++; return nil }
+func (s runtimeTunRedirectSessionFixture) Close() error {
+	if s.platform.failClose {
+		return errors.New("auto-redirect close failure")
+	}
+	s.platform.closed++
+	return nil
+}
 func (runtimeTunRedirectSessionFixture) UpdateRouteAddressSet() error { return nil }
 
 type runtimeTunNetworkFixture struct{ adapter.NetworkManager }
@@ -835,8 +848,9 @@ func runtimeTunRouteOwners(t *testing.T) (*Inbound, *runtimeTunRouteDeviceFixtur
 func TestRuntimeTunRoutesOnlyKeepsDeviceAcrossAutoRedirectToggles(t *testing.T) {
 	current, device, platform, newOwner := runtimeTunRouteOwners(t)
 	physical := current.activeRuntimePhysical()
+	var cancelCurrent context.CancelFunc
 	for step, full := range []bool{true, false, true} {
-		next, _ := newOwner(full)
+		next, cancelNext := newOwner(full)
 		transaction := NewRuntimeSetTransaction([]*Inbound{current}, []*Inbound{next})
 		if err := transaction.Stage(context.Background()); err != nil {
 			t.Fatal(step, err)
@@ -856,6 +870,10 @@ func TestRuntimeTunRoutesOnlyKeepsDeviceAcrossAutoRedirectToggles(t *testing.T) 
 		if err := current.RuntimeCloseAndWait(); err != nil || physical.scope.Context().Err() != nil {
 			t.Fatal(step, "previous owner retirement closed the device", err)
 		}
+		if cancelCurrent != nil {
+			cancelCurrent()
+			runtimeTunRequireOpen(t, physical, "previous owner cancellation closed the device")
+		}
 		applied := device.applied[len(device.applied)-1]
 		if applied.AutoRedirectMarkMode != full || (len(applied.IncludeInterface) == 0) != full || !applied.StrictRoute {
 			t.Fatalf("%d: applied %+v", step, applied)
@@ -864,7 +882,17 @@ func TestRuntimeTunRoutesOnlyKeepsDeviceAcrossAutoRedirectToggles(t *testing.T) 
 		if redirecting != full || platform.created-platform.closed != map[bool]int{true: 1, false: 0}[full] {
 			t.Fatalf("%d: auto-redirect active=%v created=%d closed=%d", step, redirecting, platform.created, platform.closed)
 		}
-		current = next
+		current, cancelCurrent = next, cancelNext
+	}
+}
+
+// AfterFunc runs asynchronously: give a stray cancellation time to land.
+func runtimeTunRequireOpen(t *testing.T, physical *runtimeTunPhysical, message string) {
+	t.Helper()
+	select {
+	case <-physical.scope.Context().Done():
+		t.Fatal(message)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -885,11 +913,100 @@ func TestRuntimeTunRoutesOnlyFailureRestoresPreviousRoutes(t *testing.T) {
 	}
 	// The discarded candidate's owner no longer cancels the restored device.
 	cancelNext()
-	if previous.activeRuntimePhysical() != physical || physical.scope.Context().Err() != nil || transaction.AffectedSessionsReset() {
+	runtimeTunRequireOpen(t, physical, "discarded candidate cancellation closed the device")
+	if previous.activeRuntimePhysical() != physical || transaction.AffectedSessionsReset() {
 		t.Fatal("compensation did not return the live device to the previous owner")
 	}
 	applied := device.applied[len(device.applied)-1]
 	if applied.AutoRedirectMarkMode || len(applied.IncludeInterface) != 1 || platform.created != 0 {
 		t.Fatalf("previous routes not restored: %+v created=%d", applied, platform.created)
+	}
+}
+
+func TestRuntimeTunRoutesOnlyCanceledStageCompensatesAfterHandover(t *testing.T) {
+	previous, device, _, newOwner := runtimeTunRouteOwners(t)
+	physical := previous.activeRuntimePhysical()
+	device.entered, device.release = make(chan struct{}, 2), make(chan struct{})
+	next, _ := newOwner(true)
+	transaction := NewRuntimeSetTransaction([]*Inbound{previous}, []*Inbound{next})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-device.entered
+		cancel()
+	}()
+	if err := transaction.Stage(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal("stage did not stop observing the canceled handover:", err)
+	}
+	// The handover is still installing routes when compensation starts.
+	time.AfterFunc(20*time.Millisecond, func() { close(device.release) })
+	if err := transaction.Compensate(context.Background()); err != nil {
+		t.Fatal("compensation did not join the canceled handover:", err)
+	}
+	if err := next.RuntimeCloseAndWait(); err != nil {
+		t.Fatal(err)
+	}
+	if previous.activeRuntimePhysical() != physical {
+		t.Fatal("compensation did not return the live device to the previous owner")
+	}
+	runtimeTunRequireOpen(t, physical, "aborting the candidate closed the device")
+}
+
+func TestRuntimeTunRoutesOnlyFailedRedirectCloseRebuildsPrevious(t *testing.T) {
+	current, _, platform, newOwner := runtimeTunRouteOwners(t)
+	physical := current.activeRuntimePhysical()
+	full, _ := newOwner(true)
+	transaction := NewRuntimeSetTransaction([]*Inbound{current}, []*Inbound{full})
+	if err := transaction.Stage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	publication, err := transaction.PreparePublication()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication.Publish()
+	platform.failClose = true
+	next, _ := newOwner(false)
+	transaction = NewRuntimeSetTransaction([]*Inbound{full}, []*Inbound{next})
+	if err := transaction.Stage(context.Background()); err == nil {
+		t.Fatal("expected auto-redirect close failure")
+	}
+	platform.failClose = false
+	if err := transaction.Compensate(context.Background()); err != nil {
+		t.Fatal("compensation did not rebuild the previous auto-redirect:", err)
+	}
+	if full.activeRuntimePhysical() != physical || physical.inbound.autoRedirect == nil || platform.created != 2 || platform.closed != 0 {
+		t.Fatalf("previous auto-redirect not rebuilt: created=%d closed=%d", platform.created, platform.closed)
+	}
+	// The failed cleanup stays debt of the device, which still closes the
+	// rebuilt auto-redirect.
+	if err := physical.close(); err == nil || platform.closed != 1 {
+		t.Fatalf("device close lost the cleanup debt: %v closed=%d", err, platform.closed)
+	}
+}
+
+func TestRuntimeTunRoutesOnlyFailedCompensationClosesWithCandidate(t *testing.T) {
+	previous, _, platform, newOwner := runtimeTunRouteOwners(t)
+	physical := previous.activeRuntimePhysical()
+	next, _ := newOwner(true)
+	transaction := NewRuntimeSetTransaction([]*Inbound{previous}, []*Inbound{next})
+	if err := transaction.Stage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Stop closes the previous owner before the candidate is aborted.
+	if err := previous.RuntimeCloseAndWait(); err != nil {
+		t.Fatal(err)
+	}
+	first := transaction.Compensate(context.Background())
+	if first == nil || transaction.Compensate(context.Background()) != first {
+		t.Fatal("compensation into a closed owner must fail once and stay failed:", first)
+	}
+	if _, err := transaction.PreparePublication(); err == nil {
+		t.Fatal("candidate publishable after failed compensation")
+	}
+	if err := next.RuntimeCloseAndWait(); err != nil {
+		t.Fatal(err)
+	}
+	if physical.scope.Context().Err() == nil || platform.created != platform.closed {
+		t.Fatalf("candidate close did not release the device: created=%d closed=%d", platform.created, platform.closed)
 	}
 }

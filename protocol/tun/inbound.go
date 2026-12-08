@@ -545,7 +545,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			t.networkManager.RegisterHostPort(routedPort)
 		}
 		if t.autoRedirect != nil {
-			scope.Add(t.autoRedirectClose)
+			scope.Add(func() error { return t.autoRedirectClose() })
 			monitor.Start("initialize auto-redirect")
 			err = t.autoRedirect.Start()
 			monitor.Finish()
@@ -587,6 +587,11 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 	if err != nil {
 		return E.Cause(err, "initialize auto-redirect")
 	}
+	if t.autoRedirectClose == nil {
+		// One device cleanup closes whichever auto-redirect a route-only
+		// handover left live.
+		scope.Add(func() error { return t.autoRedirectClose() })
+	}
 	redirect := t.autoRedirect
 	var closeOnce sync.Once
 	var closeErr error
@@ -594,7 +599,6 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 		closeOnce.Do(func() { closeErr = E.New("auto-redirect cleanup did not complete"); closeErr = redirect.Close() })
 		return closeErr
 	}
-	scope.Add(t.autoRedirectClose)
 	return nil
 }
 
@@ -603,10 +607,13 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 // addresses and stack stay in place.
 func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) error {
 	if t.autoRedirect != nil {
+		t.autoRedirect = nil
 		if err := t.autoRedirectClose(); err != nil {
+			// The failed cleanup stays device cleanup debt; compensation
+			// rebuilds the previous auto-redirect on a new instance.
+			scope.Add(t.autoRedirectClose)
 			return err
 		}
-		t.autoRedirect = nil
 	}
 	options := t.tunOptions
 	options.AutoRedirectMarkMode = source.tunOptions.AutoRedirectMarkMode
