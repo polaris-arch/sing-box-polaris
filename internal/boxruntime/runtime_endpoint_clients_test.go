@@ -111,10 +111,10 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 			}
 
 			_, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
-			if C.IsLinux {
+			if C.IsLinux || C.IsDarwin && !C.IsIos {
 				// A new system device has no previous owner to reconnect.
 				if err != nil {
-					t.Fatalf("explicit Linux addition should hand off the device: %v", err)
+					t.Fatalf("explicit Linux or macOS addition should hand off the device: %v", err)
 				}
 				_, err = instance.preflightRuntimeEndpoints(0, config, changed)
 			}

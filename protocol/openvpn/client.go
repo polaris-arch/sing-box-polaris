@@ -87,7 +87,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
-	if C.IsLinux && client.runtime != nil {
+	if (C.IsLinux || C.IsDarwin && !C.IsIos) && client.runtime != nil {
 		client.handoff = &runtimeClientHandoff{
 			open: func(ctx context.Context) (*ClientEndpoint, error) {
 				return newPhysicalClient(ctx, router, logger, tag, options)
@@ -622,7 +622,7 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 		if err != nil {
 			c.stateAccess.Unlock()
 			err = E.Cause(err, "start device")
-			if C.IsLinux && c.system && c.runtime != nil {
+			if (C.IsLinux || C.IsDarwin && !C.IsIos) && c.system && c.runtime != nil {
 				// Another owner holds the exclusive device name; reconnecting
 				// cannot release it, so the session must not retry.
 				return terminalDeviceError{err}
@@ -630,7 +630,7 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 			return err
 		}
 		c.deviceStarted = true
-		if C.IsLinux && c.system && c.runtime != nil {
+		if (C.IsLinux || C.IsDarwin && !C.IsIos) && c.system && c.runtime != nil {
 			if err := c.network.UpdateInterfaces(); err != nil {
 				c.stateAccess.Unlock()
 				return E.Cause(err, "refresh system endpoint interface")

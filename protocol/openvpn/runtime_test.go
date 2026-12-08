@@ -115,8 +115,8 @@ func (startFailureDevice) UpdateConfiguration(device.Configuration) error { retu
 func (startFailureDevice) Start() error                                   { return syscall.EBUSY }
 
 func TestRuntimeSystemClientDeviceConflictStopsSession(t *testing.T) {
-	if !C.IsLinux {
-		t.Skip("exclusive system devices are Linux-only")
+	if !(C.IsLinux || C.IsDarwin && !C.IsIos) {
+		t.Skip("exclusive system devices are Linux and macOS only")
 	}
 	r := fixtureRuntimeClient()
 	defer r.close()

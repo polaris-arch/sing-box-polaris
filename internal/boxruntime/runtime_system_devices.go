@@ -56,7 +56,7 @@ func planRuntimeSystemHandoffs(policy RuntimeClientImpactPolicyVersion, before, 
 		if !fromSystem && !toSystem {
 			continue
 		}
-		if !C.IsLinux || policy != RuntimeClientImpactPolicyExplicit {
+		if !(C.IsLinux || C.IsDarwin && !C.IsIos) || policy != RuntimeClientImpactPolicyExplicit {
 			return plan, runtimeEndpointRestart(tag, "system device handoff requires restart")
 		}
 		if from {
