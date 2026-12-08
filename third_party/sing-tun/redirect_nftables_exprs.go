@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing/common"
 
 	"go4.org/netipx"
+	"golang.org/x/sys/unix"
 )
 
 func nftablesIfname(n string) []byte {
@@ -79,6 +80,20 @@ func nftablesCreateExcludeDestinationIPSet(
 			},
 		),
 	})
+}
+
+// nftablesSourceAddress matches packets of the address family sent from address.
+func nftablesSourceAddress(address netip.Addr) []expr.Any {
+	family, offset := byte(unix.NFPROTO_IPV4), uint32(12)
+	if address.Is6() {
+		family, offset = unix.NFPROTO_IPV6, 8
+	}
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{family}},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: uint32(address.BitLen() / 8)},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: address.AsSlice()},
+	}
 }
 
 func nftablesCreateDestinationIPSetExprs(id uint32, name string, family nftables.TableFamily, invert bool) []expr.Any {

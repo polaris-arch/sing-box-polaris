@@ -71,6 +71,9 @@ type Inbound struct {
 	disableNFTables         bool
 	autoRedirect            tun.AutoRedirect
 	autoRedirectClose       func() error
+	natHoldAccess           sync.Mutex
+	natHold                 func() error
+	natHoldUsers            int
 	routeRuleSet            []adapter.RuleSet
 	routeExcludeRuleSet     []adapter.RuleSet
 	routeAddressSetAccess   sync.RWMutex
@@ -589,8 +592,8 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 	}
 	if t.autoRedirectClose == nil {
 		// One device cleanup closes whichever auto-redirect a route-only
-		// handover left live.
-		scope.Add(func() error { return t.autoRedirectClose() })
+		// handover left live, and the NAT hold a handover may leave.
+		scope.Add(func() error { return E.Errors(t.autoRedirectClose(), t.releaseNATHold()) })
 	}
 	redirect := t.autoRedirect
 	var closeOnce sync.Once
@@ -607,6 +610,15 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 // addresses and stack stay in place.
 func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) error {
 	if t.autoRedirect != nil {
+		// Local redirected flows survive while their NAT does: hold it until the
+		// last flow the closing redirect server keeps ends. Platform
+		// auto-redirect keeps none and resets them.
+		if keeper, ok := t.autoRedirect.(interface{ KeepLocalConnections(func()) bool }); ok && keeper.KeepLocalConnections(t.unholdNAT) {
+			if err := t.holdNAT(); err != nil {
+				keeper.KeepLocalConnections(nil)
+				t.logger.Warn("hold auto-redirect NAT, local connections will be reset: ", err)
+			}
+		}
 		t.autoRedirect = nil
 		if err := t.autoRedirectClose(); err != nil {
 			// The failed cleanup stays device cleanup debt; compensation
@@ -637,6 +649,51 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 		return err
 	}
 	return t.autoRedirect.Start()
+}
+
+var holdNATHooks = tun.HoldNATHooks
+
+// holdNAT adds a closed redirect server that keeps local flows, taking the
+// hold for the first one.
+func (t *Inbound) holdNAT() error {
+	t.natHoldAccess.Lock()
+	defer t.natHoldAccess.Unlock()
+	if t.natHold == nil {
+		release, err := holdNATHooks("sing-box-hold")
+		if err != nil {
+			return err
+		}
+		t.natHold = release
+	}
+	t.natHoldUsers++
+	return nil
+}
+
+// unholdNAT runs after the last flow kept by a closed redirect server ends.
+func (t *Inbound) unholdNAT() {
+	t.natHoldAccess.Lock()
+	defer t.natHoldAccess.Unlock()
+	if t.natHold == nil {
+		return // released with the device
+	}
+	t.natHoldUsers--
+	if t.natHoldUsers == 0 {
+		if err := t.natHold(); err != nil {
+			t.logger.Warn("release auto-redirect NAT hold: ", err)
+		}
+		t.natHold = nil
+	}
+}
+
+func (t *Inbound) releaseNATHold() error {
+	t.natHoldAccess.Lock()
+	defer t.natHoldAccess.Unlock()
+	if t.natHold == nil {
+		return nil
+	}
+	release := t.natHold
+	t.natHold, t.natHoldUsers = nil, 0
+	return release()
 }
 
 type routeAddressFilter struct {

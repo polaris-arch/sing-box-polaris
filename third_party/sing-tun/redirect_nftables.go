@@ -603,6 +603,21 @@ func (r *autoRedirect) nftablesAddPreMatchRules(nft *nftables.Conn, table *nftab
 			&expr.Verdict{Kind: expr.VerdictReturn},
 		},
 	})
+	if !isPrerouting {
+		// Local sockets bound to a device address, such as flows routed into the
+		// device before this table existed, belong to the stack: mark them back
+		// into it instead of leaking them or redirecting them mid-stream.
+		for _, address := range slices.Concat(r.tunOptions.Inet4Address, r.tunOptions.Inet6Address) {
+			nft.AddRule(&nftables.Rule{
+				Table: table,
+				Chain: chain,
+				Exprs: slices.Concat(
+					nftablesSourceAddress(address.Addr()),
+					r.nftablesMarkSet(false, r.tunOptions.AutoRedirectInputMark),
+				),
+			})
+		}
+	}
 	for _, mark := range []uint32{r.tunOptions.AutoRedirectOutputMark, r.tunOptions.AutoRedirectInputMark} {
 		nft.AddRule(&nftables.Rule{
 			Table: table,
@@ -699,6 +714,26 @@ func (r *autoRedirect) nftablesAddPreMatchRules(nft *nftables.Conn, table *nftab
 			&expr.Verdict{Kind: expr.VerdictReturn},
 		},
 	})
+	if !isPrerouting {
+		// A local TCP flow first seen without SYN was established before this
+		// table and has no redirected peer: keep it on its original path.
+		nft.AddRule(&nftables.Rule{
+			Table: table,
+			Chain: chain,
+			Exprs: slices.Concat(
+				[]expr.Any{
+					&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+					&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
+					&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{0x02}, Xor: []byte{0}},
+					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
+				},
+				r.nftablesMarkSet(false, r.tunOptions.AutoRedirectOutputMark),
+				r.nftablesMarkSet(true, r.tunOptions.AutoRedirectOutputMark),
+				[]expr.Any{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictReturn}},
+			),
+		})
+	}
 
 	if !isPrerouting || r.preroutingReject {
 		r.nftablesCreateTCPReset(nft, table, chain)
@@ -817,4 +852,24 @@ func (r *autoRedirect) nftablesProbe(chainType nftables.ChainType, exprs ...expr
 	}
 	nft.DelTable(table)
 	return nft.Flush()
+}
+
+// HoldNATHooks keeps established redirected flows translated while the
+// auto-redirect table is rebuilt or removed: conntrack applies their NAT only
+// while some nat chain and some conntrack user exist in the namespace.
+func HoldNATHooks(tableName string) (func() error, error) {
+	nft, err := nftables.New(nftables.AsLasting())
+	if err != nil {
+		return nil, err
+	}
+	table := nft.AddTable(&nftables.Table{Name: tableName, Family: nftables.TableFamilyINet, Flags: nftTableFlagOwner})
+	chain := nft.AddChain(&nftables.Chain{Name: "output", Table: table, Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityNATDest, Type: nftables.ChainTypeNAT})
+	// The nat chain keeps the NAT hooks; the ct expression keeps the conntrack
+	// hooks, which the removed redirect rules held.
+	nft.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: []expr.Any{&expr.Ct{Key: expr.CtKeySTATE, Register: 1}, &expr.Counter{}}})
+	err = nft.Flush()
+	if err != nil {
+		return nil, E.Errors(err, nft.CloseLasting())
+	}
+	return nft.CloseLasting, nil
 }

@@ -5,11 +5,13 @@ package tun
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The executable fake is the only available iptables implementation. It keeps
@@ -139,5 +141,92 @@ func TestAutoRedirectNFTCloseWithoutSetupDoesNotEnterCleanup(t *testing.T) {
 		if err := r.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRedirectServerCloseKeepsOnlyLocalConnections(t *testing.T) {
+	var forwarded netip.Addr
+	addresses, _ := net.InterfaceAddrs()
+	for _, address := range addresses {
+		if prefix, ok := address.(*net.IPNet); ok {
+			if addr, _ := netip.AddrFromSlice(prefix.IP); addr.Unmap().Is4() && !addr.IsLoopback() {
+				forwarded = addr.Unmap()
+				break
+			}
+		}
+	}
+	if !forwarded.IsValid() {
+		t.Skip("no non-loopback IPv4 address to stand in for a forwarded flow")
+	}
+	listener, err := net.ListenTCP("tcp4", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &RedirectServer{listener: listener, connections: make(map[*net.TCPConn]struct{})}
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	accept := func(address netip.Addr) (net.Conn, *net.TCPConn) {
+		client, err := net.Dial("tcp4", netip.AddrPortFrom(address, port).String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { client.Close() })
+		conn, err := listener.AcceptTCP()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		server.connections[conn] = struct{}{}
+		return client, conn
+	}
+	forwardedClient, _ := accept(forwarded)
+	released := 0
+	if server.keepLocalConnections(func() { released++ }) {
+		t.Fatal("a forwarded flow counted as local")
+	}
+	var local [2]*net.TCPConn
+	clients := make(map[net.Conn]bool)
+	clients[forwardedClient] = false
+	for i := range local {
+		var client net.Conn
+		client, local[i] = accept(netip.MustParseAddr("127.0.0.1"))
+		clients[client] = true
+	}
+	if !server.keepLocalConnections(func() { released++ }) {
+		t.Fatal("local flows not reported")
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for client, wantKept := range clients {
+		_ = client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		_, err := client.Read(make([]byte, 1))
+		var netErr net.Error
+		kept := errors.As(err, &netErr) && netErr.Timeout()
+		if kept != wantKept {
+			t.Fatalf("%s: kept=%v err=%v", client.LocalAddr(), kept, err)
+		}
+	}
+	// Only the end of the last kept flow releases its NAT.
+	for i, conn := range local {
+		if released != 0 {
+			t.Fatal("released before the last kept flow ended")
+		}
+		_ = conn.Close()
+		server.connectionClosed(conn)
+		if i == len(local)-1 && released != 1 {
+			t.Fatal("last kept flow did not release", released)
+		}
+	}
+}
+
+func TestRedirectServerCloseWithoutKeptFlowsReleasesAtOnce(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	server := &RedirectServer{listener: listener, connections: make(map[*net.TCPConn]struct{}), keepLocal: func() { released = true }}
+	if err := server.Close(); err != nil || !released {
+		t.Fatal("flows that all ended before Close left the release pending:", err)
 	}
 }

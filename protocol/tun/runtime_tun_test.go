@@ -863,8 +863,12 @@ func TestRuntimeTunRoutesOnlyKeepsDeviceAcrossAutoRedirectToggles(t *testing.T) 
 			t.Fatal(step, err)
 		}
 		publication.Publish()
-		if next.activeRuntimePhysical() != physical || transaction.AffectedSessionsReset() {
+		if next.activeRuntimePhysical() != physical {
 			t.Fatal(step, "route-only change replaced the device")
+		}
+		// Closing the previous auto-redirect resets its forwarded flows.
+		if transaction.AffectedSessionsReset() != (step == 1) {
+			t.Fatal(step, "session reset misreported")
 		}
 		// Retiring the previous graph must neither close nor cancel the device.
 		if err := current.RuntimeCloseAndWait(); err != nil || physical.scope.Context().Err() != nil {
@@ -992,6 +996,10 @@ func TestRuntimeTunRoutesOnlyFailedCompensationClosesWithCandidate(t *testing.T)
 	if err := transaction.Stage(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	_, released := runtimeTunNATHoldFixture(t)
+	if err := physical.inbound.holdNAT(); err != nil {
+		t.Fatal(err)
+	}
 	// Stop closes the previous owner before the candidate is aborted.
 	if err := previous.RuntimeCloseAndWait(); err != nil {
 		t.Fatal(err)
@@ -1006,7 +1014,84 @@ func TestRuntimeTunRoutesOnlyFailedCompensationClosesWithCandidate(t *testing.T)
 	if err := next.RuntimeCloseAndWait(); err != nil {
 		t.Fatal(err)
 	}
-	if physical.scope.Context().Err() == nil || platform.created != platform.closed {
+	if physical.scope.Context().Err() == nil || platform.created != platform.closed || *released != 1 {
 		t.Fatalf("candidate close did not release the device: created=%d closed=%d", platform.created, platform.closed)
+	}
+}
+
+// runtimeTunNATHoldFixture stands in for the nftables NAT hold.
+func runtimeTunNATHoldFixture(t *testing.T) (taken, released *int) {
+	taken, released = new(int), new(int)
+	previous := holdNATHooks
+	holdNATHooks = func(string) (func() error, error) {
+		*taken++
+		return func() error { *released++; return nil }, nil
+	}
+	t.Cleanup(func() { holdNATHooks = previous })
+	return taken, released
+}
+
+// runtimeTunKeeperFixture stands in for a redirect server with or without
+// local flows to keep.
+type runtimeTunKeeperFixture struct {
+	nativeTun.AutoRedirect
+	local  bool
+	closed func()
+}
+
+func (k *runtimeTunKeeperFixture) KeepLocalConnections(closed func()) bool {
+	k.closed = closed
+	return k.local && closed != nil
+}
+
+func TestRuntimeTunRoutesOnlyHoldsNATOnlyForKeptFlows(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		local, shutdown bool
+	}{
+		{name: "no local flows"},
+		{name: "last kept flow ends", local: true},
+		{name: "device closes first", local: true, shutdown: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			taken, released := runtimeTunNATHoldFixture(t)
+			current, _, _, newOwner := runtimeTunRouteOwners(t)
+			physical := current.activeRuntimePhysical()
+			keeper := new(runtimeTunKeeperFixture)
+			for step, full := range []bool{true, false} {
+				next, _ := newOwner(full)
+				transaction := NewRuntimeSetTransaction([]*Inbound{current}, []*Inbound{next})
+				if !full {
+					keeper.AutoRedirect, keeper.local = physical.inbound.autoRedirect, test.local
+					physical.inbound.autoRedirect = keeper
+				}
+				if err := transaction.Stage(context.Background()); err != nil {
+					t.Fatal(step, err)
+				}
+				publication, err := transaction.PreparePublication()
+				if err != nil {
+					t.Fatal(step, err)
+				}
+				publication.Publish()
+				current = next
+			}
+			want := map[bool]int{true: 1, false: 0}[test.local]
+			if *taken != want || *released != 0 {
+				t.Fatalf("hold taken=%d released=%d", *taken, *released)
+			}
+			if !test.local {
+				return
+			}
+			if test.shutdown {
+				if err := current.RuntimeShutdownPhysical(context.Background()); err != nil || *released != 1 {
+					t.Fatal("shutdown kept the NAT hold:", err)
+				}
+			}
+			// The closed redirect server reports its last kept flow ending.
+			keeper.closed()
+			if *released != 1 || physical.inbound.natHold != nil {
+				t.Fatalf("hold released=%d after the last kept flow", *released)
+			}
+		})
 	}
 }

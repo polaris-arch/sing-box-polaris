@@ -4,11 +4,13 @@ package tun
 
 import (
 	"errors"
+	"net/netip"
 	"syscall"
 	"testing"
 
 	"github.com/mdlayher/netlink"
 	"github.com/sagernet/nftables"
+	"github.com/sagernet/nftables/expr"
 	"golang.org/x/sys/unix"
 )
 
@@ -52,5 +54,25 @@ func TestNFTExclusiveCommit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNFTSourceAddressMatchesBothFamilies(t *testing.T) {
+	for _, test := range []struct {
+		address        netip.Addr
+		family         byte
+		offset, length uint32
+	}{
+		{netip.MustParseAddr("172.19.0.1"), unix.NFPROTO_IPV4, 12, 4},
+		{netip.MustParseAddr("fdfe:dcba:9876::1"), unix.NFPROTO_IPV6, 8, 16},
+	} {
+		exprs := nftablesSourceAddress(test.address)
+		family, payload, address := exprs[1].(*expr.Cmp), exprs[2].(*expr.Payload), exprs[3].(*expr.Cmp)
+		if family.Data[0] != test.family || payload.Base != expr.PayloadBaseNetworkHeader || payload.Offset != test.offset || payload.Len != test.length {
+			t.Fatalf("%s: family %v payload %+v", test.address, family.Data, payload)
+		}
+		if got, _ := netip.AddrFromSlice(address.Data); got != test.address {
+			t.Fatalf("%s: matched %s", test.address, got)
+		}
 	}
 }

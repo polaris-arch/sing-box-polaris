@@ -9,7 +9,8 @@ import (
 // RuntimeSetTransaction replaces only physical TUN participants. Existing
 // non-TUN resources and the current Box graph remain alive throughout staging.
 // Physical replacement resets affected TUN sessions and cannot undo that reset.
-// A Linux route-only change hands the live device over and keeps its sessions.
+// A Linux route-only change hands the live device over and keeps its local
+// sessions.
 type RuntimeSetTransaction struct {
 	previous          []*Inbound
 	next              []*Inbound
@@ -159,4 +160,13 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 	}
 	return t.compensationError
 }
-func (t *RuntimeSetTransaction) AffectedSessionsReset() bool { return len(t.attempted) != 0 }
+
+func (t *RuntimeSetTransaction) AffectedSessionsReset() bool {
+	if t.routesOnly {
+		// A handover keeps the stack's flows and local redirected flows; closing
+		// the previous auto-redirect resets its forwarded ones (all of them on
+		// platform auto-redirect).
+		return t.previous[0].enableAutoRedirect
+	}
+	return len(t.attempted) != 0
+}

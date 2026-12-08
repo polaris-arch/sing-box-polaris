@@ -567,6 +567,13 @@ func (r *autoRedirect) updateIPTablesNetwork() error {
 	return E.Errors(err, routeErr, vpnServiceErr, bypassErr)
 }
 
+// KeepLocalConnections makes the next Close leave accepted local flows open,
+// if there are any, and run closed once after the last of them ends. It
+// reports whether there are; a nil closed restores the reset of every flow.
+func (r *autoRedirect) KeepLocalConnections(closed func()) bool {
+	return r.redirectServer != nil && r.redirectServer.keepLocalConnections(closed)
+}
+
 func (r *autoRedirect) Close() (closeErr error) {
 	r.closeAccess.Lock()
 	defer r.closeAccess.Unlock()

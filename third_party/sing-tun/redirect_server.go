@@ -42,6 +42,8 @@ type RedirectServer struct {
 	packetConn          *ipv6.PacketConn
 	access              sync.Mutex
 	connections         map[*net.TCPConn]struct{}
+	keepLocal           func()
+	kept                map[*net.TCPConn]struct{}
 }
 
 func (s *RedirectServer) SetExternalTransparent() {
@@ -159,11 +161,47 @@ func (s *RedirectServer) PacketPort() uint16 {
 	return M.AddrPortFromNet(s.packetConn.LocalAddr()).Port()
 }
 
+// keepLocalConnections makes Close keep the accepted local flows, if there are
+// any, and run closed once after the last of them ends. A nil closed restores
+// the reset of every flow.
+func (s *RedirectServer) keepLocalConnections(closed func()) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.keepLocal = nil
+	for conn := range s.connections {
+		if closed != nil && isLocalRedirect(conn) {
+			s.keepLocal = closed
+			return true
+		}
+	}
+	return false
+}
+
+// Only the output hook redirects to loopback: these flows come from this host,
+// and a route-only handover keeps them. Forwarded flows are reset for the next
+// policy.
+func isLocalRedirect(conn *net.TCPConn) bool {
+	return M.AddrPortFromNet(conn.LocalAddr()).Addr().Unmap().IsLoopback()
+}
+
 func (s *RedirectServer) Close() error {
 	s.access.Lock()
 	connections := s.connections
 	s.connections = nil
+	if s.keepLocal != nil {
+		s.kept = make(map[*net.TCPConn]struct{})
+		for conn := range connections {
+			if isLocalRedirect(conn) {
+				s.kept[conn] = struct{}{}
+				delete(connections, conn)
+			}
+		}
+	}
+	keptNone := s.keepLocal != nil && len(s.kept) == 0
 	s.access.Unlock()
+	if keptNone {
+		s.keepLocal()
+	}
 	err := s.listener.Close()
 	if s.packetConn != nil {
 		err = E.Errors(err, s.packetConn.Close())
@@ -246,11 +284,19 @@ func (s *RedirectServer) loopIn() {
 		}
 		s.connections[conn] = struct{}{}
 		s.access.Unlock()
-		go s.handler.NewConnectionEx(s.ctx, conn, source, destination, func(error) {
-			s.access.Lock()
-			delete(s.connections, conn)
-			s.access.Unlock()
-		})
+		go s.handler.NewConnectionEx(s.ctx, conn, source, destination, func(error) { s.connectionClosed(conn) })
+	}
+}
+
+func (s *RedirectServer) connectionClosed(conn *net.TCPConn) {
+	s.access.Lock()
+	delete(s.connections, conn)
+	_, kept := s.kept[conn]
+	delete(s.kept, conn)
+	last := kept && len(s.kept) == 0
+	s.access.Unlock()
+	if last {
+		s.keepLocal()
 	}
 }
 
