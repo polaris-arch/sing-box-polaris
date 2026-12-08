@@ -4,6 +4,7 @@ package tun
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"reflect"
@@ -289,6 +290,64 @@ func TestNFTOwnerReplacesTableInOneBatch(t *testing.T) {
 		// One transaction deletes the table and creates the replacement.
 		if len(batches) != 1 || slices.Index(batches[0], delTable) < 0 || slices.Index(batches[0], newTable) < slices.Index(batches[0], delTable) || len(batches[0]) <= len(created) {
 			t.Fatalf("fail=%v: replacement batches %v", fail, batches)
+		}
+	}
+}
+
+func TestNFTJoinedAddressSets(t *testing.T) {
+	newSet := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSET)
+	newSetElement := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSETELEM)
+	setName := func(msg netlink.Message, nameType uint16) string {
+		attrs, err := netlink.UnmarshalAttributes(msg.Data[4:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, attr := range attrs {
+			if attr.Type == nameType {
+				return strings.TrimRight(string(attr.Data), "\x00")
+			}
+		}
+		return ""
+	}
+	for _, enableIPv6 := range []bool{false, true} {
+		var created, written []string
+		nft, err := nftables.New(nftables.AsLasting(), nftables.WithTestDial(func(messages []netlink.Message) ([]netlink.Message, error) {
+			if len(messages) == 1 && uint16(messages[0].Header.Type) == unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETTABLE {
+				return nil, syscall.ENOENT // no fw4
+			}
+			for _, msg := range messages {
+				switch uint16(msg.Header.Type) {
+				case newSet:
+					if name := setName(msg, unix.NFTA_SET_NAME); strings.Contains(name, "joined") {
+						created = append(created, name)
+					}
+				case newSetElement:
+					written = append(written, setName(msg, unix.NFTA_SET_ELEM_LIST_SET))
+				}
+			}
+			return []netlink.Message{{Header: netlink.Header{Type: netlink.Error}, Data: []byte{0, 0, 0, 0}}}, nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		finder := &ownerTestFinder{interfaces: []control.Interface{{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}}}
+		r := &autoRedirect{tableName: "test-joined", customRedirectPort: 1234, enableIPv4: true, enableIPv6: enableIPv6, tunOptions: &Options{Name: "tun-test", NetNs: "synthetic"}, interfaceFinder: finder, logger: logger.NOP()}
+		if err = r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { return nft, nil }); err != nil {
+			t.Fatal(err)
+		}
+		written = nil
+		if err = r.nftablesAddJoinedAddresses([]net.IP{net.ParseIP("10.10.0.10"), net.ParseIP("fe80::a")}); err != nil {
+			t.Fatal(err)
+		}
+		want := "[inet4_joined_address_set]"
+		if enableIPv6 {
+			want = "[inet4_joined_address_set inet6_joined_address_set]"
+		}
+		if got := fmt.Sprint(created); got != want {
+			t.Errorf("ipv6=%v: created %s, want %s", enableIPv6, got, want)
+		}
+		if got := fmt.Sprint(written); got != want {
+			t.Errorf("ipv6=%v: wrote %s, want %s", enableIPv6, got, want)
 		}
 	}
 }

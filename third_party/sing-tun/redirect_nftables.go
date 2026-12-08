@@ -3,6 +3,7 @@
 package tun
 
 import (
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -205,15 +206,19 @@ func (r *autoRedirect) nftablesCreateTable(nft *nftables.Conn, addresses routeAd
 			r.nftablesCreateResetReject(nft, table, chainInput)
 		}
 	}
+	chainForward := nft.AddChain(&nftables.Chain{
+		Name:     "forward",
+		Table:    table,
+		Hooknum:  nftables.ChainHookForward,
+		Priority: nftables.ChainPriorityMangle,
+		Type:     nftables.ChainTypeFilter,
+	})
 	if !r.preroutingReject {
-		chainForward := nft.AddChain(&nftables.Chain{
-			Name:     "forward",
-			Table:    table,
-			Hooknum:  nftables.ChainHookForward,
-			Priority: nftables.ChainPriorityMangle,
-			Type:     nftables.ChainTypeFilter,
-		})
 		r.nftablesCreateResetReject(nft, table, chainForward)
+	}
+	err = r.nftablesCreateJoinedReset(nft, table, chainForward)
+	if err != nil {
+		return E.Cause(err, "create joined reset")
 	}
 
 	preroutingNATPriority := nftables.ChainPriorityRef(*nftables.ChainPriorityNATDest + 2)
@@ -509,6 +514,38 @@ func (r *autoRedirect) nftablesReplaceTable(addresses routeAddresses) error {
 	err := r.nftablesCreateTable(nft, addresses)
 	if err != nil {
 		return r.stopNFTablesOwnerLocked(E.Cause(err, "replace nftables table"))
+	}
+	return nft.Flush()
+}
+
+// nftablesAddJoinedAddresses adds addresses to the joined address sets.
+func (r *autoRedirect) nftablesAddJoinedAddresses(addresses []net.IP) error {
+	r.nftAccess.Lock()
+	defer r.nftAccess.Unlock()
+	nft := r.nftConn
+	if r.nftClosed || nft == nil {
+		return E.New("nftables owner is closed")
+	}
+	var elements4, elements6 []nftables.SetElement
+	for _, address := range addresses {
+		if address4 := address.To4(); address4 != nil {
+			elements4 = append(elements4, nftables.SetElement{Key: address4})
+		} else {
+			elements6 = append(elements6, nftables.SetElement{Key: address})
+		}
+	}
+	table := &nftables.Table{Name: r.tableName, Family: nftables.TableFamilyINet}
+	for _, it := range []struct {
+		enabled  bool
+		family   nftables.TableFamily
+		elements []nftables.SetElement
+	}{{r.enableIPv4, nftables.TableFamilyIPv4, elements4}, {r.enableIPv6, nftables.TableFamilyIPv6, elements6}} {
+		if it.enabled && len(it.elements) > 0 {
+			err := nft.SetAddElements(nftablesJoinedAddressSet(table, it.family), it.elements)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	return nft.Flush()
 }

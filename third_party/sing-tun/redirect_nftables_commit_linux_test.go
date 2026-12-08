@@ -10,6 +10,7 @@ import (
 
 	"github.com/mdlayher/netlink"
 	"github.com/sagernet/nftables"
+	"github.com/sagernet/nftables/binaryutil"
 	"github.com/sagernet/nftables/expr"
 	"golang.org/x/sys/unix"
 )
@@ -73,6 +74,32 @@ func TestNFTSourceAddressMatchesBothFamilies(t *testing.T) {
 		}
 		if got, _ := netip.AddrFromSlice(address.Data); got != test.address {
 			t.Fatalf("%s: matched %s", test.address, got)
+		}
+	}
+}
+
+func TestNFTJoinedPickupMatchesMidStreamTCP(t *testing.T) {
+	for _, test := range []struct {
+		family         nftables.TableFamily
+		name           string
+		offset, length uint32
+	}{
+		{nftables.TableFamilyIPv4, "inet4_joined_address_set", 16, 4},
+		{nftables.TableFamilyIPv6, "inet6_joined_address_set", 24, 16},
+	} {
+		set := nftablesJoinedAddressSet(&nftables.Table{}, test.family)
+		exprs := nftablesJoinedPickup(set, test.family)
+		family, destination, lookup := exprs[1].(*expr.Cmp), exprs[2].(*expr.Payload), exprs[3].(*expr.Lookup)
+		if family.Data[0] != byte(test.family) || destination.Base != expr.PayloadBaseNetworkHeader || destination.Offset != test.offset || destination.Len != test.length || lookup.SetName != test.name || lookup.SetID != set.ID || lookup.Invert {
+			t.Fatalf("%s: family %v destination %+v lookup %+v", test.name, family.Data, destination, lookup)
+		}
+		protocol, state, stateNew := exprs[5].(*expr.Cmp), exprs[7].(*expr.Bitwise), exprs[8].(*expr.Cmp)
+		if protocol.Data[0] != unix.IPPROTO_TCP || binaryutil.NativeEndian.Uint32(state.Mask) != expr.CtStateBitNEW || stateNew.Op != expr.CmpOpNeq {
+			t.Fatalf("%s: protocol %v state %+v %+v", test.name, protocol.Data, state, stateNew)
+		}
+		flags, syn, withoutSYN := exprs[9].(*expr.Payload), exprs[10].(*expr.Bitwise), exprs[11].(*expr.Cmp)
+		if flags.Base != expr.PayloadBaseTransportHeader || flags.Offset != 13 || syn.Mask[0] != 0x02 || withoutSYN.Op != expr.CmpOpEq || withoutSYN.Data[0] != 0 {
+			t.Fatalf("%s: flags %+v %+v %+v", test.name, flags, syn, withoutSYN)
 		}
 	}
 }

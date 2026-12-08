@@ -361,9 +361,10 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // ResetReclassified resets the forwarded flows of the neighbors that the
 // current options redirect differently from previous, nil when nothing was
 // redirected: an established flow keeps the verdict of its first packet. It
-// closes their redirected connections and deletes their conntrack entries, so
-// their next packets meet the current rules as new flows. Failures are only
-// logged: the rules are already in place.
+// closes their redirected connections and deletes the conntrack entries from
+// or to them, so their next packets meet the current rules as new flows; the
+// joined address sets reset the flows a server resumes towards the newly
+// redirected ones. Failures are only logged: the rules are already in place.
 func (r *autoRedirect) ResetReclassified(previous *Options) {
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
@@ -383,14 +384,27 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			neighbors = append(neighbors, linkNeighbors...)
 		}
-		sources := reclassifiedSources(neighbors, previous, r.tunOptions)
-		if len(sources) == 0 {
+		changed, joined := reclassifiedNeighbors(neighbors, previous, r.tunOptions)
+		if len(changed) == 0 {
 			return nil
 		}
-		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(sources))
-		r.redirectServer.closeConnectionsFrom(sources)
+		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
+		if r.useNFTables && len(joined) > 0 {
+			if addErr := r.nftablesAddJoinedAddresses(joined); addErr != nil {
+				err = E.Cause(addErr, "add joined addresses")
+			}
+		}
+		r.redirectServer.closeConnectionsFrom(changed)
+		addresses, listErr := netlink.AddrList(nil, netlink.FAMILY_ALL)
+		if listErr != nil {
+			return E.Errors(err, E.Cause(listErr, "list local addresses"))
+		}
+		filter := reclassifiedFlows{neighbors: changed}
+		for _, address := range addresses {
+			filter.local = append(filter.local, address.IP)
+		}
 		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
-			if _, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, sources); deleteErr != nil {
+			if _, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, filter); deleteErr != nil {
 				err = E.Errors(err, E.Cause(deleteErr, "delete conntrack entries"))
 			}
 		}
@@ -401,16 +415,23 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 	}
 }
 
-// reclassifiedSources returns the addresses of the neighbors whose MAC next
-// redirects differently from previous. Incomplete neighbors have no MAC.
-func reclassifiedSources(neighbors []netlink.Neigh, previous, next *Options) conntrackSources {
-	var sources conntrackSources
+// reclassifiedNeighbors returns the addresses of the neighbors whose MAC next
+// redirects differently from previous, and of those next newly redirects.
+// Incomplete neighbors have no MAC.
+func reclassifiedNeighbors(neighbors []netlink.Neigh, previous, next *Options) (changed, joined []net.IP) {
 	for _, neighbor := range neighbors {
-		if len(neighbor.HardwareAddr) != 0 && redirectsMAC(previous, neighbor.HardwareAddr) != redirectsMAC(next, neighbor.HardwareAddr) {
-			sources = append(sources, neighbor.IP)
+		if len(neighbor.HardwareAddr) == 0 {
+			continue
+		}
+		redirected := redirectsMAC(next, neighbor.HardwareAddr)
+		if redirectsMAC(previous, neighbor.HardwareAddr) != redirected {
+			changed = append(changed, neighbor.IP)
+			if redirected {
+				joined = append(joined, neighbor.IP)
+			}
 		}
 	}
-	return sources
+	return
 }
 
 // redirectsMAC mirrors the include_mac_address and exclude_mac_address rules;
@@ -421,11 +442,17 @@ func redirectsMAC(options *Options, mac net.HardwareAddr) bool {
 		!slices.ContainsFunc(options.ExcludeMACAddress, matches)
 }
 
-// conntrackSources matches the flows originated from its addresses.
-type conntrackSources []net.IP
+// reclassifiedFlows matches the flows from or to its neighbors: a server that
+// keeps sending resumes a deleted flow as one originated from the server. The
+// flows originated from a local address are the host's own and keep their
+// route, though in exclude mode the gateways count as reclassified neighbors.
+type reclassifiedFlows struct {
+	neighbors, local []net.IP
+}
 
-func (s conntrackSources) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
-	return slices.ContainsFunc(s, flow.Forward.SrcIP.Equal)
+func (f reclassifiedFlows) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
+	return !slices.ContainsFunc(f.local, flow.Forward.SrcIP.Equal) &&
+		(slices.ContainsFunc(f.neighbors, flow.Forward.SrcIP.Equal) || slices.ContainsFunc(f.neighbors, flow.Forward.DstIP.Equal))
 }
 
 func (r *autoRedirect) registerNetworkCallback(callback NetworkUpdateCallback) {

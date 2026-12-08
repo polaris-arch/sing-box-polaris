@@ -3,16 +3,17 @@ package tun
 import (
 	"errors"
 	"fmt"
-	"github.com/sagernet/sing/common/control"
 	"net"
 	"net/netip"
 	"testing"
+
+	"github.com/sagernet/sing/common/control"
 
 	"github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
 )
 
-func TestRedirectReclassifiedSources(t *testing.T) {
+func TestRedirectReclassifiedNeighbors(t *testing.T) {
 	a, b, c := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}
 	neighbors := []netlink.Neigh{
 		{IP: net.ParseIP("10.10.0.10"), HardwareAddr: a},
@@ -24,22 +25,47 @@ func TestRedirectReclassifiedSources(t *testing.T) {
 	include := func(macs ...net.HardwareAddr) *Options { return &Options{IncludeMACAddress: macs} }
 	exclude := func(macs ...net.HardwareAddr) *Options { return &Options{ExcludeMACAddress: macs} }
 	for _, test := range []struct {
-		name           string
-		previous, next *Options
-		want           string
+		name                 string
+		previous, next       *Options
+		wantReset, wantJoins string
 	}{
-		{"include", include(a), include(b), "[10.10.0.10 fe80::a 10.10.0.11]"},
-		{"include more", include(a), include(a, c), "[10.10.0.12]"},
-		{"exclude", exclude(a), exclude(a, b), "[10.10.0.11]"},
-		{"include to exclude", include(b), exclude(a), "[10.10.0.12]"},
-		{"exclude to include", exclude(a), include(a), "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]"},
-		{"degraded to include", nil, include(a), "[10.10.0.10 fe80::a]"},
-		{"degraded to all", nil, &Options{}, "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]"},
-		{"unchanged", include(a), include(a), "[]"},
-		{"unchanged exclude", exclude(b), exclude(b), "[]"},
+		{"include", include(a), include(b), "[10.10.0.10 fe80::a 10.10.0.11]", "[10.10.0.11]"},
+		{"include more", include(a), include(a, c), "[10.10.0.12]", "[10.10.0.12]"},
+		{"exclude", exclude(a), exclude(a, b), "[10.10.0.11]", "[]"},
+		{"include to exclude", include(b), exclude(a), "[10.10.0.12]", "[10.10.0.12]"},
+		{"exclude to include", exclude(a), include(a), "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]", "[10.10.0.10 fe80::a]"},
+		{"degraded to include", nil, include(a), "[10.10.0.10 fe80::a]", "[10.10.0.10 fe80::a]"},
+		{"degraded to all", nil, &Options{}, "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]", "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]"},
+		{"unchanged", include(a), include(a), "[]", "[]"},
+		{"unchanged exclude", exclude(b), exclude(b), "[]", "[]"},
 	} {
-		if got := fmt.Sprint(reclassifiedSources(neighbors, test.previous, test.next)); got != test.want {
-			t.Errorf("%s: reset %s, want %s", test.name, got, test.want)
+		changed, joined := reclassifiedNeighbors(neighbors, test.previous, test.next)
+		if got := fmt.Sprint(changed); got != test.wantReset {
+			t.Errorf("%s: reset %s, want %s", test.name, got, test.wantReset)
+		}
+		if got := fmt.Sprint(joined); got != test.wantJoins {
+			t.Errorf("%s: joined %s, want %s", test.name, got, test.wantJoins)
+		}
+	}
+}
+
+func TestRedirectReclassifiedFlows(t *testing.T) {
+	// 10.10.0.10 is a reclassified device and 192.0.2.2 a gateway reclassified
+	// in exclude mode; 192.0.2.1 is local.
+	filter := reclassifiedFlows{neighbors: []net.IP{net.ParseIP("10.10.0.10"), net.ParseIP("192.0.2.2")}, local: []net.IP{net.ParseIP("192.0.2.1")}}
+	for _, test := range []struct {
+		source, destination string
+		want                bool
+	}{
+		{"10.10.0.10", "203.0.113.10", true},  // from the device
+		{"203.0.113.10", "10.10.0.10", true},  // resumed by its server
+		{"10.10.0.11", "203.0.113.10", false}, // unchanged device
+		{"192.0.2.1", "192.0.2.2", false},     // local flow to the gateway
+	} {
+		flow := &netlink.ConntrackFlow{}
+		flow.Forward.SrcIP, flow.Forward.DstIP = net.ParseIP(test.source), net.ParseIP(test.destination)
+		if got := filter.MatchConntrackFlow(flow); got != test.want {
+			t.Errorf("%s->%s: matched %v, want %v", test.source, test.destination, got, test.want)
 		}
 	}
 }

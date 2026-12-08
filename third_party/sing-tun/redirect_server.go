@@ -186,7 +186,7 @@ func isLocalRedirect(conn *net.TCPConn) bool {
 }
 
 // closeConnectionsFrom resets the accepted connections from sources.
-func (s *RedirectServer) closeConnectionsFrom(sources conntrackSources) {
+func (s *RedirectServer) closeConnectionsFrom(sources []net.IP) {
 	var closing []*net.TCPConn
 	s.access.Lock()
 	for conn := range s.connections {
