@@ -25,6 +25,7 @@ import (
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	protocolTor "github.com/sagernet/sing-box/protocol/tor"
 	protocolTun "github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/route"
 	"github.com/sagernet/sing-tun"
@@ -163,6 +164,8 @@ type preparedRuntimeGraph struct {
 	logChange                *log.RuntimeOptionsChange
 	clientImpactPolicy       RuntimeClientImpactPolicyVersion
 	endpointTransaction      *runtimeEndpointTransaction
+	torHandoffs              map[string]*protocolTor.Outbound
+	torSuspended             []*protocolTor.Outbound
 	tunTransaction           *protocolTun.RuntimeSetTransaction
 	tunRestorationError      error
 	certificateManager       *certificate.Manager
@@ -249,6 +252,9 @@ func (g *preparedRuntimeGraph) abort() {
 			g.restoreRuntimeTun()
 			if g.endpointTransaction != nil {
 				g.compensationError = errors.Join(g.compensationError, g.endpointTransaction.Compensate(context.Background()))
+			}
+			if len(g.torSuspended) != 0 {
+				g.compensationError = errors.Join(g.compensationError, g.restoreRuntimeTorHandoffs())
 			}
 			g.compensateRuntimeCertificates()
 			if g.fakeIPMigration != nil {

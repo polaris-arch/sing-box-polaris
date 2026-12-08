@@ -1,16 +1,22 @@
 package tor
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	binetor "github.com/sagernet/sing-box/common/binetor"
+	"github.com/sagernet/sing-box/common/proxybridge"
+	"github.com/sagernet/sing-box/log"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 
@@ -128,5 +134,142 @@ func TestTorOwnerJoinsSingleActualWait(t *testing.T) {
 		if raw.waits.Load() != 1 {
 			t.Fatal("multiple actual process Wait calls")
 		}
+	}
+}
+
+// A Tor stand-in that holds the data directory lock from Start until its
+// process context is cancelled and serves the control protocol meanwhile.
+type torControlCreator struct {
+	lock          *atomic.Bool
+	failStart     bool
+	failBootstrap bool
+}
+
+type torControlProcess struct {
+	creator torControlCreator
+	ctx     context.Context
+	client  net.Conn
+	server  net.Conn
+}
+
+func (c torControlCreator) New(ctx context.Context, _ ...string) (process.Process, error) {
+	client, server := net.Pipe()
+	return &torControlProcess{creator: c, ctx: ctx, client: client, server: server}, nil
+}
+
+func (p *torControlProcess) EmbeddedControlConn() (net.Conn, error) { return p.client, nil }
+
+func (p *torControlProcess) Start() error {
+	if p.creator.failStart || !p.creator.lock.CompareAndSwap(false, true) {
+		return errors.New("could not acquire lock on data directory")
+	}
+	go p.serve()
+	return nil
+}
+
+func (p *torControlProcess) Wait() error {
+	<-p.ctx.Done()
+	_ = p.server.Close()
+	p.creator.lock.Store(false)
+	return errors.New("signal: killed")
+}
+
+func (p *torControlProcess) serve() {
+	phase := "NOTICE BOOTSTRAP PROGRESS=100 TAG=done"
+	if p.creator.failBootstrap {
+		phase = "WARN BOOTSTRAP PROGRESS=5 ERR"
+	}
+	reader := bufio.NewReader(p.server)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		reply := "250 OK\r\n"
+		switch {
+		case strings.HasPrefix(line, "PROTOCOLINFO"):
+			reply = "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=NULL\r\n250-VERSION Tor=\"0.4.8.0\"\r\n250 OK\r\n"
+		case strings.HasPrefix(line, "GETCONF DisableNetwork"):
+			reply = "250 DisableNetwork=1\r\n"
+		case strings.HasPrefix(line, "GETINFO status/bootstrap-phase"):
+			reply = "250-status/bootstrap-phase=" + phase + "\r\n250 OK\r\n"
+		case strings.HasPrefix(line, "GETINFO net/listeners/socks"):
+			reply = "250-net/listeners/socks=\"127.0.0.1:9050\"\r\n250 OK\r\n"
+		}
+		if _, err = io.WriteString(p.server, reply); err != nil {
+			return
+		}
+	}
+}
+
+func startTorHandoffOutbound(t *testing.T, dataDir string, creator torControlCreator) (*Outbound, error) {
+	t.Helper()
+	ctx := context.Background()
+	instance := &Outbound{logger: log.NewNOPFactory().Logger(), startConf: &binetor.StartConf{DataDir: dataDir, ProcessCreator: creator, UseEmbeddedControlConn: true}}
+	if err := instance.initRuntime(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = instance.runtimeCleanup() })
+	proxy, err := proxybridge.NewWithRuntimeContinuation(instance.ctx, instance.logger, "proxy", N.SystemDialer, instance.admitRuntime)
+	if err == nil {
+		instance.proxy = proxy
+		err = proxy.Start()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return instance, instance.start(nil)
+}
+
+func TestTorSerialReplacement(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name string
+		next torControlCreator
+	}{
+		{"replaced", torControlCreator{}},
+		{"start failure restores", torControlCreator{failStart: true}},
+		{"bootstrap failure restores", torControlCreator{failBootstrap: true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			lock := new(atomic.Bool)
+			previous, err := startTorHandoffOutbound(t, dataDir, torControlCreator{lock: lock})
+			if err == nil {
+				err = previous.RuntimeWaitBootstrap(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = previous.RuntimeSuspendProcess(); err != nil {
+				t.Fatal(err)
+			}
+			if lock.Load() {
+				t.Fatal("suspended process still owns the data directory")
+			}
+			test.next.lock = lock
+			next, err := startTorHandoffOutbound(t, dataDir, test.next)
+			if err == nil {
+				err = next.RuntimeWaitBootstrap(ctx)
+			}
+			if test.next == (torControlCreator{lock: lock}) {
+				if err != nil {
+					t.Fatal("replacement did not take over the released data directory: ", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("failed replacement was accepted")
+			}
+			if err = next.RuntimeCloseAndWait(); err != nil {
+				t.Fatal(err)
+			}
+			if err = previous.RuntimeRestoreProcess(); err == nil {
+				err = previous.RuntimeWaitBootstrap(ctx)
+			}
+			if err != nil || !lock.Load() || previous.ready.Load().client == nil {
+				t.Fatal("original process was not restored: ", err)
+			}
+		})
 	}
 }

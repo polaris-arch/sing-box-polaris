@@ -20,7 +20,7 @@ import (
 
 func (t *Outbound) initRuntime(ctx context.Context) error {
 	t.runtimeSource, _ = adapter.RuntimeResourceSourceFromContext(ctx)
-	t.bootstrapDone = make(chan struct{})
+	t.ready.Store(&runtimeBootstrap{done: make(chan struct{})})
 	t.runtimeWork = outbound.NewRuntimeIOFence(nil)
 	admit, err := outbound.RegisterRuntimeOwnedFence(ctx, t.runtimeWork)
 	if err != nil {

@@ -10,7 +10,7 @@ import (
 	"github.com/sagernet/sing/protocol/socks"
 )
 
-func (t *Outbound) bootstrap() error {
+func (t *Outbound) bootstrap(state *runtimeBootstrap) error {
 	// Bine EventWait can leave an unjoined relay. Synchronous control calls
 	// relay events only to our owned receiver. Context cancellation closes
 	// the actual control socket, so even a blocked GetInfo can be joined.
@@ -58,6 +58,6 @@ func (t *Outbound) bootstrap() error {
 		return E.New("invalid tor socks proxy address")
 	}
 	t.logger.Trace("obtained tor socks5 address ", info[0].Val)
-	t.socksClient = socks.NewClient(N.SystemDialer, address, socks.Version5, "", "")
+	state.client = socks.NewClient(N.SystemDialer, address, socks.Version5, "", "")
 	return nil
 }

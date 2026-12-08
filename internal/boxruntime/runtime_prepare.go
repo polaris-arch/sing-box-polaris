@@ -49,6 +49,12 @@ func (s *Box) prepareRuntimeGraphWithSelections(request context.Context, identit
 	if err := s.checkPreparedRuntimeNodeReplacements(prepared); err != nil {
 		return prepared, err
 	}
+	for _, previous := range prepared.torHandoffs {
+		prepared.torSuspended = append(prepared.torSuspended, previous)
+		if err := previous.RuntimeSuspendProcess(); err != nil {
+			return prepared, err
+		}
+	}
 	for _, stage := range adapter.ListStartStages {
 		if err := request.Err(); err != nil {
 			return prepared, err
@@ -56,6 +62,9 @@ func (s *Box) prepareRuntimeGraphWithSelections(request context.Context, identit
 		if err := s.startRuntimeGraphStage(prepared, stage); err != nil {
 			return prepared, err
 		}
+	}
+	if err := prepared.waitRuntimeTorHandoffs(request); err != nil {
+		return prepared, err
 	}
 	if err := s.prepareRuntimeAPI(request, prepared); err != nil {
 		return prepared, err

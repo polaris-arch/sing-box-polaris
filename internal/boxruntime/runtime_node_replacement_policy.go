@@ -1,9 +1,12 @@
 package boxruntime
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -11,7 +14,7 @@ import (
 	protocolTor "github.com/sagernet/sing-box/protocol/tor"
 )
 
-func runtimeNodeReplacementProblems(options option.Options, replaced map[string]bool, current []*runtimeResource, handoffs map[string]runtimeOpenConnectHandoff) []RuntimePlanError {
+func runtimeNodeReplacementProblems(options option.Options, replaced map[string]bool, current []*runtimeResource, handoffs map[string]runtimeOpenConnectHandoff, torHandoffs map[string]*protocolTor.Outbound) []RuntimePlanError {
 	existingEndpoints := make(map[string]bool)
 	for _, resource := range current {
 		for name, component := range resource.components {
@@ -31,7 +34,7 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 		if tag == "" {
 			tag = fmt.Sprint(index)
 		}
-		if node.Type != C.TypeTor || !replaced["outbound:"+tag] {
+		if node.Type != C.TypeTor || !replaced["outbound:"+tag] || torHandoffs[tag] != nil {
 			continue
 		}
 		if value, ok := node.Options.(*option.TorOutboundOptions); ok {
@@ -65,6 +68,80 @@ func runtimeNodeReplacementProblems(options option.Options, replaced map[string]
 		}
 	}
 	return problems
+}
+
+// Replaced Tor outbounds whose process cannot overlap its replacement and
+// whose current process can stop first. A newly added tag has no such process.
+func runtimeTorHandoffs(policy RuntimeClientImpactPolicyVersion, options option.Options, replaced map[string]bool, current []*runtimeResource) map[string]*protocolTor.Outbound {
+	if policy != RuntimeClientImpactPolicyExplicit {
+		return nil
+	}
+	result := make(map[string]*protocolTor.Outbound)
+	for index, node := range options.Outbounds {
+		tag := node.Tag
+		if tag == "" {
+			tag = fmt.Sprint(index)
+		}
+		value, ok := node.Options.(*option.TorOutboundOptions)
+		if node.Type != C.TypeTor || !ok || !replaced["outbound:"+tag] {
+			continue
+		}
+		if field, _ := protocolTor.RuntimeOverlapProblem(*value); field == "" {
+			continue
+		}
+		for _, resource := range current {
+			if component := resource.components["outbound:"+tag]; component != nil {
+				if previous, ok := component.outbound.(*protocolTor.Outbound); ok {
+					result[tag] = previous
+				}
+			}
+		}
+	}
+	return result
+}
+
+// The replacement must bootstrap before publication; otherwise the apply is
+// aborted and the original process is restored.
+func (g *preparedRuntimeGraph) waitRuntimeTorHandoffs(ctx context.Context) error {
+	// Cached state bootstraps within seconds; a temporary directory first
+	// downloads the consensus.
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for _, next := range g.runtimeTorReplacements() {
+		if err := next.RuntimeWaitBootstrap(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Called by abort. The replacement must release the data directory and
+// listeners before the original process starts again.
+func (g *preparedRuntimeGraph) restoreRuntimeTorHandoffs() error {
+	var closeErr error
+	for _, next := range g.runtimeTorReplacements() {
+		closeErr = errors.Join(closeErr, next.RuntimeCloseAndWait())
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	var result error
+	for _, previous := range g.torSuspended {
+		result = errors.Join(result, previous.RuntimeRestoreProcess())
+	}
+	return result
+}
+
+func (g *preparedRuntimeGraph) runtimeTorReplacements() []*protocolTor.Outbound {
+	var result []*protocolTor.Outbound
+	for _, resource := range g.created {
+		for _, component := range resource.components {
+			if next, ok := component.outbound.(*protocolTor.Outbound); ok && g.torHandoffs[next.Tag()] != nil {
+				result = append(result, next)
+			}
+		}
+	}
+	return result
 }
 
 type runtimeOpenConnectHandoff struct {
@@ -130,6 +207,7 @@ func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyV
 		return nil, nil, err
 	}
 	handoffs := runtimeOpenConnectHandoffs(policy, options, replaced, current, retained)
+	torHandoffs := runtimeTorHandoffs(policy, options, replaced, current)
 	var impacts []RuntimeImpact
 	for _, handoff := range handoffs {
 		reason := "fixed DTLS port handoff reconnects this OpenConnect endpoint"
@@ -144,8 +222,17 @@ func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyV
 			AffectedSessionClasses: []string{"connections using the changed OpenConnect endpoint"},
 		})
 	}
+	for tag := range torHandoffs {
+		impacts = append(impacts, RuntimeImpact{
+			Path:                   "outbounds." + tag,
+			UpdateClass:            "AFFECTED_RECONNECT",
+			Reason:                 "the Tor process stops before its replacement starts",
+			ReconnectRequired:      true,
+			AffectedSessionClasses: []string{"connections using the changed Tor outbound"},
+		})
+	}
 	slices.SortFunc(impacts, func(a, b RuntimeImpact) int { return strings.Compare(a.Path, b.Path) })
-	return runtimeNodeReplacementProblems(options, replaced, current, handoffs), impacts, nil
+	return runtimeNodeReplacementProblems(options, replaced, current, handoffs, torHandoffs), impacts, nil
 }
 
 func (s *Box) checkPreparedRuntimeNodeReplacements(g *preparedRuntimeGraph) error {
@@ -168,7 +255,8 @@ func (s *Box) checkPreparedRuntimeNodeReplacements(g *preparedRuntimeGraph) erro
 	}
 	s.runtime.access.Unlock()
 	handoffs := runtimeOpenConnectHandoffs(g.clientImpactPolicy, g.options, replaced, current, retained)
-	if problems := runtimeNodeReplacementProblems(g.options, replaced, current, handoffs); len(problems) > 0 {
+	g.torHandoffs = runtimeTorHandoffs(g.clientImpactPolicy, g.options, replaced, current)
+	if problems := runtimeNodeReplacementProblems(g.options, replaced, current, handoffs, g.torHandoffs); len(problems) > 0 {
 		return &runtimeEndpointRestartRequiredError{detail: problems[0]}
 	}
 	return nil

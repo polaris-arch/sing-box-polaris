@@ -100,7 +100,7 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 	}
 	if !g.initial && len(t.clients.next) != 0 {
 		t.clients.handoffs = runtimeOpenConnectHandoffs(g.clientImpactPolicy, g.options, replaced, current, retained)
-		if problems := runtimeNodeReplacementProblems(g.options, replaced, current, t.clients.handoffs); len(problems) > 0 {
+		if problems := runtimeNodeReplacementProblems(g.options, replaced, current, t.clients.handoffs, nil); len(problems) > 0 {
 			return t, &runtimeEndpointRestartRequiredError{detail: problems[0]}
 		}
 	}

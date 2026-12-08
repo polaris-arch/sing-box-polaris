@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -50,10 +51,16 @@ type Outbound struct {
 	startConf           *tor.StartConf
 	options             map[string]string
 	events              chan control.Event
-	socksClient         *socks.Client
-	bootstrapDone       chan struct{}
-	bootstrapErr        error
+	ready               atomic.Pointer[runtimeBootstrap]
 	bootstrapUncertain  error
+}
+
+// Readiness of one process. Restoration after a failed serial replacement
+// publishes the state of its new process.
+type runtimeBootstrap struct {
+	done   chan struct{}
+	err    error
+	client *socks.Client
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TorOutboundOptions) (adapter.Outbound, error) {
@@ -184,6 +191,10 @@ func (t *Outbound) start(scope *adapter.Scope) error {
 	// Keep temporary data through upstream error cleanup. The actual process
 	// owner removes it only after its sole Wait has really completed.
 	t.startConf.RetainTempDataDir = true
+	return t.startProcess(t.ready.Load())
+}
+
+func (t *Outbound) startProcess(state *runtimeBootstrap) error {
 	torInstance, err := tor.Start(t.ctx, t.startConf)
 	t.torInstance = torInstance
 	if err != nil {
@@ -231,16 +242,16 @@ func (t *Outbound) start(scope *adapter.Scope) error {
 	}
 	go func() {
 		defer release()
-		defer close(t.bootstrapDone)
+		defer close(state.done)
 		defer func() {
 			if recover() != nil {
 				t.bootstrapUncertain = E.New("tor bootstrap task panicked; completion unknown")
-				t.bootstrapErr = t.bootstrapUncertain
+				state.err = t.bootstrapUncertain
 			}
 		}()
-		t.bootstrapErr = t.bootstrap()
-		if t.bootstrapErr != nil && t.ctx.Err() == nil {
-			t.logger.Error("tor network bootstrap: ", t.bootstrapErr)
+		state.err = t.bootstrap(state)
+		if state.err != nil && t.ctx.Err() == nil {
+			t.logger.Error("tor network bootstrap: ", state.err)
 		}
 	}()
 	return nil
@@ -277,20 +288,21 @@ func (t *Outbound) DialContext(ctx context.Context, network string, destination 
 
 func (t *Outbound) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	t.logger.InfoContext(ctx, "outbound connection to ", destination)
+	state := t.ready.Load()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-t.ctx.Done():
 		return nil, t.ctx.Err()
-	case <-t.bootstrapDone:
+	case <-state.done:
 	}
-	if t.bootstrapErr != nil {
-		return nil, E.Cause(t.bootstrapErr, "tor network bootstrap")
+	if state.err != nil {
+		return nil, E.Cause(state.err, "tor network bootstrap")
 	}
 	if err := t.ctx.Err(); err != nil {
 		return nil, err
 	}
-	return t.socksClient.DialContext(ctx, network, destination)
+	return state.client.DialContext(ctx, network, destination)
 }
 
 func (t *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
