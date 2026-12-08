@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	binetor "github.com/sagernet/sing-box/common/binetor"
 	"github.com/sagernet/sing-box/common/proxybridge"
@@ -248,9 +249,13 @@ func TestTorSerialReplacement(t *testing.T) {
 				t.Fatal("suspended process still owns the data directory")
 			}
 			test.next.lock = lock
-			next, err := startTorHandoffOutbound(t, dataDir, test.next)
-			if err == nil {
-				err = next.RuntimeWaitBootstrap(ctx)
+			// Graph startup continues past a start failure; readiness reports it.
+			next, _ := startTorHandoffOutbound(t, dataDir, test.next)
+			waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err = next.RuntimeWaitBootstrap(waitCtx)
+			cancel()
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("replacement readiness never completed")
 			}
 			if test.next == (torControlCreator{lock: lock}) {
 				if err != nil {

@@ -194,7 +194,15 @@ func (t *Outbound) start(scope *adapter.Scope) error {
 	return t.startProcess(t.ready.Load())
 }
 
-func (t *Outbound) startProcess(state *runtimeBootstrap) error {
+// A start failure also fails readiness: the outbound manager keeps graph
+// startup going with a failure placeholder, and a serial replacement waits on it.
+func (t *Outbound) startProcess(state *runtimeBootstrap) (err error) {
+	defer func() {
+		if err != nil {
+			state.err = err
+			close(state.done)
+		}
+	}()
 	torInstance, err := tor.Start(t.ctx, t.startConf)
 	t.torInstance = torInstance
 	if err != nil {

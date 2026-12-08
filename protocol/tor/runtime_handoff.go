@@ -38,11 +38,7 @@ func (t *Outbound) RuntimeRestoreProcess() error {
 	defer release()
 	state := &runtimeBootstrap{done: make(chan struct{})}
 	t.ready.Store(state)
-	if err = t.startProcess(state); err != nil {
-		state.err = err
-		close(state.done)
-	}
-	return err
+	return t.startProcess(state)
 }
 
 // RuntimeWaitBootstrap waits until the current process can carry streams.
