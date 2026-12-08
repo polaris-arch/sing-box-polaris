@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -182,6 +183,22 @@ func (s *RedirectServer) keepLocalConnections(closed func()) bool {
 // policy.
 func isLocalRedirect(conn *net.TCPConn) bool {
 	return M.AddrPortFromNet(conn.LocalAddr()).Addr().Unmap().IsLoopback()
+}
+
+// closeConnectionsFrom resets the accepted connections from sources.
+func (s *RedirectServer) closeConnectionsFrom(sources conntrackSources) {
+	var closing []*net.TCPConn
+	s.access.Lock()
+	for conn := range s.connections {
+		if slices.ContainsFunc(sources, conn.RemoteAddr().(*net.TCPAddr).IP.Equal) {
+			closing = append(closing, conn)
+		}
+	}
+	s.access.Unlock()
+	for _, conn := range closing {
+		_ = conn.SetLinger(0)
+		_ = conn.Close()
+	}
 }
 
 func (s *RedirectServer) Close() error {

@@ -397,8 +397,9 @@ func runtimeRoutesOnly(previous, next option.TunInboundOptions) bool {
 // auto-redirect output mark must not be redirected back into the device.
 // Taking from an owner without a device is a no-op, so compensation can run
 // after a stage that never moved it. A canceled stage stops observing before
-// its handover returns, so join from's operation within ctx first.
-func (t *Inbound) runtimeTakeRoutes(ctx context.Context, from *Inbound) error {
+// its handover returns, so join from's operation within ctx first. It reports
+// whether it closed the running auto-redirect, which resets its forwarded flows.
+func (t *Inbound) runtimeTakeRoutes(ctx context.Context, from *Inbound) (bool, error) {
 	from.runtime.mu.Lock()
 	operation := from.runtime.operation
 	from.runtime.mu.Unlock()
@@ -406,10 +407,11 @@ func (t *Inbound) runtimeTakeRoutes(ctx context.Context, from *Inbound) error {
 		select {
 		case <-operation.done:
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 	}
-	return t.runtime.runPhysical(ctx, false, func() error {
+	var closedRedirect bool
+	err := t.runtime.runPhysical(ctx, false, func() error {
 		from.runtime.mu.Lock()
 		p := from.runtime.physical
 		var err error
@@ -437,8 +439,12 @@ func (t *Inbound) runtimeTakeRoutes(ctx context.Context, from *Inbound) error {
 		t.runtime.mu.Lock()
 		t.runtime.physical = p
 		t.runtime.mu.Unlock()
-		return p.inbound.applyRuntimeRoutes(t, p.scope)
+		redirect := p.inbound.autoRedirect
+		err = p.inbound.applyRuntimeRoutes(t, p.scope)
+		closedRedirect = redirect != nil && p.inbound.autoRedirect != redirect
+		return err
 	})
+	return closedRedirect, err
 }
 
 // RuntimeShutdownPhysical stops the physical TUN before the graph drains at

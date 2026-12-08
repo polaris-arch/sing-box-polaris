@@ -1,8 +1,11 @@
 package tun
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -353,6 +356,76 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 		}
 		return E.Errors(nftErr, routeErr)
 	})
+}
+
+// ResetReclassified resets the forwarded flows of the neighbors that the
+// current options redirect differently from previous, nil when nothing was
+// redirected: an established flow keeps the verdict of its first packet. It
+// closes their redirected connections and deletes their conntrack entries, so
+// their next packets meet the current rules as new flows. Failures are only
+// logged: the rules are already in place.
+func (r *autoRedirect) ResetReclassified(previous *Options) {
+	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+		links, err := netlink.LinkList()
+		if err != nil {
+			return E.Cause(err, "list links")
+		}
+		var neighbors []netlink.Neigh
+		for _, link := range links {
+			// Only Ethernet devices carry the source MAC the rules match: the
+			// tun and loopback devices are left out.
+			if link.Attrs().EncapType != "ether" {
+				continue
+			}
+			linkNeighbors, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_ALL)
+			if err != nil {
+				return E.Cause(err, "list neighbors")
+			}
+			neighbors = append(neighbors, linkNeighbors...)
+		}
+		sources := reclassifiedSources(neighbors, previous, r.tunOptions)
+		if len(sources) == 0 {
+			return nil
+		}
+		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(sources))
+		r.redirectServer.closeConnectionsFrom(sources)
+		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
+			if _, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, sources); deleteErr != nil {
+				err = E.Errors(err, E.Cause(deleteErr, "delete conntrack entries"))
+			}
+		}
+		return err
+	})
+	if err != nil {
+		r.logger.Warn("reset flows of reclassified neighbors: ", err)
+	}
+}
+
+// reclassifiedSources returns the addresses of the neighbors whose MAC next
+// redirects differently from previous. Incomplete neighbors have no MAC.
+func reclassifiedSources(neighbors []netlink.Neigh, previous, next *Options) conntrackSources {
+	var sources conntrackSources
+	for _, neighbor := range neighbors {
+		if len(neighbor.HardwareAddr) != 0 && redirectsMAC(previous, neighbor.HardwareAddr) != redirectsMAC(next, neighbor.HardwareAddr) {
+			sources = append(sources, neighbor.IP)
+		}
+	}
+	return sources
+}
+
+// redirectsMAC mirrors the include_mac_address and exclude_mac_address rules;
+// nil options redirect nothing.
+func redirectsMAC(options *Options, mac net.HardwareAddr) bool {
+	matches := func(it net.HardwareAddr) bool { return bytes.Equal(it, mac) }
+	return options != nil && (len(options.IncludeMACAddress) == 0 || slices.ContainsFunc(options.IncludeMACAddress, matches)) &&
+		!slices.ContainsFunc(options.ExcludeMACAddress, matches)
+}
+
+// conntrackSources matches the flows originated from its addresses.
+type conntrackSources []net.IP
+
+func (s conntrackSources) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
+	return slices.ContainsFunc(s, flow.Forward.SrcIP.Equal)
 }
 
 func (r *autoRedirect) registerNetworkCallback(callback NetworkUpdateCallback) {

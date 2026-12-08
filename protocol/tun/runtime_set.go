@@ -16,6 +16,7 @@ type RuntimeSetTransaction struct {
 	next              []*Inbound
 	attempted         []*Inbound
 	routesOnly        bool
+	closedRedirect    bool
 	staged            bool
 	stageComplete     bool
 	compensated       bool
@@ -51,7 +52,9 @@ func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
 			return errors.New("TUN with external resolved DNS can change only routing in place")
 		}
 		t.staged, t.routesOnly = true, true
-		if err := t.next[0].runtimeTakeRoutes(ctx, t.previous[0]); err != nil {
+		var err error
+		t.closedRedirect, err = t.next[0].runtimeTakeRoutes(ctx, t.previous[0])
+		if err != nil {
 			return err
 		}
 		t.stageComplete = true
@@ -114,7 +117,7 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 	t.compensated = true
 	if t.routesOnly {
 		previous := t.previous[0]
-		t.compensationError = previous.runtimeTakeRoutes(ctx, t.next[0])
+		_, t.compensationError = previous.runtimeTakeRoutes(ctx, t.next[0])
 		if t.compensationError != nil {
 			return t.compensationError
 		}
@@ -165,8 +168,9 @@ func (t *RuntimeSetTransaction) AffectedSessionsReset() bool {
 	if t.routesOnly {
 		// A handover keeps the stack's flows and local redirected flows; closing
 		// the previous auto-redirect resets its forwarded ones (all of them on
-		// platform auto-redirect).
-		return t.previous[0].enableAutoRedirect && !t.previous[0].keepsAutoRedirect(t.next[0])
+		// platform auto-redirect), including on the iptables backend, which
+		// cannot replace its rules in place.
+		return t.closedRedirect
 	}
 	return len(t.attempted) != 0
 }

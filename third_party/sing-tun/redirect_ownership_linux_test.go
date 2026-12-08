@@ -2,13 +2,47 @@ package tun
 
 import (
 	"errors"
+	"fmt"
 	"github.com/sagernet/sing/common/control"
+	"net"
 	"net/netip"
 	"testing"
 
 	"github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
 )
+
+func TestRedirectReclassifiedSources(t *testing.T) {
+	a, b, c := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}
+	neighbors := []netlink.Neigh{
+		{IP: net.ParseIP("10.10.0.10"), HardwareAddr: a},
+		{IP: net.ParseIP("fe80::a"), HardwareAddr: a},
+		{IP: net.ParseIP("10.10.0.11"), HardwareAddr: b},
+		{IP: net.ParseIP("10.10.0.12"), HardwareAddr: c},
+		{IP: net.ParseIP("10.10.0.13")}, // no link-layer address
+	}
+	include := func(macs ...net.HardwareAddr) *Options { return &Options{IncludeMACAddress: macs} }
+	exclude := func(macs ...net.HardwareAddr) *Options { return &Options{ExcludeMACAddress: macs} }
+	for _, test := range []struct {
+		name           string
+		previous, next *Options
+		want           string
+	}{
+		{"include", include(a), include(b), "[10.10.0.10 fe80::a 10.10.0.11]"},
+		{"include more", include(a), include(a, c), "[10.10.0.12]"},
+		{"exclude", exclude(a), exclude(a, b), "[10.10.0.11]"},
+		{"include to exclude", include(b), exclude(a), "[10.10.0.12]"},
+		{"exclude to include", exclude(a), include(a), "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]"},
+		{"degraded to include", nil, include(a), "[10.10.0.10 fe80::a]"},
+		{"degraded to all", nil, &Options{}, "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]"},
+		{"unchanged", include(a), include(a), "[]"},
+		{"unchanged exclude", exclude(b), exclude(b), "[]"},
+	} {
+		if got := fmt.Sprint(reclassifiedSources(neighbors, test.previous, test.next)); got != test.want {
+			t.Errorf("%s: reset %s, want %s", test.name, got, test.want)
+		}
+	}
+}
 
 func TestRedirectRouteReceiptsDoNotClaimFailedAdd(t *testing.T) {
 	r := &autoRedirect{}

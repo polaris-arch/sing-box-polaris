@@ -628,6 +628,13 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 		}
 		return nil
 	}
+	// Established forwarded flows keep the verdict of their first packet: the
+	// new auto-redirect resets those of the devices it reclassifies.
+	var redirected *tun.Options
+	if t.enableAutoRedirect {
+		previous := t.tunOptions
+		redirected = &previous
+	}
 	keep := t.autoRedirect != nil && t.keepsAutoRedirect(source)
 	if t.autoRedirect != nil && !keep {
 		if err := closeAutoRedirect(); err != nil {
@@ -655,17 +662,28 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 	if keep {
 		// A failed replacement leaves the previous rules, which compensation
 		// replaces again with the previous options.
-		if replaced, err := t.autoRedirect.(interface{ ReplaceRules() (bool, error) }).ReplaceRules(); replaced || err != nil {
+		replaced, err := t.autoRedirect.(interface{ ReplaceRules() (bool, error) }).ReplaceRules()
+		if err != nil {
 			return err
 		}
-		if err := closeAutoRedirect(); err != nil {
+		if !replaced {
+			if err := closeAutoRedirect(); err != nil {
+				return err
+			}
+		}
+	}
+	if t.autoRedirect == nil {
+		if err := t.newAutoRedirect(scope); err != nil {
+			return err
+		}
+		if err := t.autoRedirect.Start(); err != nil {
 			return err
 		}
 	}
-	if err := t.newAutoRedirect(scope); err != nil {
-		return err
+	if resetter, ok := t.autoRedirect.(interface{ ResetReclassified(*tun.Options) }); ok {
+		resetter.ResetReclassified(redirected)
 	}
-	return t.autoRedirect.Start()
+	return nil
 }
 
 // keepsAutoRedirect reports whether moving from t's routing policy to
