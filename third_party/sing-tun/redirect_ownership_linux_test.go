@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 
 	"github.com/sagernet/netlink"
@@ -47,10 +48,13 @@ func TestRedirectReclassifiedNeighbors(t *testing.T) {
 		{"exclude an interface", exclude(a), &Options{ExcludeMACAddress: []net.HardwareAddr{a}, ExcludeInterface: []string{"lan1"}}, "[]", "[10.10.0.12]"},
 	} {
 		joined, left := reclassifiedNeighbors(neighbors, links, test.previous, test.next)
-		if got := fmt.Sprint(joined); got != test.wantJoins {
+		addresses := func(neighbors []netlink.Neigh) string {
+			return fmt.Sprint(common.Map(neighbors, func(it netlink.Neigh) net.IP { return it.IP }))
+		}
+		if got := addresses(joined); got != test.wantJoins {
 			t.Errorf("%s: joined %s, want %s", test.name, got, test.wantJoins)
 		}
-		if got := fmt.Sprint(left); got != test.wantLeft {
+		if got := addresses(left); got != test.wantLeft {
 			t.Errorf("%s: left %s, want %s", test.name, got, test.wantLeft)
 		}
 	}

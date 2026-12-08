@@ -3,11 +3,13 @@
 package tun
 
 import (
+	"bytes"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 
+	"github.com/sagernet/netlink"
 	"github.com/sagernet/nftables"
 	"github.com/sagernet/nftables/binaryutil"
 	"github.com/sagernet/nftables/expr"
@@ -503,6 +505,8 @@ func (r *autoRedirect) nftablesUpdateRouteAddressSet(addresses routeAddresses) e
 
 // nftablesReplaceTable swaps the table in one transaction, so packets never
 // see it missing; a rejected transaction leaves the previous table in place.
+// A table that fails to assemble stops the owner, and the previous table goes
+// with its socket.
 func (r *autoRedirect) nftablesReplaceTable(addresses routeAddresses) error {
 	r.nftAccess.Lock()
 	defer r.nftAccess.Unlock()
@@ -518,28 +522,43 @@ func (r *autoRedirect) nftablesReplaceTable(addresses routeAddresses) error {
 	return nft.Flush()
 }
 
-// nftablesReclassify forgets the reclassified addresses, then records the
-// joined addresses with their UDP flow keys and the left addresses, and
-// rewrites the reclassified sets.
-func (r *autoRedirect) nftablesReclassify(reclassified []net.IP, joined map[string][][]byte, left []net.IP) error {
+// nftablesReclassify forgets the recorded neighbors that the current options
+// no longer classify as recorded, online or not, and those whose address a
+// neighbor of another MAC now holds; it then records the joined neighbors,
+// on their link in linkNames, with the UDP flow keys of their flows, and the
+// left neighbors, and rewrites the reclassified sets when the records change.
+func (r *autoRedirect) nftablesReclassify(neighbors []netlink.Neigh, linkNames map[int]string, joined, left []netlink.Neigh, flows []*netlink.ConntrackFlow) error {
 	r.nftAccess.Lock()
 	defer r.nftAccess.Unlock()
+	changed := len(joined)+len(left) > 0
+	forget := func(recorded map[string]reclassifiedNeighbor, redirected bool) {
+		for address, neighbor := range recorded {
+			moved := slices.ContainsFunc(neighbors, func(it netlink.Neigh) bool {
+				return len(it.HardwareAddr) > 0 && it.IP.Equal(net.IP(address)) && !bytes.Equal(it.HardwareAddr, neighbor.mac)
+			})
+			if moved || redirects(r.tunOptions, neighbor.link, neighbor.mac) != redirected {
+				delete(recorded, address)
+				changed = true
+			}
+		}
+	}
+	forget(r.joinedAddresses, true)
+	forget(r.leftAddresses, false)
+	if !changed {
+		return nil
+	}
 	nft := r.nftConn
 	if r.nftClosed || nft == nil {
 		return E.New("nftables owner is closed")
 	}
-	for _, address := range reclassified {
-		delete(r.joinedAddresses, string(address.To16()))
-		delete(r.leftAddresses, string(address.To16()))
-	}
 	if r.joinedAddresses == nil {
-		r.joinedAddresses, r.leftAddresses = make(map[string][][]byte), make(map[string]bool)
+		r.joinedAddresses, r.leftAddresses = make(map[string]reclassifiedNeighbor), make(map[string]reclassifiedNeighbor)
 	}
-	for address, keys := range joined {
-		r.joinedAddresses[address] = keys
+	for _, neighbor := range joined {
+		r.joinedAddresses[string(neighbor.IP.To16())] = reclassifiedNeighbor{linkNames[neighbor.LinkIndex], neighbor.HardwareAddr, joinedFlowKeys(flows, neighbor.IP)}
 	}
-	for _, address := range left {
-		r.leftAddresses[string(address.To16())] = true
+	for _, neighbor := range left {
+		r.leftAddresses[string(neighbor.IP.To16())] = reclassifiedNeighbor{link: linkNames[neighbor.LinkIndex], mac: neighbor.HardwareAddr}
 	}
 	table := &nftables.Table{Name: r.tableName, Family: nftables.TableFamilyINet}
 	for _, family := range []nftables.TableFamily{nftables.TableFamilyIPv4, nftables.TableFamilyIPv6} {
@@ -565,10 +584,10 @@ func (r *autoRedirect) nftablesReclassify(reclassified []net.IP, joined map[stri
 // reclassified sets of family, in the order of nftablesReclassifiedSets.
 func (r *autoRedirect) nftablesReclassifiedElements(family nftables.TableFamily) (elements [3][]nftables.SetElement) {
 	var joined, left []net.IP
-	for address, keys := range r.joinedAddresses {
+	for address, neighbor := range r.joinedAddresses {
 		joined = append(joined, net.IP(address))
 		if (net.IP(address).To4() != nil) == (family == nftables.TableFamilyIPv4) {
-			elements[1] = append(elements[1], common.Map(keys, func(key []byte) nftables.SetElement { return nftables.SetElement{Key: key} })...)
+			elements[1] = append(elements[1], common.Map(neighbor.flowKeys, func(key []byte) nftables.SetElement { return nftables.SetElement{Key: key} })...)
 		}
 	}
 	for address := range r.leftAddresses {

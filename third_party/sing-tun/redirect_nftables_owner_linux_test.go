@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/mdlayher/netlink"
+	sagernetlink "github.com/sagernet/netlink"
 	"github.com/sagernet/nftables"
 	"github.com/sagernet/nftables/binaryutil"
 	"github.com/sagernet/sing/common/control"
@@ -295,7 +296,8 @@ func TestNFTOwnerReplacesTableInOneBatch(t *testing.T) {
 }
 
 // The reclassified sets follow the latest classification of each neighbor
-// and keep it across table replacements until the owner closes.
+// and keep it across table replacements until the owner closes, while the
+// current options bear it out and no other MAC holds its address.
 func TestNFTReclassifiedSetsFollowLatestClassification(t *testing.T) {
 	newSet := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSET)
 	newSetElement := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSETELEM)
@@ -364,8 +366,15 @@ func TestNFTReclassifiedSetsFollowLatestClassification(t *testing.T) {
 	if got := fmt.Sprint(created); got != want {
 		t.Fatalf("created %s, want %s", got, want)
 	}
-	d, e, f := net.IPv4(10, 10, 0, 10).To4(), net.IPv4(10, 10, 0, 11).To4(), net.ParseIP("fe80::a")
+	macD, macE, macF := net.HardwareAddr{2, 0, 0, 0, 0, 0x0d}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0e}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0f}
+	links := map[int]string{3: "lan0"}
+	d := sagernetlink.Neigh{LinkIndex: 3, IP: net.IPv4(10, 10, 0, 10).To4(), HardwareAddr: macD}
+	e := sagernetlink.Neigh{LinkIndex: 3, IP: net.IPv4(10, 10, 0, 11).To4(), HardwareAddr: macE}
+	f := sagernetlink.Neigh{LinkIndex: 3, IP: net.ParseIP("fe80::a"), HardwareAddr: macF}
 	keyE := []byte{203, 0, 113, 10, 27, 90, 0, 0, 10, 10, 0, 11, 156, 65, 0, 0}
+	flowE := &sagernetlink.ConntrackFlow{}
+	flowE.Forward.Protocol, flowE.Forward.SrcIP, flowE.Forward.SrcPort = unix.IPPROTO_UDP, e.IP, 40001
+	flowE.Forward.DstIP, flowE.Forward.DstPort = net.IPv4(203, 0, 113, 10).To4(), 7002
 	expect := func(stage string, wantFlushed int, want map[string][]string) {
 		t.Helper()
 		for _, keys := range written {
@@ -383,32 +392,55 @@ func TestNFTReclassifiedSetsFollowLatestClassification(t *testing.T) {
 		}
 		expect(stage, 0, want)
 	}
-	reclassify := func(stage string, reclassified []net.IP, joined map[string][][]byte, left []net.IP, want map[string][]string) {
+	// reclassify applies options excluding the MACs, with the neighbor table
+	// online, and writes the reclassified sets: all six or, with nothing to
+	// change, none.
+	reclassify := func(stage string, exclude []net.HardwareAddr, online, joined, left []sagernetlink.Neigh, want map[string][]string) {
 		t.Helper()
-		if err := r.nftablesReclassify(reclassified, joined, left); err != nil {
+		r.tunOptions.ExcludeMACAddress = exclude
+		if err := r.nftablesReclassify(online, links, joined, left, []*sagernetlink.ConntrackFlow{flowE}); err != nil {
 			t.Fatal(err)
 		}
-		expect(stage, 6, want)
+		wantFlushed := 6
+		if want == nil {
+			wantFlushed, want = 0, map[string][]string{}
+		}
+		expect(stage, wantFlushed, want)
 	}
+	all := []sagernetlink.Neigh{d, e, f}
 	replace("no reclassification", map[string][]string{})
 	left := map[string][]string{"inet4_left_address_set": {"0a0a000a"}, "inet6_left_address_set": {"fe80000000000000000000000000000a"}}
-	reclassify("d and f leave", []net.IP{d, f}, nil, []net.IP{d, f}, left)
+	reclassify("d and f leave", []net.HardwareAddr{macD, macF}, all, nil, []sagernetlink.Neigh{d, f}, left)
 	replace("replacement after d and f left", left)
 	both := map[string][]string{
 		"inet4_joined_address_set": {"0a0a000b"}, "inet4_joined_flow_set": {fmt.Sprintf("%x", keyE)},
 		"inet4_left_address_set": {"0a0a000a"}, "inet6_left_address_set": {"fe80000000000000000000000000000a"},
 	}
-	reclassify("e joins", []net.IP{e}, map[string][][]byte{string(e.To16()): {keyE}}, nil, both)
+	reclassify("e joins", []net.HardwareAddr{macD, macF}, all, []sagernetlink.Neigh{e}, nil, both)
 	replace("replacement after e joined", both)
-	reclassify("d joins again", []net.IP{d}, map[string][][]byte{string(d.To16()): nil}, nil, map[string][]string{
+	reclassify("d joins again", []net.HardwareAddr{macF}, all, []sagernetlink.Neigh{d}, nil, map[string][]string{
 		"inet4_joined_address_set": {"0a0a000a", "0a0a000b"}, "inet4_joined_flow_set": {fmt.Sprintf("%x", keyE)},
 		"inet6_left_address_set": {"fe80000000000000000000000000000a"},
 	})
 	// A neighbor leaves with its flow keys; one that is no client is only
 	// forgotten.
-	reclassify("e leaves, f joins without flows", []net.IP{e, f}, nil, []net.IP{e}, map[string][]string{
+	reclassify("e leaves, f joins without flows", []net.HardwareAddr{macE}, all, nil, []sagernetlink.Neigh{e}, map[string][]string{
 		"inet4_joined_address_set": {"0a0a000a"}, "inet4_left_address_set": {"0a0a000b"},
 	})
+	reclassify("f leaves", []net.HardwareAddr{macE, macF}, all, nil, []sagernetlink.Neigh{f}, map[string][]string{
+		"inet4_joined_address_set": {"0a0a000a"}, "inet4_left_address_set": {"0a0a000b"}, "inet6_left_address_set": {"fe80000000000000000000000000000a"},
+	})
+	// Offline, d no longer redirected and e redirected again are forgotten,
+	// though no neighbor reclassifies; f, offline as well, stays left.
+	onlyF := map[string][]string{"inet6_left_address_set": {"fe80000000000000000000000000000a"}}
+	reclassify("d and e offline and reclassified", []net.HardwareAddr{macD, macF}, nil, nil, nil, onlyF)
+	reclassify("records still borne out", []net.HardwareAddr{macD, macF}, all, nil, nil, nil)
+	replace("replacement keeps f", onlyF)
+	// Another device holds the address of f: its record goes.
+	g := f
+	g.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 0x10}
+	reclassify("address of f moves to g", []net.HardwareAddr{macD, macF}, []sagernetlink.Neigh{d, e, g}, nil, nil, map[string][]string{})
+	replace("replacement after f moved", map[string][]string{})
 	_ = r.cleanupNFTables()
 	if r.joinedAddresses != nil || r.leftAddresses != nil {
 		t.Fatalf("closed owner kept joined %v and left %v", r.joinedAddresses, r.leftAddresses)

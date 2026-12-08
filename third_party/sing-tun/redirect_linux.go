@@ -36,11 +36,10 @@ type autoRedirect struct {
 	nftAccess   sync.Mutex
 	nftConn     *nftables.Conn
 	nftClosed   bool
-	// The reclassified sets, written back with each table: the joined
-	// addresses with their UDP flow keys and the left addresses, in their
-	// 16-byte form.
-	joinedAddresses map[string][][]byte
-	leftAddresses   map[string]bool
+	// The reclassified neighbors, written back into the sets with each
+	// table, by their 16-byte address: the joined ones and the left ones.
+	joinedAddresses map[string]reclassifiedNeighbor
+	leftAddresses   map[string]reclassifiedNeighbor
 	// NFT tables are owned by a lasting socket; attempt flags only gate other cleanup.
 	firewallSetupAttempted       atomic.Bool
 	fw4RulesPath                 string
@@ -347,9 +346,11 @@ func (r *autoRedirect) UpdateRouteAddressSet() error {
 // ReplaceRules rebuilds the firewall rules for the current tun options and
 // keeps the redirect server and its routes, with their flows. It reports
 // whether the rules follow the current options: false on the iptables
-// backend, changing nothing, and when the new rules fail, leaving the
-// previous ones; true with the error of the fallback routes, which follow
-// the rules.
+// backend, changing nothing, and when the new rules fail: a failed address
+// load or a rejected transaction leaves the previous rules, while a table
+// that fails to assemble stops the nftables owner, whose closed socket takes
+// the previous table with it; true with the error of the fallback routes,
+// which follow the rules.
 func (r *autoRedirect) ReplaceRules() (bool, error) {
 	if !r.useNFTables {
 		return false, nil
@@ -378,8 +379,9 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // closes their redirected connections and deletes the conntrack entries from
 // or to them, so their next packets meet the current rules as new flows; the
 // reclassified sets reset the flows that a server or the tun device resumes.
-// The sets follow the latest classification of each neighbor. Failures are
-// only logged: the rules are already in place.
+// The sets follow the latest classification of each neighbor while the
+// current options bear it out. Failures are only logged: the rules are
+// already in place.
 func (r *autoRedirect) ResetReclassified(previous *Options) {
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
@@ -403,7 +405,10 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 		}
 		joined, left := reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
 		if len(joined)+len(left) == 0 {
-			return nil
+			if r.useNFTables {
+				err = r.nftablesReclassify(neighbors, nil, nil, nil, nil)
+			}
+			return err
 		}
 		addresses, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
 		if err != nil {
@@ -421,20 +426,15 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			flows = append(flows, familyFlows...)
 		}
-		reclassified := slices.Concat(joined, left)
 		sources := forwardedSources(flows, local)
-		notClient := func(address net.IP) bool { return !sources[string(address.To16())] }
+		notClient := func(neighbor netlink.Neigh) bool { return !sources[string(neighbor.IP.To16())] }
 		joined, left = slices.DeleteFunc(joined, notClient), slices.DeleteFunc(left, notClient)
 		if r.useNFTables {
-			joinedFlows := make(map[string][][]byte)
-			for _, device := range joined {
-				joinedFlows[string(device.To16())] = joinedFlowKeys(flows, device)
-			}
-			if setErr := r.nftablesReclassify(reclassified, joinedFlows, left); setErr != nil {
+			if setErr := r.nftablesReclassify(neighbors, linkNames, joined, left, flows); setErr != nil {
 				err = E.Cause(setErr, "write reclassified neighbors")
 			}
 		}
-		changed := slices.Concat(joined, left)
+		changed := common.Map(slices.Concat(joined, left), func(it netlink.Neigh) net.IP { return it.IP })
 		if len(changed) == 0 {
 			return err
 		}
@@ -453,11 +453,10 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 	}
 }
 
-// reclassifiedNeighbors returns the addresses of the neighbors whose packets,
-// received on their link in linkNames, next newly redirects compared to
-// previous, and of those next no longer redirects. Incomplete neighbors have
-// no MAC.
-func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, previous, next *Options) (joined, left []net.IP) {
+// reclassifiedNeighbors returns the neighbors whose packets, received on
+// their link in linkNames, next newly redirects compared to previous, and
+// those next no longer redirects. Incomplete neighbors have no MAC.
+func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, previous, next *Options) (joined, left []netlink.Neigh) {
 	for _, neighbor := range neighbors {
 		if len(neighbor.HardwareAddr) == 0 {
 			continue
@@ -466,13 +465,22 @@ func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, 
 		redirected := redirects(next, link, neighbor.HardwareAddr)
 		if redirects(previous, link, neighbor.HardwareAddr) != redirected {
 			if redirected {
-				joined = append(joined, neighbor.IP)
+				joined = append(joined, neighbor)
 			} else {
-				left = append(left, neighbor.IP)
+				left = append(left, neighbor)
 			}
 		}
 	}
 	return
+}
+
+// reclassifiedNeighbor is a recorded reclassified neighbor: the link and MAC
+// its classification follows and, joined, the joined flow set keys of its UDP
+// flows.
+type reclassifiedNeighbor struct {
+	link     string
+	mac      net.HardwareAddr
+	flowKeys [][]byte
 }
 
 // joinedFlowKeys returns the joined flow set keys of the UDP flows from or to

@@ -663,10 +663,12 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 	}
 	t.storeRouteAddressSet(nil, nil)
 	if keep {
-		// Rules that fail leave the previous ones, which compensation replaces
-		// again with the previous options: they stay current, so it resets no
-		// device. Rules replaced before a failure are current, and compensation
-		// resets the devices they reclassified.
+		// Rules that fail are not current: a rejected transaction leaves the
+		// previous ones, while a table that fails to assemble stops the
+		// nftables owner and takes them with its socket. The previous options
+		// stay, so compensation resets no device. Rules replaced before a
+		// failure are current, and compensation resets the devices they
+		// reclassified.
 		replaced, err := t.autoRedirect.(interface{ ReplaceRules() (bool, error) }).ReplaceRules()
 		if err != nil {
 			if !replaced {
