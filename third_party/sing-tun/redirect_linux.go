@@ -426,9 +426,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			flows = append(flows, familyFlows...)
 		}
-		sources := forwardedSources(flows, local)
-		notClient := func(neighbor netlink.Neigh) bool { return !sources[string(neighbor.IP.To16())] }
-		joined, left = slices.DeleteFunc(joined, notClient), slices.DeleteFunc(left, notClient)
+		joined, left = reclassifiedClients(joined, left, flows, local, r.tunOptions)
 		if r.useNFTables {
 			if setErr := r.nftablesReclassify(neighbors, linkNames, joined, left, flows); setErr != nil {
 				err = E.Cause(setErr, "write reclassified neighbors")
@@ -528,6 +526,19 @@ func forwardedSources(flows []*netlink.ConntrackFlow, local []net.IP) map[string
 		}
 	}
 	return sources
+}
+
+// reclassifiedClients returns the LAN clients among the joined and left
+// neighbors: the forwarded sources and, joined, the neighbors the options
+// include by MAC, named clients whether or not conntrack holds a flow from
+// them.
+func reclassifiedClients(joined, left []netlink.Neigh, flows []*netlink.ConntrackFlow, local []net.IP, options *Options) ([]netlink.Neigh, []netlink.Neigh) {
+	sources := forwardedSources(flows, local)
+	notClient := func(neighbor netlink.Neigh) bool { return !sources[string(neighbor.IP.To16())] }
+	notNamedClient := func(neighbor netlink.Neigh) bool {
+		return notClient(neighbor) && !slices.ContainsFunc(options.IncludeMACAddress, func(it net.HardwareAddr) bool { return bytes.Equal(it, neighbor.HardwareAddr) })
+	}
+	return slices.DeleteFunc(joined, notNamedClient), slices.DeleteFunc(left, notClient)
 }
 
 // redirects mirrors the interface and MAC rules for a packet from mac received

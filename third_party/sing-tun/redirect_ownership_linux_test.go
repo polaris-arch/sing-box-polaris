@@ -152,6 +152,37 @@ func TestRedirectForwardedSources(t *testing.T) {
 	}
 }
 
+// A joined neighbor the options include by MAC is a client without a
+// forwarded flow; one they do not name, or a left one, needs a flow.
+func TestRedirectReclassifiedClients(t *testing.T) {
+	a, b, c := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}
+	named := netlink.Neigh{IP: net.ParseIP("10.10.0.10"), HardwareAddr: a}
+	unnamed := netlink.Neigh{IP: net.ParseIP("10.10.0.11"), HardwareAddr: b}
+	left := netlink.Neigh{IP: net.ParseIP("10.10.0.12"), HardwareAddr: c}
+	forwarding := netlink.Neigh{IP: net.ParseIP("10.10.0.13"), HardwareAddr: c}
+	flow := &netlink.ConntrackFlow{}
+	flow.Forward.SrcIP, flow.Forward.DstIP = forwarding.IP, net.ParseIP("203.0.113.10")
+	addresses := func(neighbors []netlink.Neigh) string {
+		return fmt.Sprint(common.Map(neighbors, func(it netlink.Neigh) net.IP { return it.IP }))
+	}
+	for _, test := range []struct {
+		name                string
+		options             *Options
+		wantJoins, wantLeft string
+	}{
+		{"include", &Options{IncludeMACAddress: []net.HardwareAddr{a, c}}, "[10.10.0.10 10.10.0.13]", "[10.10.0.13]"},
+		{"exclude", &Options{ExcludeMACAddress: []net.HardwareAddr{b}}, "[10.10.0.13]", "[10.10.0.13]"},
+	} {
+		joined, left := reclassifiedClients([]netlink.Neigh{named, unnamed, forwarding}, []netlink.Neigh{left, forwarding}, []*netlink.ConntrackFlow{flow}, []net.IP{net.ParseIP("10.10.0.1")}, test.options)
+		if got := addresses(joined); got != test.wantJoins {
+			t.Errorf("%s: joined %s, want %s", test.name, got, test.wantJoins)
+		}
+		if got := addresses(left); got != test.wantLeft {
+			t.Errorf("%s: left %s, want %s", test.name, got, test.wantLeft)
+		}
+	}
+}
+
 func TestRedirectRouteReceiptsDoNotClaimFailedAdd(t *testing.T) {
 	r := &autoRedirect{}
 	route := newRedirectRoute(1001, redirectRouteKey{linkIndex: 7, family: unix.AF_INET})
