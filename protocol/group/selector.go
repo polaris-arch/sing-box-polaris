@@ -35,6 +35,8 @@ var (
 type Selector struct {
 	runtimeAccess sync.Mutex
 	runtimeActive bool
+	// retiredSelection is the selection retained flows were last aligned to.
+	retiredSelection string
 	outbound.Adapter
 	ctx                          context.Context
 	outbound                     adapter.OutboundManager
@@ -277,17 +279,24 @@ func (s *Selector) RuntimeSelectInitial(tag string) bool {
 	return true
 }
 
-// RuntimeInterruptReplaced applies a published replacement's changed selection
-// to flows retained by this retired selector; the replacement's switch decides
-// external flows, as SelectOutbound does. It reports whether flows remain.
+// RuntimeInterruptReplaced applies a published replacement's selection to flows
+// retained by this retired selector when it differs from the selection they were
+// last aligned to; the replacement's switch decides external flows, as
+// SelectOutbound does, so a switch only acts at the selection it governs. It
+// reports whether flows remain.
 func (s *Selector) RuntimeInterruptReplaced(next adapter.Outbound) bool {
 	replacement, ok := next.(*Selector)
 	if !ok || s.ephemeralPoolProbe {
 		return false
 	}
-	previous, selected := s.selectedOutbound(), replacement.selectedOutbound()
-	if previous != nil && selected != nil && previous.Tag() != selected.Tag() {
+	s.runtimeAccess.Lock()
+	defer s.runtimeAccess.Unlock()
+	if s.retiredSelection == "" {
+		s.retiredSelection = s.selectedOutbound().Tag()
+	}
+	if selected := replacement.selectedOutbound().Tag(); selected != s.retiredSelection {
 		s.interruptGroup.Interrupt(replacement.interruptExternalConnections)
+		s.retiredSelection = selected
 	}
 	return s.interruptGroup.Len() > 0
 }
