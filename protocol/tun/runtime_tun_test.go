@@ -1101,11 +1101,12 @@ func TestRuntimeTunRoutesOnlyHoldsNATOnlyForKeptFlows(t *testing.T) {
 }
 
 // runtimeTunReplacerFixture stands in for an nftables auto-redirect that
-// replaces its rules in place.
+// replaces its rules in place. Its replacement fails at the rules, leaving
+// the previous ones, or at the fallback routes, after replacing the rules.
 type runtimeTunReplacerFixture struct {
 	nativeTun.AutoRedirect
 	replaced int
-	fail     bool
+	fail     string
 	previous []*nativeTun.Options
 }
 
@@ -1115,15 +1116,18 @@ func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Option
 
 func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
 	r.replaced++
-	if r.fail {
-		return true, errors.New("rule replacement failure")
+	switch r.fail {
+	case "rules":
+		return false, errors.New("rule replacement failure")
+	case "routes":
+		return true, errors.New("fallback route failure")
 	}
 	return true, nil
 }
 
 func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(map[bool]string{false: "replaced", true: "failed"}[fail], func(t *testing.T) {
+	for _, fail := range []string{"", "rules", "routes"} {
+		t.Run(map[string]string{"": "replaced", "rules": "failed rules", "routes": "failed routes"}[fail], func(t *testing.T) {
 			taken, _ := runtimeTunNATHoldFixture(t)
 			current, device, platform, newOwner := runtimeTunRouteOwners(t)
 			physical := current.activeRuntimePhysical()
@@ -1146,20 +1150,20 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			next.tunOptions.ExcludeMACAddress = []net.HardwareAddr{{2, 0, 0, 0, 0, 0x0a}}
 			transaction = NewRuntimeSetTransaction([]*Inbound{full}, []*Inbound{next})
 			err = transaction.Stage(context.Background())
-			if fail {
+			if fail != "" {
 				if err == nil {
 					t.Fatal("expected rule replacement failure")
 				}
 				// Compensation replaces the rules again with the previous options.
-				replacer.fail = false
+				replacer.fail = ""
 				if err = transaction.Compensate(context.Background()); err != nil || full.activeRuntimePhysical() != physical {
 					t.Fatal("compensation did not return the device:", err)
 				}
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			wantMAC := map[bool]int{false: 1, true: 0}[fail]
-			if replacer.replaced != 1+map[bool]int{false: 0, true: 1}[fail] || physical.inbound.autoRedirect != replacer || len(physical.inbound.tunOptions.ExcludeMACAddress) != wantMAC {
+			wantMAC := map[string]int{"": 1}[fail]
+			if replacer.replaced != 1+map[string]int{"rules": 1, "routes": 1}[fail] || physical.inbound.autoRedirect != replacer || len(physical.inbound.tunOptions.ExcludeMACAddress) != wantMAC {
 				t.Fatalf("rules not replaced in place: replaced=%d excluded=%d", replacer.replaced, len(physical.inbound.tunOptions.ExcludeMACAddress))
 			}
 			if platform.created != 1 || platform.closed != 0 || *taken != 0 || transaction.AffectedSessionsReset() {
@@ -1168,9 +1172,10 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			if applied := device.applied[len(device.applied)-1]; len(applied.ExcludeMACAddress) != wantMAC {
 				t.Fatalf("device routes %+v", applied)
 			}
-			// Only the applied rules reset: a failed replacement left the
-			// previous ones, which compensation compares with themselves.
-			if len(replacer.previous) != 1 || len(replacer.previous[0].ExcludeMACAddress) != 0 {
+			// Only the applied rules reset: failed rules left the previous
+			// ones, which compensation compares with themselves, while rules
+			// replaced before failed routes are those compensation leaves.
+			if len(replacer.previous) != 1 || len(replacer.previous[0].ExcludeMACAddress) != map[string]int{"routes": 1}[fail] {
 				t.Fatalf("resets compared with %d previous options, excluded %v", len(replacer.previous), replacer.previous)
 			}
 		})

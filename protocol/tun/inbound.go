@@ -663,12 +663,15 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 	}
 	t.storeRouteAddressSet(nil, nil)
 	if keep {
-		// A failed replacement leaves the previous rules, which compensation
-		// replaces again with the previous options: they stay current, so it
-		// resets no device.
+		// Rules that fail leave the previous ones, which compensation replaces
+		// again with the previous options: they stay current, so it resets no
+		// device. Rules replaced before a failure are current, and compensation
+		// resets the devices they reclassified.
 		replaced, err := t.autoRedirect.(interface{ ReplaceRules() (bool, error) }).ReplaceRules()
 		if err != nil {
-			t.tunOptions = *redirected
+			if !replaced {
+				t.tunOptions = *redirected
+			}
 			return err
 		}
 		if !replaced {

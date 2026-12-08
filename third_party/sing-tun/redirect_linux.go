@@ -341,23 +341,30 @@ func (r *autoRedirect) UpdateRouteAddressSet() error {
 
 // ReplaceRules rebuilds the firewall rules for the current tun options and
 // keeps the redirect server and its routes, with their flows. It reports
-// false, changing nothing, on the iptables backend.
+// whether the rules follow the current options: false on the iptables
+// backend, changing nothing, and when the new rules fail, leaving the
+// previous ones; true with the error of the fallback routes, which follow
+// the rules.
 func (r *autoRedirect) ReplaceRules() (bool, error) {
 	if !r.useNFTables {
 		return false, nil
 	}
 	addresses, err := r.loadRouteAddressSets()
 	if err != nil {
-		return true, err
+		return false, err
 	}
-	return true, runInNetworkNamespace(r.tunOptions.NetNs, func() error {
-		nftErr := r.nftablesReplaceTable(addresses)
-		var routeErr error
-		if r.tunOptions.AutoRedirectMarkMode {
-			routeErr = r.reconcileTunFallbackRoutes(addresses)
+	var replaced bool
+	err = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+		if err := r.nftablesReplaceTable(addresses); err != nil {
+			return err
 		}
-		return E.Errors(nftErr, routeErr)
+		replaced = true
+		if r.tunOptions.AutoRedirectMarkMode {
+			return r.reconcileTunFallbackRoutes(addresses)
+		}
+		return nil
 	})
+	return replaced, err
 }
 
 // ResetReclassified resets the forwarded flows of the LAN clients that the
