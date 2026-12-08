@@ -54,18 +54,6 @@ func (r *autoRedirect) setupNFTablesWithOwner(addresses routeAddresses, openOwne
 		}
 	}()
 
-	// Refuse unknown same-name tables atomically; never adopt or pre-delete them.
-	table := nft.CreateTable(&nftables.Table{
-		Name:   r.tableName,
-		Family: nftables.TableFamilyINet,
-		Flags:  nftTableFlagOwner,
-	})
-
-	err = r.nftablesCreateAddressSets(nft, table, addresses, false)
-	if err != nil {
-		return err
-	}
-
 	err = r.interfaceFinder.Update()
 	if err != nil {
 		return E.Cause(err, "update interfaces")
@@ -75,6 +63,51 @@ func (r *autoRedirect) setupNFTablesWithOwner(addresses routeAddresses, openOwne
 			return it.Name == "lo" || prefix.Addr().IsGlobalUnicast() || (!r.fibAddrType && prefix.Addr().IsLinkLocalUnicast())
 		})
 	})
+	err = r.nftablesCreateTable(nft, addresses)
+	if err != nil {
+		return err
+	}
+
+	err = r.commitNFTables(nft)
+	if err != nil {
+		return err
+	}
+	// External fw4 side effects must not precede the atomic table commit.
+	err = r.configureOpenWRTFirewall4(nft, false)
+	if err != nil {
+		return E.Cause(err, "configure openwrt firewall4")
+	}
+	if r.tunOptions.NetNs == "" {
+		r.startDockerFirewallMonitor()
+		err = r.configureDockerFirewall(false)
+		if err != nil && r.logger != nil {
+			r.logger.Warn("configure docker firewall: ", err)
+		}
+	}
+
+	r.registerNetworkCallback(func() {
+		updateErr := runInNetworkNamespace(r.tunOptions.NetNs, r.updateNetworkAddresses)
+		if updateErr != nil {
+			r.logger.Error(updateErr)
+		}
+	})
+	return nil
+}
+
+// nftablesCreateTable queues the whole table with the cached local addresses.
+func (r *autoRedirect) nftablesCreateTable(nft *nftables.Conn, addresses routeAddresses) error {
+	// Refuse unknown same-name tables atomically; never adopt or pre-delete them.
+	table := nft.CreateTable(&nftables.Table{
+		Name:   r.tableName,
+		Family: nftables.TableFamilyINet,
+		Flags:  nftTableFlagOwner,
+	})
+
+	err := r.nftablesCreateAddressSets(nft, table, addresses, false)
+	if err != nil {
+		return err
+	}
+
 	err = r.nftablesCreateLocalAddressSets(nft, table, r.localAddresses, nil)
 	if err != nil {
 		return E.Cause(err, "create local address sets")
@@ -362,29 +395,6 @@ func (r *autoRedirect) setupNFTablesWithOwner(addresses routeAddresses, openOwne
 		})
 	}
 
-	err = r.commitNFTables(nft)
-	if err != nil {
-		return err
-	}
-	// External fw4 side effects must not precede the atomic table commit.
-	err = r.configureOpenWRTFirewall4(nft, false)
-	if err != nil {
-		return E.Cause(err, "configure openwrt firewall4")
-	}
-	if r.tunOptions.NetNs == "" {
-		r.startDockerFirewallMonitor()
-		err = r.configureDockerFirewall(false)
-		if err != nil && r.logger != nil {
-			r.logger.Warn("configure docker firewall: ", err)
-		}
-	}
-
-	r.registerNetworkCallback(func() {
-		updateErr := runInNetworkNamespace(r.tunOptions.NetNs, r.updateNetworkAddresses)
-		if updateErr != nil {
-			r.logger.Error(updateErr)
-		}
-	})
 	return nil
 }
 
@@ -484,6 +494,23 @@ func (r *autoRedirect) nftablesUpdateRouteAddressSet(addresses routeAddresses) e
 		return r.stopNFTablesOwnerLocked(E.Cause(err, "update route address sets"))
 	}
 	return nil
+}
+
+// nftablesReplaceTable swaps the table in one transaction, so packets never
+// see it missing; a rejected transaction leaves the previous table in place.
+func (r *autoRedirect) nftablesReplaceTable(addresses routeAddresses) error {
+	r.nftAccess.Lock()
+	defer r.nftAccess.Unlock()
+	nft := r.nftConn
+	if r.nftClosed || nft == nil {
+		return E.New("nftables owner is closed")
+	}
+	nft.DelTable(&nftables.Table{Name: r.tableName, Family: nftables.TableFamilyINet})
+	err := r.nftablesCreateTable(nft, addresses)
+	if err != nil {
+		return r.stopNFTablesOwnerLocked(E.Cause(err, "replace nftables table"))
+	}
+	return nft.Flush()
 }
 
 func (r *autoRedirect) stopNFTablesOwnerLocked(err error) error {

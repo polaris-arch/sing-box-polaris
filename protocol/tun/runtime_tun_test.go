@@ -1095,3 +1095,70 @@ func TestRuntimeTunRoutesOnlyHoldsNATOnlyForKeptFlows(t *testing.T) {
 		})
 	}
 }
+
+// runtimeTunReplacerFixture stands in for an nftables auto-redirect that
+// replaces its rules in place.
+type runtimeTunReplacerFixture struct {
+	nativeTun.AutoRedirect
+	replaced int
+	fail     bool
+}
+
+func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
+	r.replaced++
+	if r.fail {
+		return true, errors.New("rule replacement failure")
+	}
+	return true, nil
+}
+
+func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "replaced", true: "failed"}[fail], func(t *testing.T) {
+			taken, _ := runtimeTunNATHoldFixture(t)
+			current, device, platform, newOwner := runtimeTunRouteOwners(t)
+			physical := current.activeRuntimePhysical()
+			full, _ := newOwner(true)
+			transaction := NewRuntimeSetTransaction([]*Inbound{current}, []*Inbound{full})
+			if err := transaction.Stage(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			publication, err := transaction.PreparePublication()
+			if err != nil {
+				t.Fatal(err)
+			}
+			publication.Publish()
+			// Both full owners use the nftables backend.
+			replacer := &runtimeTunReplacerFixture{AutoRedirect: physical.inbound.autoRedirect, fail: fail}
+			physical.inbound.autoRedirect = replacer
+			physical.inbound.usePlatformAutoRedirect, full.usePlatformAutoRedirect = false, false
+			next, _ := newOwner(true)
+			next.usePlatformAutoRedirect = false
+			next.tunOptions.ExcludeMACAddress = []net.HardwareAddr{{2, 0, 0, 0, 0, 0x0a}}
+			transaction = NewRuntimeSetTransaction([]*Inbound{full}, []*Inbound{next})
+			err = transaction.Stage(context.Background())
+			if fail {
+				if err == nil {
+					t.Fatal("expected rule replacement failure")
+				}
+				// Compensation replaces the rules again with the previous options.
+				replacer.fail = false
+				if err = transaction.Compensate(context.Background()); err != nil || full.activeRuntimePhysical() != physical {
+					t.Fatal("compensation did not return the device:", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			wantMAC := map[bool]int{false: 1, true: 0}[fail]
+			if replacer.replaced != 1+map[bool]int{false: 0, true: 1}[fail] || physical.inbound.autoRedirect != replacer || len(physical.inbound.tunOptions.ExcludeMACAddress) != wantMAC {
+				t.Fatalf("rules not replaced in place: replaced=%d excluded=%d", replacer.replaced, len(physical.inbound.tunOptions.ExcludeMACAddress))
+			}
+			if platform.created != 1 || platform.closed != 0 || *taken != 0 || transaction.AffectedSessionsReset() {
+				t.Fatalf("auto-redirect rebuilt: created=%d closed=%d hold=%d", platform.created, platform.closed, *taken)
+			}
+			if applied := device.applied[len(device.applied)-1]; len(applied.ExcludeMACAddress) != wantMAC {
+				t.Fatalf("device routes %+v", applied)
+			}
+		})
+	}
+}

@@ -4,8 +4,10 @@ package tun
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -242,5 +244,51 @@ func TestNFTOwnerSuccessfulSetupUpdateAndFailedUpdate(t *testing.T) {
 				t.Fatal("closed owner sent again")
 			}
 		})
+	}
+}
+
+func TestNFTOwnerReplacesTableInOneBatch(t *testing.T) {
+	newTable := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWTABLE)
+	delTable := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_DELTABLE)
+	var batches [][]uint16
+	failBatch := false
+	nft, err := nftables.New(nftables.AsLasting(), nftables.WithTestDial(func(messages []netlink.Message) ([]netlink.Message, error) {
+		if len(messages) == 1 && uint16(messages[0].Header.Type) == unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETTABLE {
+			return nil, syscall.ENOENT // no fw4
+		}
+		if len(messages) == 0 {
+			return nil, nil
+		}
+		var types []uint16
+		for _, msg := range messages {
+			types = append(types, uint16(msg.Header.Type))
+		}
+		batches = append(batches, types)
+		if failBatch {
+			return nil, syscall.EPERM
+		}
+		return []netlink.Message{{Header: netlink.Header{Type: netlink.Error}, Data: []byte{0, 0, 0, 0}}}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finder := &ownerTestFinder{interfaces: []control.Interface{{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}}}
+	r := &autoRedirect{tableName: "test-owner", customRedirectPort: 1234, enableIPv4: true, tunOptions: &Options{Name: "tun-test", NetNs: "synthetic"}, interfaceFinder: finder, logger: logger.NOP()}
+	if err = r.setupNFTablesWithOwner(routeAddresses{}, func() (*nftables.Conn, error) { return nft, nil }); err != nil {
+		t.Fatal(err)
+	}
+	created := batches[len(batches)-1]
+	finder.update = func() error { t.Error("replacement queried interfaces"); return nil }
+	for _, fail := range []bool{false, true} {
+		batches, failBatch = nil, fail
+		r.tunOptions.ExcludeMACAddress = []net.HardwareAddr{{2, 0, 0, 0, 0, 0x0a}}
+		err = r.nftablesReplaceTable(routeAddresses{})
+		if fail != (err != nil) || r.nftConn != nft || r.nftClosed {
+			t.Fatalf("fail=%v: replacement lost the owner: %v", fail, err)
+		}
+		// One transaction deletes the table and creates the replacement.
+		if len(batches) != 1 || slices.Index(batches[0], delTable) < 0 || slices.Index(batches[0], newTable) < slices.Index(batches[0], delTable) || len(batches[0]) <= len(created) {
+			t.Fatalf("fail=%v: replacement batches %v", fail, batches)
+		}
 	}
 }

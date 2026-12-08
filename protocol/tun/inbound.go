@@ -609,7 +609,7 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 // routes, rules, auto-redirect and its exclusion filter. The interface, its
 // addresses and stack stay in place.
 func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) error {
-	if t.autoRedirect != nil {
+	closeAutoRedirect := func() error {
 		// Local redirected flows survive while their NAT does: hold it until the
 		// last flow the closing redirect server keeps ends. Platform
 		// auto-redirect keeps none and resets them.
@@ -624,6 +624,13 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 			// The failed cleanup stays device cleanup debt; compensation
 			// rebuilds the previous auto-redirect on a new instance.
 			scope.Add(t.autoRedirectClose)
+			return err
+		}
+		return nil
+	}
+	keep := t.autoRedirect != nil && t.keepsAutoRedirect(source)
+	if t.autoRedirect != nil && !keep {
+		if err := closeAutoRedirect(); err != nil {
 			return err
 		}
 	}
@@ -645,10 +652,28 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 		return nil
 	}
 	t.storeRouteAddressSet(nil, nil)
+	if keep {
+		// A failed replacement leaves the previous rules, which compensation
+		// replaces again with the previous options.
+		if replaced, err := t.autoRedirect.(interface{ ReplaceRules() (bool, error) }).ReplaceRules(); replaced || err != nil {
+			return err
+		}
+		if err := closeAutoRedirect(); err != nil {
+			return err
+		}
+	}
 	if err := t.newAutoRedirect(scope); err != nil {
 		return err
 	}
 	return t.autoRedirect.Start()
+}
+
+// keepsAutoRedirect reports whether moving from t's routing policy to
+// source's keeps the running auto-redirect: its redirect server and routes
+// stay, and only its rules are replaced.
+func (t *Inbound) keepsAutoRedirect(source *Inbound) bool {
+	return t.enableAutoRedirect && source.enableAutoRedirect && !t.usePlatformAutoRedirect && !source.usePlatformAutoRedirect &&
+		t.disableNFTables == source.disableNFTables && t.tunOptions.AutoRedirectMarkMode == source.tunOptions.AutoRedirectMarkMode
 }
 
 var holdNATHooks = tun.HoldNATHooks

@@ -166,7 +166,7 @@ func (t *RuntimeSetTransaction) AffectedSessionsReset() bool {
 		// A handover keeps the stack's flows and local redirected flows; closing
 		// the previous auto-redirect resets its forwarded ones (all of them on
 		// platform auto-redirect).
-		return t.previous[0].enableAutoRedirect
+		return t.previous[0].enableAutoRedirect && !t.previous[0].keepsAutoRedirect(t.next[0])
 	}
 	return len(t.attempted) != 0
 }
