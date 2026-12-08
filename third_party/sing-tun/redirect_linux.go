@@ -3,6 +3,7 @@ package tun
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"net"
@@ -363,8 +364,8 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // redirected: an established flow keeps the verdict of its first packet. It
 // closes their redirected connections and deletes the conntrack entries from
 // or to them, so their next packets meet the current rules as new flows; the
-// joined address sets reset the flows a server resumes towards the newly
-// redirected ones. Failures are only logged: the rules are already in place.
+// joined flow sets reset the flows of the newly redirected ones that a server
+// resumes. Failures are only logged: the rules are already in place.
 func (r *autoRedirect) ResetReclassified(previous *Options) {
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
@@ -372,7 +373,9 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			return E.Cause(err, "list links")
 		}
 		var neighbors []netlink.Neigh
+		linkNames := make(map[int]string)
 		for _, link := range links {
+			linkNames[link.Attrs().Index] = link.Attrs().Name
 			// Only Ethernet devices carry the source MAC the rules match: the
 			// tun and loopback devices are left out.
 			if link.Attrs().EncapType != "ether" {
@@ -384,7 +387,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			neighbors = append(neighbors, linkNeighbors...)
 		}
-		changed, joined := reclassifiedNeighbors(neighbors, previous, r.tunOptions)
+		changed, joined := reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
 		if len(changed) == 0 {
 			return nil
 		}
@@ -412,8 +415,8 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 		}
 		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
 		if r.useNFTables && len(joined) > 0 {
-			if addErr := r.nftablesAddJoinedAddresses(joined); addErr != nil {
-				err = E.Cause(addErr, "add joined addresses")
+			if addErr := r.nftablesAddJoinedFlows(joinedFlowKeys(flows, joined)); addErr != nil {
+				err = E.Cause(addErr, "add joined flows")
 			}
 		}
 		r.redirectServer.closeConnectionsFrom(changed)
@@ -430,16 +433,18 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 	}
 }
 
-// reclassifiedNeighbors returns the addresses of the neighbors whose MAC next
-// redirects differently from previous, and of those next newly redirects.
-// Incomplete neighbors have no MAC.
-func reclassifiedNeighbors(neighbors []netlink.Neigh, previous, next *Options) (changed, joined []net.IP) {
+// reclassifiedNeighbors returns the addresses of the neighbors whose packets,
+// received on their link in linkNames, next redirects differently from
+// previous, and of those next newly redirects. Incomplete neighbors have no
+// MAC.
+func reclassifiedNeighbors(neighbors []netlink.Neigh, linkNames map[int]string, previous, next *Options) (changed, joined []net.IP) {
 	for _, neighbor := range neighbors {
 		if len(neighbor.HardwareAddr) == 0 {
 			continue
 		}
-		redirected := redirectsMAC(next, neighbor.HardwareAddr)
-		if redirectsMAC(previous, neighbor.HardwareAddr) != redirected {
+		link := linkNames[neighbor.LinkIndex]
+		redirected := redirects(next, link, neighbor.HardwareAddr)
+		if redirects(previous, link, neighbor.HardwareAddr) != redirected {
 			changed = append(changed, neighbor.IP)
 			if redirected {
 				joined = append(joined, neighbor.IP)
@@ -447,6 +452,48 @@ func reclassifiedNeighbors(neighbors []netlink.Neigh, previous, next *Options) (
 		}
 	}
 	return
+}
+
+// joinedFlowKeys returns the joined flow set keys, IPv4 and IPv6, of the TCP
+// and UDP flows from or to the joined addresses: the packets a server sends
+// to the device on each, protocol . server address . server port . device
+// address . device port, every field padded to 4 bytes.
+func joinedFlowKeys(flows []*netlink.ConntrackFlow, joined []net.IP) (keys4, keys6 [][]byte) {
+	for _, flow := range flows {
+		tuple := flow.Forward
+		if tuple.Protocol != unix.IPPROTO_TCP && tuple.Protocol != unix.IPPROTO_UDP {
+			continue
+		}
+		for _, device := range joined {
+			var key []byte
+			if device.Equal(tuple.SrcIP) {
+				key = joinedFlowKey(tuple.Protocol, tuple.DstIP, tuple.DstPort, tuple.SrcIP, tuple.SrcPort)
+			} else if device.Equal(tuple.DstIP) {
+				key = joinedFlowKey(tuple.Protocol, tuple.SrcIP, tuple.SrcPort, tuple.DstIP, tuple.DstPort)
+			} else {
+				continue
+			}
+			if tuple.SrcIP.To4() != nil {
+				keys4 = append(keys4, key)
+			} else {
+				keys6 = append(keys6, key)
+			}
+		}
+	}
+	return
+}
+
+func joinedFlowKey(protocol uint8, server net.IP, serverPort uint16, device net.IP, devicePort uint16) []byte {
+	address := func(it net.IP) []byte {
+		if it4 := it.To4(); it4 != nil {
+			return it4
+		}
+		return it.To16()
+	}
+	key := append([]byte{protocol, 0, 0, 0}, address(server)...)
+	key = append(binary.BigEndian.AppendUint16(key, serverPort), 0, 0)
+	key = append(key, address(device)...)
+	return append(binary.BigEndian.AppendUint16(key, devicePort), 0, 0)
 }
 
 // forwardedSources returns, in their 16-byte form, the sources of the flows
@@ -465,11 +512,13 @@ func forwardedSources(flows []*netlink.ConntrackFlow, local []net.IP) map[string
 	return sources
 }
 
-// redirectsMAC mirrors the include_mac_address and exclude_mac_address rules;
-// nil options redirect nothing.
-func redirectsMAC(options *Options, mac net.HardwareAddr) bool {
+// redirects mirrors the interface and MAC rules for a packet from mac received
+// on link; nil options redirect nothing.
+func redirects(options *Options, link string, mac net.HardwareAddr) bool {
 	matches := func(it net.HardwareAddr) bool { return bytes.Equal(it, mac) }
-	return options != nil && (len(options.IncludeMACAddress) == 0 || slices.ContainsFunc(options.IncludeMACAddress, matches)) &&
+	return options != nil && (len(options.IncludeInterface) == 0 || slices.Contains(options.IncludeInterface, link)) &&
+		!slices.Contains(options.ExcludeInterface, link) &&
+		(len(options.IncludeMACAddress) == 0 || slices.ContainsFunc(options.IncludeMACAddress, matches)) &&
 		!slices.ContainsFunc(options.ExcludeMACAddress, matches)
 }
 

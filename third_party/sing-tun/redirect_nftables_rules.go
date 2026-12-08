@@ -1290,15 +1290,15 @@ func (r *autoRedirect) nftablesCreateTCPReset(nft *nftables.Conn, table *nftable
 	})
 }
 
-// nftablesCreateJoinedReset resets the forwarded flows that a server starts
-// towards a joined address, that of a neighbor the rules newly redirect.
+// nftablesCreateJoinedReset resets the forwarded flows that a server resumes
+// towards a neighbor the rules newly redirect, those in the joined flow sets.
 // Deleting the entry of a flow whose server keeps sending lets the next server
 // packet start a reverse entry, which the rules never redirect. For TCP picked
 // up mid-stream, its first packet marks the entry and still reaches the device;
 // every later packet, the answer of the device included, is rejected with a
 // reset to its sender, so both ends close and the device reconnects through the
-// rules. A new UDP flow is dropped, so the next packet of the device starts its
-// own entry and meets the rules.
+// rules. A resumed UDP flow is dropped, so the next packet of the device starts
+// its own entry and meets the rules. New flows to the device keep their path.
 func (r *autoRedirect) nftablesCreateJoinedReset(nft *nftables.Conn, table *nftables.Table, chain *nftables.Chain) error {
 	nft.AddRule(&nftables.Rule{
 		Table: table,
@@ -1316,7 +1316,7 @@ func (r *autoRedirect) nftablesCreateJoinedReset(nft *nftables.Conn, table *nfta
 		if family == nftables.TableFamilyIPv4 && !r.enableIPv4 || family == nftables.TableFamilyIPv6 && !r.enableIPv6 {
 			continue
 		}
-		set := nftablesJoinedAddressSet(table, family)
+		set := nftablesJoinedFlowSet(table, family)
 		err := nft.AddSet(set, nil)
 		if err != nil {
 			return err
@@ -1339,32 +1339,53 @@ func (r *autoRedirect) nftablesCreateJoinedReset(nft *nftables.Conn, table *nfta
 	return nil
 }
 
-// nftablesJoinedAddressSet is the set of family holding the joined addresses,
+// nftablesJoinedFlowSet is the set of family holding the joined flow keys,
+// protocol . server address . server port . device address . device port,
 // written by ResetReclassified and emptied by each table replacement.
-func nftablesJoinedAddressSet(table *nftables.Table, family nftables.TableFamily) *nftables.Set {
+func nftablesJoinedFlowSet(table *nftables.Table, family nftables.TableFamily) *nftables.Set {
 	if family == nftables.TableFamilyIPv4 {
-		return &nftables.Set{Table: table, ID: 9, Name: "inet4_joined_address_set", KeyType: nftables.TypeIPAddr}
+		return &nftables.Set{
+			Table: table, ID: 9, Name: "inet4_joined_flow_set", Concatenation: true,
+			KeyType: nftables.MustConcatSetType(nftables.TypeInetProto, nftables.TypeIPAddr, nftables.TypeInetService, nftables.TypeIPAddr, nftables.TypeInetService),
+		}
 	}
-	return &nftables.Set{Table: table, ID: 10, Name: "inet6_joined_address_set", KeyType: nftables.TypeIP6Addr}
+	return &nftables.Set{
+		Table: table, ID: 10, Name: "inet6_joined_flow_set", Concatenation: true,
+		KeyType: nftables.MustConcatSetType(nftables.TypeInetProto, nftables.TypeIP6Addr, nftables.TypeInetService, nftables.TypeIP6Addr, nftables.TypeInetService),
+	}
 }
 
-// nftablesJoinedPickup matches a packet of protocol to an address in set that
-// starts a conntrack entry, for TCP only one without SYN: conntrack picked its
-// flow up mid-stream.
+// nftablesJoinedPickup matches a packet of protocol in set that starts a
+// conntrack entry, for TCP only one without SYN: conntrack picked its flow up
+// mid-stream. The key fills the 32-bit registers from 8, each field padded.
 func nftablesJoinedPickup(set *nftables.Set, family nftables.TableFamily, protocol byte) []expr.Any {
-	exprs := append(nftablesCreateDestinationIPSetExprs(set.ID, set.Name, family, false),
+	exprs := []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{byte(family)}},
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{protocol}},
 		&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
 		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW), Xor: make([]byte, 4)},
 		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
-	)
-	if protocol != unix.IPPROTO_TCP {
-		return exprs
 	}
+	if protocol == unix.IPPROTO_TCP {
+		exprs = append(exprs,
+			&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{0x02}, Xor: []byte{0}},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
+		)
+	}
+	source, length := uint32(12), uint32(4)
+	if family == nftables.TableFamilyIPv6 {
+		source, length = 8, 16
+	}
+	words := length / 4
 	return append(exprs,
-		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
-		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{0x02}, Xor: []byte{0}},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 8},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 9, Base: expr.PayloadBaseNetworkHeader, Offset: source, Len: length},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 9 + words, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 10 + words, Base: expr.PayloadBaseNetworkHeader, Offset: source + length, Len: length},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 10 + 2*words, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Lookup{SourceRegister: 8, SetID: set.ID, SetName: set.Name},
 	)
 }

@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -518,30 +517,23 @@ func (r *autoRedirect) nftablesReplaceTable(addresses routeAddresses) error {
 	return nft.Flush()
 }
 
-// nftablesAddJoinedAddresses adds addresses to the joined address sets.
-func (r *autoRedirect) nftablesAddJoinedAddresses(addresses []net.IP) error {
+// nftablesAddJoinedFlows adds the IPv4 and IPv6 keys to the joined flow sets.
+func (r *autoRedirect) nftablesAddJoinedFlows(keys4, keys6 [][]byte) error {
 	r.nftAccess.Lock()
 	defer r.nftAccess.Unlock()
 	nft := r.nftConn
 	if r.nftClosed || nft == nil {
 		return E.New("nftables owner is closed")
 	}
-	var elements4, elements6 []nftables.SetElement
-	for _, address := range addresses {
-		if address4 := address.To4(); address4 != nil {
-			elements4 = append(elements4, nftables.SetElement{Key: address4})
-		} else {
-			elements6 = append(elements6, nftables.SetElement{Key: address})
-		}
-	}
 	table := &nftables.Table{Name: r.tableName, Family: nftables.TableFamilyINet}
 	for _, it := range []struct {
-		enabled  bool
-		family   nftables.TableFamily
-		elements []nftables.SetElement
-	}{{r.enableIPv4, nftables.TableFamilyIPv4, elements4}, {r.enableIPv6, nftables.TableFamilyIPv6, elements6}} {
-		if it.enabled && len(it.elements) > 0 {
-			err := nft.SetAddElements(nftablesJoinedAddressSet(table, it.family), it.elements)
+		enabled bool
+		family  nftables.TableFamily
+		keys    [][]byte
+	}{{r.enableIPv4, nftables.TableFamilyIPv4, keys4}, {r.enableIPv6, nftables.TableFamilyIPv6, keys6}} {
+		if it.enabled && len(it.keys) > 0 {
+			elements := common.Map(it.keys, func(key []byte) nftables.SetElement { return nftables.SetElement{Key: key} })
+			err := nft.SetAddElements(nftablesJoinedFlowSet(table, it.family), elements)
 			if err != nil {
 				return err
 			}

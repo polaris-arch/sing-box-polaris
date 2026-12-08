@@ -294,7 +294,7 @@ func TestNFTOwnerReplacesTableInOneBatch(t *testing.T) {
 	}
 }
 
-func TestNFTJoinedAddressSets(t *testing.T) {
+func TestNFTJoinedFlowSets(t *testing.T) {
 	newSet := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSET)
 	newSetElement := uint16(unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_NEWSETELEM)
 	setName := func(msg netlink.Message, nameType uint16) string {
@@ -336,12 +336,12 @@ func TestNFTJoinedAddressSets(t *testing.T) {
 			t.Fatal(err)
 		}
 		written = nil
-		if err = r.nftablesAddJoinedAddresses([]net.IP{net.ParseIP("10.10.0.10"), net.ParseIP("fe80::a")}); err != nil {
+		if err = r.nftablesAddJoinedFlows([][]byte{make([]byte, 20)}, [][]byte{make([]byte, 44)}); err != nil {
 			t.Fatal(err)
 		}
-		want := "[inet4_joined_address_set]"
+		want := "[inet4_joined_flow_set]"
 		if enableIPv6 {
-			want = "[inet4_joined_address_set inet6_joined_address_set]"
+			want = "[inet4_joined_flow_set inet6_joined_flow_set]"
 		}
 		if got := fmt.Sprint(created); got != want {
 			t.Errorf("ipv6=%v: created %s, want %s", enableIPv6, got, want)

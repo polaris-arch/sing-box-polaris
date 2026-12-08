@@ -84,26 +84,49 @@ func TestNFTJoinedPickup(t *testing.T) {
 		name           string
 		offset, length uint32
 	}{
-		{nftables.TableFamilyIPv4, "inet4_joined_address_set", 16, 4},
-		{nftables.TableFamilyIPv6, "inet6_joined_address_set", 24, 16},
+		{nftables.TableFamilyIPv4, "inet4_joined_flow_set", 12, 4},
+		{nftables.TableFamilyIPv6, "inet6_joined_flow_set", 8, 16},
 	} {
-		set := nftablesJoinedAddressSet(&nftables.Table{}, test.family)
+		set := nftablesJoinedFlowSet(&nftables.Table{}, test.family)
 		exprs := nftablesJoinedPickup(set, test.family, unix.IPPROTO_TCP)
-		family, destination, lookup := exprs[1].(*expr.Cmp), exprs[2].(*expr.Payload), exprs[3].(*expr.Lookup)
-		if family.Data[0] != byte(test.family) || destination.Base != expr.PayloadBaseNetworkHeader || destination.Offset != test.offset || destination.Len != test.length || lookup.SetName != test.name || lookup.SetID != set.ID || lookup.Invert {
-			t.Fatalf("%s: family %v destination %+v lookup %+v", test.name, family.Data, destination, lookup)
+		family, protocol, state, stateNew := exprs[1].(*expr.Cmp), exprs[3].(*expr.Cmp), exprs[5].(*expr.Bitwise), exprs[6].(*expr.Cmp)
+		if family.Data[0] != byte(test.family) || protocol.Data[0] != unix.IPPROTO_TCP || binaryutil.NativeEndian.Uint32(state.Mask) != expr.CtStateBitNEW || stateNew.Op != expr.CmpOpNeq {
+			t.Fatalf("%s: family %v protocol %v state %+v %+v", test.name, family.Data, protocol.Data, state, stateNew)
 		}
-		protocol, state, stateNew := exprs[5].(*expr.Cmp), exprs[7].(*expr.Bitwise), exprs[8].(*expr.Cmp)
-		if protocol.Data[0] != unix.IPPROTO_TCP || binaryutil.NativeEndian.Uint32(state.Mask) != expr.CtStateBitNEW || stateNew.Op != expr.CmpOpNeq {
-			t.Fatalf("%s: protocol %v state %+v %+v", test.name, protocol.Data, state, stateNew)
-		}
-		flags, syn, withoutSYN := exprs[9].(*expr.Payload), exprs[10].(*expr.Bitwise), exprs[11].(*expr.Cmp)
+		flags, syn, withoutSYN := exprs[7].(*expr.Payload), exprs[8].(*expr.Bitwise), exprs[9].(*expr.Cmp)
 		if flags.Base != expr.PayloadBaseTransportHeader || flags.Offset != 13 || syn.Mask[0] != 0x02 || withoutSYN.Op != expr.CmpOpEq || withoutSYN.Data[0] != 0 {
 			t.Fatalf("%s: flags %+v %+v %+v", test.name, flags, syn, withoutSYN)
 		}
+		// The key: protocol . source . source port . destination . destination
+		// port, from the server to the device, filling the registers from 8
+		// up to the key length.
+		key := exprs[len(exprs)-6:]
+		meta, lookup := key[0].(*expr.Meta), key[5].(*expr.Lookup)
+		if meta.Key != expr.MetaKeyL4PROTO || meta.Register != 8 || lookup.SourceRegister != 8 || lookup.SetName != test.name || lookup.SetID != set.ID || lookup.Invert {
+			t.Fatalf("%s: protocol %+v lookup %+v", test.name, meta, lookup)
+		}
+		register := uint32(9)
+		for i, want := range []struct {
+			base           expr.PayloadBase
+			offset, length uint32
+		}{
+			{expr.PayloadBaseNetworkHeader, test.offset, test.length},
+			{expr.PayloadBaseTransportHeader, 0, 2},
+			{expr.PayloadBaseNetworkHeader, test.offset + test.length, test.length},
+			{expr.PayloadBaseTransportHeader, 2, 2},
+		} {
+			field := key[1+i].(*expr.Payload)
+			if field.DestRegister != register || field.Base != want.base || field.Offset != want.offset || field.Len != want.length {
+				t.Fatalf("%s: field %d %+v, register %d", test.name, i, field, register)
+			}
+			register += (want.length + 3) / 4
+		}
+		if (register-8)*4 != set.KeyType.Bytes || !set.Concatenation {
+			t.Fatalf("%s: key fills %d registers, set key %d bytes", test.name, register-8, set.KeyType.Bytes)
+		}
 		// Any new UDP flow: no flags to tell a resumed one.
 		exprs = nftablesJoinedPickup(set, test.family, unix.IPPROTO_UDP)
-		if protocol = exprs[5].(*expr.Cmp); len(exprs) != 9 || protocol.Data[0] != unix.IPPROTO_UDP {
+		if protocol = exprs[3].(*expr.Cmp); len(exprs) != 13 || protocol.Data[0] != unix.IPPROTO_UDP {
 			t.Fatalf("%s: udp %d exprs, protocol %v", test.name, len(exprs), protocol.Data)
 		}
 	}

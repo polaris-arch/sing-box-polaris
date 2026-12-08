@@ -16,14 +16,17 @@ import (
 func TestRedirectReclassifiedNeighbors(t *testing.T) {
 	a, b, c := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}
 	neighbors := []netlink.Neigh{
-		{IP: net.ParseIP("10.10.0.10"), HardwareAddr: a},
-		{IP: net.ParseIP("fe80::a"), HardwareAddr: a},
-		{IP: net.ParseIP("10.10.0.11"), HardwareAddr: b},
-		{IP: net.ParseIP("10.10.0.12"), HardwareAddr: c},
-		{IP: net.ParseIP("10.10.0.13")}, // no link-layer address
+		{LinkIndex: 3, IP: net.ParseIP("10.10.0.10"), HardwareAddr: a},
+		{LinkIndex: 3, IP: net.ParseIP("fe80::a"), HardwareAddr: a},
+		{LinkIndex: 3, IP: net.ParseIP("10.10.0.11"), HardwareAddr: b},
+		{LinkIndex: 4, IP: net.ParseIP("10.10.0.12"), HardwareAddr: c},
+		{LinkIndex: 3, IP: net.ParseIP("10.10.0.13")}, // no link-layer address
 	}
+	links := map[int]string{3: "lan0", 4: "lan1"}
 	include := func(macs ...net.HardwareAddr) *Options { return &Options{IncludeMACAddress: macs} }
 	exclude := func(macs ...net.HardwareAddr) *Options { return &Options{ExcludeMACAddress: macs} }
+	// The forwarding-off form captures only local ingress.
+	local := func(options *Options) *Options { options.IncludeInterface = []string{"lo"}; return options }
 	for _, test := range []struct {
 		name                 string
 		previous, next       *Options
@@ -38,8 +41,12 @@ func TestRedirectReclassifiedNeighbors(t *testing.T) {
 		{"degraded to all", nil, &Options{}, "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]", "[10.10.0.10 fe80::a 10.10.0.11 10.10.0.12]"},
 		{"unchanged", include(a), include(a), "[]", "[]"},
 		{"unchanged exclude", exclude(b), exclude(b), "[]", "[]"},
+		{"include to local ingress", include(a), local(include(a)), "[10.10.0.10 fe80::a]", "[]"},
+		{"local ingress to include", local(include(a)), include(a), "[10.10.0.10 fe80::a]", "[10.10.0.10 fe80::a]"},
+		{"exclude to local ingress", exclude(a), local(exclude(a)), "[10.10.0.11 10.10.0.12]", "[]"},
+		{"exclude an interface", exclude(a), &Options{ExcludeMACAddress: []net.HardwareAddr{a}, ExcludeInterface: []string{"lan1"}}, "[10.10.0.12]", "[]"},
 	} {
-		changed, joined := reclassifiedNeighbors(neighbors, test.previous, test.next)
+		changed, joined := reclassifiedNeighbors(neighbors, links, test.previous, test.next)
 		if got := fmt.Sprint(changed); got != test.wantReset {
 			t.Errorf("%s: reset %s, want %s", test.name, got, test.wantReset)
 		}
@@ -66,6 +73,40 @@ func TestRedirectReclassifiedFlows(t *testing.T) {
 		if got := filter.MatchConntrackFlow(flow); got != test.want {
 			t.Errorf("%s->%s: matched %v, want %v", test.source, test.destination, got, test.want)
 		}
+	}
+}
+
+func TestRedirectJoinedFlowKeys(t *testing.T) {
+	// 10.10.0.10 and fe80::a join; 10.10.0.11 keeps its verdict.
+	joined := []net.IP{net.IPv4(10, 10, 0, 10).To4(), net.ParseIP("fe80::a")}
+	var flows []*netlink.ConntrackFlow
+	for _, it := range []struct {
+		protocol            uint8
+		source, destination string
+		sourcePort, dstPort uint16
+	}{
+		{unix.IPPROTO_TCP, "10.10.0.10", "203.0.113.10", 40000, 7001}, // from the device
+		{unix.IPPROTO_UDP, "203.0.113.10", "10.10.0.10", 7002, 40001}, // resumed by its server
+		{unix.IPPROTO_UDP, "fe80::a", "2001:db8::10", 40002, 53},
+		{unix.IPPROTO_TCP, "10.10.0.11", "203.0.113.10", 40003, 7001}, // unchanged device
+		{unix.IPPROTO_ICMP, "10.10.0.10", "203.0.113.10", 0, 0},
+	} {
+		flow := &netlink.ConntrackFlow{}
+		flow.Forward.Protocol, flow.Forward.SrcIP, flow.Forward.DstIP = it.protocol, net.ParseIP(it.source), net.ParseIP(it.destination)
+		flow.Forward.SrcPort, flow.Forward.DstPort = it.sourcePort, it.dstPort
+		flows = append(flows, flow)
+	}
+	keys4, keys6 := joinedFlowKeys(flows, joined)
+	// protocol . server address . server port . device address . device port
+	want4 := "[" +
+		"[6 0 0 0 203 0 113 10 27 89 0 0 10 10 0 10 156 64 0 0] " +
+		"[17 0 0 0 203 0 113 10 27 90 0 0 10 10 0 10 156 65 0 0]]"
+	want6 := "[[17 0 0 0 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 16 0 53 0 0 254 128 0 0 0 0 0 0 0 0 0 0 0 0 0 10 156 66 0 0]]"
+	if got := fmt.Sprint(keys4); got != want4 {
+		t.Errorf("IPv4 keys %s, want %s", got, want4)
+	}
+	if got := fmt.Sprint(keys6); got != want6 {
+		t.Errorf("IPv6 keys %s, want %s", got, want6)
 	}
 }
 
