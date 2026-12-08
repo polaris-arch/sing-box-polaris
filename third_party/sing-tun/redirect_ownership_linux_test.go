@@ -14,14 +14,17 @@ import (
 )
 
 func TestRedirectReclassifiedNeighbors(t *testing.T) {
-	a, b, c := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}
+	a, b, c, router := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}, net.HardwareAddr{2, 0, 0, 0, 0, 0x01}
 	neighbors := []netlink.Neigh{
 		{IP: net.ParseIP("10.10.0.10"), HardwareAddr: a},
 		{IP: net.ParseIP("fe80::a"), HardwareAddr: a},
 		{IP: net.ParseIP("10.10.0.11"), HardwareAddr: b},
 		{IP: net.ParseIP("10.10.0.12"), HardwareAddr: c},
-		{IP: net.ParseIP("10.10.0.13")}, // no link-layer address
+		{IP: net.ParseIP("10.10.0.13")},                                               // no link-layer address
+		{IP: net.ParseIP("192.0.2.2"), HardwareAddr: router},                          // gateway
+		{IP: net.ParseIP("fe80::1"), HardwareAddr: router, Flags: netlink.NTF_ROUTER}, // IPv6 router
 	}
+	gateways := []net.IP{net.ParseIP("192.0.2.2"), nil}
 	include := func(macs ...net.HardwareAddr) *Options { return &Options{IncludeMACAddress: macs} }
 	exclude := func(macs ...net.HardwareAddr) *Options { return &Options{ExcludeMACAddress: macs} }
 	for _, test := range []struct {
@@ -39,7 +42,7 @@ func TestRedirectReclassifiedNeighbors(t *testing.T) {
 		{"unchanged", include(a), include(a), "[]", "[]"},
 		{"unchanged exclude", exclude(b), exclude(b), "[]", "[]"},
 	} {
-		changed, joined := reclassifiedNeighbors(neighbors, test.previous, test.next)
+		changed, joined := reclassifiedNeighbors(neighbors, gateways, test.previous, test.next)
 		if got := fmt.Sprint(changed); got != test.wantReset {
 			t.Errorf("%s: reset %s, want %s", test.name, got, test.wantReset)
 		}
@@ -50,9 +53,8 @@ func TestRedirectReclassifiedNeighbors(t *testing.T) {
 }
 
 func TestRedirectReclassifiedFlows(t *testing.T) {
-	// 10.10.0.10 is a reclassified device and 192.0.2.2 a gateway reclassified
-	// in exclude mode; 192.0.2.1 is local.
-	filter := reclassifiedFlows{neighbors: []net.IP{net.ParseIP("10.10.0.10"), net.ParseIP("192.0.2.2")}, local: []net.IP{net.ParseIP("192.0.2.1")}}
+	// 10.10.0.10 is a reclassified device; 10.10.0.1 is local.
+	filter := reclassifiedFlows{neighbors: []net.IP{net.ParseIP("10.10.0.10")}, local: []net.IP{net.ParseIP("10.10.0.1")}}
 	for _, test := range []struct {
 		source, destination string
 		want                bool
@@ -60,7 +62,7 @@ func TestRedirectReclassifiedFlows(t *testing.T) {
 		{"10.10.0.10", "203.0.113.10", true},  // from the device
 		{"203.0.113.10", "10.10.0.10", true},  // resumed by its server
 		{"10.10.0.11", "203.0.113.10", false}, // unchanged device
-		{"192.0.2.1", "192.0.2.2", false},     // local flow to the gateway
+		{"10.10.0.1", "10.10.0.10", false},    // local flow to the device
 	} {
 		flow := &netlink.ConntrackFlow{}
 		flow.Forward.SrcIP, flow.Forward.DstIP = net.ParseIP(test.source), net.ParseIP(test.destination)

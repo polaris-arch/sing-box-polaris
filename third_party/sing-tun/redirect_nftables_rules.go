@@ -1290,13 +1290,15 @@ func (r *autoRedirect) nftablesCreateTCPReset(nft *nftables.Conn, table *nftable
 	})
 }
 
-// nftablesCreateJoinedReset resets the forwarded TCP flows that conntrack picks
-// up mid-stream towards a joined address, that of a neighbor the rules newly
-// redirect. Deleting the entry of a flow whose server keeps sending lets the
-// next server packet start a reverse entry, which the redirect never sees. Its
-// first packet marks the entry and still reaches the device; every later
-// packet, the answer of the device included, is rejected with a reset to its
-// sender, so both ends close and the device reconnects through the rules.
+// nftablesCreateJoinedReset resets the forwarded flows that a server starts
+// towards a joined address, that of a neighbor the rules newly redirect.
+// Deleting the entry of a flow whose server keeps sending lets the next server
+// packet start a reverse entry, which the rules never redirect. For TCP picked
+// up mid-stream, its first packet marks the entry and still reaches the device;
+// every later packet, the answer of the device included, is rejected with a
+// reset to its sender, so both ends close and the device reconnects through the
+// rules. A new UDP flow is dropped, so the next packet of the device starts its
+// own entry and meets the rules.
 func (r *autoRedirect) nftablesCreateJoinedReset(nft *nftables.Conn, table *nftables.Table, chain *nftables.Chain) error {
 	nft.AddRule(&nftables.Rule{
 		Table: table,
@@ -1323,10 +1325,15 @@ func (r *autoRedirect) nftablesCreateJoinedReset(nft *nftables.Conn, table *nfta
 			Table: table,
 			Chain: chain,
 			Exprs: slices.Concat(
-				nftablesJoinedPickup(set, family),
+				nftablesJoinedPickup(set, family, unix.IPPROTO_TCP),
 				[]expr.Any{&expr.Counter{}},
 				r.nftablesMarkSet(true, r.tunOptions.AutoRedirectResetMark),
 			),
+		})
+		nft.AddRule(&nftables.Rule{
+			Table: table,
+			Chain: chain,
+			Exprs: append(nftablesJoinedPickup(set, family, unix.IPPROTO_UDP), &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}),
 		})
 	}
 	return nil
@@ -1341,15 +1348,21 @@ func nftablesJoinedAddressSet(table *nftables.Table, family nftables.TableFamily
 	return &nftables.Set{Table: table, ID: 10, Name: "inet6_joined_address_set", KeyType: nftables.TypeIP6Addr}
 }
 
-// nftablesJoinedPickup matches a TCP packet without SYN to an address in set
-// that starts a conntrack entry: conntrack picked its flow up mid-stream.
-func nftablesJoinedPickup(set *nftables.Set, family nftables.TableFamily) []expr.Any {
-	return append(nftablesCreateDestinationIPSetExprs(set.ID, set.Name, family, false),
+// nftablesJoinedPickup matches a packet of protocol to an address in set that
+// starts a conntrack entry, for TCP only one without SYN: conntrack picked its
+// flow up mid-stream.
+func nftablesJoinedPickup(set *nftables.Set, family nftables.TableFamily, protocol byte) []expr.Any {
+	exprs := append(nftablesCreateDestinationIPSetExprs(set.ID, set.Name, family, false),
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{protocol}},
 		&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
 		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW), Xor: make([]byte, 4)},
 		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
+	)
+	if protocol != unix.IPPROTO_TCP {
+		return exprs
+	}
+	return append(exprs,
 		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
 		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{0x02}, Xor: []byte{0}},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},

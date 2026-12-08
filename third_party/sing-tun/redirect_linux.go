@@ -384,7 +384,15 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 			}
 			neighbors = append(neighbors, linkNeighbors...)
 		}
-		changed, joined := reclassifiedNeighbors(neighbors, previous, r.tunOptions)
+		routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{}, 0)
+		if err != nil {
+			return E.Cause(err, "list routes")
+		}
+		var gateways []net.IP
+		for _, route := range routes {
+			gateways = append(gateways, route.Gw)
+		}
+		changed, joined := reclassifiedNeighbors(neighbors, gateways, previous, r.tunOptions)
 		if len(changed) == 0 {
 			return nil
 		}
@@ -417,10 +425,13 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 
 // reclassifiedNeighbors returns the addresses of the neighbors whose MAC next
 // redirects differently from previous, and of those next newly redirects.
-// Incomplete neighbors have no MAC.
-func reclassifiedNeighbors(neighbors []netlink.Neigh, previous, next *Options) (changed, joined []net.IP) {
+// Incomplete neighbors have no MAC. Routers, the next hops of the routes and
+// the IPv6 neighbors flagged as routers, are no LAN clients: in exclude mode
+// they would count as reclassified, and resetting the flows to them would cut
+// those of the clients the rules still redirect alike.
+func reclassifiedNeighbors(neighbors []netlink.Neigh, gateways []net.IP, previous, next *Options) (changed, joined []net.IP) {
 	for _, neighbor := range neighbors {
-		if len(neighbor.HardwareAddr) == 0 {
+		if len(neighbor.HardwareAddr) == 0 || neighbor.Flags&netlink.NTF_ROUTER != 0 || slices.ContainsFunc(gateways, neighbor.IP.Equal) {
 			continue
 		}
 		redirected := redirectsMAC(next, neighbor.HardwareAddr)
@@ -445,7 +456,7 @@ func redirectsMAC(options *Options, mac net.HardwareAddr) bool {
 // reclassifiedFlows matches the flows from or to its neighbors: a server that
 // keeps sending resumes a deleted flow as one originated from the server. The
 // flows originated from a local address are the host's own and keep their
-// route, though in exclude mode the gateways count as reclassified neighbors.
+// route.
 type reclassifiedFlows struct {
 	neighbors, local []net.IP
 }

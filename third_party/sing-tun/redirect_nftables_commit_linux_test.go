@@ -78,7 +78,7 @@ func TestNFTSourceAddressMatchesBothFamilies(t *testing.T) {
 	}
 }
 
-func TestNFTJoinedPickupMatchesMidStreamTCP(t *testing.T) {
+func TestNFTJoinedPickup(t *testing.T) {
 	for _, test := range []struct {
 		family         nftables.TableFamily
 		name           string
@@ -88,7 +88,7 @@ func TestNFTJoinedPickupMatchesMidStreamTCP(t *testing.T) {
 		{nftables.TableFamilyIPv6, "inet6_joined_address_set", 24, 16},
 	} {
 		set := nftablesJoinedAddressSet(&nftables.Table{}, test.family)
-		exprs := nftablesJoinedPickup(set, test.family)
+		exprs := nftablesJoinedPickup(set, test.family, unix.IPPROTO_TCP)
 		family, destination, lookup := exprs[1].(*expr.Cmp), exprs[2].(*expr.Payload), exprs[3].(*expr.Lookup)
 		if family.Data[0] != byte(test.family) || destination.Base != expr.PayloadBaseNetworkHeader || destination.Offset != test.offset || destination.Len != test.length || lookup.SetName != test.name || lookup.SetID != set.ID || lookup.Invert {
 			t.Fatalf("%s: family %v destination %+v lookup %+v", test.name, family.Data, destination, lookup)
@@ -100,6 +100,11 @@ func TestNFTJoinedPickupMatchesMidStreamTCP(t *testing.T) {
 		flags, syn, withoutSYN := exprs[9].(*expr.Payload), exprs[10].(*expr.Bitwise), exprs[11].(*expr.Cmp)
 		if flags.Base != expr.PayloadBaseTransportHeader || flags.Offset != 13 || syn.Mask[0] != 0x02 || withoutSYN.Op != expr.CmpOpEq || withoutSYN.Data[0] != 0 {
 			t.Fatalf("%s: flags %+v %+v %+v", test.name, flags, syn, withoutSYN)
+		}
+		// Any new UDP flow: no flags to tell a resumed one.
+		exprs = nftablesJoinedPickup(set, test.family, unix.IPPROTO_UDP)
+		if protocol = exprs[5].(*expr.Cmp); len(exprs) != 9 || protocol.Data[0] != unix.IPPROTO_UDP {
+			t.Fatalf("%s: udp %d exprs, protocol %v", test.name, len(exprs), protocol.Data)
 		}
 	}
 }
