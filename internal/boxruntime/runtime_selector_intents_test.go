@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -625,6 +626,77 @@ func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
 			_ = upstream.Close()
 			runtimeTestWait(t, externalClosed, "old flow completion")
 		})
+	}
+}
+
+// runtimeTestRetiredSelector is a selector retired earlier, which
+// publication checks before those it retires.
+type runtimeTestRetiredSelector struct {
+	adapter.Outbound
+	checked func()
+}
+
+func (s *runtimeTestRetiredSelector) RuntimeInterruptReplaced(adapter.Outbound) bool {
+	s.checked()
+	return false
+}
+
+// A selection made while publication retires a selector waits for the list of
+// retired selectors to carry it, and interrupts the flows it keeps.
+func TestRuntimeSelectionDuringRetirementInterruptsRetiredFlows(t *testing.T) {
+	content := runtimeTestConfig(1080, "example.com")
+	content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(`"default":"a","interrupt_exist_connections":true}`), 1)
+	f := newRuntimeTestFixture(t, content, nil)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	lease, view := f.acquire(t)
+	previous, _ := view.OutboundManager().Outbound("select")
+	oldLeaf, _ := view.OutboundManager().Outbound("a")
+	other, _ := view.OutboundManager().Outbound("b")
+	lease.Release()
+	remote, internalPeer := net.Pipe()
+	defer internalPeer.Close()
+	oldLeaf.(*runtimeTestSocks).dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
+	internal, err := previous.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer internal.Close()
+	coordinator := f.box.runtime
+	selected := make(chan bool, 1)
+	var once sync.Once
+	coordinator.access.Lock()
+	coordinator.retiredSelectors = []runtimeRetiredSelector{&runtimeTestRetiredSelector{Outbound: other, checked: func() {
+		once.Do(func() {
+			active, activeView := f.acquire(t)
+			id := activeView.componentIDs["outbound:select"]
+			active.Release()
+			go func() { selected <- coordinator.SelectRuntimeOutbound(id, "select", "b") }()
+			select {
+			case <-coordinator.controlEffects.token:
+				coordinator.controlEffects.Unlock()
+				t.Error("a selection can pass the retirement of the published selectors")
+			default:
+			}
+		})
+	}}}
+	coordinator.access.Unlock()
+	content = bytes.Replace(content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
+	if err != nil || !plan.Applicable {
+		t.Fatalf("plan rejected: %+v, %v", plan, err)
+	}
+	operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+	if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+		t.Fatalf("candidate not published: %+v, %v", operation, err)
+	}
+	if !<-selected {
+		t.Fatal("selection rejected")
+	}
+	deadline, _ := runtimeTestContext(t).Deadline()
+	_ = internalPeer.SetDeadline(deadline)
+	if _, err = internalPeer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("retired flow survived the selection made during retirement: %v", err)
 	}
 }
 

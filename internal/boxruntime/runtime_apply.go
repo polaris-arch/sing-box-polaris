@@ -444,7 +444,9 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		}
 	}
 	// Retired flows follow the published selection, and later selections,
-	// until they end.
+	// until they end. A selection waits for the list to carry the selectors
+	// retired here; one made since publication is read from the replacement.
+	coordinator.controlEffects.Lock()
 	var retainedSelectors []runtimeRetiredSelector
 	for _, selector := range replaced {
 		if next, exists := prepared.view.outbounds.Outbound(selector.Tag()); exists && selector.RuntimeInterruptReplaced(next) {
@@ -454,6 +456,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	coordinator.access.Lock()
 	coordinator.retiredSelectors = retainedSelectors
 	coordinator.access.Unlock()
+	coordinator.controlEffects.Unlock()
 	s.logger.Info("runtime candidate published: revision=", next.Revision, " created=", len(prepared.created), " reused=", len(prepared.resources)-len(prepared.created), " retired=", len(retired), " ", runtimeMemoryReport())
 	coordinator.access.Lock()
 	persist := coordinator.persist
