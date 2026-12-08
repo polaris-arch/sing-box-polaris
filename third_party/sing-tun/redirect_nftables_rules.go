@@ -1292,7 +1292,7 @@ func (r *autoRedirect) nftablesCreateTCPReset(nft *nftables.Conn, table *nftable
 
 // nftablesCreateReclassifiedReset resets the forwarded flows of the neighbors
 // the rules redirect differently, those ResetReclassified writes to the
-// reclassified sets after deleting their conntrack entries. A server that keeps
+// reclassified sets before deleting their conntrack entries. A server that keeps
 // sending resumes a deleted flow as a new entry originated from the server,
 // which the rules never redirect. For TCP picked up mid-stream towards a joined
 // address, that of a neighbor the rules newly redirect, its first packet marks

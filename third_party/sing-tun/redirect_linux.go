@@ -406,9 +406,11 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 		joined, left := reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
 		if len(joined)+len(left) == 0 {
 			if r.useNFTables {
-				err = r.nftablesReclassify(neighbors, nil, nil, nil, nil)
+				if err = r.nftablesReclassify(neighbors, linkNames, nil, nil, nil); err != nil {
+					return E.Cause(err, "write reclassified neighbors")
+				}
 			}
-			return err
+			return nil
 		}
 		addresses, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
 		if err != nil {
