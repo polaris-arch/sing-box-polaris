@@ -65,7 +65,7 @@ func TestCreateReportsStartupCleanupFailure(t *testing.T) {
 				Log:         &option.LogOptions{Disabled: true},
 				Certificate: &option.CertificateOptions{Store: C.CertificateStoreNone},
 				Services:    []option.Service{{Type: fixtureType, Tag: fixtureType, Options: &struct{}{}}},
-			}, nil)
+			}, nil, "")
 			if instance != nil || cancel != nil || !errors.Is(err, context.Canceled) || closes != 1 {
 				t.Fatalf("create startup failure = %v, cleanup calls = %d", err, closes)
 			}

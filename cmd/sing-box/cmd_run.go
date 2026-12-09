@@ -132,7 +132,7 @@ func mergeOptionsList(optionsList []*OptionsEntry) (option.Options, error) {
 	return mergedOptions, nil
 }
 
-func create(options option.Options, persist func(box.RuntimeIdentity, []byte) error) (*box.Box, context.CancelFunc, error) {
+func create(options option.Options, persist func(box.RuntimeIdentity, []byte) error, persistenceMode string) (*box.Box, context.CancelFunc, error) {
 	if disableColor {
 		if options.Log == nil {
 			options.Log = &option.LogOptions{}
@@ -166,7 +166,7 @@ func create(options option.Options, persist func(box.RuntimeIdentity, []byte) er
 	}
 
 	if persist != nil && instance.RuntimeCapabilities().Identity.Incarnation != "" {
-		if err := instance.BindRuntimePersistenceOptions(persist, "exact_configuration_file", true); err != nil {
+		if err := instance.BindRuntimePersistenceOptions(persist, persistenceMode, true); err != nil {
 			cancel()
 			_ = instance.Close()
 			return nil, nil, E.Cause(err, "bind configuration persistence")
@@ -219,11 +219,11 @@ func run() error {
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(osSignals)
 	for {
-		persist, persistErr := cliRuntimePersistence(optionsList)
+		persist, persistenceMode, persistErr := cliRuntimePersistence(optionsList)
 		if persistErr != nil {
 			return persistErr
 		}
-		instance, cancel, createErr := create(options, persist)
+		instance, cancel, createErr := create(options, persist, persistenceMode)
 		if createErr != nil {
 			return createErr
 		}

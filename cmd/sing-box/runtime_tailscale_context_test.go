@@ -153,7 +153,7 @@ func TestCLITailscaleRegistrarReachesRuntimeConstructor(t *testing.T) {
 		cleaned = make(chan struct{})
 		capturedContext = nil
 		options := option.Options{Endpoints: []option.Endpoint{{Type: C.TypeTailscale, Tag: "cli-fixture", Options: &option.TailscaleEndpointOptions{OnDemand: true}}}}
-		instance, cancel, err := create(options, nil)
+		instance, cancel, err := create(options, nil, "")
 		if cancel != nil {
 			cancel()
 		}
