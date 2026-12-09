@@ -107,7 +107,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 				"Android-warm-addition-requires-typed-original-main-writer-admission", "mobile-class-reports-the-registered-V1-original-provider;digest-covers-build-inventory-only")
 			continue
 		}
-		if item.name != C.TypeTailscale && runtimeSystemDeviceHandoff(runtime.GOOS, item.name) {
+		if item.name != C.TypeTailscale && C.RuntimeClientHandoff(runtime.GOOS, item.name, true) {
 			variant("endpoints", item.name, item.tag, "system-device-handoff-requires-explicit-impact-policy", "physical-identity-overlap-preflight")
 			continue
 		}

@@ -157,6 +157,29 @@ func TestRuntimeSystemDeviceHandoffPlatforms(t *testing.T) {
 			t.Fatalf("%s %s policy %d: handoff %v, got wait %v err %v", test.goos, test.endpointType, test.policy, test.handoff, plan.wait, err)
 		}
 	}
+	// The protocol constructors install the handoff owner by the same rule.
+	// Windows installs it only for an OpenVPN or OpenConnect system device: a
+	// userspace client keeps its restart, so an OpenConnect fixed DTLS port
+	// that cannot move in place is not stopped before its successor starts.
+	for _, test := range []struct {
+		goos, endpointType string
+		system, handoff    bool
+	}{
+		{"linux", C.TypeOpenConnect, false, true},
+		{"android", C.TypeOpenVPNClient, false, true},
+		{"darwin", C.TypeMASQUEClient, false, true},
+		{"windows", C.TypeOpenConnect, true, true},
+		{"windows", C.TypeOpenVPNClient, true, true},
+		{"windows", C.TypeOpenConnect, false, false},
+		{"windows", C.TypeOpenVPNClient, false, false},
+		{"windows", C.TypeMASQUEClient, true, false},
+		{"windows", C.TypeWireGuard, true, false},
+		{"ios", C.TypeOpenConnect, true, false},
+	} {
+		if got := C.RuntimeClientHandoff(test.goos, test.endpointType, test.system); got != test.handoff {
+			t.Fatalf("%s %s system %v: handoff %v, got %v", test.goos, test.endpointType, test.system, test.handoff, got)
+		}
+	}
 	// A Windows OpenVPN device may hand off to a userspace MASQUE candidate,
 	// but never to a MASQUE system device.
 	before := []option.Endpoint{endpoints[C.TypeOpenVPNClient]}

@@ -115,7 +115,7 @@ func (startFailureDevice) UpdateConfiguration(device.Configuration) error { retu
 func (startFailureDevice) Start() error                                   { return syscall.EBUSY }
 
 func TestRuntimeSystemClientDeviceConflictStopsSession(t *testing.T) {
-	if !(C.IsLinux || C.IsDarwin && !C.IsIos || C.IsWindows) {
+	if !C.RuntimeClientHandoff(runtime.GOOS, C.TypeOpenVPNClient, true) {
 		t.Skip("exclusive system devices are Linux, macOS and Windows only")
 	}
 	r := fixtureRuntimeClient()

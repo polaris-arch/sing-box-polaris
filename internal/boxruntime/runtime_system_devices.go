@@ -56,8 +56,8 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 		if !previous.system && !candidate.system {
 			continue
 		}
-		if previous.system && !runtimeSystemDeviceHandoff(goos, previous.endpointType) ||
-			candidate.system && !runtimeSystemDeviceHandoff(goos, candidate.endpointType) ||
+		if previous.system && !C.RuntimeClientHandoff(goos, previous.endpointType, true) ||
+			candidate.system && !C.RuntimeClientHandoff(goos, candidate.endpointType, true) ||
 			policy != RuntimeClientImpactPolicyExplicit {
 			return plan, runtimeEndpointRestart(tag, "system device handoff requires restart")
 		}
@@ -73,21 +73,6 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 		}
 	}
 	return plan, nil
-}
-
-// Reports whether a runtime edit hands off the system device of an endpoint
-// type on goos. A wintun adapter admits one session and its creator removes
-// it on close, so Windows hands off the OpenVPN and OpenConnect adapters the
-// App manages like a Linux TUN or a macOS utun; its WireGuard and MASQUE
-// devices and every iOS device keep the restart.
-func runtimeSystemDeviceHandoff(goos, endpointType string) bool {
-	switch goos {
-	case "linux", "android", "darwin":
-		return true
-	case "windows":
-		return endpointType == C.TypeOpenVPNClient || endpointType == C.TypeOpenConnect
-	}
-	return false
 }
 
 type runtimeSystemHandoffOption struct {

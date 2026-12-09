@@ -32,7 +32,7 @@ func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, opt
 		byTag[tag] = config
 		tags = append(tags, tag)
 	}
-	allowSystem := runtimeSystemDeviceHandoff(runtime.GOOS, C.TypeWireGuard) && policy == RuntimeClientImpactPolicyExplicit
+	allowSystem := C.RuntimeClientHandoff(runtime.GOOS, C.TypeWireGuard, true) && policy == RuntimeClientImpactPolicyExplicit
 	old := runtimeWireGuardParticipants(current)
 	slices.SortFunc(old, func(a, b *protocolWG.Endpoint) int { return strings.Compare(a.Tag(), b.Tag()) })
 	priorByTag := make(map[string]*protocolWG.Endpoint)

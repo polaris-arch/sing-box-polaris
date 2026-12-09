@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,7 +90,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	if (C.IsLinux || C.IsDarwin && !C.IsIos || C.IsWindows) && openConnectEndpoint.runtime != nil {
+	if C.RuntimeClientHandoff(runtime.GOOS, C.TypeOpenConnect, options.System) && openConnectEndpoint.runtime != nil {
 		openConnectEndpoint.handoff = &runtimeClientHandoff{
 			open: func(ctx context.Context) (*Endpoint, error) {
 				return newPhysicalEndpoint(ctx, router, logger, tag, options)
@@ -435,7 +436,7 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 			return E.Cause(err, "start device")
 		}
 		e.deviceStarted = true
-		if (C.IsLinux || C.IsDarwin && !C.IsIos || C.IsWindows) && e.system && e.runtime != nil {
+		if e.system && e.runtime != nil && C.RuntimeClientHandoff(runtime.GOOS, C.TypeOpenConnect, true) {
 			if err := e.network.UpdateInterfaces(); err != nil {
 				return E.Cause(err, "refresh system endpoint interface")
 			}

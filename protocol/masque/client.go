@@ -5,6 +5,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -74,7 +75,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
-	if (C.IsLinux || C.IsDarwin && !C.IsIos) && client.runtime != nil {
+	if C.RuntimeClientHandoff(runtime.GOOS, C.TypeMASQUEClient, options.System) && client.runtime != nil {
 		client.handoff = &runtimeClientHandoff{
 			open: func(ctx context.Context) (*ClientEndpoint, error) {
 				return newPhysicalClient(ctx, router, logger, tag, options)
@@ -247,7 +248,7 @@ func (c *ClientEndpoint) UpdateConfiguration(configuration masque.Configuration)
 			return E.Cause(err, "start device")
 		}
 		c.deviceStarted = true
-		if (C.IsLinux || C.IsDarwin && !C.IsIos) && c.system && c.runtime != nil {
+		if c.system && c.runtime != nil && C.RuntimeClientHandoff(runtime.GOOS, C.TypeMASQUEClient, true) {
 			if err := c.network.UpdateInterfaces(); err != nil {
 				return E.Cause(err, "refresh system endpoint interface")
 			}
