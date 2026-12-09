@@ -99,21 +99,89 @@ func TestRuntimeRPCRejectsMissingActorBeforeReadingInstanceOrRequest(t *testing.
 
 type scopedExitEndpointFixture struct {
 	adapter.Endpoint
+	tag      string
 	closed   chan struct{}
 	closeErr error
+	clearErr error
 	enabled  bool
 }
 
-func (*scopedExitEndpointFixture) Type() string { return C.TypeTailscale }
-func (*scopedExitEndpointFixture) Tag() string  { return "exit" }
+func (*scopedExitEndpointFixture) Type() string  { return C.TypeTailscale }
+func (e *scopedExitEndpointFixture) Tag() string { return e.tag }
 
 func (e *scopedExitEndpointFixture) SetScopedExitRoute(_ context.Context, enabled, _ bool) error {
+	if !enabled && e.clearErr != nil {
+		return e.clearErr
+	}
 	e.enabled = enabled
 	return nil
 }
 
 func (e *scopedExitEndpointFixture) ScopedExitRouteRetirement(context.Context) (<-chan struct{}, func() error, error) {
 	return e.closed, func() error { return e.closeErr }, nil
+}
+
+type scopedExitEndpointManagerFixture struct {
+	adapter.EndpointManager
+	endpoints []adapter.Endpoint
+}
+
+func (m *scopedExitEndpointManagerFixture) Endpoints() []adapter.Endpoint { return m.endpoints }
+
+func (m *scopedExitEndpointManagerFixture) Get(tag string) (adapter.Endpoint, bool) {
+	for _, endpoint := range m.endpoints {
+		if endpoint.Tag() == tag {
+			return endpoint, true
+		}
+	}
+	return nil, false
+}
+
+type unrelatedScopedExitFixture struct{ *scopedExitEndpointFixture }
+
+func (*unrelatedScopedExitFixture) Type() string { return C.TypeDirect }
+
+func (*unrelatedScopedExitFixture) ScopedExitRouteRetirement(context.Context) (<-chan struct{}, func() error, error) {
+	panic("scoped Tailscale exit lookup visited a different endpoint type")
+}
+
+func TestRuntimeScopedExitClearFollowsRenamedRouteOwner(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("scoped exit routing is Linux-only")
+	}
+	for _, nextTag := range []string{"", "next"} {
+		name := "clear"
+		if nextTag != "" {
+			name = "switch"
+		}
+		t.Run(name, func(t *testing.T) {
+			original := &scopedExitEndpointFixture{tag: "original", closed: make(chan struct{})}
+			next := &scopedExitEndpointFixture{tag: "next", closed: make(chan struct{})}
+			unrelated := &unrelatedScopedExitFixture{&scopedExitEndpointFixture{tag: "other"}}
+			manager := &scopedExitEndpointManagerFixture{endpoints: []adapter.Endpoint{original, next}}
+			host := &StartedService{
+				instance:      &Instance{ctx: t.Context(), endpointManager: manager},
+				serviceStatus: &ServiceStatus{Status: ServiceStatus_STARTED},
+			}
+			ctx := ContextWithRuntimeActor(t.Context(), "local-owner")
+			set := &SetTailscaleScopedExitRequest{EndpointTag: original.Tag(), Ipv6: true}
+			if _, err := host.SetTailscaleScopedExit(ctx, set); err != nil || !original.enabled {
+				t.Fatalf("setup did not install the scoped exit: %v", err)
+			}
+			// The renamed logical endpoint still holds the original physical route.
+			original.tag = "renamed"
+			manager.endpoints = []adapter.Endpoint{unrelated, next, original}
+			request := &SetTailscaleScopedExitRequest{EndpointTag: nextTag, Ipv6: true}
+			original.clearErr = errors.New("temporary rule deletion failure")
+			if _, err := host.SetTailscaleScopedExit(ctx, request); status.Code(err) != codes.FailedPrecondition || !original.enabled || next.enabled {
+				t.Fatalf("renamed owner cleanup returned %v, previous=%v, next=%v", err, original.enabled, next.enabled)
+			}
+			original.clearErr = nil
+			if _, err := host.SetTailscaleScopedExit(ctx, request); err != nil || original.enabled || next.enabled != (nextTag != "") {
+				t.Fatalf("renamed owner cleanup retry returned %v, previous=%v, next=%v", err, original.enabled, next.enabled)
+			}
+		})
+	}
 }
 
 func TestRuntimeScopedExitClearRequiresOriginalRouteRetirement(t *testing.T) {
@@ -128,8 +196,8 @@ func TestRuntimeScopedExitClearRequiresOriginalRouteRetirement(t *testing.T) {
 		{name: "failed", closeErr: errors.New("native rule was not removed")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			old := &scopedExitEndpointFixture{closed: make(chan struct{}), closeErr: test.closeErr}
-			manager := &taildropEndpointManagerFixture{endpoint: old}
+			old := &scopedExitEndpointFixture{tag: "exit", closed: make(chan struct{}), closeErr: test.closeErr}
+			manager := &scopedExitEndpointManagerFixture{endpoints: []adapter.Endpoint{old}}
 			host := &StartedService{
 				instance:      &Instance{ctx: t.Context(), endpointManager: manager},
 				serviceStatus: &ServiceStatus{Status: ServiceStatus_STARTED},
@@ -147,12 +215,12 @@ func TestRuntimeScopedExitClearRequiresOriginalRouteRetirement(t *testing.T) {
 				t.Fatalf("active endpoint could not restore its route: %v", err)
 			}
 			// The new graph has no endpoint, while a flow still owns the old route.
-			manager.endpoint = nil
+			manager.endpoints = nil
 			if _, err := host.SetTailscaleScopedExit(ctx, clear); status.Code(err) != codes.Unavailable || !old.enabled {
 				t.Fatalf("retiring exit returned %v, route active = %v", err, old.enabled)
 			}
-			replacement := &scopedExitEndpointFixture{closed: make(chan struct{})}
-			manager.endpoint = replacement
+			replacement := &scopedExitEndpointFixture{tag: old.Tag(), closed: make(chan struct{})}
+			manager.endpoints = []adapter.Endpoint{replacement}
 			if _, err := host.SetTailscaleScopedExit(ctx, set); status.Code(err) != codes.Unavailable || replacement.enabled {
 				t.Fatalf("same tag bypassed the original writer: %v", err)
 			}

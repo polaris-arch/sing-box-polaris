@@ -133,16 +133,22 @@ func (s *StartedService) SetTailscaleScopedExit(ctx context.Context, request *Se
 		}
 	}
 	if previousDone := s.tailscaleScopedExitDone; previousDone != nil && previousDone != selectedDone {
-		endpoint, _ := instance.endpointManager.Get(s.tailscaleScopedExitTag)
 		cleared := false
-		if owner, ok := endpoint.(scopedExit); ok {
-			ownerDone, _, err := owner.ScopedExitRouteRetirement(ctx)
-			if err == nil && ownerDone == previousDone {
-				if err := owner.SetScopedExitRoute(ctx, false, false); err != nil {
-					return nil, status.Errorf(codes.FailedPrecondition, "clear scoped Tailscale exit: %v", err)
-				}
-				cleared = true
+		// A renamed logical endpoint can still own the same physical route.
+		for _, endpoint := range instance.endpointManager.Endpoints() {
+			owner, ok := endpoint.(scopedExit)
+			if !ok || endpoint.Type() != C.TypeTailscale {
+				continue
 			}
+			ownerDone, _, err := owner.ScopedExitRouteRetirement(ctx)
+			if err != nil || ownerDone != previousDone {
+				continue
+			}
+			if err := owner.SetScopedExitRoute(ctx, false, false); err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "clear scoped Tailscale exit: %v", err)
+			}
+			cleared = true
+			break
 		}
 		if !cleared {
 			// A retired graph may still route admitted flows through this
@@ -156,13 +162,11 @@ func (s *StartedService) SetTailscaleScopedExit(ctx context.Context, request *Se
 				return nil, status.Error(codes.Unavailable, "previous scoped Tailscale exit is still retiring")
 			}
 		}
-		s.tailscaleScopedExitTag = ""
 		s.tailscaleScopedExitDone = nil
 		s.tailscaleScopedExitResult = nil
 	}
 	if selected != nil {
 		// A failed install can leave cleanup custody with this physical writer.
-		s.tailscaleScopedExitTag = tag
 		s.tailscaleScopedExitDone = selectedDone
 		s.tailscaleScopedExitResult = selectedResult
 		if err := selected.SetScopedExitRoute(ctx, true, request.GetIpv6()); err != nil {

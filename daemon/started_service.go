@@ -74,7 +74,6 @@ type StartedService struct {
 	tailscaleRetirementRuns   []*tailscaleRetirementRun // immutable original births; registry guard
 	tailscaleReservedRuns     int                       // unclassified opt-in births; registry guard
 	tailscaleScopedExitAccess sync.Mutex
-	tailscaleScopedExitTag    string
 	tailscaleScopedExitDone   <-chan struct{}
 	tailscaleScopedExitResult func() error
 	startInterrupted          bool
