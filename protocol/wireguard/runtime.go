@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/wireguard"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
@@ -530,6 +531,32 @@ func (w *Endpoint) RuntimePhysicalIdentity() (system bool, name string, port uin
 	}
 	o := w.runtime.options
 	return o.System, o.Name, o.ListenPort
+}
+
+// RuntimeSharesPeer identifies a replacement that would use the same remote
+// peer's roaming state. A separate local device cannot drain old flows once
+// that peer starts sending traffic to the replacement's UDP socket. A change
+// in the configured host or port can still reach the same authenticated peer.
+func (w *Endpoint) RuntimeSharesPeer(next *option.WireGuardEndpointOptions) bool {
+	if w.runtime == nil {
+		return false
+	}
+	old := &w.runtime.options
+	if len(old.Peers) == 0 || len(next.Peers) == 0 || !wireguard.SharesPrivateIdentity(old.PrivateKey, next.PrivateKey) {
+		return false
+	}
+	peers := make(map[device.NoisePublicKey]bool, len(old.Peers))
+	for _, peer := range old.Peers {
+		if key, err := wireguard.ParsePeerPublicKey(peer.PublicKey); err == nil {
+			peers[key] = true
+		}
+	}
+	for _, peer := range next.Peers {
+		if key, err := wireguard.ParsePeerPublicKey(peer.PublicKey); err == nil && peers[key] {
+			return true
+		}
+	}
+	return false
 }
 
 // Preserve the caller's values/deadline and additionally cancel when this exact

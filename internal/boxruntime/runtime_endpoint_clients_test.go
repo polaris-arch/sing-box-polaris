@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/wireguard"
+	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 )
 
 type runtimeClientEndpointFixture struct {
@@ -219,5 +224,78 @@ func TestRuntimeWireGuardSystemAdditionRequiresExplicitLinuxPolicy(t *testing.T)
 		}
 	} else if !errors.As(err, &restart) {
 		t.Fatalf("unverified platform should require restart, got %v", err)
+	}
+}
+
+func TestRuntimeWireGuardSharedPeerReplacementRequiresConfirmation(t *testing.T) {
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
+	wireguard.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](f.ctx).(*endpoint.Registry))
+	original := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `"outbounds":`, `"endpoints":[{
+		"type":"wireguard","tag":"wg","address":["192.0.2.17/32"],
+		"private_key":"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"on_demand":true,"peers":[{
+			"address":"127.0.0.1","port":51820,"public_key":"AwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"allowed_ips":["192.0.2.0/24"]
+		}]
+	}],"outbounds":`, 1)
+	if err := json.UnmarshalContext(f.ctx, []byte(original), &options.Options); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.box = instance
+	t.Cleanup(func() {
+		if err := instance.CloseWithResult(); err != nil {
+			t.Error(err)
+		}
+	})
+	f.start(t)
+	before := f.identity()
+	changed := strings.Replace(original, "192.0.2.17", "192.0.2.18", 1)
+	for _, test := range []struct {
+		name, content string
+		policy        RuntimeClientImpactPolicyVersion
+		confirm       bool
+		restart       bool
+	}{
+		{name: "same peer with a new tunnel address", content: changed, policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "legacy client", content: changed, policy: RuntimeClientImpactPolicyLegacy, restart: true},
+		{name: "equivalent clamped local key", content: strings.Replace(changed, "AQAAAA", "AgAAAA", 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "different local key", content: strings.Replace(changed, "AQAAAA", "AQEAAA", 1), policy: RuntimeClientImpactPolicyExplicit},
+		{name: "different remote key", content: strings.Replace(changed, "AwAAAA", "BAAAAA", 1), policy: RuntimeClientImpactPolicyExplicit},
+		{name: "same remote key at a different configured target", content: strings.Replace(changed, "127.0.0.1", "peer-alias.test", 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "unchanged endpoint", content: strings.Replace(original, "example.org", "unrelated.invalid", 1), policy: RuntimeClientImpactPolicyExplicit},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plan, err := instance.PlanRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", before, []byte(test.content), nil, test.policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.restart {
+				if plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "RESTART_REQUIRED" || plan.Errors[0].Path != "endpoints.wg" {
+					t.Fatalf("expected an endpoint-specific restart, got %+v", plan)
+				}
+				return
+			}
+			if !plan.Applicable || plan.ImpactConfirmationRequired != test.confirm {
+				t.Fatalf("wrong confirmation for a userspace WireGuard change: %+v", plan)
+			}
+			if test.confirm {
+				var impacts []RuntimeImpact
+				for _, impact := range plan.Impacts {
+					if impact.ReconnectRequired {
+						impacts = append(impacts, impact)
+					}
+				}
+				if len(impacts) != 1 || impacts[0].Path != "endpoints.wg" || impacts[0].UpdateClass != "AFFECTED_RECONNECT" {
+					t.Fatalf("expected only the changed endpoint to reconnect, got %+v", impacts)
+				}
+			}
+			if f.identity() != before {
+				t.Fatal("planning changed the active generation")
+			}
+		})
 	}
 }

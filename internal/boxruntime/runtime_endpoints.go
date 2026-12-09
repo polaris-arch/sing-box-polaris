@@ -114,10 +114,11 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 			return t, err
 		}
 	}
-	for _, value := range previous {
+	for _, handoff := range previous {
 		if err := ctx.Err(); err != nil {
 			return t, err
 		}
+		value := handoff.endpoint
 		t.suspended = append(t.suspended, value)
 		if err := value.RuntimeSuspendPhysical(ctx); err != nil {
 			return t, err
@@ -261,9 +262,15 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	}
 	var impacts []RuntimeImpact
 	for _, previous := range handoffs {
+		path := "endpoints." + previous.endpoint.Tag() + ".system"
+		reason := "replacing the WireGuard device reconnects this endpoint"
+		if previous.sharedPeer {
+			path = "endpoints." + previous.endpoint.Tag()
+			reason = "the previous WireGuard device stops before its replacement uses the same peer"
+		}
 		impacts = append(impacts, RuntimeImpact{
-			Path: "endpoints." + previous.Tag() + ".system", UpdateClass: "AFFECTED_RECONNECT",
-			Reason: "replacing the WireGuard device reconnects this endpoint", ReconnectRequired: true,
+			Path: path, UpdateClass: "AFFECTED_RECONNECT",
+			Reason: reason, ReconnectRequired: true,
 			AffectedSessionClasses: []string{"connections using the changed VPN endpoint"},
 		})
 	}

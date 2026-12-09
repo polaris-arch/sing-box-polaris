@@ -59,11 +59,10 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	if options.PrivateKey == "" {
 		return nil, E.New("missing private key")
 	}
-	privateKeyBytes, err := base64.StdEncoding.DecodeString(options.PrivateKey)
+	privateKey, err := privateKeyHex(options.PrivateKey)
 	if err != nil {
 		return nil, E.Cause(err, "decode private key")
 	}
-	privateKey := hex.EncodeToString(privateKeyBytes)
 	ipcConf := "private_key=" + privateKey
 	if options.ListenPort != 0 {
 		ipcConf += "\nlisten_port=" + F.ToString(options.ListenPort)
@@ -79,14 +78,10 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		} else if rawPeer.Endpoint.IsDomain() {
 			peer.destination = rawPeer.Endpoint
 		}
-		publicKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PublicKey)
+		peer.publicKey, err = ParsePeerPublicKey(rawPeer.PublicKey)
 		if err != nil {
-			return nil, E.Cause(err, "decode public key for peer ", peerIndex)
+			return nil, E.Cause(err, "peer ", peerIndex)
 		}
-		if len(publicKeyBytes) != device.NoisePublicKeySize {
-			return nil, E.New("invalid public key for peer ", peerIndex, ", required ", device.NoisePublicKeySize, " bytes, got ", len(publicKeyBytes))
-		}
-		peer.publicKey = device.NoisePublicKey(publicKeyBytes)
 		if rawPeer.PreSharedKey != "" {
 			preSharedKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PreSharedKey)
 			if err != nil {
@@ -134,6 +129,41 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		}
 	}
 	return endpoint, nil
+}
+
+func privateKeyHex(encoded string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+// SharesPrivateIdentity uses the same clamping and zero-key semantics as
+// wireguard-go's private_key configuration.
+func SharesPrivateIdentity(before, after string) bool {
+	beforeHex, err := privateKeyHex(before)
+	if err != nil {
+		return false
+	}
+	afterHex, err := privateKeyHex(after)
+	if err != nil {
+		return false
+	}
+	var beforeKey, afterKey device.NoisePrivateKey
+	return beforeKey.FromMaybeZeroHex(beforeHex) == nil && !beforeKey.IsZero() &&
+		afterKey.FromMaybeZeroHex(afterHex) == nil && beforeKey.Equals(afterKey)
+}
+
+func ParsePeerPublicKey(encoded string) (device.NoisePublicKey, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return device.NoisePublicKey{}, E.Cause(err, "decode public key")
+	}
+	if len(raw) != device.NoisePublicKeySize {
+		return device.NoisePublicKey{}, E.New("invalid public key, required ", device.NoisePublicKeySize, " bytes, got ", len(raw))
+	}
+	return device.NoisePublicKey(raw), nil
 }
 
 func (e *Endpoint) Initialize(memoryPressure func() tun.MemoryPressure) error {
