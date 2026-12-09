@@ -40,6 +40,7 @@ type NativeTun struct {
 	close       atomic.Int32
 	fwpmSession uintptr
 
+	scopedRoutes             []netip.Prefix
 	routeFamilies            []winipcfg.AddressFamily
 	interfaceAccess          sync.Mutex
 	forwardingWarned         []interfaceFamily
@@ -160,11 +161,18 @@ func (t *NativeTun) Name() (string, error) {
 
 func (t *NativeTun) Start() error {
 	if t.options.EXP_ExternalConfiguration || !t.options.AutoRoute {
-		scopedRoutes := windowsScopedDefaultRoutes(&t.options)
-		if len(scopedRoutes) == 0 {
+		routes := windowsScopedDefaultRoutes(&t.options)
+		if len(routes) == 0 {
 			return nil
 		}
-		return addRouteList(winipcfg.LUID(t.adapter.LUID()), scopedRoutes, netip.IPv4Unspecified(), netip.IPv6Unspecified(), windowsScopedRouteMetric)
+		luid := winipcfg.LUID(t.adapter.LUID())
+		for _, destination := range routes {
+			if err := luid.AddRoute(destination, destination.Addr(), windowsScopedRouteMetric); err != nil {
+				return E.Cause(err, "add scoped route ", destination)
+			}
+			t.scopedRoutes = append(t.scopedRoutes, destination)
+		}
+		return nil
 	}
 	t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
 	luid := winipcfg.LUID(t.adapter.LUID())
@@ -665,11 +673,13 @@ func (t *NativeTun) Close() error {
 		if t.session != (wintun.Session{}) {
 			t.session.End()
 		}
-		// Removing a created adapter drops its routes, an opened one keeps them.
-		if len(windowsScopedDefaultRoutes(&t.options)) > 0 {
-			flushErr := winipcfg.LUID(t.adapter.LUID()).FlushRoutes(windows.AF_UNSPEC)
-			if flushErr != nil {
-				err = E.Cause(flushErr, "flush scoped routes")
+		// A prepared endpoint can be closed before it installs any routes.
+		if len(t.scopedRoutes) > 0 {
+			luid := winipcfg.LUID(t.adapter.LUID())
+			for _, route := range t.scopedRoutes {
+				if removeErr := luid.DeleteRoute(route, route.Addr()); removeErr != nil && !errors.Is(removeErr, windows.ERROR_NOT_FOUND) {
+					err = E.Errors(err, E.Cause(removeErr, "delete scoped route ", route))
+				}
 			}
 		}
 		t.adapter.Close()

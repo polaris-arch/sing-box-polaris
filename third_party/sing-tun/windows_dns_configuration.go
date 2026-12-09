@@ -28,7 +28,7 @@ func (o *Options) windowsScopedRoute() bool {
 }
 
 // windowsScopedDefaultRoutes returns one default route per configured address
-// family. The device adds them at start and flushes its routes at close.
+// family. The device adds them at start and removes those routes at close.
 func windowsScopedDefaultRoutes(options *Options) []netip.Prefix {
 	if !options.windowsScopedRoute() {
 		return nil
