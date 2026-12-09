@@ -54,23 +54,23 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	if len(processInfo.ProcessPaths) > 0 {
 		processPath := strings.Join(processInfo.ProcessPaths, ", ")
 		if processInfo.UserName != "" {
-			r.logger.InfoContext(ctx, "found process path: ", processPath, ", user: ", processInfo.UserName)
+			r.logger.DebugContext(ctx, "found process path: ", processPath, ", user: ", processInfo.UserName)
 		} else if processInfo.UserId != -1 {
-			r.logger.InfoContext(ctx, "found process path: ", processPath, ", user id: ", processInfo.UserId)
+			r.logger.DebugContext(ctx, "found process path: ", processPath, ", user id: ", processInfo.UserId)
 		} else {
-			r.logger.InfoContext(ctx, "found process path: ", processPath)
+			r.logger.DebugContext(ctx, "found process path: ", processPath)
 		}
 		return
 	}
 	if len(processInfo.PackageNames) > 0 {
-		r.logger.InfoContext(ctx, "found package name: ", strings.Join(processInfo.PackageNames, ", "))
+		r.logger.DebugContext(ctx, "found package name: ", strings.Join(processInfo.PackageNames, ", "))
 		return
 	}
 	if processInfo.UserId != -1 {
 		if processInfo.UserName != "" {
-			r.logger.InfoContext(ctx, "found user: ", processInfo.UserName)
+			r.logger.DebugContext(ctx, "found user: ", processInfo.UserName)
 		} else {
-			r.logger.InfoContext(ctx, "found user id: ", processInfo.UserId)
+			r.logger.DebugContext(ctx, "found user id: ", processInfo.UserId)
 		}
 	}
 }
