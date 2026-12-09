@@ -107,7 +107,9 @@ func (t *NativeTun) configure() error {
 		if err != nil {
 			return err
 		}
-		inetIf.ForwardingEnabled = true
+		// tcpip.sys ignores IP_UNICAST_IF on an interface with forwarding
+		// enabled, and a scoped device carries only sockets bound to it.
+		inetIf.ForwardingEnabled = !t.options.windowsScopedRoute()
 		inetIf.RouterDiscoveryBehavior = winipcfg.RouterDiscoveryDisabled
 		inetIf.DadTransmits = 0
 		inetIf.ManagedAddressConfigurationSupported = false
@@ -117,6 +119,9 @@ func (t *NativeTun) configure() error {
 			inetIf.DisableDefaultRoutes = false
 			inetIf.UseAutomaticMetric = false
 			inetIf.Metric = 0
+		} else if t.options.windowsScopedRoute() {
+			inetIf.UseAutomaticMetric = false
+			inetIf.Metric = windowsScopedInterfaceMetric
 		}
 		err = inetIf.Set()
 		if err != nil {
@@ -137,6 +142,9 @@ func (t *NativeTun) configure() error {
 			inet6If.DisableDefaultRoutes = false
 			inet6If.UseAutomaticMetric = false
 			inet6If.Metric = 0
+		} else if t.options.windowsScopedRoute() {
+			inet6If.UseAutomaticMetric = false
+			inet6If.Metric = windowsScopedInterfaceMetric
 		}
 		err = inet6If.Set()
 		if err != nil {
@@ -152,7 +160,11 @@ func (t *NativeTun) Name() (string, error) {
 
 func (t *NativeTun) Start() error {
 	if t.options.EXP_ExternalConfiguration || !t.options.AutoRoute {
-		return nil
+		scopedRoutes := windowsScopedDefaultRoutes(&t.options)
+		if len(scopedRoutes) == 0 {
+			return nil
+		}
+		return addRouteList(winipcfg.LUID(t.adapter.LUID()), scopedRoutes, netip.IPv4Unspecified(), netip.IPv6Unspecified(), windowsScopedRouteMetric)
 	}
 	t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
 	luid := winipcfg.LUID(t.adapter.LUID())
@@ -652,6 +664,13 @@ func (t *NativeTun) Close() error {
 		t.running.Wait()
 		if t.session != (wintun.Session{}) {
 			t.session.End()
+		}
+		// Removing a created adapter drops its routes, an opened one keeps them.
+		if len(windowsScopedDefaultRoutes(&t.options)) > 0 {
+			flushErr := winipcfg.LUID(t.adapter.LUID()).FlushRoutes(windows.AF_UNSPEC)
+			if flushErr != nil {
+				err = E.Cause(flushErr, "flush scoped routes")
+			}
 		}
 		t.adapter.Close()
 		if t.fwpmSession != 0 {

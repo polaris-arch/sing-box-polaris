@@ -12,6 +12,37 @@ const (
 	windowsDNSIPv6 uint16 = 23
 )
 
+// Windows has no per-interface routing table, so an interface scoped device
+// without auto route gets an on-link default route that only sockets bound to
+// it select: IP_UNICAST_IF keeps a bound socket on the routes of its
+// interface, and the highest metrics keep every unbound socket on the main TUN
+// or the physical interface. The route metric stays high when a RAS redial
+// resets the interface metric to automatic.
+const (
+	windowsScopedInterfaceMetric uint32 = 9999
+	windowsScopedRouteMetric     uint32 = 9999
+)
+
+func (o *Options) windowsScopedRoute() bool {
+	return o.InterfaceScope && !o.AutoRoute && !o.EXP_ExternalConfiguration
+}
+
+// windowsScopedDefaultRoutes returns one default route per configured address
+// family. The device adds them at start and flushes its routes at close.
+func windowsScopedDefaultRoutes(options *Options) []netip.Prefix {
+	if !options.windowsScopedRoute() {
+		return nil
+	}
+	var routes []netip.Prefix
+	if len(options.Inet4Address) > 0 {
+		routes = append(routes, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+	}
+	if len(options.Inet6Address) > 0 {
+		routes = append(routes, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
+	}
+	return routes
+}
+
 type windowsAddressDNSOperations struct {
 	setAddresses func(uint16, []netip.Prefix) error
 	resolveDNS   func(*Options, uint16) ([]netip.Addr, error)

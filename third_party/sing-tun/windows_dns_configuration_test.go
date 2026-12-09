@@ -227,3 +227,32 @@ func TestWindowsDNSRealResolverEmptyFamilyList(t *testing.T) {
 		}
 	}
 }
+
+// A scoped device adds and later flushes these routes; the main TUN with auto
+// route and an externally configured device keep their previous routes.
+func TestWindowsScopedDefaultRoutes(t *testing.T) {
+	default4 := netip.MustParsePrefix("0.0.0.0/0")
+	default6 := netip.MustParsePrefix("::/0")
+	inet4 := []netip.Prefix{netip.MustParsePrefix("192.168.98.190/24")}
+	inet6 := []netip.Prefix{netip.MustParsePrefix("fd00:98::190/64")}
+	for _, test := range []struct {
+		name    string
+		options Options
+		want    []netip.Prefix
+	}{
+		{"scoped ipv4", Options{InterfaceScope: true, Inet4Address: inet4}, []netip.Prefix{default4}},
+		{"scoped ipv6", Options{InterfaceScope: true, Inet6Address: inet6}, []netip.Prefix{default6}},
+		{"scoped dual", Options{InterfaceScope: true, Inet4Address: inet4, Inet6Address: inet6}, []netip.Prefix{default4, default6}},
+		{"scoped without address", Options{InterfaceScope: true}, nil},
+		{"auto route", Options{AutoRoute: true, Inet4Address: inet4, Inet6Address: inet6}, nil},
+		{"scoped auto route", Options{InterfaceScope: true, AutoRoute: true, Inet4Address: inet4}, nil},
+		{"external configuration", Options{InterfaceScope: true, EXP_ExternalConfiguration: true, Inet4Address: inet4}, nil},
+		{"unscoped", Options{Inet4Address: inet4, Inet6Address: inet6}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := windowsScopedDefaultRoutes(&test.options); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("got %v, want %v", got, test.want)
+			}
+		})
+	}
+}
