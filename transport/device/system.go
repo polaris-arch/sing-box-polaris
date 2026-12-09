@@ -36,16 +36,17 @@ type systemDevice struct {
 	inet4Address  netip.Addr
 	inet6Address  netip.Addr
 	closed        bool
+	releaseName   func()
 }
 
 func newSystemDevice(options Options) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName(options.NamePrefix)
-	}
+	var releaseName func()
+	options.Name, releaseName = tun.ReserveInterfaceName(options.Name, options.NamePrefix)
 	interfaceDialer, err := dialer.NewDefault(options.Context, option.DialerOptions{
 		BindInterface: options.Name,
 	})
 	if err != nil {
+		releaseName()
 		return nil, err
 	}
 	inet4Address, inet6Address := firstAddresses(options.Configuration.Address)
@@ -54,6 +55,7 @@ func newSystemDevice(options Options) (*systemDevice, error) {
 		dialer:       interfaceDialer,
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
+		releaseName:  releaseName,
 	}, nil
 }
 
@@ -418,6 +420,7 @@ func (d *systemDevice) Close() error {
 		err = E.Errors(err, d.ports.Close())
 		d.ports = nil
 	}
+	d.releaseName()
 	return err
 }
 

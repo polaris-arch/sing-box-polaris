@@ -64,7 +64,7 @@ func TestDeviceWaitDetachedUsesActualStackAndStickyErrors(t *testing.T) {
 			child := &stackDevice{stack: stack, memoryTun: tun.NewMemoryTun(tun.MemoryTunOptions{MTU: 1500}), closeDone: make(chan struct{})}
 			device = child
 			if system {
-				device = &systemStackDevice{systemDevice: &systemDevice{}, stackDevice: child, closeDone: make(chan struct{})}
+				device = &systemStackDevice{systemDevice: &systemDevice{releaseName: func() {}}, stackDevice: child, closeDone: make(chan struct{})}
 			}
 			result := make(chan error, 1)
 			var workers sync.WaitGroup

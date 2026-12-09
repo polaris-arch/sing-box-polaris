@@ -30,6 +30,7 @@ func newSystemStackDevice(options DeviceOptions) (*systemStackDevice, error) {
 	stack, err := newStack(options, router.memoryTun)
 	if err != nil {
 		router.close()
+		system.Close()
 		return nil, err
 	}
 	return &systemStackDevice{

@@ -39,12 +39,12 @@ type systemDevice struct {
 	closeErr     error
 	inet4Address netip.Addr
 	inet6Address netip.Addr
+	releaseName  func()
 }
 
 func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName("wg")
-	}
+	var releaseName func()
+	options.Name, releaseName = tun.ReserveInterfaceName(options.Name, "wg")
 	inet4Address, inet6Address := deviceAddresses(options.Address)
 	return &systemDevice{
 		closeDone:    make(chan struct{}),
@@ -53,6 +53,7 @@ func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
 		events:       make(chan wgTun.Event, 1),
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
+		releaseName:  releaseName,
 	}, nil
 }
 
@@ -226,6 +227,7 @@ func (w *systemDevice) Close() error {
 			closeErr = E.Errors(closeErr, ports.Close())
 		}
 		w.closeErr = closeErr
+		w.releaseName()
 	})
 	return w.closeErr
 }

@@ -64,7 +64,7 @@ func TestDeviceWaitDetachedUsesActualStackAndStickyErrors(t *testing.T) {
 			var device Device
 			router := &peerRouter{memoryTun: tun.NewMemoryTun(tun.MemoryTunOptions{MTU: 1500})}
 			if system {
-				device = &systemStackDevice{systemDevice: &systemDevice{events: make(chan wgTun.Event), closeDone: make(chan struct{})}, stack: stack, router: router, closeDone: make(chan struct{})}
+				device = &systemStackDevice{systemDevice: &systemDevice{events: make(chan wgTun.Event), closeDone: make(chan struct{}), releaseName: func() {}}, stack: stack, router: router, closeDone: make(chan struct{})}
 			} else {
 				device = &stackDevice{stack: stack, router: router, events: make(chan wgTun.Event), closed: make(chan struct{}), closeDone: make(chan struct{})}
 			}
@@ -206,7 +206,7 @@ func TestEndpointClosePropagatesActualDeviceCompletion(t *testing.T) {
 }
 
 func TestPlainSystemDeviceEmptyCloseHasNoInventedFailure(t *testing.T) {
-	device := &systemDevice{events: make(chan wgTun.Event), closeDone: make(chan struct{})}
+	device := &systemDevice{events: make(chan wgTun.Event), closeDone: make(chan struct{}), releaseName: func() {}}
 	if err := device.Close(); err != nil {
 		t.Fatalf("empty system device: %v", err)
 	}

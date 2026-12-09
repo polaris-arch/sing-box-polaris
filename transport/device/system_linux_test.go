@@ -205,3 +205,62 @@ func TestSystemDeviceRepliesPassReversePathFilter(t *testing.T) {
 	setRPFilter("2")
 	acceptReply("loose without a default route")
 }
+
+// Two endpoints construct their devices at initialization but create them
+// only after their tunnels connect, so numbering must count names that are
+// reserved but not created yet.
+func TestSystemDeviceReservesInterfaceName(t *testing.T) {
+	construct := func(t *testing.T, name string, prefix string) *systemDevice {
+		t.Helper()
+		device, err := newSystemDevice(Options{Context: context.Background(), Name: name, NamePrefix: prefix})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = device.Close() })
+		return device
+	}
+	expectName := func(t *testing.T, device *systemDevice, want string) {
+		t.Helper()
+		if device.options.Name != want {
+			t.Fatalf("got name %q, want %q", device.options.Name, want)
+		}
+	}
+	t.Run("siblings", func(t *testing.T) {
+		expectName(t, construct(t, "", "ptsa"), "ptsa0")
+		expectName(t, construct(t, "", "ptsa"), "ptsa1")
+	})
+	t.Run("close releases", func(t *testing.T) {
+		first := construct(t, "", "ptsb")
+		expectName(t, first, "ptsb0")
+		_ = first.Close()
+		_ = first.Close()
+		expectName(t, construct(t, "", "ptsb"), "ptsb0")
+		expectName(t, construct(t, "", "ptsb"), "ptsb1")
+	})
+	t.Run("handoff commit", func(t *testing.T) {
+		previous := construct(t, "", "ptsc")
+		candidate := construct(t, "", "ptsc")
+		expectName(t, candidate, "ptsc1")
+		_ = previous.Close()
+		expectName(t, construct(t, "", "ptsc"), "ptsc2")
+	})
+	t.Run("handoff rollback", func(t *testing.T) {
+		previous := construct(t, "", "ptsd")
+		candidate := construct(t, "", "ptsd")
+		expectName(t, candidate, "ptsd1")
+		_ = candidate.Close()
+		expectName(t, previous, "ptsd0")
+		expectName(t, construct(t, "", "ptsd"), "ptsd1")
+	})
+	t.Run("fixed name", func(t *testing.T) {
+		previous := construct(t, "ptse0", "ptse")
+		candidate := construct(t, "ptse0", "ptse")
+		expectName(t, candidate, "ptse0")
+		_ = previous.Close()
+		sibling := construct(t, "", "ptse")
+		expectName(t, sibling, "ptse1")
+		_ = sibling.Close()
+		_ = candidate.Close()
+		expectName(t, construct(t, "", "ptse"), "ptse0")
+	})
+}

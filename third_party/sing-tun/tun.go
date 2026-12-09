@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -253,29 +254,68 @@ func (o *Options) Inet6GatewayAddr() netip.Addr {
 	return netip.IPv6Unspecified()
 }
 
-func CalculateInterfaceName(name string) (tunName string) {
+var (
+	interfaceNameAccess sync.Mutex
+	reservedNames       = make(map[string]int)
+)
+
+// CalculateInterfaceName returns the next number after prefix that neither an
+// existing interface nor a reservation in this process holds.
+func CalculateInterfaceName(name string) string {
+	interfaceNameAccess.Lock()
+	defer interfaceNameAccess.Unlock()
+	return nextInterfaceName(name)
+}
+
+// ReserveInterfaceName holds an interface name from construction until its
+// device closes, as a device is created only after its tunnel connects. An
+// empty name takes the next free number after prefix. A configured name is
+// held as given and never rejected, so a rebuild or handoff that reuses it
+// is not blocked, while numbering still skips it. release is idempotent and
+// drops only this reservation.
+func ReserveInterfaceName(name string, prefix string) (string, func()) {
+	interfaceNameAccess.Lock()
+	defer interfaceNameAccess.Unlock()
+	if name == "" {
+		name = nextInterfaceName(prefix)
+	}
+	reservedNames[name]++
+	return name, sync.OnceFunc(func() {
+		interfaceNameAccess.Lock()
+		defer interfaceNameAccess.Unlock()
+		reservedNames[name]--
+		if reservedNames[name] == 0 {
+			delete(reservedNames, name)
+		}
+	})
+}
+
+func nextInterfaceName(name string) string {
+	tunName := "tun"
 	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
 		tunName = "utun"
 	} else if name != "" {
 		tunName = name
-	} else {
-		tunName = "tun"
-	}
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return
 	}
 	var tunIndex int
-	for _, netInterface := range interfaces {
-		if strings.HasPrefix(netInterface.Name, tunName) {
-			index, parseErr := strconv.ParseInt(netInterface.Name[len(tunName):], 10, 16)
+	skip := func(interfaceName string) {
+		if strings.HasPrefix(interfaceName, tunName) {
+			index, parseErr := strconv.ParseInt(interfaceName[len(tunName):], 10, 16)
 			if parseErr == nil && int(index) >= tunIndex {
 				tunIndex = int(index) + 1
 			}
 		}
 	}
-	tunName = F.ToString(tunName, tunIndex)
-	return
+	interfaces, err := net.Interfaces()
+	if err == nil {
+		for _, netInterface := range interfaces {
+			skip(netInterface.Name)
+		}
+	}
+	for reservedName := range reservedNames {
+		skip(reservedName)
+	}
+	return F.ToString(tunName, tunIndex)
 }
 
 // ManageLinuxResolved controls only Linux system resolver configuration, not
