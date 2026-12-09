@@ -68,6 +68,7 @@ func New(options Options) (WinTun, error) {
 	}
 	session, err := adapter.StartSession(0x800000)
 	if err != nil {
+		adapter.Close()
 		return nil, err
 	}
 	nativeTun.session = session
