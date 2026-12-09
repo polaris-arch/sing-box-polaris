@@ -36,7 +36,7 @@ type systemExitRouteOwner struct {
 	families [2]scopedExitFamily
 }
 
-func newSystemExitRoute(scope *adapter.Scope, device tun.Tun) (func(bool, bool) error, error) {
+func newSystemExitRoute(scope *adapter.Scope, device tun.Tun) (*scopedExitRoute, error) {
 	name, err := device.Name()
 	if err != nil {
 		return nil, err
@@ -64,8 +64,13 @@ func newSystemExitRoute(scope *adapter.Scope, device tun.Tun) (func(bool, bool) 
 			},
 		}
 	}
-	scope.Add(owner.close)
-	return owner.set, nil
+	route := &scopedExitRoute{set: owner.set, closed: make(chan struct{})}
+	scope.Add(func() error {
+		route.closeErr = owner.close()
+		close(route.closed)
+		return route.closeErr
+	})
+	return route, nil
 }
 
 func (o *systemExitRouteOwner) set(enabled, ipv6 bool) error {

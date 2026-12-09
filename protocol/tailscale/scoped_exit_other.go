@@ -7,6 +7,6 @@ import (
 	"github.com/sagernet/sing-tun"
 )
 
-func newSystemExitRoute(scope *adapter.Scope, device tun.Tun) (func(bool, bool) error, error) {
+func newSystemExitRoute(scope *adapter.Scope, device tun.Tun) (*scopedExitRoute, error) {
 	return nil, nil
 }

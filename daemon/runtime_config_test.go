@@ -97,6 +97,85 @@ func TestRuntimeRPCRejectsMissingActorBeforeReadingInstanceOrRequest(t *testing.
 	}
 }
 
+type scopedExitEndpointFixture struct {
+	adapter.Endpoint
+	closed   chan struct{}
+	closeErr error
+	enabled  bool
+}
+
+func (*scopedExitEndpointFixture) Type() string { return C.TypeTailscale }
+func (*scopedExitEndpointFixture) Tag() string  { return "exit" }
+
+func (e *scopedExitEndpointFixture) SetScopedExitRoute(_ context.Context, enabled, _ bool) error {
+	e.enabled = enabled
+	return nil
+}
+
+func (e *scopedExitEndpointFixture) ScopedExitRouteRetirement(context.Context) (<-chan struct{}, func() error, error) {
+	return e.closed, func() error { return e.closeErr }, nil
+}
+
+func TestRuntimeScopedExitClearRequiresOriginalRouteRetirement(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("scoped exit routing is Linux-only")
+	}
+	for _, test := range []struct {
+		name     string
+		closeErr error
+	}{
+		{name: "clean"},
+		{name: "failed", closeErr: errors.New("native rule was not removed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := &scopedExitEndpointFixture{closed: make(chan struct{}), closeErr: test.closeErr}
+			manager := &taildropEndpointManagerFixture{endpoint: old}
+			host := &StartedService{
+				instance:      &Instance{ctx: t.Context(), endpointManager: manager},
+				serviceStatus: &ServiceStatus{Status: ServiceStatus_STARTED},
+			}
+			ctx := ContextWithRuntimeActor(t.Context(), "local-owner")
+			set := &SetTailscaleScopedExitRequest{EndpointTag: old.Tag(), Ipv6: true}
+			clear := &SetTailscaleScopedExitRequest{}
+			if _, err := host.SetTailscaleScopedExit(ctx, set); err != nil || !old.enabled {
+				t.Fatalf("setup did not install the scoped exit: %v", err)
+			}
+			if _, err := host.SetTailscaleScopedExit(ctx, clear); err != nil || old.enabled {
+				t.Fatalf("active endpoint could not clear its own route: %v", err)
+			}
+			if _, err := host.SetTailscaleScopedExit(ctx, set); err != nil || !old.enabled {
+				t.Fatalf("active endpoint could not restore its route: %v", err)
+			}
+			// The new graph has no endpoint, while a flow still owns the old route.
+			manager.endpoint = nil
+			if _, err := host.SetTailscaleScopedExit(ctx, clear); status.Code(err) != codes.Unavailable || !old.enabled {
+				t.Fatalf("retiring exit returned %v, route active = %v", err, old.enabled)
+			}
+			replacement := &scopedExitEndpointFixture{closed: make(chan struct{})}
+			manager.endpoint = replacement
+			if _, err := host.SetTailscaleScopedExit(ctx, set); status.Code(err) != codes.Unavailable || replacement.enabled {
+				t.Fatalf("same tag bypassed the original writer: %v", err)
+			}
+			if test.closeErr == nil {
+				old.enabled = false
+			}
+			close(old.closed)
+			if _, err := host.SetTailscaleScopedExit(ctx, clear); test.closeErr != nil {
+				if status.Code(err) != codes.FailedPrecondition || !old.enabled {
+					t.Fatalf("failed native cleanup returned %v, route active = %v", err, old.enabled)
+				}
+				if _, err := host.SetTailscaleScopedExit(ctx, clear); status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("failed native cleanup lost its owner: %v", err)
+				}
+			} else if err != nil || old.enabled {
+				t.Fatalf("clean native retirement returned %v, route active = %v", err, old.enabled)
+			} else if _, err := host.SetTailscaleScopedExit(ctx, set); err != nil || !replacement.enabled {
+				t.Fatalf("replacement could not claim the retired exit: %v", err)
+			}
+		})
+	}
+}
+
 func TestRuntimePlanRejectsUnknownImpactPolicyBeforeInstanceOrConfigPreparation(t *testing.T) {
 	service := new(StartedService)
 	request := &PlanRuntimeConfigRequest{ContractVersion: box.RuntimeConfigContractVersion, ClientImpactPolicyVersion: 2}

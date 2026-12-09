@@ -75,6 +75,8 @@ type StartedService struct {
 	tailscaleReservedRuns     int                       // unclassified opt-in births; registry guard
 	tailscaleScopedExitAccess sync.Mutex
 	tailscaleScopedExitTag    string
+	tailscaleScopedExitDone   <-chan struct{}
+	tailscaleScopedExitResult func() error
 	startInterrupted          bool
 	serviceStatus             *ServiceStatus
 	serviceStatusSubscriber   *observable.Subscriber[*ServiceStatus]

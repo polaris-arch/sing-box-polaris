@@ -135,7 +135,13 @@ type Endpoint struct {
 	keyAuth             bool
 	started             atomic.Bool
 	systemDialer        *dialer.DefaultDialer
-	systemExitRoute     func(bool, bool) error
+	systemExitRoute     *scopedExitRoute
+}
+
+type scopedExitRoute struct {
+	set      func(bool, bool) error
+	closed   chan struct{}
+	closeErr error
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
@@ -694,7 +700,25 @@ func (t *Endpoint) SetScopedExitRoute(ctx context.Context, enabled, ipv6 bool) e
 		}
 		return E.New("scoped Tailscale exit routes require a Linux system interface")
 	}
-	return t.systemExitRoute(enabled, ipv6)
+	return t.systemExitRoute.set(enabled, ipv6)
+}
+
+// ScopedExitRouteRetirement identifies this physical route owner without
+// retaining a graph lease. The result may be read after the channel closes.
+func (t *Endpoint) ScopedExitRouteRetirement(ctx context.Context) (<-chan struct{}, func() error, error) {
+	if t.runtime != nil {
+		child, owned, leave, err := t.runtimeBoundChild(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer leave()
+		return child.ScopedExitRouteRetirement(owned)
+	}
+	owner := t.systemExitRoute
+	if owner == nil {
+		return nil, nil, E.New("scoped Tailscale exit routes require a Linux system interface")
+	}
+	return owner.closed, func() error { return owner.closeErr }, nil
 }
 
 func (t *Endpoint) SetTailscaleExitNode(ctx context.Context, stableID string) error {

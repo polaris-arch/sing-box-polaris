@@ -111,9 +111,12 @@ func (s *StartedService) SetTailscaleScopedExit(ctx context.Context, request *Se
 	ctx = instance.runtimeOperationContext(ctx)
 	type scopedExit interface {
 		SetScopedExitRoute(context.Context, bool, bool) error
+		ScopedExitRouteRetirement(context.Context) (<-chan struct{}, func() error, error)
 	}
 	tag := request.GetEndpointTag()
 	var selected scopedExit
+	var selectedDone <-chan struct{}
+	var selectedResult func() error
 	if tag != "" {
 		endpoint, err := resolveTailscaleEndpoint(instance, tag)
 		if err != nil {
@@ -124,21 +127,44 @@ func (s *StartedService) SetTailscaleScopedExit(ctx context.Context, request *Se
 		if !supported {
 			return nil, status.Error(codes.Unimplemented, "scoped Tailscale exit unavailable")
 		}
+		selectedDone, selectedResult, err = selected.ScopedExitRouteRetirement(ctx)
+		if err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "set scoped Tailscale exit: %v", err)
+		}
 	}
-	if previous := s.tailscaleScopedExitTag; previous != "" && previous != tag {
-		// An endpoint missing from the active graph has its native scope
-		// closed by graph retirement, including its remaining policy rules.
-		endpoint, _ := instance.endpointManager.Get(previous)
+	if previousDone := s.tailscaleScopedExitDone; previousDone != nil && previousDone != selectedDone {
+		endpoint, _ := instance.endpointManager.Get(s.tailscaleScopedExitTag)
+		cleared := false
 		if owner, ok := endpoint.(scopedExit); ok {
-			if err := owner.SetScopedExitRoute(ctx, false, false); err != nil {
-				return nil, status.Errorf(codes.FailedPrecondition, "clear scoped Tailscale exit: %v", err)
+			ownerDone, _, err := owner.ScopedExitRouteRetirement(ctx)
+			if err == nil && ownerDone == previousDone {
+				if err := owner.SetScopedExitRoute(ctx, false, false); err != nil {
+					return nil, status.Errorf(codes.FailedPrecondition, "clear scoped Tailscale exit: %v", err)
+				}
+				cleared = true
+			}
+		}
+		if !cleared {
+			// A retired graph may still route admitted flows through this
+			// owner. Its native cleanup runs when those flows release it.
+			select {
+			case <-previousDone:
+				if err := s.tailscaleScopedExitResult(); err != nil {
+					return nil, status.Errorf(codes.FailedPrecondition, "retire scoped Tailscale exit: %v", err)
+				}
+			default:
+				return nil, status.Error(codes.Unavailable, "previous scoped Tailscale exit is still retiring")
 			}
 		}
 		s.tailscaleScopedExitTag = ""
+		s.tailscaleScopedExitDone = nil
+		s.tailscaleScopedExitResult = nil
 	}
 	if selected != nil {
 		// A failed install can leave cleanup custody with this physical writer.
 		s.tailscaleScopedExitTag = tag
+		s.tailscaleScopedExitDone = selectedDone
+		s.tailscaleScopedExitResult = selectedResult
 		if err := selected.SetScopedExitRoute(ctx, true, request.GetIpv6()); err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "set scoped Tailscale exit: %v", err)
 		}
