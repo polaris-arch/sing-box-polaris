@@ -146,8 +146,8 @@ func (*unrelatedScopedExitFixture) ScopedExitRouteRetirement(context.Context) (<
 }
 
 func TestRuntimeScopedExitClearFollowsRenamedRouteOwner(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("scoped exit routing is Linux-only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("scoped exit routing requires Linux or macOS")
 	}
 	for _, nextTag := range []string{"", "next"} {
 		name := "clear"
@@ -185,8 +185,8 @@ func TestRuntimeScopedExitClearFollowsRenamedRouteOwner(t *testing.T) {
 }
 
 func TestRuntimeScopedExitClearRequiresOriginalRouteRetirement(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("scoped exit routing is Linux-only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("scoped exit routing requires Linux or macOS")
 	}
 	for _, test := range []struct {
 		name     string

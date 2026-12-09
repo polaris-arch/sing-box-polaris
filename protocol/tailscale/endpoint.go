@@ -139,9 +139,9 @@ type Endpoint struct {
 }
 
 type scopedExitRoute struct {
-	set      func(bool, bool) error
-	closed   chan struct{}
-	closeErr error
+	set    func(bool, bool) error
+	closed <-chan struct{}
+	result func() error
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
@@ -698,7 +698,7 @@ func (t *Endpoint) SetScopedExitRoute(ctx context.Context, enabled, ipv6 bool) e
 		if !enabled {
 			return nil
 		}
-		return E.New("scoped Tailscale exit routes require a Linux system interface")
+		return E.New("scoped Tailscale exit routes require a supported system interface")
 	}
 	return t.systemExitRoute.set(enabled, ipv6)
 }
@@ -716,9 +716,9 @@ func (t *Endpoint) ScopedExitRouteRetirement(ctx context.Context) (<-chan struct
 	}
 	owner := t.systemExitRoute
 	if owner == nil {
-		return nil, nil, E.New("scoped Tailscale exit routes require a Linux system interface")
+		return nil, nil, E.New("scoped Tailscale exit routes require a supported system interface")
 	}
-	return owner.closed, func() error { return owner.closeErr }, nil
+	return owner.closed, owner.result, nil
 }
 
 func (t *Endpoint) SetTailscaleExitNode(ctx context.Context, stableID string) error {

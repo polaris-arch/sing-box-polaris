@@ -43,6 +43,7 @@ type NativeTun struct {
 	inet4Address        [4]byte
 	inet6Address        [16]byte
 	routes              []darwinRoute
+	scopedDefaults      darwinScopedDefaults
 	sendMsgX            bool
 }
 
@@ -171,11 +172,7 @@ func (t *NativeTun) Start() error {
 
 func (t *NativeTun) Close() error {
 	if t.options.EXP_ExternalConfiguration {
-		t.stopFd.Stop()
-		err := t.tunFile.Close()
-		t.closePollers()
-		t.stopFd.Close()
-		return err
+		return t.closeExternallyConfigured()
 	}
 	defer flushDNSCache()
 	t.stopFd.Stop()
@@ -591,7 +588,11 @@ func useSocket(domain, typ, proto int, block func(socketFd int) error) error {
 }
 
 func execRoute(rtmType int, interfaceIndex int, destination netip.Prefix, gateway netip.Addr) error {
-	request, err := newRouteMessage(rtmType, interfaceIndex, destination, gateway).Marshal()
+	return writeRouteMessage(newRouteMessage(rtmType, interfaceIndex, destination, gateway))
+}
+
+func writeRouteMessage(message *route.RouteMessage) error {
+	request, err := message.Marshal()
 	if err != nil {
 		return err
 	}

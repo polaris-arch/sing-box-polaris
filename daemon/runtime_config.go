@@ -98,8 +98,8 @@ func (s *StartedService) SetTailscaleScopedExit(ctx context.Context, request *Se
 	if _, err := runtimeActor(ctx); err != nil {
 		return nil, err
 	}
-	if runtime.GOOS != "linux" {
-		return nil, status.Error(codes.Unimplemented, "scoped exit routing is Linux-only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return nil, status.Error(codes.Unimplemented, "scoped exit routing requires Linux or macOS")
 	}
 	s.tailscaleScopedExitAccess.Lock()
 	defer s.tailscaleScopedExitAccess.Unlock()
@@ -125,6 +125,9 @@ func (s *StartedService) SetTailscaleScopedExit(ctx context.Context, request *Se
 		var supported bool
 		selected, supported = endpoint.(scopedExit)
 		if !supported {
+			if runtime.GOOS == "darwin" {
+				return nil, status.Error(codes.FailedPrecondition, "selected endpoint cannot own a scoped Tailscale exit")
+			}
 			return nil, status.Error(codes.Unimplemented, "scoped Tailscale exit unavailable")
 		}
 		selectedDone, selectedResult, err = selected.ScopedExitRouteRetirement(ctx)

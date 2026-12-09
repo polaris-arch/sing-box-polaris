@@ -1,4 +1,4 @@
-//go:build with_tailscale && (!linux || android)
+//go:build with_tailscale && ((!linux && !darwin) || android || ios)
 
 package tailscale
 

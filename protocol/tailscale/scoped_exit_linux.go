@@ -64,13 +64,14 @@ func newSystemExitRoute(scope *adapter.Scope, device tun.Tun) (*scopedExitRoute,
 			},
 		}
 	}
-	route := &scopedExitRoute{set: owner.set, closed: make(chan struct{})}
+	closed := make(chan struct{})
+	var closeErr error
 	scope.Add(func() error {
-		route.closeErr = owner.close()
-		close(route.closed)
-		return route.closeErr
+		closeErr = owner.close()
+		close(closed)
+		return closeErr
 	})
-	return route, nil
+	return &scopedExitRoute{set: owner.set, closed: closed, result: func() error { return closeErr }}, nil
 }
 
 func (o *systemExitRouteOwner) set(enabled, ipv6 bool) error {
