@@ -163,5 +163,7 @@ func (w *platformInterfaceWrapper) quarantineRuntimeTailscaleAdmission() {
 	w.runtimeTailscaleQuarantined = true
 }
 
-var _ adapter.RuntimeTailscaleWriterPlatform = (*platformInterfaceWrapper)(nil)
-var _ adapter.RuntimeTailscaleStartupWriterPlatform = (*platformInterfaceWrapper)(nil)
+var (
+	_ adapter.RuntimeTailscaleWriterPlatform        = (*platformInterfaceWrapper)(nil)
+	_ adapter.RuntimeTailscaleStartupWriterPlatform = (*platformInterfaceWrapper)(nil)
+)
