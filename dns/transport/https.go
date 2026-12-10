@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
+	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -67,6 +68,7 @@ type HTTPSTransport struct {
 	closeErr          error
 	runtimeDetour     string
 	runtimeAdmission  adapter.RuntimeAdmission
+	capturedSelector  *group.Selector
 	runtimePool       *runtimeHTTPSPool
 	runtimePools      map[*runtimeHTTPSPool]struct{}
 }
@@ -231,7 +233,26 @@ func (t *HTTPSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	if !t.constructionOwned {
 		scope.Add(t.RuntimeCloseAndWait)
 	}
-	return dialer.InitializeDetour(t.dialer)
+	detour, ok := common.Cast[*dialer.DetourDialer](t.dialer)
+	if !ok {
+		return nil
+	}
+	bound, err := detour.Dialer()
+	if err != nil {
+		return err
+	}
+	if selector, ok := bound.(*group.Selector); ok && t.runtimeResource != nil && !selector.EphemeralPoolProbe() {
+		// Keep the captured dependency and its dial/interrupt behavior.
+		// Only the per-selection HTTPS wrappers change at query admission.
+		t.capturedSelector = selector
+		t.setRuntimeHTTPSPoolLocked(&runtimeHTTPSPool{
+			HTTPSTransportWrapper: t.transport,
+			capturedSelection:     selector.SelectionToken(),
+			closed:                make(chan struct{}),
+		})
+		t.transport, t.transports = nil, nil
+	}
+	return nil
 }
 
 func (t *HTTPSTransport) Reset() { t.resetAfter(time.Time{}) }
@@ -347,6 +368,9 @@ func (t *HTTPSTransport) exchangeOwned(ctx context.Context, message *mDNS.Msg) (
 	}
 	if urltest.IsLegacyPoolProbeDNS(ctx, t.Tag()) {
 		return t.exchangeDedicated(ctx, message, urltest.ErrProbeNotRun)
+	}
+	if t.capturedSelector != nil {
+		return t.exchangeCapturedHTTPS(ctx, message)
 	}
 	start := time.Now()
 	response, err := t.exchange(ctx, message, nil)

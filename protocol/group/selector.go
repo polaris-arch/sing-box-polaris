@@ -149,6 +149,9 @@ func (s *Selector) Selected(network string) adapter.Outbound {
 	return s.selectedOutbound()
 }
 
+// SelectionToken identifies one publication, even if a previous member is reselected.
+func (s *Selector) SelectionToken() any { return s.selected.Load() }
+
 func (s *Selector) selectedOutbound() adapter.Outbound {
 	selection := s.selected.Load()
 	if selection == nil {
@@ -235,17 +238,22 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 		return false, false, nil
 	}
 	next := selectorSelection{outbound: detour}
-	for {
-		current := s.selected.Load()
-		if current != nil {
-			if current.outbound == detour {
-				return false, true, nil
+	interruptPrevious := s.interruptGroup.Transition(func() bool {
+		for {
+			current := s.selected.Load()
+			if current != nil {
+				if current.outbound == detour {
+					return false
+				}
+				next.resetRevision = current.resetRevision
 			}
-			next.resetRevision = current.resetRevision
+			if s.selected.CompareAndSwap(current, &next) {
+				return true
+			}
 		}
-		if s.selected.CompareAndSwap(current, &next) {
-			break
-		}
+	}, s.interruptExternalConnections)
+	if interruptPrevious == nil {
+		return false, true, nil
 	}
 	return true, true, func() {
 		if s.Tag() != "" && !s.ephemeralPoolProbe {
@@ -256,7 +264,7 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 				}
 			}
 		}
-		s.interruptGroup.Interrupt(s.interruptExternalConnections)
+		interruptPrevious()
 		if s.history != nil {
 			s.history.NotifyUpdated()
 		}

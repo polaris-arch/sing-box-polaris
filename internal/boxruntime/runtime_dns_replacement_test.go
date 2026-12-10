@@ -45,13 +45,19 @@ func TestRuntimeDNSOptionsReplaceActualTargetAndRetainOldLease(t *testing.T) {
 }
 
 func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
-	t.Run("sole-resolver", func(t *testing.T) { runtimeTestHTTPSKeepsCarrier(t, false) })
-	t.Run("explicit-bootstrap", func(t *testing.T) { runtimeTestHTTPSKeepsCarrier(t, true) })
+	t.Run("sole-resolver", func(t *testing.T) { runtimeTestHTTPSKeepsCarrier(t, false, false) })
+	t.Run("explicit-bootstrap", func(t *testing.T) { runtimeTestHTTPSKeepsCarrier(t, true, false) })
+	t.Run("captured-resolver", func(t *testing.T) { runtimeTestHTTPSKeepsCarrier(t, false, true) })
 }
 
-func runtimeTestHTTPSKeepsCarrier(t *testing.T, bootstrap bool) {
+type runtimeTestCloseBarrier struct{ *runtimeTestBarrier }
+
+func (b runtimeTestCloseBarrier) Close() error { b.block(); return nil }
+
+func runtimeTestHTTPSKeepsCarrier(t *testing.T, bootstrap, captured bool) {
 	t.Helper()
 	var connections atomic.Int32
+	var heldDial atomic.Pointer[runtimeTestBarrier]
 	var paths sync.Map
 	heldQueries := map[string]*runtimeTestBarrier{
 		"membership.fixture.":  newRuntimeTestBarrier(),
@@ -114,9 +120,16 @@ func runtimeTestHTTPSKeepsCarrier(t *testing.T, bootstrap bool) {
 			if network != "tcp" || addr != target {
 				return nil, errors.New("unexpected fixture destination")
 			}
-			source, _ := adapter.RuntimeResourceSourceFromContext(o.ctx)
-			if own, err := outbound.ValidateRuntimeOwnedSession(ctx, source); !own || err != nil {
-				return nil, errors.New("DoH dial did not own the exact egress")
+			if o.Tag() == "a" {
+				if hold := heldDial.Swap(nil); hold != nil {
+					hold.block()
+				}
+			}
+			if !captured {
+				source, _ := adapter.RuntimeResourceSourceFromContext(o.ctx)
+				if own, err := outbound.ValidateRuntimeOwnedSession(ctx, source); !own || err != nil {
+					return nil, errors.New("DoH dial did not own the exact egress")
+				}
 			}
 			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr.String())
 			if err == nil {
@@ -153,6 +166,10 @@ func runtimeTestHTTPSKeepsCarrier(t *testing.T, bootstrap bool) {
 	}
 	options.DNS.Final = "business"
 	options.DNS.DNSClientOptions.DisableCache = true
+	if captured {
+		options.Route.DefaultDomainResolver = &option.DomainResolveOptions{Server: "business"}
+		options.Outbounds[2].Options.(*option.SelectorOutboundOptions).InterruptExistConnections = true
+	}
 	runtimeResourceNew(t, f, options)
 	f.start(t)
 	if bootstrap {
@@ -217,6 +234,73 @@ func runtimeTestHTTPSKeepsCarrier(t *testing.T, bootstrap bool) {
 		}
 	}
 	beforeLease, before := f.acquire(t)
+	if captured {
+		defer beforeLease.Release()
+		selector, _ := before.outbounds.Outbound("select")
+		block := newRuntimeTestBarrier()
+		defer block.open()
+		detach := selector.(adapter.OutboundGroup).AttachConnection(runtimeTestCloseBarrier{block})
+		defer detach()
+		assertWire("198.51.100.2", 1)
+		finishHeld := holdQuery("in-place.fixture.", "198.51.100.2")
+		changed, accepted, effect := selector.(interface {
+			RuntimeSelect(string) (bool, bool, func())
+		}).RuntimeSelect("b")
+		if !changed || !accepted || effect == nil {
+			t.Fatal("captured selector did not publish B")
+		}
+		// A B carrier opened even before the close effect must survive it.
+		assertWire("198.51.100.3", 2)
+		joined := make(chan struct{})
+		go func() { defer close(joined); effect() }()
+		defer func() { block.open(); runtimeTestWait(t, joined, "selector effect") }()
+		runtimeTestWait(t, block.entered, "selector closing its previous connections")
+		assertWire("198.51.100.3", 2)
+		finishHeld()
+		block.open()
+		runtimeTestWait(t, joined, "selector effect")
+		assertWire("198.51.100.3", 2)
+		transport, _ := before.transports.Transport("business")
+		transport.Reset()
+		assertWire("198.51.100.3", 3)
+
+		selectMember := func(tag string) {
+			t.Helper()
+			manager := f.box.Outbound().(*runtimeOutboundManager)
+			if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), before.Identity(), "select", tag); !accepted || err != nil {
+				t.Fatalf("in-place selection of %s rejected: %v", tag, err)
+			}
+		}
+		selectMember("a")
+		dial := newRuntimeTestBarrier()
+		defer dial.open()
+		heldDial.Store(dial)
+		dialContext := runtimeTestContext(t)
+		dialResult := make(chan error, 1)
+		go func() {
+			answer, err := query(ingress, dialContext, "dialing.fixture.")
+			if err == nil && answer != "198.51.100.2" {
+				err = errors.New("admitted A request changed paths")
+			}
+			dialResult <- err
+		}()
+		runtimeTestWait(t, dial.entered, "first A dial")
+		selectMember("b")
+		assertWire("198.51.100.3", 4)
+		selectMember("a")
+		assertWire("198.51.100.2", 5)
+		dial.open()
+		select {
+		case err := <-dialResult:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-dialContext.Done():
+			t.Fatal(dialContext.Err())
+		}
+		assertWire("198.51.100.2", 6)
+		return
+	}
 	group := options.Outbounds[2].Options.(*option.SelectorOutboundOptions)
 	group.Default = "a"
 	members := slices.Clone(group.Outbounds)

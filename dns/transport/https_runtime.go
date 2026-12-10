@@ -53,17 +53,42 @@ func (runtimeHTTPSDetour) ListenPacket(context.Context, M.Socksaddr) (net.Packet
 	return nil, errors.New("HTTPS detour only supports TCP")
 }
 
-// A pooled carrier owns the exact selected outbound and its captured
-// dependencies. The HTTP fences join before that receiver is released.
+// The late-bound pool owns its selected outbound lease. For captured pools the
+// transport already holds the selector dependency for its entire lifetime.
 type runtimeHTTPSPool struct {
 	*HTTPSTransportWrapper
-	selection runtimeHTTPSSelection
-	egress    adapter.RuntimeResourceLease
-	revision  uint64
-	users     int
-	retired   bool
-	closeOnce sync.Once
-	closed    chan struct{}
+	selection         runtimeHTTPSSelection
+	capturedSelection any
+	egress            adapter.RuntimeResourceLease
+	revision          uint64
+	users             int
+	retired           bool
+	closeOnce         sync.Once
+	closed            chan struct{}
+}
+
+func (t *HTTPSTransport) exchangeCapturedHTTPS(ctx context.Context, message *mdns.Msg) (*mdns.Msg, error) {
+	t.transportAccess.Lock()
+	if t.closed {
+		t.transportAccess.Unlock()
+		return nil, net.ErrClosed
+	}
+	selection := t.capturedSelector.SelectionToken()
+	pool := t.runtimePool
+	if pool == nil || pool.capturedSelection != selection {
+		if pool != nil {
+			t.retireRuntimeHTTPSPoolLocked(pool)
+		}
+		pool = &runtimeHTTPSPool{
+			HTTPSTransportWrapper: NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback),
+			capturedSelection:     selection,
+			closed:                make(chan struct{}),
+		}
+		t.setRuntimeHTTPSPoolLocked(pool)
+	}
+	pool.users++
+	t.transportAccess.Unlock()
+	return t.exchangeHTTPSPool(ctx, message, pool)
 }
 
 func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns.Msg) (*mdns.Msg, error) {
@@ -186,18 +211,25 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 			revision:              revision,
 			closed:                make(chan struct{}),
 		}
-		t.runtimePool = pool
-		if t.runtimePools == nil {
-			t.runtimePools = make(map[*runtimeHTTPSPool]struct{})
-		}
-		t.runtimePools[pool] = struct{}{}
+		t.setRuntimeHTTPSPoolLocked(pool)
 		go t.watchRuntimeHTTPSPool(pool)
 		break
 	}
 	pool.revision = max(pool.revision, revision)
 	pool.users++
 	t.transportAccess.Unlock()
+	return t.exchangeHTTPSPool(ctx, message, pool)
+}
 
+func (t *HTTPSTransport) setRuntimeHTTPSPoolLocked(pool *runtimeHTTPSPool) {
+	t.runtimePool = pool
+	if t.runtimePools == nil {
+		t.runtimePools = make(map[*runtimeHTTPSPool]struct{})
+	}
+	t.runtimePools[pool] = struct{}{}
+}
+
+func (t *HTTPSTransport) exchangeHTTPSPool(ctx context.Context, message *mdns.Msg, pool *runtimeHTTPSPool) (*mdns.Msg, error) {
 	response, err := t.exchange(ctx, message, pool.HTTPSTransportWrapper)
 	if !t.keepIdle.Load() {
 		pool.CloseIdleConnections()
@@ -240,7 +272,9 @@ func (t *HTTPSTransport) closeRuntimeHTTPSPool(pool *runtimeHTTPSPool) {
 			t.recordClose(err)
 			return
 		}
-		pool.egress.Release()
+		if pool.egress != nil {
+			pool.egress.Release()
+		}
 		t.transportAccess.Lock()
 		delete(t.runtimePools, pool)
 		t.transportAccess.Unlock()
