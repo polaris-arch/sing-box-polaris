@@ -612,8 +612,9 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	// admitted view. A stateless wire transport whose detour reaches a group is
 	// late-bound there; object-captured defaults and all others keep the edge.
 	lateBound := make(map[string]bool)
+	defaultResolver := common.PtrValueOrDefault(routeOptions.DefaultDomainResolver).Server
+	var soleResolver string
 	if len(transports) > 1 {
-		defaultResolver := common.PtrValueOrDefault(routeOptions.DefaultDomainResolver).Server
 		for _, name := range transports {
 			server := configs[name].transport
 			switch server.Type {
@@ -639,6 +640,8 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 				pending = append(pending, config.node.Dependencies...)
 			}
 		}
+	} else if len(transports) == 1 && configs[transports[0]].transport.Tag != defaultResolver {
+		soleResolver = transports[0]
 	}
 	var lateDeps []string
 	for _, name := range transports {
@@ -716,7 +719,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			configs[name] = config
 		}
 	}
-	runtimeBindHTTPSSelectorDetours(configs, lateBound)
+	runtimeBindHTTPSSelectorDetours(configs, lateBound, soleResolver)
 	nodes := make([]runtimegraph.DependencyNode, 0, len(configs))
 	for _, config := range configs {
 		nodes = append(nodes, config.node)
@@ -802,21 +805,25 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 
 // Only router-owned HTTPS transports have a full admitted view at request
 // time. Other DNS consumers still need a captured detour from construction.
-func runtimeBindHTTPSSelectorDetours(configs map[string]runtimeNodeOptions, lateBound map[string]bool) {
+func runtimeBindHTTPSSelectorDetours(configs map[string]runtimeNodeOptions, lateBound map[string]bool, soleResolver string) {
 	captured := make(map[string]bool)
 	for name, config := range configs {
-		if name == "route-router" {
+		if name == "route-router" || name == "dns-router" {
 			continue
 		}
 		for _, dependency := range config.node.Dependencies {
-			if lateBound[dependency] {
+			if lateBound[dependency] || dependency == soleResolver {
 				captured[dependency] = true
+			}
+			if soleResolver != "" && dependency == "dns-router" {
+				// A constructor using the router's manager can implicitly pin
+				// its sole transport, even without an explicit resolver tag.
+				captured[soleResolver] = true
 			}
 		}
 	}
-	for name := range lateBound {
-		config := configs[name]
-		if captured[name] || config.transport.Type != C.DNSTypeHTTPS {
+	for name, config := range configs {
+		if (!lateBound[name] && name != soleResolver) || captured[name] || config.transport.Type != C.DNSTypeHTTPS {
 			continue
 		}
 		https := config.transport.Options.(*option.RemoteHTTPSDNSServerOptions)

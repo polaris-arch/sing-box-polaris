@@ -45,11 +45,18 @@ func TestRuntimeDNSOptionsReplaceActualTargetAndRetainOldLease(t *testing.T) {
 }
 
 func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
+	t.Run("sole-resolver", func(t *testing.T) { runtimeTestHTTPSKeepsCarrier(t, false) })
+	t.Run("explicit-bootstrap", func(t *testing.T) { runtimeTestHTTPSKeepsCarrier(t, true) })
+}
+
+func runtimeTestHTTPSKeepsCarrier(t *testing.T, bootstrap bool) {
+	t.Helper()
 	var connections atomic.Int32
 	var paths sync.Map
 	heldQueries := map[string]*runtimeTestBarrier{
 		"membership.fixture.":  newRuntimeTestBarrier(),
 		"selection.fixture.":   newRuntimeTestBarrier(),
+		"in-place.fixture.":    newRuntimeTestBarrier(),
 		"replacement.fixture.": newRuntimeTestBarrier(),
 		"wrapper.fixture.":     newRuntimeTestBarrier(),
 		"nested.fixture.":      newRuntimeTestBarrier(),
@@ -96,8 +103,6 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	target := M.ParseSocksaddr(server.Listener.Addr().String())
-	const dohHost = "doh.fixture.test"
-	resolverPort, resolverQueries := runtimeTestLoopbackDNS(t, dohHost)
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "resolver.test"), func(o *runtimeTestSocks) error {
 		if o.Tag() == "bad" {
 			return errors.New("candidate outbound could not start")
@@ -126,21 +131,33 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 	tls := &option.OutboundTLSOptions{ServerName: target.AddrString(), Certificate: []string{string(pem.EncodeToMemory(&pem.Block{
 		Type: "CERTIFICATE", Bytes: server.Certificate().Raw,
 	}))}}
+	https := &option.RemoteHTTPSDNSServerOptions{
+		RemoteDNSServerOptions: option.RemoteDNSServerOptions{
+			Server: target.AddrString(), ServerPort: target.Port, Detour: "select",
+		},
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: tls},
+	}
 	options.DNS.Servers = []option.DNSServerOptions{
-		{Type: "https", Tag: "business", Options: &option.RemoteHTTPSDNSServerOptions{
-			RemoteDNSServerOptions: option.RemoteDNSServerOptions{
-				Server: dohHost, ServerPort: target.Port, Detour: "select",
-				DomainResolver: &option.DomainResolveOptions{Server: "bootstrap"},
-			},
-			OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: tls},
-		}},
-		{Type: "udp", Tag: "bootstrap", Options: &option.RemoteDNSServerOptions{Server: "127.0.0.1", ServerPort: uint16(resolverPort)}},
+		{Type: "https", Tag: "business", Options: https},
+	}
+	var resolverQueries *atomic.Int32
+	if bootstrap {
+		const dohHost = "doh.fixture.test"
+		var resolverPort int
+		resolverPort, resolverQueries = runtimeTestLoopbackDNS(t, dohHost)
+		https.Server = dohHost
+		https.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap"}
+		options.DNS.Servers = append(options.DNS.Servers, option.DNSServerOptions{
+			Type: "udp", Tag: "bootstrap", Options: &option.RemoteDNSServerOptions{Server: "127.0.0.1", ServerPort: uint16(resolverPort)},
+		})
 	}
 	options.DNS.Final = "business"
 	options.DNS.DNSClientOptions.DisableCache = true
 	runtimeResourceNew(t, f, options)
 	f.start(t)
-	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	if bootstrap {
+		runtimeTestPublishBootstrapPlatformClosure(t, f)
+	}
 
 	apply := func(intents ...RuntimeSelectorIntent) RuntimeConfigOperation {
 		t.Helper()
@@ -214,7 +231,7 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 		options.Outbounds = slices.Clone(outbounds)
 	}
 	assertWire("198.51.100.2", 1)
-	if resolverQueries.Load() == 0 {
+	if resolverQueries != nil && resolverQueries.Load() == 0 {
 		t.Fatal("the HTTPS transport did not use its configured bootstrap resolver")
 	}
 	finishMembership := holdQuery("membership.fixture.", "198.51.100.2")
@@ -269,10 +286,12 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 	b = runtimeTestResource(t, f, selected.componentIDs["outbound:b"])
 
 	manager := f.box.Outbound().(*runtimeOutboundManager)
+	finishInPlace := holdQuery("in-place.fixture.", "198.51.100.3")
 	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), selected.Identity(), "select", "a"); !accepted || err != nil {
 		t.Fatal("in-place selection rejected", err)
 	}
 	assertWire("198.51.100.2", 6)
+	finishInPlace()
 	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), selected.Identity(), "select", "b"); !accepted || err != nil {
 		t.Fatal("in-place selection rejected", err)
 	}

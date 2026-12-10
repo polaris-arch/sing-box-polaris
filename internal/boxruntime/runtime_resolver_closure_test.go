@@ -9,6 +9,8 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/option"
 	protocolHTTP "github.com/sagernet/sing-box/protocol/http"
 	"github.com/sagernet/sing/common/json"
@@ -41,6 +43,28 @@ func TestRuntimeDomainSOCKSReplacesCapturedDNSClosure(t *testing.T) {
 		}
 		if before.componentIDs["outbound:b"] != after.componentIDs["outbound:b"] {
 			t.Fatal("numeric independent proxy rebuilt")
+		}
+	}
+}
+
+func TestRuntimeSoleHTTPSKeepsCapturedSelectorDetour(t *testing.T) {
+	base := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `"type":"udp","tag":"resolver","server":"192.0.2.53"`, `"type":"https","tag":"resolver","server":"192.0.2.53","detour":"select"`, 1)
+	for _, config := range []string{
+		strings.Replace(base, `"route":{`, `"route":{"default_domain_resolver":"resolver",`, 1),
+		strings.Replace(base, `"server":"192.0.2.2"`, `"server":"proxy.example"`, 1),
+	} {
+		f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
+		transport.RegisterHTTPS(service.FromContext[adapter.DNSTransportRegistry](f.ctx).(*dns.TransportRegistry))
+		if err := json.UnmarshalContext(f.ctx, []byte(config), &options.Options); err != nil {
+			t.Fatal(err)
+		}
+		_, configs, err := runtimeConfigNodes(f.ctx, runtimeResolveGraphDefaults(options.Options))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver := configs["dns-transport:resolver"]
+		if resolver.selectorDNS || !slices.Contains(resolver.node.Dependencies, "outbound:select") {
+			t.Fatal("selector detour was released from a captured sole DNS transport", resolver.node)
 		}
 	}
 }
