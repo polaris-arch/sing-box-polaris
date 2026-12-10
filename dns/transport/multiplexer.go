@@ -162,6 +162,10 @@ type pendingQuery struct {
 	writeDone      chan struct{}
 }
 
+func (p *pendingQuery) matches(pending *pendingQuery) bool {
+	return p == pending
+}
+
 func (p *pendingQuery) beginWrite(connCtx context.Context) bool {
 	p.writeAccess.Lock()
 	defer p.writeAccess.Unlock()
@@ -669,8 +673,7 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 		conn.writeAccess.Lock()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			conn.writeAccess.Unlock()
-			pending := m.take(queryId)
-			if pending != nil {
+			if m.take(queryId, pending.matches) != nil {
 				m.connection.Release(conn, true)
 				m.closeIdleConnection()
 				callback(nil, ctxErr)
@@ -709,7 +712,7 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			conn.refreshDeadline()
 			return
 		}
-		pending = m.take(queryId)
+		pending = m.take(queryId, pending.matches)
 		m.connection.Invalidate(conn, writeErr)
 		if pending == nil {
 			return
@@ -768,17 +771,16 @@ func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context
 	conn.inFlight.Add(1)
 	m.queries[queryId] = pending
 	pending.stopContext, _ = m.afterFuncLocked(ctx, func() {
-		m.completeContextDone(queryId, ctx)
+		m.completeContextDone(queryId, pending, ctx)
 	})
 	pending.stopConn, _ = m.afterFuncLocked(connCtx, func() {
-		m.completeConnDone(queryId, connCtx)
+		m.completeConnDone(queryId, pending, connCtx)
 	})
 	return queryId, pending, nil
 }
 
-func (m *queryMultiplexer) completeConnDone(queryId uint16, connCtx context.Context) {
-	pending := m.take(queryId)
-	if pending == nil {
+func (m *queryMultiplexer) completeConnDone(queryId uint16, pending *pendingQuery, connCtx context.Context) {
+	if m.take(queryId, pending.matches) == nil {
 		return
 	}
 	connErr := context.Cause(connCtx)
@@ -809,10 +811,10 @@ func (m *queryMultiplexer) completeConnDone(queryId uint16, connCtx context.Cont
 	pending.callback(nil, connErr)
 }
 
-func (m *queryMultiplexer) take(queryId uint16) *pendingQuery {
+func (m *queryMultiplexer) take(queryId uint16, owns func(*pendingQuery) bool) *pendingQuery {
 	m.queryAccess.Lock()
-	pending, loaded := m.queries[queryId]
-	if !loaded {
+	pending := m.queries[queryId]
+	if pending == nil || !owns(pending) {
 		m.queryAccess.Unlock()
 		return nil
 	}
@@ -824,24 +826,21 @@ func (m *queryMultiplexer) take(queryId uint16) *pendingQuery {
 	return pending
 }
 
-func (m *queryMultiplexer) complete(queryId uint16, response *mDNS.Msg, err error, releaseConn bool) {
-	pending := m.take(queryId)
+func (m *queryMultiplexer) completeResponse(conn *multiplexConn, response *mDNS.Msg) {
+	pending := m.take(response.Id, func(pending *pendingQuery) bool {
+		return pending.conn == conn
+	})
 	if pending == nil {
 		return
 	}
-	if releaseConn {
-		m.connection.Release(pending.conn, true)
-	}
-	if response != nil {
-		response.Id = pending.message.Id
-	}
-	pending.callback(response, err)
+	m.connection.Release(conn, true)
+	response.Id = pending.message.Id
+	pending.callback(response, nil)
 	m.closeIdleConnection()
 }
 
-func (m *queryMultiplexer) completeContextDone(queryId uint16, ctx context.Context) {
-	pending := m.take(queryId)
-	if pending == nil {
+func (m *queryMultiplexer) completeContextDone(queryId uint16, pending *pendingQuery, ctx context.Context) {
+	if m.take(queryId, pending.matches) == nil {
 		return
 	}
 	err := ctx.Err()
@@ -883,6 +882,6 @@ func (m *queryMultiplexer) recvLoop(conn *multiplexConn) {
 		if message == nil {
 			continue
 		}
-		m.complete(message.Id, message, nil, true)
+		m.completeResponse(conn, message)
 	}
 }

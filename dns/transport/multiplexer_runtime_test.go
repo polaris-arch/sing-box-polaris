@@ -187,6 +187,52 @@ func TestMultiplexerCloseJoinsIdleRecvLoopWithoutExternalSelfLease(t *testing.T)
 	}
 }
 
+func TestMultiplexerCompletesOnlyPendingOwner(t *testing.T) {
+	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{})
+	t.Cleanup(func() {
+		multiplexer.Stop()
+		runtimeTransportAwait(t, multiplexer.closeDone)
+	})
+	ctx := t.Context()
+	conn := &multiplexConn{Conn: newRuntimeOwnedConn("current")}
+	otherConn := &multiplexConn{Conn: newRuntimeOwnedConn("other")}
+	query := runtimeQuery()
+	query.Id = 42
+	queryID, previous, err := multiplexer.register(ctx, ctx, conn, query, func(*mDNS.Msg, error) {
+		t.Error("completion used the previous registration")
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if multiplexer.take(queryID, previous.matches) != previous {
+		t.Fatal("original registration was not removed")
+	}
+	// Reuse the ID without cycling through the rest of the counter.
+	multiplexer.queryId = queryID - 1
+	var completed int
+	reusedID, _, err := multiplexer.register(ctx, ctx, conn, query, func(response *mDNS.Msg, err error) {
+		completed++
+		if err != nil || response == nil || response.Id != query.Id {
+			t.Errorf("completion = (%v, %v), want response with original ID %d", response, err, query.Id)
+		}
+	}, false)
+	if err != nil || reusedID != queryID {
+		t.Fatalf("re-register returned (%d, %v), want ID %d", reusedID, err, queryID)
+	}
+	completedCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	multiplexer.completeContextDone(queryID, previous, completedCtx)
+	multiplexer.completeConnDone(queryID, previous, completedCtx)
+	multiplexer.completeResponse(otherConn, &mDNS.Msg{MsgHdr: mDNS.MsgHdr{Id: queryID}})
+	if completed != 0 || conn.inFlight.Load() != 1 {
+		t.Fatal("a different owner removed the current registration")
+	}
+	multiplexer.completeResponse(conn, &mDNS.Msg{MsgHdr: mDNS.MsgHdr{Id: queryID}})
+	if completed != 1 || conn.inFlight.Load() != 0 {
+		t.Fatal("the owning connection did not complete the registration exactly once")
+	}
+}
+
 func TestMultiplexerAfterFuncCompletionAndReentrantStop(t *testing.T) {
 	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{})
 	ctx, cancel := context.WithCancel(context.Background())
