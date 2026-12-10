@@ -325,19 +325,23 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 	registered := outbound.NewRuntimeInterruptConn(s.interruptGroup, conn, isExternal)
 	// Register before checking so a concurrent switch cannot miss this dial.
 	if scoped && s.selected.Load() != selection {
-		closeErr := registered.Close()
-		if wait, ok := outbound.RuntimeConnectionCloseWaiter(conn); ok {
-			closeErr = wait()
-		} else if closeErr != nil {
-			closeErr = tls.NewRuntimeCleanupError(closeErr)
-		}
-		return nil, E.Errors(urltest.ErrProbeNotRun, closeErr)
+		return nil, closeRejectedGroupConnection(urltest.ErrProbeNotRun, registered, conn)
 	}
 	if s.selectedOutbound() != selected && (!isExternal || s.interruptExternalConnections) {
 		registered.Close()
 		return nil, net.ErrClosed
 	}
 	return registered, nil
+}
+
+func closeRejectedGroupConnection(cause error, registered, conn io.Closer) error {
+	closeErr := registered.Close()
+	if wait, ok := outbound.RuntimeConnectionCloseWaiter(conn); ok {
+		closeErr = wait()
+	} else if closeErr != nil {
+		closeErr = tls.NewRuntimeCleanupError(closeErr)
+	}
+	return E.Errors(cause, closeErr)
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

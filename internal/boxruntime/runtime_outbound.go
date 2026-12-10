@@ -158,12 +158,16 @@ func (g *runtimeOutboundGroup) Selected(network string) adapter.Outbound {
 }
 
 func (g *runtimeOutboundGroup) AttachConnection(closer io.Closer) func() {
+	return g.AttachNetworkConnection("", closer)
+}
+
+func (g *runtimeOutboundGroup) AttachNetworkConnection(network string, closer io.Closer) func() {
 	lease, outbound, err := g.acquire()
 	if err != nil {
 		_ = closer.Close()
 		return func() {}
 	}
-	detach := outbound.(adapter.OutboundGroup).AttachConnection(closer)
+	detach := adapter.AttachOutboundGroupConnection(outbound.(adapter.OutboundGroup), network, closer)
 	var once sync.Once
 	return func() { once.Do(func() { defer lease.Release(); detach() }) }
 }
