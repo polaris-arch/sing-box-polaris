@@ -625,7 +625,7 @@ func TestRouteArmedInterruptCloseCanReenter(t *testing.T) {
 		calls++
 		return second.closer.Close()
 	})
-	onClose, attached := registerInterrupt([]adapter.Outbound{first, second, new(referenceTestOutbound)}, closer, nil, net.ErrClosed)
+	onClose, attached := registerInterrupt([]adapter.Outbound{first, second, new(referenceTestOutbound)}, N.NetworkTCP, closer, nil, net.ErrClosed)
 	if !attached {
 		t.Fatal("route was rejected before an interrupt")
 	}

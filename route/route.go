@@ -256,7 +256,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		// selectors still apply their normal interruption rules.
 		interruptChain = chain[1:]
 	}
-	onClose, attached := registerInterrupt(interruptChain, conn, onClose, staleSelection)
+	onClose, attached := registerInterrupt(interruptChain, N.NetworkTCP, conn, onClose, staleSelection)
 	if !attached {
 		return nil
 	}
@@ -325,7 +325,7 @@ func (c *routeInterruptCloser) Close() error {
 	return nil
 }
 
-func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc, staleSelection error) (N.CloseHandlerFunc, bool) {
+func registerInterrupt(chain []adapter.Outbound, network string, closer io.Closer, onClose N.CloseHandlerFunc, staleSelection error) (N.CloseHandlerFunc, bool) {
 	if len(chain) == 1 {
 		return onClose, true
 	}
@@ -344,7 +344,7 @@ func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.Clo
 			}
 			removers = append(removers, detach)
 		} else {
-			removers = append(removers, group.AttachConnection(interruptCloser))
+			removers = append(removers, adapter.AttachOutboundGroupConnection(group, network, interruptCloser))
 		}
 	}
 	removeAll := func(error) {
@@ -485,7 +485,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	onClose, attached := registerInterrupt(chain, conn, onClose, net.ErrClosed)
+	onClose, attached := registerInterrupt(chain, N.NetworkUDP, conn, onClose, net.ErrClosed)
 	if !attached {
 		return nil
 	}
@@ -702,7 +702,7 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
 		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+2)
 		flowTrackers = append(flowTrackers, adapter.NewFlowLogger(ctx, r.logger))
-		flowInterrupter := newFlowInterrupter(chain)
+		flowInterrupter := newFlowInterrupter(chain, metadataCopy.Network)
 		if flowInterrupter != nil {
 			flowTrackers = append(flowTrackers, flowInterrupter)
 		}

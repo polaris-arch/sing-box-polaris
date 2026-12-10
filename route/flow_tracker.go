@@ -69,11 +69,12 @@ func (t *runtimePortFlowTracker) AttachFlow(handle tun.FlowHandle) {
 
 type flowInterrupter struct {
 	groups   []adapter.OutboundGroup
+	network  string
 	removers []func()
 	closed   bool
 }
 
-func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
+func newFlowInterrupter(chain []adapter.Outbound, network string) *flowInterrupter {
 	groups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.OutboundGroup, bool) {
 		group, isGroup := it.(adapter.OutboundGroup)
 		return group, isGroup
@@ -81,7 +82,7 @@ func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
 	if len(groups) == 0 {
 		return nil
 	}
-	return &flowInterrupter{groups: groups}
+	return &flowInterrupter{groups: groups, network: network}
 }
 
 type flowCloser struct {
@@ -99,7 +100,7 @@ func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
 	}
 	closer := flowCloser{handle}
 	for _, group := range t.groups {
-		t.removers = append(t.removers, group.AttachConnection(closer))
+		t.removers = append(t.removers, adapter.AttachOutboundGroupConnection(group, t.network, closer))
 	}
 }
 

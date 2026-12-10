@@ -30,6 +30,7 @@ import (
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
 	mdns "github.com/miekg/dns"
@@ -826,6 +827,104 @@ func TestRuntimeDNSRuleChangeKeepsPolicyDialer(t *testing.T) {
 func TestRuntimeHTTPSFollowsNestedURLTestWinner(t *testing.T) {
 	t.Run("late-bound", func(t *testing.T) { runtimeTestHTTPSFollowsNestedURLTestWinner(t, false) })
 	t.Run("captured", func(t *testing.T) { runtimeTestHTTPSFollowsNestedURLTestWinner(t, true) })
+}
+
+func TestRuntimeURLTestPreservesUnchangedNetworkDNS(t *testing.T) {
+	for _, stableNetwork := range []string{N.NetworkUDP, N.NetworkTCP} {
+		t.Run(stableNetwork, func(t *testing.T) {
+			changedNetwork := N.NetworkTCP
+			if stableNetwork == N.NetworkTCP {
+				changedNetwork = N.NetworkUDP
+			}
+			probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(probe.Close)
+			probeAddr := M.ParseSocksaddr(probe.Listener.Addr().String())
+			reply := newRuntimeTestBarrier()
+			started := make(chan struct{})
+			origin := &mdns.Server{
+				NotifyStartedFunc: func() { close(started) },
+				Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, request *mdns.Msg) {
+					reply.block()
+					_ = w.WriteMsg(new(mdns.Msg).SetReply(request))
+				}),
+			}
+			var address net.Addr
+			if stableNetwork == N.NetworkUDP {
+				socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				require.NoError(t, err)
+				origin.PacketConn, address = socket, socket.LocalAddr()
+			} else {
+				listener, err := net.Listen("tcp4", "127.0.0.1:0")
+				require.NoError(t, err)
+				origin.Listener, address = listener, listener.Addr()
+			}
+			done := make(chan error, 1)
+			go func() { done <- origin.ActivateAndServe() }()
+			t.Cleanup(func() {
+				require.NoError(t, origin.ShutdownContext(runtimeTestContext(t)))
+				require.NoError(t, <-done)
+			})
+			defer reply.open()
+			runtimeTestWait(t, started, "DNS origin startup")
+			target := M.ParseSocksaddr(address.String())
+			var useB atomic.Bool
+			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "resolver.test"), func(o *runtimeTestSocks) error {
+				o.dialHook = func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+					if destination == probeAddr && network == N.NetworkTCP && useB.Load() != (o.Tag() == "b") {
+						return nil, errors.New("fixture probe unavailable")
+					}
+					if destination == target && network == stableNetwork && o.Tag() != "b" {
+						return nil, errors.New("DNS reached the wrong outbound")
+					}
+					return (&net.Dialer{}).DialContext(ctx, network, destination.String())
+				}
+				return nil
+			})
+			group.RegisterURLTest(service.FromContext[adapter.OutboundRegistry](f.ctx).(*outbound.Registry))
+			options.Outbounds[0].Options.(*option.SOCKSOutboundOptions).Network = option.NetworkList(changedNetwork)
+			options.Outbounds = append(options.Outbounds, option.Outbound{Tag: "auto", Type: C.TypeURLTest, Options: &option.URLTestOutboundOptions{
+				Outbounds: []string{"a", "b"}, URL: probe.URL,
+			}})
+			options.DNS.Servers[0].Type = stableNetwork
+			options.DNS.Servers[0].Options = &option.RemoteDNSServerOptions{Server: target.AddrString(), ServerPort: target.Port, Detour: "auto"}
+			options.DNS.DisableCache = true
+			runtimeResourceNew(t, f, options)
+			f.start(t)
+			lease, view := f.acquire(t)
+			defer lease.Release()
+			raw, _ := view.outbounds.Outbound("auto")
+			auto := raw.(*group.URLTest)
+			measured := func(want string) {
+				t.Helper()
+				require.Eventually(t, func() bool {
+					results, err := auto.URLTest(runtimeTestContext(t))
+					_, ok := results[want]
+					return err == nil && ok
+				}, 5*time.Second, time.Millisecond)
+				require.Equal(t, want, auto.Selected(changedNetwork).Tag())
+				require.Equal(t, "b", auto.Selected(stableNetwork).Tag())
+				t.Logf("native URLTest selected %s=%s, %s=b", changedNetwork, want, stableNetwork)
+			}
+			measured("a")
+			old, err := auto.DialContext(runtimeTestContext(t), changedNetwork, probeAddr)
+			require.NoError(t, err)
+			defer old.Close()
+			ingress, _ := adapter.RuntimeDNSIngressFromContext(f.box.runtime.ctx)
+			query := make(chan error, 1)
+			go func() {
+				_, err := ingress.Exchange(runtimeTestContext(t), new(mdns.Msg).SetQuestion("held.fixture.", mdns.TypeA), adapter.DNSQueryOptions{})
+				query <- err
+			}()
+			runtimeTestWait(t, reply.entered, "unchanged outbound's in-flight DNS query")
+			useB.Store(true)
+			measured("b")
+			require.ErrorIs(t, old.SetReadDeadline(time.Now()), net.ErrClosed)
+			reply.open()
+			require.NoError(t, <-query, "in-flight %s DNS on unchanged B", stableNetwork)
+		})
+	}
 }
 
 func runtimeTestHTTPSFollowsNestedURLTestWinner(t *testing.T, captured bool) {

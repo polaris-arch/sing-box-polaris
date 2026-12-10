@@ -167,6 +167,17 @@ type OutboundGroup interface {
 	AttachConnection(closer io.Closer) (detach func())
 }
 
+// AttachOutboundGroupConnection tracks the flow's network when the group
+// selects and interrupts each network independently.
+func AttachOutboundGroupConnection(group OutboundGroup, network string, closer io.Closer) func() {
+	if scoped, ok := group.(interface {
+		AttachNetworkConnection(network string, closer io.Closer) func()
+	}); ok {
+		return scoped.AttachNetworkConnection(network, closer)
+	}
+	return group.AttachConnection(closer)
+}
+
 type URLTestGroup interface {
 	OutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)

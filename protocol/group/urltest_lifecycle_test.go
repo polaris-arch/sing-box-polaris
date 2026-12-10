@@ -10,9 +10,12 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/observable"
@@ -47,6 +50,68 @@ func awaitEpochSignal(t *testing.T, signal <-chan struct{}) {
 	case <-signal:
 	case <-time.After(2 * time.Second):
 		t.Fatal("missing barrier signal")
+	}
+}
+
+func TestURLTestLateDialJoinsOwnedCarrierClose(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		t.Run(network, func(t *testing.T) {
+			g, history, _ := epochTestGroup(t)
+			stream, peer := net.Pipe()
+			defer stream.Close()
+			defer peer.Close()
+			physicalErr := errors.New("physical close failed")
+			raw := &selectorGatedCloseConn{
+				Conn: stream, entered: make(chan struct{}), release: make(chan struct{}), closeErr: physicalErr,
+			}
+			var releaseClose sync.Once
+			finishClose := func() { releaseClose.Do(func() { close(raw.release) }) }
+			defer finishClose()
+			carrier, _ := outbound.WrapRuntimeOwnedConn(raw)
+			old := &selectorDelayedOutbound{
+				Outbound: &epochTestOutbound{tag: "a"}, entered: make(chan struct{}), release: make(chan struct{}),
+				stream: carrier, packet: outbound.PreserveRuntimePacketConnClose(bufio.NewUnbindPacketConn(carrier), carrier),
+			}
+			var releaseDial sync.Once
+			finishDial := func() { releaseDial.Do(func() { close(old.release) }) }
+			defer finishDial()
+			next := &epochTestOutbound{tag: "b"}
+			g.outbounds = []adapter.Outbound{old, next}
+			g.selection.Store(&urlTestSelection{tcp: old, udp: old})
+			s := &URLTest{group: g}
+			result := make(chan error, 1)
+			go func() {
+				if network == N.NetworkUDP {
+					_, err := s.ListenPacket(t.Context(), M.Socksaddr{})
+					result <- err
+				} else {
+					_, err := s.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+					result <- err
+				}
+			}()
+			awaitEpochSignal(t, old.entered)
+			history.StoreURLTestHistory("b", &adapter.URLTestHistory{Delay: 10})
+			g.performUpdateCheck()
+			finishDial()
+			awaitEpochSignal(t, raw.entered)
+			select {
+			case err := <-result:
+				t.Fatalf("dial returned before carrier Close completed: %v", err)
+			default:
+			}
+			finishClose()
+			select {
+			case err := <-result:
+				if !errors.Is(err, net.ErrClosed) || !errors.Is(err, physicalErr) || !tls.IsRuntimeCleanupIncomplete(err) {
+					t.Fatalf("stale dial lost actual cleanup result: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("stale dial did not return after carrier Close completed")
+			}
+			if raw.closes.Load() != 1 {
+				t.Fatalf("physical Close called %d times", raw.closes.Load())
+			}
+		})
 	}
 }
 
