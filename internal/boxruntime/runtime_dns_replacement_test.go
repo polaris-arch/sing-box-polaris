@@ -51,6 +51,8 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 		"membership.fixture.":  newRuntimeTestBarrier(),
 		"selection.fixture.":   newRuntimeTestBarrier(),
 		"replacement.fixture.": newRuntimeTestBarrier(),
+		"wrapper.fixture.":     newRuntimeTestBarrier(),
+		"nested.fixture.":      newRuntimeTestBarrier(),
 	}
 	defer func() {
 		for _, hold := range heldQueries {
@@ -71,8 +73,11 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 		var response mdns.Msg
 		response.SetReply(&query)
 		ip := net.IPv4(198, 51, 100, 2)
-		if value == "b" {
+		switch value {
+		case "b":
 			ip = net.IPv4(198, 51, 100, 3)
+		case "c":
+			ip = net.IPv4(198, 51, 100, 4)
 		}
 		response.Answer = []mdns.RR{&mdns.A{
 			Hdr: mdns.RR_Header{Name: query.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET},
@@ -290,8 +295,39 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), f.identity().graphRevision(), "select", "c"); !accepted || err != nil {
 		t.Fatal("selection of a member with a detour rejected", err)
 	}
-	assertWire("198.51.100.2", 9)
-	assertWire("198.51.100.2", 9)
+	assertWire("198.51.100.4", 9)
+	assertWire("198.51.100.4", 9)
+	finishWrapper := holdQuery("wrapper.fixture.", "198.51.100.4")
+	previous := f.identity()
+	if op := apply(RuntimeSelectorIntent{Group: "select", Selected: "b", ExpectedSelectionPath: []string{"select", "c"}}); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("transactional switch from wrapper was not published: %+v", op)
+	}
+	assertWire("198.51.100.3", 10)
+	finishWrapper()
+
+	group.Outbounds = append(group.Outbounds, "nested")
+	options.Outbounds = append(options.Outbounds, option.Outbound{
+		Tag: "nested", Type: C.TypeSelector,
+		Options: &option.SelectorOutboundOptions{Outbounds: []string{"c", "b"}, Default: "c"},
+	})
+	previous = f.identity()
+	if op := apply(RuntimeSelectorIntent{Group: "select", Selected: "nested", ExpectedSelectionPath: []string{"select", "b"}}); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("transactional switch to nested selector was not published: %+v", op)
+	}
+	assertWire("198.51.100.4", 11)
+	assertWire("198.51.100.4", 11)
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), f.identity().graphRevision(), "nested", "b"); !accepted || err != nil {
+		t.Fatal("in-place nested selection rejected", err)
+	}
+	assertWire("198.51.100.3", 12)
+
+	finishNested := holdQuery("nested.fixture.", "198.51.100.3")
+	previous = f.identity()
+	if op := apply(RuntimeSelectorIntent{Group: "select", Selected: "a", ExpectedSelectionPath: []string{"select", "nested", "b"}}); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("transactional switch from nested selector was not published: %+v", op)
+	}
+	assertWire("198.51.100.2", 13)
+	finishNested()
 }
 
 // A pure-domain rule set used by DNS rules is late-bound by tag in each query's

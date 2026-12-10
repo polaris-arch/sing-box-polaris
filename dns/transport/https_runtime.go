@@ -53,9 +53,8 @@ func (runtimeHTTPSDetour) ListenPacket(context.Context, M.Socksaddr) (net.Packet
 	return nil, errors.New("HTTPS detour only supports TCP")
 }
 
-// A pooled carrier owns its exact egress receiver. Complex paths retain the
-// original selector closure and its interrupt behavior. The HTTP fences join
-// before either receiver is released.
+// A pooled carrier owns the exact selected outbound and its captured
+// dependencies. The HTTP fences join before that receiver is released.
 type runtimeHTTPSPool struct {
 	*HTTPSTransportWrapper
 	egress    adapter.RuntimeResourceLease
@@ -108,18 +107,13 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		t.transportAccess.Unlock()
 		return nil, errors.New("HTTPS detour selector has no selection")
 	}
-	if _, nested := egress.(adapter.OutboundGroup); nested || len(egress.Dependencies()) != 0 {
-		// A nested group can change the actual leaf without replacing its
-		// resource. Retain the original selector pool and its interrupts.
-		egress = selector
-	}
 	id, ok := outbounds.RuntimeOutboundResource(egress)
 	if !ok {
 		t.transportAccess.Unlock()
 		return nil, errors.New("HTTPS detour selection has no admitted resource")
 	}
-	// With a known physical receiver, already-issued exchanges drain on
-	// the path they were admitted to even when a selector changes.
+	// Bypass only the outer selector's interrupt registration. The
+	// selected outbound still handles its own detours and selection changes.
 	ctx = context.WithValue(ctx, runtimeHTTPSSelectionKey{}, runtimeHTTPSSelection{egress, id})
 	if urltest.IsLegacyPoolProbeDNS(ctx, t.Tag()) {
 		t.transportAccess.Unlock()
