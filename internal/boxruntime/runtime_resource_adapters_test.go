@@ -21,6 +21,8 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+
+	mdns "github.com/miekg/dns"
 )
 
 func runtimeResourceEncode(t *testing.T, f *runtimeTestFixture, options option.Options) []byte {
@@ -459,5 +461,134 @@ func TestRuntimeProviderOnlyInboundEditsKeepOtherListenerFieldsStructural(t *tes
 		if (len(problems) == 0) != test.allowed {
 			t.Fatal("provider-only listener boundary mismatch", problems)
 		}
+	}
+}
+
+func TestRuntimeSharedDNSUsesPublishedSelector(t *testing.T) {
+	for _, network := range []string{"udp", "tcp"} {
+		t.Run(network, func(t *testing.T) {
+			var paths sync.Map
+			started := make(chan struct{})
+			origin := &mdns.Server{NotifyStartedFunc: func() { close(started) }, Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, req *mdns.Msg) {
+				reply := new(mdns.Msg).SetReply(req)
+				if question := req.Question[0]; question.Qtype == mdns.TypeTXT {
+					source := w.RemoteAddr().String()
+					path, ok := paths.Load(source)
+					if !ok {
+						t.Errorf("unknown DNS source %s", source)
+						return
+					}
+					reply.Answer = []mdns.RR{&mdns.TXT{
+						Hdr: mdns.RR_Header{Name: question.Name, Rrtype: mdns.TypeTXT, Class: mdns.ClassINET},
+						Txt: []string{path.(string), source},
+					}}
+				}
+				_ = w.WriteMsg(reply)
+			})}
+			var address net.Addr
+			if network == "udp" {
+				socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				origin.PacketConn, address = socket, socket.LocalAddr()
+			} else {
+				listener, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				origin.Listener, address = listener, listener.Addr()
+			}
+			done := make(chan error, 1)
+			go func() { done <- origin.ActivateAndServe() }()
+			t.Cleanup(func() {
+				if err := origin.ShutdownContext(runtimeTestContext(t)); err != nil {
+					t.Error(err)
+				}
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			})
+			runtimeTestWait(t, started, "DNS origin")
+			target := M.ParseSocksaddr(address.String())
+			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "resolver.test"), func(o *runtimeTestSocks) error {
+				o.dialHook = func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+					if destination != target {
+						return nil, errors.New("unexpected DNS destination")
+					}
+					conn, err := (&net.Dialer{}).DialContext(ctx, network, destination.String())
+					if err == nil {
+						paths.Store(conn.LocalAddr().String(), o.Tag())
+					}
+					return conn, err
+				}
+				return nil
+			})
+			options.DNS.Servers[0].Type = network
+			options.DNS.Servers[0].Options = &option.RemoteDNSServerOptions{Server: target.AddrString(), ServerPort: target.Port, Detour: "select"}
+			options.DNS.DisableCache = true
+			options.Outbounds[2].Options.(*option.SelectorOutboundOptions).InterruptExistConnections = true
+			runtimeResourceNew(t, f, options)
+			f.start(t)
+
+			lease, view := f.acquire(t)
+			defer lease.Release()
+			value, _ := view.outbounds.Outbound("select")
+			selector := value.(adapter.OutboundGroup)
+			block := newRuntimeTestBarrier()
+			detach := selector.AttachConnection(runtimeTestCloseBarrier{block})
+			defer detach()
+			ingress, _ := adapter.RuntimeDNSIngressFromContext(f.box.runtime.ctx)
+			query := func(name, want string) string {
+				t.Helper()
+				reply, err := ingress.Exchange(runtimeTestContext(t), new(mdns.Msg).SetQuestion(name, mdns.TypeTXT), adapter.DNSQueryOptions{})
+				if err != nil || len(reply.Answer) != 1 {
+					t.Fatalf("query %s: %v %v", name, reply, err)
+				}
+				answer := reply.Answer[0].(*mdns.TXT).Txt
+				if answer[0] != want {
+					t.Fatalf("query %s used %s at %s, want %s", name, answer[0], answer[1], want)
+				}
+				return answer[1]
+			}
+			a := query("warm.fixture.", "a")
+			deadline := time.Now().Add(time.Second)
+			for i := 0; ; i++ {
+				next := query(fmt.Sprintf("warm-%d.fixture.", i), "a")
+				if a == next {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("DNS carrier did not enter shared mode")
+				}
+				a = next
+			}
+
+			manager := f.box.Outbound().(*runtimeOutboundManager)
+			joined := make(chan struct{})
+			var selectionErr error
+			go func() {
+				defer close(joined)
+				accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), view.Identity(), "select", "b")
+				if err == nil && !accepted {
+					err = errors.New("selection rejected")
+				}
+				selectionErr = err
+			}()
+			defer func() {
+				block.open()
+				runtimeTestWait(t, joined, "selector effect")
+			}()
+			runtimeTestWait(t, block.entered, "old selector effects")
+			b := query("first-after-publication.fixture.", "b")
+			block.open()
+			runtimeTestWait(t, joined, "selector effect")
+			if selectionErr != nil {
+				t.Fatal(selectionErr)
+			}
+			if next := query("same-selection.fixture.", "b"); next != b {
+				t.Fatalf("B was dialed again: %s, want %s", next, b)
+			}
+		})
 	}
 }

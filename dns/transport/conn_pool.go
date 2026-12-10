@@ -37,6 +37,9 @@ type ConnPool[T comparable] struct {
 	state          *connPoolState[T]
 	connectWorkers sync.WaitGroup
 	closeDone      chan struct{}
+
+	// Selector-backed DNS pools set this before start. It runs under access.
+	sharedSelectionChanged func() bool
 }
 
 type connPoolEntry struct {
@@ -407,6 +410,7 @@ func (p *ConnPool[T]) acquireShared(ctx context.Context, dial func(context.Conte
 			return zero, nil, false, net.ErrClosed
 		}
 		current := p.state
+		p.refreshSharedSelection(current)
 		if current.hasShared {
 			conn := current.shared
 			if p.options.IsAlive(conn) {
@@ -476,6 +480,19 @@ func (p *ConnPool[T]) acquireShared(ctx context.Context, dial func(context.Conte
 	}
 }
 
+// Detach the old socket and dial slot without canceling DNS queries that
+// already have a socket. The last user releases a detached socket as usual.
+func (p *ConnPool[T]) refreshSharedSelection(state *connPoolState[T]) {
+	if p.sharedSelectionChanged == nil || !p.sharedSelectionChanged() {
+		return
+	}
+	state.connecting = nil
+	conn := state.shared
+	if state.hasShared && p.retireShared(state, conn) {
+		p.connectWorkers.Go(func() { p.options.Close(conn, net.ErrClosed) })
+	}
+}
+
 func (p *ConnPool[T]) connectSingle(current *connPoolState[T], state *connPoolConnect[T], ctx context.Context, dial func(context.Context) (T, error)) {
 	defer p.connectWorkers.Done()
 	dialCtx, dialCancel := context.WithCancelCause(ctx)
@@ -498,7 +515,10 @@ func (p *ConnPool[T]) connectSingle(current *connPoolState[T], state *connPoolCo
 
 	var closeErr error
 	p.access.Lock()
-	current.connecting = nil
+	sameDial := current.connecting == state
+	if sameDial {
+		current.connecting = nil
+	}
 	if err != nil {
 		state.err = err
 	} else if p.closed {
@@ -507,6 +527,10 @@ func (p *ConnPool[T]) connectSingle(current *connPoolState[T], state *connPoolCo
 	} else if p.state != current {
 		closeErr = net.ErrClosed
 		state.err = closeErr
+	} else if !sameDial {
+		// A newer selection owns the slot. Let old waiters rejoin the new
+		// slot and dispose of the late result without publishing it.
+		closeErr = net.ErrClosed
 	} else {
 		sharedCtx, sharedCancel := context.WithCancelCause(current.ctx)
 		current.shared = conn
@@ -553,6 +577,7 @@ func (p *ConnPool[T]) collectShared(current *connPoolState[T], state *connPoolCo
 		p.access.Unlock()
 		return zero, nil, false, false, net.ErrClosed
 	}
+	p.refreshSharedSelection(current)
 	if !current.hasShared {
 		p.access.Unlock()
 		return zero, nil, false, true, nil
