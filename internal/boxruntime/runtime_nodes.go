@@ -39,6 +39,7 @@ type runtimeNodeOptions struct {
 	naiveClient  string
 	naiveOptions *option.NaiveOutboundOptions
 	transport    *option.DNSServerOptions
+	selectorDNS  bool
 	ruleSet      *option.RuleSet
 	provider     *option.CertificateProvider
 	index        int
@@ -715,6 +716,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			configs[name] = config
 		}
 	}
+	runtimeBindHTTPSSelectorDetours(configs, lateBound)
 	nodes := make([]runtimegraph.DependencyNode, 0, len(configs))
 	for _, config := range configs {
 		nodes = append(nodes, config.node)
@@ -796,6 +798,43 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
 	return nodes, configs, nil
+}
+
+// Only router-owned HTTPS transports have a full admitted view at request
+// time. Other DNS consumers still need a captured detour from construction.
+func runtimeBindHTTPSSelectorDetours(configs map[string]runtimeNodeOptions, lateBound map[string]bool) {
+	captured := make(map[string]bool)
+	for name, config := range configs {
+		if name == "route-router" {
+			continue
+		}
+		for _, dependency := range config.node.Dependencies {
+			if lateBound[dependency] {
+				captured[dependency] = true
+			}
+		}
+	}
+	for name := range lateBound {
+		config := configs[name]
+		if captured[name] || config.transport.Type != C.DNSTypeHTTPS {
+			continue
+		}
+		https := config.transport.Options.(*option.RemoteHTTPSDNSServerOptions)
+		if !tls.ClientBootstrapStatic(https.TLS) {
+			continue
+		}
+		detour := "outbound:" + https.Detour
+		group := configs[detour].outbound
+		if group == nil || group.Type != C.TypeSelector {
+			continue
+		}
+		config.selectorDNS = true
+		config.node.Fingerprint = runtimeDigest([]byte(config.node.Fingerprint + ":selector-https"))
+		config.node.Dependencies = slices.DeleteFunc(slices.Clone(config.node.Dependencies), func(dependency string) bool {
+			return dependency == detour
+		})
+		configs[name] = config
+	}
 }
 
 func runtimeRealmDirectBootstrap(ctx context.Context, defaults adapter.NetworkOptions, configs map[string]runtimeNodeOptions, outbound *option.Hysteria2OutboundOptions) bool {

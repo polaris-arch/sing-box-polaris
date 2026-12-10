@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
+	dnsTransport "github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -569,6 +570,9 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			ctx, contextErr := componentContext(node.Name)
 			if contextErr != nil {
 				return prepared, contextErr
+			}
+			if config.selectorDNS {
+				ctx = dnsTransport.ContextWithRuntimeHTTPSDetour(ctx, c.store)
 			}
 			value, createErr := transportRegistry.CreateDNSTransport(ctx, s.logFactory.NewLogger(node.Name), config.transport.Tag, config.transport.Type, config.transport.Options)
 			if createErr != nil {

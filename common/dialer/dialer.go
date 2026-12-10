@@ -27,6 +27,7 @@ type Options struct {
 	DisableEmptyDirectCheck bool
 	DirectOutbound          bool
 	DefaultOutbound         bool
+	DetourDialer            N.Dialer
 }
 
 func DirectOutboundOptions(ctx context.Context, options option.DialerOptions) Options {
@@ -100,7 +101,9 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		dialer N.Dialer
 		err    error
 	)
-	if dialOptions.Detour != "" {
+	if options.DetourDialer != nil {
+		dialer = options.DetourDialer
+	} else if dialOptions.Detour != "" {
 		outboundManager := service.FromContext[adapter.OutboundManager](options.Context)
 		if outboundManager == nil {
 			return nil, E.New("missing outbound manager")

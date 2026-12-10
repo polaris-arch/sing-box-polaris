@@ -2,17 +2,24 @@ package boxruntime
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
@@ -21,6 +28,7 @@ import (
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 
 	mdns "github.com/miekg/dns"
 )
@@ -34,6 +42,325 @@ func TestRuntimeDNSOptionsReplaceActualTargetAndRetainOldLease(t *testing.T) {
 	for _, detour := range []string{"a", "select"} {
 		t.Run(detour, func(t *testing.T) { runtimeTestDNSOptionsReplace(t, detour) })
 	}
+}
+
+func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
+	var connections atomic.Int32
+	var paths sync.Map
+	heldQueries := map[string]*runtimeTestBarrier{
+		"membership.fixture.":  newRuntimeTestBarrier(),
+		"selection.fixture.":   newRuntimeTestBarrier(),
+		"replacement.fixture.": newRuntimeTestBarrier(),
+		"wrapper.fixture.":     newRuntimeTestBarrier(),
+		"nested.fixture.":      newRuntimeTestBarrier(),
+		"cohort.fixture.":      newRuntimeTestBarrier(),
+	}
+	defer func() {
+		for _, hold := range heldQueries {
+			hold.open()
+		}
+	}()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		var query mdns.Msg
+		value, seen := paths.Load(r.RemoteAddr)
+		if err != nil || query.Unpack(raw) != nil || !seen || r.ProtoMajor != 2 || len(query.Question) != 1 {
+			http.Error(w, "invalid DoH request or unknown socket", http.StatusBadRequest)
+			return
+		}
+		if hold := heldQueries[query.Question[0].Name]; hold != nil {
+			hold.block()
+		}
+		var response mdns.Msg
+		response.SetReply(&query)
+		ip := net.IPv4(198, 51, 100, 2)
+		switch value {
+		case "b":
+			ip = net.IPv4(198, 51, 100, 3)
+		case "c":
+			ip = net.IPv4(198, 51, 100, 4)
+		}
+		response.Answer = []mdns.RR{&mdns.A{
+			Hdr: mdns.RR_Header{Name: query.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET},
+			A:   ip,
+		}}
+		payload, err := response.Pack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", transport.MimeType)
+		_, _ = w.Write(payload)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	target := M.ParseSocksaddr(server.Listener.Addr().String())
+	const dohHost = "doh.fixture.test"
+	resolverPort, resolverQueries := runtimeTestLoopbackDNS(t, dohHost)
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "resolver.test"), func(o *runtimeTestSocks) error {
+		if o.Tag() == "bad" {
+			return errors.New("candidate outbound could not start")
+		}
+		o.dialHook = func(ctx context.Context, network string, addr M.Socksaddr) (net.Conn, error) {
+			if network == "udp" && addr.String() == "192.0.2.123:123" {
+				return &runtimeResourceClockConn{closed: make(chan struct{})}, nil
+			}
+			if network != "tcp" || addr != target {
+				return nil, errors.New("unexpected fixture destination")
+			}
+			source, _ := adapter.RuntimeResourceSourceFromContext(o.ctx)
+			if own, err := outbound.ValidateRuntimeOwnedSession(ctx, source); !own || err != nil {
+				return nil, errors.New("DoH dial did not own the exact egress")
+			}
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr.String())
+			if err == nil {
+				connections.Add(1)
+				paths.Store(conn.LocalAddr().String(), o.Tag())
+			}
+			return conn, err
+		}
+		return nil
+	})
+	transport.RegisterHTTPS(service.FromContext[adapter.DNSTransportRegistry](f.ctx).(*dns.TransportRegistry))
+	tls := &option.OutboundTLSOptions{ServerName: target.AddrString(), Certificate: []string{string(pem.EncodeToMemory(&pem.Block{
+		Type: "CERTIFICATE", Bytes: server.Certificate().Raw,
+	}))}}
+	options.DNS.Servers = []option.DNSServerOptions{
+		{Type: "https", Tag: "business", Options: &option.RemoteHTTPSDNSServerOptions{
+			RemoteDNSServerOptions: option.RemoteDNSServerOptions{
+				Server: dohHost, ServerPort: target.Port, Detour: "select",
+				DomainResolver: &option.DomainResolveOptions{Server: "bootstrap"},
+			},
+			OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: tls},
+		}},
+		{Type: "udp", Tag: "bootstrap", Options: &option.RemoteDNSServerOptions{Server: "127.0.0.1", ServerPort: uint16(resolverPort)}},
+	}
+	options.DNS.Final = "business"
+	options.DNS.DNSClientOptions.DisableCache = true
+	runtimeResourceNew(t, f, options)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+
+	apply := func(intents ...RuntimeSelectorIntent) RuntimeConfigOperation {
+		t.Helper()
+		config := runtimeResourceEncode(t, f, options.Options)
+		plan, err := f.box.PlanRuntimeConfigWithSelections(t.Context(), "actor-a", f.identity(), config, intents)
+		if err != nil || !plan.Applicable || plan.ImpactConfirmationRequired || slices.ContainsFunc(plan.Impacts, func(impact RuntimeImpact) bool {
+			return impact.ReconnectRequired
+		}) {
+			t.Fatalf("expected automatic apply: %+v, %v", plan, err)
+		}
+		return runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), RuntimeConfigApply{
+			ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID,
+			Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+		}))
+	}
+	ingress, _ := adapter.RuntimeDNSIngressFromContext(f.box.runtime.ctx)
+	query := func(router adapter.DNSRouter, ctx context.Context, name string) (string, error) {
+		msg, err := router.Exchange(ctx, new(mdns.Msg).SetQuestion(name, mdns.TypeA), adapter.DNSQueryOptions{})
+		if err != nil {
+			return "", err
+		}
+		if len(msg.Answer) != 1 {
+			return "", errors.New("expected one wire reply")
+		}
+		return msg.Answer[0].(*mdns.A).A.String(), nil
+	}
+	assertWire := func(want string, dials int32) {
+		t.Helper()
+		answer, err := query(ingress, runtimeTestContext(t), "business.fixture.")
+		if err != nil || answer != want || connections.Load() != dials {
+			t.Fatalf("answer=%s dials=%d, want %s on connection %d: %v", answer, connections.Load(), want, dials, err)
+		}
+	}
+	holdQuery := func(name, want string) func() {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			answer, err := query(ingress, t.Context(), name)
+			if err == nil && answer != want {
+				err = errors.New("the held query changed paths")
+			}
+			done <- err
+		}()
+		hold := heldQueries[name]
+		runtimeTestWait(t, hold.entered, "held HTTP/2 query")
+		return func() {
+			t.Helper()
+			hold.open()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
+		}
+	}
+	beforeLease, before := f.acquire(t)
+	group := options.Outbounds[2].Options.(*option.SelectorOutboundOptions)
+	group.Default = "a"
+	members := slices.Clone(group.Outbounds)
+	outbounds := slices.Clone(options.Outbounds)
+	add := func(tag string) {
+		group.Outbounds = append(slices.Clone(members), tag)
+		options.Outbounds = append(slices.Clone(outbounds), option.Outbound{Tag: tag, Type: C.TypeSOCKS,
+			Options: &option.SOCKSOutboundOptions{Server: "192.0.2.4", ServerPort: 1080, Detour: "a"}})
+	}
+	remove := func() {
+		group.Outbounds = slices.Clone(members)
+		options.Outbounds = slices.Clone(outbounds)
+	}
+	assertWire("198.51.100.2", 1)
+	if resolverQueries.Load() == 0 {
+		t.Fatal("the HTTPS transport did not use its configured bootstrap resolver")
+	}
+	finishMembership := holdQuery("membership.fixture.", "198.51.100.2")
+	add("c")
+	if op := apply(); op.Active.Revision != before.identity.Revision+1 {
+		t.Fatalf("unused member addition was not published: %+v", op)
+	}
+	assertWire("198.51.100.2", 1)
+	remove()
+	if op := apply(); op.Active.Revision != before.identity.Revision+2 {
+		t.Fatalf("unused member removal was not published: %+v", op)
+	}
+	assertWire("198.51.100.2", 1)
+	finishMembership()
+	lease, after := f.acquire(t)
+	if after.componentIDs["dns-transport:business"] != before.componentIDs["dns-transport:business"] ||
+		after.componentIDs["outbound:select"] == before.componentIDs["outbound:select"] {
+		t.Fatal("unused membership did not reuse the HTTPS owner independently of the selector")
+	}
+	lease.Release()
+
+	finishSelection := holdQuery("selection.fixture.", "198.51.100.2")
+	if op := apply(RuntimeSelectorIntent{Group: "select", Selected: "b", ExpectedSelectionPath: []string{"select", "a"}}); op.Active.Revision != after.identity.Revision+1 {
+		t.Fatalf("transactional selection was not published: %+v", op)
+	}
+	assertWire("198.51.100.3", 2)
+	finishSelection()
+	lease, selected := f.acquire(t)
+	b := runtimeTestResource(t, f, selected.componentIDs["outbound:b"])
+	activeTransport, _ := selected.transports.Transport("business")
+	activeTransport.Reset()
+	assertWire("198.51.100.3", 3)
+
+	// Existing queries with an older admission still dial its original path.
+	answer, err := query(before.DNSRouter(), adapter.ContextWithRuntimeLease(runtimeTestContext(t), beforeLease), "previous.fixture.")
+	if err != nil || answer != "198.51.100.2" {
+		t.Fatalf("old admission selected the new path: %s, %v", answer, err)
+	}
+	assertWire("198.51.100.3", 4)
+	beforeLease.Release()
+
+	finishReplacement := holdQuery("replacement.fixture.", "198.51.100.3")
+	options.Outbounds[1].Options.(*option.SOCKSOutboundOptions).ServerPort++
+	if op := apply(); op.Active.Revision != selected.identity.Revision+1 {
+		t.Fatalf("selected leaf change was not published: %+v", op)
+	}
+	lease.Release()
+	assertWire("198.51.100.3", 5)
+	finishReplacement()
+	runtimeTestWait(t, b.owner.Closed(), "superseded selected egress")
+	lease, selected = f.acquire(t)
+	b = runtimeTestResource(t, f, selected.componentIDs["outbound:b"])
+
+	manager := f.box.Outbound().(*runtimeOutboundManager)
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), selected.Identity(), "select", "a"); !accepted || err != nil {
+		t.Fatal("in-place selection rejected", err)
+	}
+	assertWire("198.51.100.2", 6)
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), selected.Identity(), "select", "b"); !accepted || err != nil {
+		t.Fatal("in-place selection rejected", err)
+	}
+	assertWire("198.51.100.3", 7)
+	group.Outbounds = []string{"a"}
+	options.Outbounds = slices.DeleteFunc(slices.Clone(outbounds), func(o option.Outbound) bool { return o.Tag == "b" })
+	if op := apply(); op.Active.Revision != selected.identity.Revision+1 {
+		t.Fatalf("selected member removal was not published: %+v", op)
+	}
+	lease.Release()
+	runtimeTestWait(t, b.owner.Closed(), "removed selected egress")
+	assertWire("198.51.100.2", 8)
+	active := f.identity()
+	add("bad")
+	group.Outbounds = []string{"a", "bad"}
+	options.Outbounds = slices.DeleteFunc(options.Outbounds, func(o option.Outbound) bool { return o.Tag == "b" })
+	if op := apply(); (op.State != "ABORTING_UNAPPLIED" && op.State != "ABORTED_UNAPPLIED") || op.Active != active {
+		t.Fatalf("candidate failure changed the live graph: %+v", op)
+	}
+	assertWire("198.51.100.2", 8)
+
+	add("c")
+	if op := apply(); op.Active.Revision != active.Revision+1 {
+		t.Fatalf("wrapper was not published: %+v", op)
+	}
+	assertWire("198.51.100.2", 8)
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), f.identity().graphRevision(), "select", "c"); !accepted || err != nil {
+		t.Fatal("selection of a member with a detour rejected", err)
+	}
+	assertWire("198.51.100.4", 9)
+	assertWire("198.51.100.4", 9)
+	finishWrapper := holdQuery("wrapper.fixture.", "198.51.100.4")
+	previous := f.identity()
+	if op := apply(RuntimeSelectorIntent{Group: "select", Selected: "b", ExpectedSelectionPath: []string{"select", "c"}}); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("transactional switch from wrapper was not published: %+v", op)
+	}
+	assertWire("198.51.100.3", 10)
+	finishWrapper()
+
+	group.Outbounds = append(group.Outbounds, "nested")
+	options.Outbounds = append(options.Outbounds, option.Outbound{
+		Tag: "nested", Type: C.TypeSelector,
+		Options: &option.SelectorOutboundOptions{Outbounds: []string{"c", "b"}, Default: "c"},
+	})
+	previous = f.identity()
+	if op := apply(RuntimeSelectorIntent{Group: "select", Selected: "nested", ExpectedSelectionPath: []string{"select", "b"}}); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("transactional switch to nested selector was not published: %+v", op)
+	}
+	assertWire("198.51.100.4", 11)
+	assertWire("198.51.100.4", 11)
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), f.identity().graphRevision(), "nested", "b"); !accepted || err != nil {
+		t.Fatal("in-place nested selection rejected", err)
+	}
+	assertWire("198.51.100.3", 12)
+
+	finishNested := holdQuery("nested.fixture.", "198.51.100.3")
+	previous = f.identity()
+	if op := apply(RuntimeSelectorIntent{Group: "select", Selected: "a", ExpectedSelectionPath: []string{"select", "nested", "b"}}); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("transactional switch from nested selector was not published: %+v", op)
+	}
+	assertWire("198.51.100.2", 13)
+	finishNested()
+
+	// The clock captures the selector and its members capture the clock.
+	// Distinct outbound objects in this cohort share one resource lease.
+	options.NTP = &option.NTPOptions{Enabled: true, Server: "192.0.2.123", Detour: "select"}
+	previous = f.identity()
+	if op := apply(); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("shared NTP cohort was not published: %+v", op)
+	}
+	lease, cohort := f.acquire(t)
+	cohortID := cohort.componentIDs["ntp"]
+	if cohortID.Sequence == 0 || cohort.componentIDs["outbound:a"] != cohortID || cohort.componentIDs["outbound:b"] != cohortID {
+		t.Fatal("fixture did not place both physical outbounds in the same NTP cohort")
+	}
+	a, _ := cohort.outbounds.Outbound("a")
+	bOutbound, _ := cohort.outbounds.Outbound("b")
+	if a == bOutbound {
+		t.Fatal("expected distinct outbound instances")
+	}
+	lease.Release()
+	assertWire("198.51.100.2", 14)
+	finishCohort := holdQuery("cohort.fixture.", "198.51.100.2")
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), cohort.Identity(), "select", "b"); !accepted || err != nil {
+		t.Fatal("selection inside shared cohort rejected", err)
+	}
+	assertWire("198.51.100.3", 15)
+	finishCohort()
 }
 
 // A pure-domain rule set used by DNS rules is late-bound by tag in each query's

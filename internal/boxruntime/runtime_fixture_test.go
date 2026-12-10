@@ -8,7 +8,9 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +35,9 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
+
+	mdns "github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 )
 
 // These fixtures use Box.New and the production constructors, managers, stages,
@@ -414,4 +419,38 @@ func runtimeTestReceiveApply(t *testing.T, result <-chan struct {
 		t.Fatal("Apply did not return after its barrier opened")
 		return RuntimeConfigOperation{}
 	}
+}
+
+func runtimeTestLoopbackDNS(t *testing.T, hostname string) (int, *atomic.Int32) {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	var queries atomic.Int32
+	started := make(chan struct{})
+	server := &mdns.Server{
+		PacketConn:        conn,
+		NotifyStartedFunc: func() { close(started) },
+		Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, request *mdns.Msg) {
+			reply := new(mdns.Msg).SetReply(request)
+			if len(request.Question) == 1 {
+				q := request.Question[0]
+				if strings.EqualFold(q.Name, hostname+".") && q.Qtype == mdns.TypeA {
+					queries.Add(1)
+					reply.Answer = []mdns.RR{&mdns.A{
+						Hdr: mdns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: q.Qclass, Ttl: 60},
+						A:   net.IPv4(127, 0, 0, 1),
+					}}
+				}
+			}
+			_ = w.WriteMsg(reply)
+		}),
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.ActivateAndServe() }()
+	t.Cleanup(func() {
+		require.NoError(t, server.Shutdown())
+		require.NoError(t, <-done)
+	})
+	runtimeTestWait(t, started, "loopback DNS resolver listening")
+	return conn.LocalAddr().(*net.UDPAddr).Port, &queries
 }

@@ -150,7 +150,7 @@ func TestHTTPSProbeQueriesUseDedicatedConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	transport.transportAccess.Lock()
-	pending := len(transport.probeTransports)
+	pending := len(transport.privateTransports)
 	transport.transportAccess.Unlock()
 	if pending != 0 {
 		t.Fatalf("%d completed dedicated transports remain", pending)
