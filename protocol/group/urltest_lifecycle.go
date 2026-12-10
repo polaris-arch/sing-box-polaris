@@ -11,8 +11,10 @@ import (
 )
 
 type urlTestSelection struct {
-	tcp adapter.Outbound
-	udp adapter.Outbound
+	tcp        adapter.Outbound
+	udp        adapter.Outbound
+	tcpVersion uint64
+	udpVersion uint64
 }
 
 type groupCheckResult struct {

@@ -112,16 +112,29 @@ func (s *URLTest) All() []string {
 }
 
 func (s *URLTest) Selected(network string) adapter.Outbound {
-	var outbound adapter.Outbound
+	selected, _ := s.selectedOutbound(network)
+	return selected
+}
+
+func (s *URLTest) selectedOutbound(network string) (adapter.Outbound, uint64) {
+	if s.group == nil {
+		return nil, 0
+	}
+	selection := s.group.selected()
+	selected, version := selection.tcp, selection.tcpVersion
 	if network == N.NetworkUDP {
-		outbound = s.group.selected().udp
-	} else {
-		outbound = s.group.selected().tcp
+		selected, version = selection.udp, selection.udpVersion
 	}
-	if outbound == nil {
-		outbound, _ = s.group.Select(network)
+	if selected == nil {
+		histories, _ := s.group.history.Snapshot(s.group.history.Epoch())
+		selected, _ = s.group.selectSnapshot(network, selection, histories)
 	}
-	return outbound
+	return selected, version
+}
+
+func (s *URLTest) selectionChanged(network string, selected adapter.Outbound, version uint64) bool {
+	current, currentVersion := s.selectedOutbound(network)
+	return current != selected || currentVersion != version
 }
 
 func (s *URLTest) AttachConnection(closer io.Closer) func() {
@@ -179,18 +192,11 @@ func (s *URLTest) InterfaceUpdated(_ context.Context) {
 
 func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	s.group.Touch()
-	var selected adapter.Outbound
-	switch N.NetworkName(network) {
-	case N.NetworkTCP:
-		selected = s.group.selected().tcp
-	case N.NetworkUDP:
-		selected = s.group.selected().udp
-	default:
+	networkName := N.NetworkName(network)
+	if networkName != N.NetworkTCP && networkName != N.NetworkUDP {
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
-	if selected == nil {
-		selected, _ = s.group.Select(network)
-	}
+	selected, version := s.selectedOutbound(networkName)
 	if selected == nil {
 		return nil, E.New("missing supported outbound")
 	}
@@ -198,7 +204,13 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	historyTag := selected.Tag()
 	conn, err := selected.DialContext(ctx, network, destination)
 	if err == nil {
-		return outbound.NewRuntimeInterruptConn(s.group.interruptGroup, conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		external := interrupt.IsExternalConnectionFromContext(ctx)
+		registered := outbound.NewRuntimeInterruptConn(s.group.interruptGroup, conn, external)
+		if (!external || s.interruptExternalConnections) && s.selectionChanged(networkName, selected, version) {
+			registered.Close()
+			return nil, net.ErrClosed
+		}
+		return registered, nil
 	}
 	s.logger.ErrorContext(ctx, err)
 	if !E.IsClosedOrCanceled(err) && s.group.deleteHistory(epoch, historyTag) {
@@ -209,10 +221,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	s.group.Touch()
-	selected := s.group.selected().udp
-	if selected == nil {
-		selected, _ = s.group.Select(N.NetworkUDP)
-	}
+	selected, version := s.selectedOutbound(N.NetworkUDP)
 	if selected == nil {
 		return nil, E.New("missing supported outbound")
 	}
@@ -220,7 +229,13 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	historyTag := selected.Tag()
 	conn, err := selected.ListenPacket(ctx, destination)
 	if err == nil {
-		return outbound.NewRuntimeInterruptPacketConn(s.group.interruptGroup, conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		external := interrupt.IsExternalConnectionFromContext(ctx)
+		registered := outbound.NewRuntimeInterruptPacketConn(s.group.interruptGroup, conn, external)
+		if (!external || s.interruptExternalConnections) && s.selectionChanged(N.NetworkUDP, selected, version) {
+			registered.Close()
+			return nil, net.ErrClosed
+		}
+		return registered, nil
 	}
 	s.logger.ErrorContext(ctx, err)
 	if !E.IsClosedOrCanceled(err) && s.group.deleteHistory(epoch, historyTag) {
@@ -578,28 +593,42 @@ func (g *URLTestGroup) performUpdateCheckEpochContext(ctx context.Context, epoch
 	next := *previous
 	updated, selected := false, false
 	if outbound, exists := g.selectSnapshot(N.NetworkTCP, previous, histories); outbound != nil && (next.tcp == nil || (exists && outbound != next.tcp)) {
-		updated = next.tcp != nil
+		if next.tcp != nil {
+			next.tcpVersion++
+			updated = true
+		}
 		next.tcp = outbound
 		selected = true
 	}
 	if outbound, exists := g.selectSnapshot(N.NetworkUDP, previous, histories); outbound != nil && (next.udp == nil || (exists && outbound != next.udp)) {
-		updated = updated || next.udp != nil
+		if next.udp != nil {
+			next.udpVersion++
+			updated = true
+		}
 		next.udp = outbound
 		selected = true
 	}
 	g.access.Lock()
-	published := !g.closed && !g.pause.IsDevicePaused() && !g.pause.IsNetworkPaused() && urlTestCanPublish(ctx) && g.history.PublishIfCurrent(epoch, func() { g.selection.Store(&next) })
+	var interruptPrevious func()
+	published := selected && !g.closed && !g.pause.IsDevicePaused() && !g.pause.IsNetworkPaused() && urlTestCanPublish(ctx) && g.history.PublishIfCurrent(epoch, func() {
+		if updated {
+			interruptPrevious = g.interruptGroup.Transition(func() bool {
+				g.selection.Store(&next)
+				return true
+			}, g.interruptExternalConnections)
+		} else {
+			g.selection.Store(&next)
+		}
+	})
 	g.access.Unlock()
 	g.updateAccess.Unlock()
 	if !published {
 		return
 	}
-	if updated {
-		g.interruptGroup.Interrupt(g.interruptExternalConnections)
+	if interruptPrevious != nil {
+		interruptPrevious()
 	}
-	if selected {
-		g.history.NotifyUpdated()
-	}
+	g.history.NotifyUpdated()
 }
 
 func (g *URLTestGroup) deleteHistory(epoch *urltest.HistoryEpoch, tag string) bool {
