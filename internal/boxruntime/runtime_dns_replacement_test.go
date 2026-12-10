@@ -53,6 +53,7 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 		"replacement.fixture.": newRuntimeTestBarrier(),
 		"wrapper.fixture.":     newRuntimeTestBarrier(),
 		"nested.fixture.":      newRuntimeTestBarrier(),
+		"cohort.fixture.":      newRuntimeTestBarrier(),
 	}
 	defer func() {
 		for _, hold := range heldQueries {
@@ -102,6 +103,12 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 			return errors.New("candidate outbound could not start")
 		}
 		o.dialHook = func(ctx context.Context, network string, addr M.Socksaddr) (net.Conn, error) {
+			if network == "udp" && addr.String() == "192.0.2.123:123" {
+				return &runtimeResourceClockConn{closed: make(chan struct{})}, nil
+			}
+			if network != "tcp" || addr != target {
+				return nil, errors.New("unexpected fixture destination")
+			}
 			source, _ := adapter.RuntimeResourceSourceFromContext(o.ctx)
 			if own, err := outbound.ValidateRuntimeOwnedSession(ctx, source); !own || err != nil {
 				return nil, errors.New("DoH dial did not own the exact egress")
@@ -328,6 +335,32 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 	}
 	assertWire("198.51.100.2", 13)
 	finishNested()
+
+	// The clock captures the selector and its members capture the clock.
+	// Distinct outbound objects in this cohort share one resource lease.
+	options.NTP = &option.NTPOptions{Enabled: true, Server: "192.0.2.123", Detour: "select"}
+	previous = f.identity()
+	if op := apply(); op.Active.Revision != previous.Revision+1 {
+		t.Fatalf("shared NTP cohort was not published: %+v", op)
+	}
+	lease, cohort := f.acquire(t)
+	cohortID := cohort.componentIDs["ntp"]
+	if cohortID.Sequence == 0 || cohort.componentIDs["outbound:a"] != cohortID || cohort.componentIDs["outbound:b"] != cohortID {
+		t.Fatal("fixture did not place both physical outbounds in the same NTP cohort")
+	}
+	a, _ := cohort.outbounds.Outbound("a")
+	bOutbound, _ := cohort.outbounds.Outbound("b")
+	if a == bOutbound {
+		t.Fatal("expected distinct outbound instances")
+	}
+	lease.Release()
+	assertWire("198.51.100.2", 14)
+	finishCohort := holdQuery("cohort.fixture.", "198.51.100.2")
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), cohort.Identity(), "select", "b"); !accepted || err != nil {
+		t.Fatal("selection inside shared cohort rejected", err)
+	}
+	assertWire("198.51.100.3", 15)
+	finishCohort()
 }
 
 // A pure-domain rule set used by DNS rules is late-bound by tag in each query's

@@ -57,6 +57,7 @@ func (runtimeHTTPSDetour) ListenPacket(context.Context, M.Socksaddr) (net.Packet
 // dependencies. The HTTP fences join before that receiver is released.
 type runtimeHTTPSPool struct {
 	*HTTPSTransportWrapper
+	selection runtimeHTTPSSelection
 	egress    adapter.RuntimeResourceLease
 	revision  uint64
 	users     int
@@ -114,7 +115,8 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 	}
 	// Bypass only the outer selector's interrupt registration. The
 	// selected outbound still handles its own detours and selection changes.
-	ctx = context.WithValue(ctx, runtimeHTTPSSelectionKey{}, runtimeHTTPSSelection{egress, id})
+	selection := runtimeHTTPSSelection{egress, id}
+	ctx = context.WithValue(ctx, runtimeHTTPSSelectionKey{}, selection)
 	if urltest.IsLegacyPoolProbeDNS(ctx, t.Tag()) {
 		t.transportAccess.Unlock()
 		return t.exchangeDedicated(ctx, message, urltest.ErrProbeNotRun)
@@ -124,7 +126,8 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 	var waitedForClose bool
 	for {
 		pool = t.runtimePool
-		if pool != nil && pool.egress.ID() == id {
+		// Several outbound instances can share one resource cohort.
+		if pool != nil && pool.selection == selection {
 			break
 		}
 		if pool != nil {
@@ -138,7 +141,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		}
 		var pending <-chan struct{}
 		for draining := range t.runtimePools {
-			if draining.egress.ID() == id && draining.retired && draining.users == 0 {
+			if draining.selection == selection && draining.retired && draining.users == 0 {
 				pending = draining.closed
 				break
 			}
@@ -178,6 +181,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		}
 		pool = &runtimeHTTPSPool{
 			HTTPSTransportWrapper: NewHTTPSTransportWrapper(t.dialer, t.serverAddr, new(atomic.Bool)),
+			selection:             selection,
 			egress:                lease,
 			revision:              revision,
 			closed:                make(chan struct{}),
