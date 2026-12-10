@@ -281,6 +281,17 @@ func TestRuntimeHTTPSKeepsCarrierForUnchangedSelectorPath(t *testing.T) {
 		t.Fatalf("candidate failure changed the live graph: %+v", op)
 	}
 	assertWire("198.51.100.2", 8)
+
+	add("c")
+	if op := apply(); op.Active.Revision != active.Revision+1 {
+		t.Fatalf("wrapper was not published: %+v", op)
+	}
+	assertWire("198.51.100.2", 8)
+	if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), f.identity().graphRevision(), "select", "c"); !accepted || err != nil {
+		t.Fatal("selection of a member with a detour rejected", err)
+	}
+	assertWire("198.51.100.2", 9)
+	assertWire("198.51.100.2", 9)
 }
 
 // A pure-domain rule set used by DNS rules is late-bound by tag in each query's

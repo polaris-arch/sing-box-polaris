@@ -801,8 +801,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 }
 
 // Only router-owned HTTPS transports have a full admitted view at request
-// time. Keep captured detours for direct DNS consumers and for configurations
-// where selecting a member does not establish the final outbound instance.
+// time. Other DNS consumers still need a captured detour from construction.
 func runtimeBindHTTPSSelectorDetours(configs map[string]runtimeNodeOptions, lateBound map[string]bool) {
 	captured := make(map[string]bool)
 	for name, config := range configs {

@@ -63,7 +63,7 @@ type HTTPSTransport struct {
 	constructionOwned bool
 	stopOnce          sync.Once
 	transports        []*HTTPSTransportWrapper
-	probeTransports   map[*HTTPSTransportWrapper]context.CancelCauseFunc
+	privateTransports map[*HTTPSTransportWrapper]func()
 	closeErr          error
 	runtimeDetour     string
 	runtimeAdmission  adapter.RuntimeAdmission
@@ -253,13 +253,16 @@ func (t *HTTPSTransport) resetAfter(start time.Time) {
 	}
 	runtimePool := t.runtimePool
 	t.runtimePool = nil
+	if runtimePool != nil {
+		runtimePool.retired = true
+	}
 	t.transportResetAt = time.Now()
-	var stoppedProbes []*HTTPSTransportWrapper
+	var stoppedPrivate []*HTTPSTransportWrapper
 	if start.IsZero() {
-		for probeTransport, cancel := range t.probeTransports {
-			cancel(urltest.ErrProbeNotRun)
-			probeTransport.boundary.StopRuntimeOperations()
-			stoppedProbes = append(stoppedProbes, probeTransport)
+		for private, cancel := range t.privateTransports {
+			cancel()
+			private.boundary.StopRuntimeOperations()
+			stoppedPrivate = append(stoppedPrivate, private)
 		}
 	}
 	t.transportAccess.Unlock()
@@ -269,9 +272,9 @@ func (t *HTTPSTransport) resetAfter(start time.Time) {
 	if old != nil {
 		t.recordClose(old.RuntimeCloseAndWait())
 	}
-	for _, probeTransport := range stoppedProbes {
+	for _, private := range stoppedPrivate {
 		// The exchange records any terminal error in its deferred cleanup.
-		_ = probeTransport.RuntimeCloseAndWait()
+		_ = private.RuntimeCloseAndWait()
 	}
 }
 
@@ -343,7 +346,7 @@ func (t *HTTPSTransport) exchangeOwned(ctx context.Context, message *mDNS.Msg) (
 		return t.exchangeRuntimeHTTPS(ctx, message)
 	}
 	if urltest.IsLegacyPoolProbeDNS(ctx, t.Tag()) {
-		return t.exchangeProbe(ctx, message)
+		return t.exchangeDedicated(ctx, message, urltest.ErrProbeNotRun)
 	}
 	start := time.Now()
 	response, err := t.exchange(ctx, message, nil)
@@ -356,41 +359,41 @@ func (t *HTTPSTransport) exchangeOwned(ctx context.Context, message *mDNS.Msg) (
 	return response, err
 }
 
-func (t *HTTPSTransport) exchangeProbe(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+func (t *HTTPSTransport) exchangeDedicated(ctx context.Context, message *mDNS.Msg, stopped error) (*mDNS.Msg, error) {
 	t.transportAccess.Lock()
 	if t.closed {
 		t.transportAccess.Unlock()
-		return nil, urltest.ErrProbeNotRun
+		return nil, stopped
 	}
 	if err := t.closeErr; t.runtimeAdmission != nil && err != nil {
 		t.transportAccess.Unlock()
 		return nil, err
 	}
-	// An idle HTTP/2 carrier from another choice would bypass the selector's
-	// dial-time check. Hold this private transport until its workers finish.
+	// A pooled carrier could bypass the admitted path's dial-time check.
+	// Hold this private transport until its workers finish.
 	current := NewHTTPSTransportWrapper(t.dialer, t.serverAddr, new(atomic.Bool))
-	probeCtx, cancel := context.WithCancelCause(ctx)
-	if t.probeTransports == nil {
-		t.probeTransports = make(map[*HTTPSTransportWrapper]context.CancelCauseFunc)
+	privateCtx, cancel := context.WithCancelCause(ctx)
+	if t.privateTransports == nil {
+		t.privateTransports = make(map[*HTTPSTransportWrapper]func())
 	}
-	t.probeTransports[current] = cancel
+	t.privateTransports[current] = func() { cancel(stopped) }
 	t.transportAccess.Unlock()
 	defer cancel(nil)
 	defer func() {
 		closeErr := current.RuntimeCloseAndWait()
 		t.transportAccess.Lock()
-		delete(t.probeTransports, current)
+		delete(t.privateTransports, current)
 		if closeErr != nil {
 			t.transports = append(t.transports, current)
 			t.closeErr = errors.Join(t.closeErr, closeErr)
 		}
 		t.transportAccess.Unlock()
 	}()
-	response, err := t.exchange(probeCtx, message, current)
-	if context.Cause(probeCtx) == urltest.ErrProbeNotRun {
-		// A local reset invalidates this sample. Retain any completed network
+	response, err := t.exchange(privateCtx, message, current)
+	if context.Cause(privateCtx) == stopped {
+		// A local reset interrupts this private exchange. Retain any completed network
 		// or cleanup error for diagnostics.
-		return nil, E.Errors(urltest.ErrProbeNotRun, err)
+		return nil, E.Errors(stopped, err)
 	}
 	return response, err
 }
@@ -423,9 +426,9 @@ func (t *HTTPSTransport) closeOwned() error {
 		runtimePools = append(runtimePools, pool)
 		pool.boundary.StopRuntimeOperations()
 	}
-	for probeTransport, cancel := range t.probeTransports {
-		cancel(urltest.ErrProbeNotRun)
-		probeTransport.boundary.StopRuntimeOperations()
+	for private, cancel := range t.privateTransports {
+		cancel()
+		private.boundary.StopRuntimeOperations()
 	}
 	t.transportAccess.Unlock()
 	for _, current := range all {

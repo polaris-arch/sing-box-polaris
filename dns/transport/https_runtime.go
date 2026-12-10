@@ -53,11 +53,12 @@ func (runtimeHTTPSDetour) ListenPacket(context.Context, M.Socksaddr) (net.Packet
 	return nil, errors.New("HTTPS detour only supports TCP")
 }
 
-// A pooled carrier owns the exact physical receiver, not a whole graph or its
-// selector's changing membership. The HTTP fences must join before release.
+// A pooled carrier owns its exact egress receiver. Complex paths retain the
+// original selector closure and its interrupt behavior. The HTTP fences join
+// before either receiver is released.
 type runtimeHTTPSPool struct {
 	*HTTPSTransportWrapper
-	leaf      adapter.RuntimeResourceLease
+	egress    adapter.RuntimeResourceLease
 	revision  uint64
 	users     int
 	retired   bool
@@ -88,7 +89,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 			return nil, errors.New("HTTPS probe selector has no admitted resource")
 		}
 		ctx = context.WithValue(ctx, runtimeHTTPSSelectionKey{}, runtimeHTTPSSelection{selector, id})
-		return t.exchangeProbe(ctx, message)
+		return t.exchangeDedicated(ctx, message, urltest.ErrProbeNotRun)
 	}
 
 	// Sample selection in the same critical section used to assign a pool.
@@ -102,62 +103,88 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		t.transportAccess.Unlock()
 		return nil, err
 	}
-	selected := selector.Selected(N.NetworkTCP)
-	leafID, ok := outbounds.RuntimeOutboundResource(selected)
+	egress := selector.Selected(N.NetworkTCP)
+	if egress == nil {
+		t.transportAccess.Unlock()
+		return nil, errors.New("HTTPS detour selector has no selection")
+	}
+	if _, nested := egress.(adapter.OutboundGroup); nested || len(egress.Dependencies()) != 0 {
+		// A nested group can change the actual leaf without replacing its
+		// resource. Retain the original selector pool and its interrupts.
+		egress = selector
+	}
+	id, ok := outbounds.RuntimeOutboundResource(egress)
 	if !ok {
 		t.transportAccess.Unlock()
 		return nil, errors.New("HTTPS detour selection has no admitted resource")
 	}
-	revision := view.Identity().Revision
-	if _, nested := selected.(adapter.OutboundGroup); nested || len(selected.Dependencies()) != 0 {
-		// This selection can change egress beneath the direct member. Keep
-		// the selector's dial behavior but cannot just key a shared pool by
-		// the unchanged resource ID of that member.
-		if pool := t.runtimePool; pool != nil && revision >= pool.revision {
-			t.retireRuntimeHTTPSPoolLocked(pool)
-		}
-		t.transportAccess.Unlock()
-		id, ok := outbounds.RuntimeOutboundResource(selector)
-		if !ok {
-			return nil, errors.New("HTTPS selector has no admitted resource")
-		}
-		ctx = context.WithValue(ctx, runtimeHTTPSSelectionKey{}, runtimeHTTPSSelection{selector, id})
-		return t.exchangeProbe(ctx, message)
-	}
-	// Business DNS takes the same physical path as the admitted selector.
-	// Its already-issued exchanges drain with their pool when selection changes.
-	ctx = context.WithValue(ctx, runtimeHTTPSSelectionKey{}, runtimeHTTPSSelection{selected, leafID})
+	// With a known physical receiver, already-issued exchanges drain on
+	// the path they were admitted to even when a selector changes.
+	ctx = context.WithValue(ctx, runtimeHTTPSSelectionKey{}, runtimeHTTPSSelection{egress, id})
 	if urltest.IsLegacyPoolProbeDNS(ctx, t.Tag()) {
 		t.transportAccess.Unlock()
-		return t.exchangeProbe(ctx, message)
+		return t.exchangeDedicated(ctx, message, urltest.ErrProbeNotRun)
 	}
-	pool := t.runtimePool
-	if pool != nil && pool.leaf.ID() != leafID {
-		if revision < pool.revision {
-			// A query admitted to an older graph may still dial its old
-			// path, but should not displace the pool serving the new path.
-			t.transportAccess.Unlock()
-			return t.exchangeProbe(ctx, message)
+	revision := view.Identity().Revision
+	var pool *runtimeHTTPSPool
+	var waitedForClose bool
+	for {
+		pool = t.runtimePool
+		if pool != nil && pool.egress.ID() == id {
+			break
 		}
-		t.retireRuntimeHTTPSPoolLocked(pool)
-		pool = nil
-	}
-	if pool == nil {
-		leaf, err := graph.RetainResource(leafID)
+		if pool != nil {
+			if revision < pool.revision || waitedForClose {
+				// An older admission may still use its own path, but
+				// must not displace the pool serving the new path.
+				t.transportAccess.Unlock()
+				return t.exchangeDedicated(ctx, message, net.ErrClosed)
+			}
+			t.retireRuntimeHTTPSPoolLocked(pool)
+		}
+		var pending <-chan struct{}
+		for draining := range t.runtimePools {
+			if draining.egress.ID() == id && draining.retired && draining.users == 0 {
+				pending = draining.closed
+				break
+			}
+		}
+		if pending != nil {
+			// Do not allocate behind an unresolved close for this same
+			// egress. Keep the request's already-admitted path while it waits.
+			t.transportAccess.Unlock()
+			select {
+			case <-pending:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			waitedForClose = true
+			t.transportAccess.Lock()
+			if t.closed {
+				t.transportAccess.Unlock()
+				return nil, net.ErrClosed
+			}
+			if err := t.closeErr; err != nil {
+				t.transportAccess.Unlock()
+				return nil, err
+			}
+			continue
+		}
+		lease, err := graph.RetainResource(id)
 		if err != nil {
 			t.transportAccess.Unlock()
 			return nil, err
 		}
 		select {
-		case <-leaf.Retiring():
-			leaf.Release()
+		case <-lease.Retiring():
+			lease.Release()
 			t.transportAccess.Unlock()
-			return t.exchangeProbe(ctx, message)
+			return t.exchangeDedicated(ctx, message, net.ErrClosed)
 		default:
 		}
 		pool = &runtimeHTTPSPool{
 			HTTPSTransportWrapper: NewHTTPSTransportWrapper(t.dialer, t.serverAddr, new(atomic.Bool)),
-			leaf:                  leaf,
+			egress:                lease,
 			revision:              revision,
 			closed:                make(chan struct{}),
 		}
@@ -167,6 +194,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		}
 		t.runtimePools[pool] = struct{}{}
 		go t.watchRuntimeHTTPSPool(pool)
+		break
 	}
 	pool.revision = max(pool.revision, revision)
 	pool.users++
@@ -187,7 +215,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 
 func (t *HTTPSTransport) watchRuntimeHTTPSPool(pool *runtimeHTTPSPool) {
 	select {
-	case <-pool.leaf.Retiring():
+	case <-pool.egress.Retiring():
 		t.transportAccess.Lock()
 		t.retireRuntimeHTTPSPoolLocked(pool)
 		t.transportAccess.Unlock()
@@ -214,7 +242,7 @@ func (t *HTTPSTransport) closeRuntimeHTTPSPool(pool *runtimeHTTPSPool) {
 			t.recordClose(err)
 			return
 		}
-		pool.leaf.Release()
+		pool.egress.Release()
 		t.transportAccess.Lock()
 		delete(t.runtimePools, pool)
 		t.transportAccess.Unlock()
