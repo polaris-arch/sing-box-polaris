@@ -68,7 +68,7 @@ type HTTPSTransport struct {
 	closeErr          error
 	runtimeDetour     string
 	runtimeAdmission  adapter.RuntimeAdmission
-	capturedSelector  *group.Selector
+	capturedGroup     adapter.OutboundGroup
 	runtimePool       *runtimeHTTPSPool
 	runtimePools      map[*runtimeHTTPSPool]struct{}
 }
@@ -241,16 +241,18 @@ func (t *HTTPSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	if err != nil {
 		return err
 	}
-	if selector, ok := bound.(*group.Selector); ok && t.runtimeResource != nil && !selector.EphemeralPoolProbe() {
-		// Keep the captured dependency and its dial/interrupt behavior.
-		// Only the per-selection HTTPS wrappers change at query admission.
-		t.capturedSelector = selector
-		t.setRuntimeHTTPSPoolLocked(&runtimeHTTPSPool{
-			HTTPSTransportWrapper: t.transport,
-			capturedSelection:     selector.SelectionToken(),
-			closed:                make(chan struct{}),
-		})
-		t.transport, t.transports = nil, nil
+	if t.runtimeResource != nil {
+		probe, isProbe := bound.(*group.Selector)
+		if captured, ok := bound.(adapter.OutboundGroup); ok && !(isProbe && probe.EphemeralPoolProbe()) {
+			// Keep the captured dependency and its dial/interrupt behavior.
+			// Only the per-selection HTTPS wrappers change at query admission.
+			t.capturedGroup = captured
+			t.setRuntimeHTTPSPoolLocked(&runtimeHTTPSPool{
+				HTTPSTransportWrapper: t.transport,
+				closed:                make(chan struct{}),
+			})
+			t.transport, t.transports = nil, nil
+		}
 	}
 	return nil
 }
@@ -369,7 +371,7 @@ func (t *HTTPSTransport) exchangeOwned(ctx context.Context, message *mDNS.Msg) (
 	if urltest.IsLegacyPoolProbeDNS(ctx, t.Tag()) {
 		return t.exchangeDedicated(ctx, message, urltest.ErrProbeNotRun)
 	}
-	if t.capturedSelector != nil {
+	if t.capturedGroup != nil {
 		return t.exchangeCapturedHTTPS(ctx, message)
 	}
 	start := time.Now()

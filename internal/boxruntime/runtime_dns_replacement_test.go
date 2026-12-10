@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -22,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/bufio"
@@ -31,6 +33,7 @@ import (
 	"github.com/sagernet/sing/service"
 
 	mdns "github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 )
 
 // Box.New, the production TCP transport and its bound detour execute the wire
@@ -818,4 +821,159 @@ func TestRuntimeDNSRuleChangeKeepsPolicyDialer(t *testing.T) {
 	if err == nil && removal.Applicable {
 		t.Fatal("removing a used resolver policy was applicable", removal)
 	}
+}
+
+func TestRuntimeHTTPSFollowsNestedURLTestWinner(t *testing.T) {
+	t.Run("late-bound", func(t *testing.T) { runtimeTestHTTPSFollowsNestedURLTestWinner(t, false) })
+	t.Run("captured", func(t *testing.T) { runtimeTestHTTPSFollowsNestedURLTestWinner(t, true) })
+}
+
+func runtimeTestHTTPSFollowsNestedURLTestWinner(t *testing.T, captured bool) {
+	t.Helper()
+	var paths sync.Map
+	var useB, heldA atomic.Bool
+	closeA, responseA := newRuntimeTestBarrier(), newRuntimeTestBarrier()
+	closedA := make(chan struct{})
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(probe.Close)
+	probeAddr := M.ParseSocksaddr(probe.Listener.Addr().String())
+	type arrival struct{ name, source, tag string }
+	arrivals := make(chan arrival, 8)
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		var message mdns.Msg
+		tag, seen := paths.Load(r.RemoteAddr)
+		if err != nil || message.Unpack(raw) != nil || len(message.Question) != 1 || !seen || r.ProtoMajor != 2 {
+			http.Error(w, "invalid HTTP/2 DNS request", http.StatusBadRequest)
+			return
+		}
+		name := message.Question[0].Name
+		arrivals <- arrival{name, r.RemoteAddr, tag.(string)}
+		if name == "held.fixture." {
+			responseA.block()
+		}
+		var reply mdns.Msg
+		reply.SetReply(&message)
+		wire, _ := reply.Pack()
+		w.Header().Set("Content-Type", transport.MimeType)
+		_, _ = w.Write(wire)
+	}))
+	origin.EnableHTTP2 = true
+	origin.StartTLS()
+	t.Cleanup(origin.Close)
+	target := M.ParseSocksaddr(origin.Listener.Addr().String())
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "resolver.test"), func(o *runtimeTestSocks) error {
+		o.dialHook = func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+			if (dest == probeAddr && useB.Load() != (o.Tag() == "b")) || (dest != probeAddr && dest != target) {
+				return nil, errors.New("fixture destination unavailable")
+			}
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, dest.String())
+			if err == nil && dest == target {
+				paths.Store(conn.LocalAddr().String(), o.Tag())
+				if o.Tag() == "a" && heldA.CompareAndSwap(false, true) {
+					conn = &runtimeTestHeldCloseConn{Conn: conn, barrier: closeA, closed: closedA}
+				}
+			}
+			return conn, err
+		}
+		return nil
+	})
+	transport.RegisterHTTPS(service.FromContext[adapter.DNSTransportRegistry](f.ctx).(*dns.TransportRegistry))
+	group.RegisterURLTest(service.FromContext[adapter.OutboundRegistry](f.ctx).(*outbound.Registry))
+	options.Outbounds[2].Options = &option.SelectorOutboundOptions{Outbounds: []string{"a", "b", "auto"}, Default: "auto"}
+	options.Outbounds = append(options.Outbounds,
+		option.Outbound{Tag: "auto", Type: C.TypeSelector, Options: &option.SelectorOutboundOptions{Outbounds: []string{"auto-test", "a", "b"}, Default: "auto-test"}},
+		option.Outbound{Tag: "auto-test", Type: C.TypeURLTest, Options: &option.URLTestOutboundOptions{Outbounds: []string{"a", "b"}, URL: probe.URL}},
+	)
+	options.DNS.Servers = []option.DNSServerOptions{{Type: "https", Tag: "business", Options: &option.RemoteHTTPSDNSServerOptions{
+		RemoteDNSServerOptions: option.RemoteDNSServerOptions{Server: target.AddrString(), ServerPort: target.Port, Detour: "select"},
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{
+			ServerName: target.AddrString(), Certificate: []string{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: origin.Certificate().Raw}))},
+		}},
+	}}}
+	options.DNS.Final, options.DNS.DNSClientOptions.DisableCache = "business", true
+	if captured {
+		options.Route.DefaultDomainResolver = &option.DomainResolveOptions{Server: "business"}
+	}
+	runtimeResourceNew(t, f, options)
+	defer closeA.open()
+	defer responseA.open()
+	f.start(t)
+	lease, view := f.acquire(t)
+	defer lease.Release()
+	ingress, _ := adapter.RuntimeDNSIngressFromContext(f.box.runtime.ctx)
+	raw, _ := view.outbounds.Outbound("auto-test")
+	auto := raw.(*group.URLTest)
+	waitWinner := func(want string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			tags, _ := auto.References()
+			return len(tags) > 0 && tags[0] == want
+		}, 5*time.Second, time.Millisecond)
+	}
+	query := func(ctx context.Context, name string) error {
+		_, err := ingress.Exchange(ctx, new(mdns.Msg).SetQuestion(name, mdns.TypeA), adapter.DNSQueryOptions{})
+		return err
+	}
+	read := func(name, tag string) string {
+		t.Helper()
+		select {
+		case seen := <-arrivals:
+			t.Logf("HTTP/2 %s at %s from %s", seen.name, seen.tag, seen.source)
+			require.Equal(t, name, seen.name)
+			require.Equal(t, tag, seen.tag)
+			return seen.source
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing HTTP/2 query %s", name)
+			return ""
+		}
+	}
+	wire := func(name, tag string) string {
+		t.Helper()
+		require.NoError(t, query(runtimeTestContext(t), name))
+		return read(name, tag)
+	}
+	ctx := runtimeTestContext(t)
+	waitWinner("a")
+	initial := wire("initial.fixture.", "a")
+	held := make(chan error, 1)
+	go func() { held <- query(ctx, "held.fixture.") }()
+	require.Equal(t, initial, read("held.fixture.", "a"))
+	useB.Store(true)
+	go func() { _, _ = auto.URLTest(ctx) }()
+	runtimeTestWait(t, closeA.entered, "A socket close")
+	waitWinner("b")
+	t.Log("native URLTest published B while A was closing")
+	current := wire("during-close.fixture.", "b")
+	responseA.open()
+	require.NoError(t, <-held)
+	closeA.open()
+	runtimeTestWait(t, closedA, "old socket shutdown")
+	require.Equal(t, current, wire("steady.fixture.", "b"))
+	require.Eventually(t, func() bool {
+		measured, err := auto.URLTest(ctx)
+		_, testedB := measured["b"]
+		return err == nil && testedB
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, current, wire("same-winner.fixture.", "b"))
+	useB.Store(false)
+	go func() { _, _ = auto.URLTest(ctx) }()
+	waitWinner("a")
+	require.NotEqual(t, initial, wire("returned.fixture.", "a"))
+}
+
+type runtimeTestHeldCloseConn struct {
+	net.Conn
+	barrier *runtimeTestBarrier
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (c *runtimeTestHeldCloseConn) Close() error {
+	c.barrier.block()
+	err := c.Conn.Close()
+	c.once.Do(func() { close(c.closed) })
+	return err
 }

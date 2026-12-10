@@ -149,9 +149,6 @@ func (s *Selector) Selected(network string) adapter.Outbound {
 	return s.selectedOutbound()
 }
 
-// SelectionToken identifies one publication, even if a previous member is reselected.
-func (s *Selector) SelectionToken() any { return s.selected.Load() }
-
 func (s *Selector) selectedOutbound() adapter.Outbound {
 	selection := s.selected.Load()
 	if selection == nil {

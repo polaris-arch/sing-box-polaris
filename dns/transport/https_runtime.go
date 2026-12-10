@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -57,14 +59,14 @@ func (runtimeHTTPSDetour) ListenPacket(context.Context, M.Socksaddr) (net.Packet
 // transport already holds the selector dependency for its entire lifetime.
 type runtimeHTTPSPool struct {
 	*HTTPSTransportWrapper
-	selection         runtimeHTTPSSelection
-	capturedSelection any
-	egress            adapter.RuntimeResourceLease
-	revision          uint64
-	users             int
-	retired           bool
-	closeOnce         sync.Once
-	closed            chan struct{}
+	selection runtimeHTTPSSelection
+	path      []group.SelectionStep
+	egress    adapter.RuntimeResourceLease
+	revision  uint64
+	users     int
+	retired   bool
+	closeOnce sync.Once
+	closed    chan struct{}
 }
 
 func (t *HTTPSTransport) exchangeCapturedHTTPS(ctx context.Context, message *mdns.Msg) (*mdns.Msg, error) {
@@ -73,15 +75,22 @@ func (t *HTTPSTransport) exchangeCapturedHTTPS(ctx context.Context, message *mdn
 		t.transportAccess.Unlock()
 		return nil, net.ErrClosed
 	}
-	selection := t.capturedSelector.SelectionToken()
+	path := group.SelectionPath(t.capturedGroup, N.NetworkTCP)
+	if len(path) < 2 {
+		t.transportAccess.Unlock()
+		return nil, errors.New("captured HTTPS detour has no selected leaf")
+	}
 	pool := t.runtimePool
-	if pool == nil || pool.capturedSelection != selection {
+	if pool != nil && pool.path == nil {
+		pool.path = path
+	}
+	if pool == nil || !slices.Equal(pool.path, path) {
 		if pool != nil {
 			t.retireRuntimeHTTPSPoolLocked(pool)
 		}
 		pool = &runtimeHTTPSPool{
 			HTTPSTransportWrapper: NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback),
-			capturedSelection:     selection,
+			path:                  path,
 			closed:                make(chan struct{}),
 		}
 		t.setRuntimeHTTPSPoolLocked(pool)
@@ -128,11 +137,15 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		t.transportAccess.Unlock()
 		return nil, err
 	}
-	egress := selector.Selected(N.NetworkTCP)
-	if egress == nil {
+	path := group.SelectionPath(selector, N.NetworkTCP)
+	if len(path) < 2 {
 		t.transportAccess.Unlock()
 		return nil, errors.New("HTTPS detour selector has no selection")
 	}
+	// The outer selector is bypassed. Replacing its unselected members must
+	// not retire the pool if the path below it is unchanged.
+	path = path[1:]
+	egress := path[0].Outbound
 	id, ok := outbounds.RuntimeOutboundResource(egress)
 	if !ok {
 		t.transportAccess.Unlock()
@@ -152,7 +165,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 	for {
 		pool = t.runtimePool
 		// Several outbound instances can share one resource cohort.
-		if pool != nil && pool.selection == selection {
+		if pool != nil && pool.selection == selection && slices.Equal(pool.path, path) {
 			break
 		}
 		if pool != nil {
@@ -166,7 +179,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		}
 		var pending <-chan struct{}
 		for draining := range t.runtimePools {
-			if draining.selection == selection && draining.retired && draining.users == 0 {
+			if draining.selection == selection && slices.Equal(draining.path, path) && draining.retired && draining.users == 0 {
 				pending = draining.closed
 				break
 			}
@@ -207,6 +220,7 @@ func (t *HTTPSTransport) exchangeRuntimeHTTPS(ctx context.Context, message *mdns
 		pool = &runtimeHTTPSPool{
 			HTTPSTransportWrapper: NewHTTPSTransportWrapper(t.dialer, t.serverAddr, new(atomic.Bool)),
 			selection:             selection,
+			path:                  path,
 			egress:                lease,
 			revision:              revision,
 			closed:                make(chan struct{}),
