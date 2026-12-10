@@ -3,6 +3,7 @@
 package tun
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -50,11 +51,15 @@ func startRouteTestTun(t *testing.T, address netip.Prefix, interfaceScope bool) 
 	return tunInterface.(*NativeTun), closeTun
 }
 
-// routeFlags returns the flags of the IPv4 route to destination on the
+// routeFlags returns the flags of the route to destination on the
 // interface with the given index, and whether such a route exists.
 func routeFlags(t *testing.T, destination netip.Addr, interfaceIndex int) (int, bool) {
 	t.Helper()
-	rib, err := route.FetchRIB(unix.AF_INET, route.RIBTypeRoute, 0)
+	family := unix.AF_INET
+	if destination.Is6() {
+		family = unix.AF_INET6
+	}
+	rib, err := route.FetchRIB(family, route.RIBTypeRoute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,8 +72,15 @@ func routeFlags(t *testing.T, destination netip.Addr, interfaceIndex int) (int, 
 		if routeMessage.Index != interfaceIndex || len(routeMessage.Addrs) <= unix.RTAX_DST {
 			continue
 		}
-		if address, isInet4 := routeMessage.Addrs[unix.RTAX_DST].(*route.Inet4Addr); isInet4 && address.IP == destination.As4() {
-			return routeMessage.Flags, true
+		switch address := routeMessage.Addrs[unix.RTAX_DST].(type) {
+		case *route.Inet4Addr:
+			if netip.AddrFrom4(address.IP) == destination {
+				return routeMessage.Flags, true
+			}
+		case *route.Inet6Addr:
+			if netip.AddrFrom16(address.IP) == destination {
+				return routeMessage.Flags, true
+			}
 		}
 	}
 	return 0, false
@@ -154,5 +166,116 @@ func TestInterfaceScopeRouteUsesLiveIndex(t *testing.T) {
 	}
 	if flags, found := routeFlags(t, netip.MustParseAddr("198.18.78.0"), live.Index); !found || flags&unix.RTF_IFSCOPE == 0 {
 		t.Fatalf("missing scoped route on %s (flags %#x)", name, flags)
+	}
+}
+
+func TestScopedDefaultsFollowExternalTunClose(t *testing.T) {
+	if os.Getenv("SING_TUN_DARWIN_ROUTE_TEST") == "" || os.Geteuid() != 0 {
+		t.Skip("requires SING_TUN_DARWIN_ROUTE_TEST=1 as root on a disposable macOS machine")
+	}
+	device, err := New(Options{
+		Name:                      CalculateInterfaceName(""),
+		MTU:                       1500,
+		EXP_ExternalConfiguration: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = device.Close() })
+	native := device.(*NativeTun)
+	name, err := native.Name()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{name, "inet", "198.18.79.1", "198.18.79.1", "up"},
+		{name, "inet6", "fd00:198:18:79::1/128"},
+	} {
+		if out, err := exec.Command("/sbin/ifconfig", args...).CombinedOutput(); err != nil {
+			t.Fatalf("configure %s: %v: %s", name, err, out)
+		}
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(v4, v6 bool) {
+		t.Helper()
+		for _, expected := range []struct {
+			address netip.Addr
+			present bool
+		}{{netip.IPv4Unspecified(), v4}, {netip.IPv6Unspecified(), v6}} {
+			flags, found := routeFlags(t, expected.address, iface.Index)
+			if found != expected.present || found && flags&(unix.RTF_IFSCOPE|unix.RTF_GATEWAY) != unix.RTF_IFSCOPE {
+				t.Fatalf("%s on %s: found=%v flags=%#x, want scoped direct route=%v", expected.address, name, found, flags, expected.present)
+			}
+		}
+	}
+	foreignRoute := func(ipv6, add bool) error {
+		message := scopedDefaultMessage(iface, ipv6, add)
+		message.Flags &^= scopedDefaultMark
+		return writeRouteMessage(message)
+	}
+	if err = foreignRoute(true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = native.SetScopedDefaultRoutes(true, true); !errors.Is(err, unix.EEXIST) {
+		t.Fatalf("pre-existing IPv6 route: %v, want EEXIST", err)
+	}
+	check(false, true)
+	if err = native.SetScopedDefaultRoutes(false, false); err != nil {
+		t.Fatal(err)
+	}
+	check(false, true)
+	if err = foreignRoute(true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = native.SetScopedDefaultRoutes(true, true); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	if err = writeRouteMessage(scopedDefaultMessage(iface, true, false)); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false)
+	if err = native.SetScopedDefaultRoutes(true, true); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	if err = writeRouteMessage(scopedDefaultMessage(iface, true, false)); err != nil {
+		t.Fatal(err)
+	}
+	if err = foreignRoute(true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = native.SetScopedDefaultRoutes(true, false); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	if err = foreignRoute(true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = native.SetScopedDefaultRoutes(true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = native.SetScopedDefaultRoutes(true, false); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false)
+	done, closeResult := native.ScopedDefaultRoutesRetirement()
+	if err = native.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if err = closeResult(); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("device close did not retire the route owner")
+	}
+	check(false, false)
+	if err = native.SetScopedDefaultRoutes(true, true); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("late write after close: %v, want net.ErrClosed", err)
 	}
 }

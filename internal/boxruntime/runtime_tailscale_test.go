@@ -534,6 +534,25 @@ func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing
 		f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
 		checkRuntimeTailscaleReAdd(t, f, children, candidate, false)
 	})
+	t.Run("renamed desktop endpoint shares the physical writer", func(t *testing.T) {
+		f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+		originalConfig := candidate("node")
+		runtimeTailscaleApply(t, f, originalConfig)
+		original := runtimeTailscaleLogicalEndpoint(t, f, "node")
+		writer := original.NATIdentity()
+		if writer == nil {
+			t.Fatal("missing original physical writer")
+		}
+		child := children.registration(t, 0)
+		// Only rename the logical tag. Native writer options and directories
+		// must still resolve to the same device.
+		renamedConfig := bytes.Replace(originalConfig, []byte(`"tag":"node"`), []byte(`"tag":"renamed"`), 1)
+		runtimeTailscaleApply(t, f, renamedConfig)
+		renamed := runtimeTailscaleLogicalEndpoint(t, f, "renamed")
+		if renamed == original || renamed.NATIdentity() != writer || child.closed() {
+			t.Fatal("renamed logical endpoint did not retain the live physical writer")
+		}
+	})
 	t.Run("Android", func(t *testing.T) {
 		f, children, candidate := newRuntimeTailscaleHotFixtureIn(t, false, nil, &runtimeTailscaleAdvisoryFixture{allowed: true})
 		checkRuntimeTailscaleReAdd(t, f, children, candidate, true)
