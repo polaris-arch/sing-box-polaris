@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,5 +83,64 @@ func TestSharedPoolCanceledWaiterRetainsCreationAndLateClose(t *testing.T) {
 	}
 	if err := pool.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSharedPoolSelectionChangeDetachesPendingDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	oldDialEntered, releaseOldDial, oldClosed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	pool := NewConnPool(ConnPoolOptions[int]{
+		Mode: ConnPoolSingle, IsAlive: func(int) bool { return true },
+		Close: func(conn int, _ error) {
+			if conn == 1 {
+				close(oldClosed)
+			}
+		},
+	})
+	defer pool.Close()
+	release := sync.OnceFunc(func() { close(releaseOldDial) })
+	defer release()
+	var published atomic.Int32
+	published.Store(1)
+	var previous int32
+	pool.sharedSelectionChanged = func() bool {
+		current := published.Load()
+		changed := current != previous
+		previous = current
+		return changed
+	}
+	dial := func(context.Context) (int, error) {
+		member := int(published.Load())
+		if member == 1 {
+			close(oldDialEntered)
+			<-releaseOldDial
+		}
+		return member, nil
+	}
+	oldResult := make(chan int, 1)
+	go func() {
+		conn, _, _, err := pool.AcquireShared(ctx, dial)
+		if err == nil {
+			pool.Release(conn, true)
+		}
+		oldResult <- conn
+	}()
+	runtimeTransportAwait(t, oldDialEntered)
+	published.Store(2)
+	current, _, created, err := pool.AcquireShared(ctx, dial)
+	if current != 2 || !created || err != nil {
+		t.Fatalf("new selection waited for the old dial: conn %d, created %t, %v", current, created, err)
+	}
+	pool.Release(current, true)
+	release()
+	runtimeTransportAwait(t, oldClosed)
+	select {
+	case conn := <-oldResult:
+		if conn != current {
+			t.Fatalf("late completion published connection %d, want %d", conn, current)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }

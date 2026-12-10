@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/log"
@@ -103,7 +102,7 @@ func (t *TCPTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if !t.constructionOwned {
 		scope.Add(t.multiplexer.Close)
 	}
-	return dialer.InitializeDetour(t.dialer)
+	return t.multiplexer.initializeDetour(t.dialer, N.NetworkTCP, t.runtimeResource != nil)
 }
 
 func (t *TCPTransport) Reset() {

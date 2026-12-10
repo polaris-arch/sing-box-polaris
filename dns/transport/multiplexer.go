@@ -5,13 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -232,6 +237,29 @@ func newQueryMultiplexer(options queryMultiplexerOptions) *queryMultiplexer {
 	}
 	multiplexer.keepIdle.Store(true)
 	return multiplexer
+}
+
+func (m *queryMultiplexer) initializeDetour(transportDialer N.Dialer, network string, trackSelection bool) error {
+	detour, ok := common.Cast[*dialer.DetourDialer](transportDialer)
+	if !ok {
+		return nil
+	}
+	bound, err := detour.Dialer()
+	if err != nil {
+		return err
+	}
+	if selector, ok := bound.(*group.Selector); ok && trackSelection && !selector.EphemeralPoolProbe() {
+		var previous []group.SelectionStep
+		m.connection.sharedSelectionChanged = func() bool {
+			current := group.SelectionPath(selector, network)
+			if slices.Equal(previous, current) {
+				return false
+			}
+			previous = current
+			return true
+		}
+	}
+	return nil
 }
 
 func (m *queryMultiplexer) SetKeepIdleConnections(keep bool) {
