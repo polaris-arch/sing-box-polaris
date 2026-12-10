@@ -65,10 +65,19 @@ type HTTPSTransport struct {
 	transports        []*HTTPSTransportWrapper
 	probeTransports   map[*HTTPSTransportWrapper]context.CancelCauseFunc
 	closeErr          error
+	runtimeDetour     string
+	runtimeAdmission  adapter.RuntimeAdmission
+	runtimePool       *runtimeHTTPSPool
+	runtimePools      map[*runtimeHTTPSPool]struct{}
 }
 
 func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
-	transportDialer, err := dns.NewRemoteDialer(ctx, options.RemoteDNSServerOptions)
+	dialOptions := dns.RemoteDialerOptions(ctx, options.RemoteDNSServerOptions)
+	admission, _ := ctx.Value(runtimeHTTPSDetourKey{}).(adapter.RuntimeAdmission)
+	if admission != nil {
+		dialOptions.DetourDialer = runtimeHTTPSDetour{}
+	}
+	transportDialer, err := dialer.NewWithOptions(dialOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +143,9 @@ func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options
 	)
 	result.poolProbeResolver = serverAddr.IsIP() && options.DomainResolver == nil &&
 		!tls.HasECH(tlsOptions)
+	if admission != nil {
+		result.runtimeDetour = options.Detour
+	}
 	if adapter.HasConstructionScope(ctx) {
 		result.constructionOwned = true
 		if err = adapter.DeferConstructionCleanup(ctx, result.RuntimeCloseAndWait); err != nil {
@@ -200,11 +212,14 @@ func newHTTPSRaw(ctx context.Context, transportAdapter dns.TransportAdapter, log
 		headers:          headers.Clone(),
 		serverAddr:       serverAddr,
 		fallback:         fallback,
-		transport:        NewHTTPSTransportWrapper(dialer, serverAddr, fallback),
 	}
+	transport.runtimeAdmission, _ = ctx.Value(runtimeHTTPSDetourKey{}).(adapter.RuntimeAdmission)
 	transport.runtimeResource, _ = adapter.RuntimeResourceSourceFromContext(ctx)
 	transport.fence = outbound.NewRuntimeIOFence(transport.closeOwned)
-	transport.transports = append(transport.transports, transport.transport)
+	if transport.runtimeAdmission == nil {
+		transport.transport = NewHTTPSTransportWrapper(dialer, serverAddr, fallback)
+		transport.transports = append(transport.transports, transport.transport)
+	}
 	transport.keepIdle.Store(true)
 	return transport
 }
@@ -232,8 +247,12 @@ func (t *HTTPSTransport) resetAfter(start time.Time) {
 		return
 	}
 	old := t.transport
-	t.transport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback)
-	t.transports = append(t.transports, t.transport)
+	if old != nil {
+		t.transport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback)
+		t.transports = append(t.transports, t.transport)
+	}
+	runtimePool := t.runtimePool
+	t.runtimePool = nil
 	t.transportResetAt = time.Now()
 	var stoppedProbes []*HTTPSTransportWrapper
 	if start.IsZero() {
@@ -244,7 +263,12 @@ func (t *HTTPSTransport) resetAfter(start time.Time) {
 		}
 	}
 	t.transportAccess.Unlock()
-	t.recordClose(old.RuntimeCloseAndWait())
+	if runtimePool != nil {
+		t.closeRuntimeHTTPSPool(runtimePool)
+	}
+	if old != nil {
+		t.recordClose(old.RuntimeCloseAndWait())
+	}
 	for _, probeTransport := range stoppedProbes {
 		// The exchange records any terminal error in its deferred cleanup.
 		_ = probeTransport.RuntimeCloseAndWait()
@@ -266,11 +290,25 @@ func (t *HTTPSTransport) CloseIdleConnections() {
 	defer leave()
 	t.transportAccess.Lock()
 	current := t.transport
+	pool := t.runtimePool
 	t.transportAccess.Unlock()
-	current.CloseIdleConnections()
+	if current != nil {
+		current.CloseIdleConnections()
+	}
+	if pool != nil {
+		pool.CloseIdleConnections()
+	}
 }
 
 func (t *HTTPSTransport) begin(ctx context.Context) (context.Context, func(), error) {
+	if _, present := adapter.RuntimeLeaseFromContext(ctx); !present && t.runtimeAdmission != nil {
+		lease, err := t.runtimeAdmission.Acquire()
+		if err != nil {
+			return nil, nil, err
+		}
+		defer lease.Release()
+		ctx = adapter.ContextWithRuntimeLease(ctx, lease)
+	}
 	ctx, release, err := adapter.AcquireRuntimeOperation(ctx, t.runtimeResource)
 	if err != nil {
 		return nil, nil, err
@@ -301,6 +339,9 @@ func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 }
 
 func (t *HTTPSTransport) exchangeOwned(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	if t.runtimeDetour != "" {
+		return t.exchangeRuntimeHTTPS(ctx, message)
+	}
 	if urltest.IsLegacyPoolProbeDNS(ctx, t.Tag()) {
 		return t.exchangeProbe(ctx, message)
 	}
@@ -320,6 +361,10 @@ func (t *HTTPSTransport) exchangeProbe(ctx context.Context, message *mDNS.Msg) (
 	if t.closed {
 		t.transportAccess.Unlock()
 		return nil, urltest.ErrProbeNotRun
+	}
+	if err := t.closeErr; t.runtimeAdmission != nil && err != nil {
+		t.transportAccess.Unlock()
+		return nil, err
 	}
 	// An idle HTTP/2 carrier from another choice would bypass the selector's
 	// dial-time check. Hold this private transport until its workers finish.
@@ -373,6 +418,11 @@ func (t *HTTPSTransport) closeOwned() error {
 	t.transportAccess.Lock()
 	t.closed = true
 	all := append([]*HTTPSTransportWrapper(nil), t.transports...)
+	runtimePools := make([]*runtimeHTTPSPool, 0, len(t.runtimePools))
+	for pool := range t.runtimePools {
+		runtimePools = append(runtimePools, pool)
+		pool.boundary.StopRuntimeOperations()
+	}
 	for probeTransport, cancel := range t.probeTransports {
 		cancel(urltest.ErrProbeNotRun)
 		probeTransport.boundary.StopRuntimeOperations()
@@ -383,6 +433,9 @@ func (t *HTTPSTransport) closeOwned() error {
 	}
 	for _, current := range all {
 		t.recordClose(current.RuntimeCloseAndWait())
+	}
+	for _, pool := range runtimePools {
+		t.closeRuntimeHTTPSPool(pool)
 	}
 	return nil
 }

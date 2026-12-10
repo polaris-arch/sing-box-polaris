@@ -530,7 +530,13 @@ func ContextForRuntimeOwnedSession(ctx context.Context, owner adapter.RuntimeRes
 	if owner == nil {
 		return nil, errors.New("owned session has no constructor-bound owner")
 	}
-	lease, ok := adapter.RuntimeResourceLeaseFromContext(ctx, owner.ID())
+	return ContextForRuntimeOwnedSessionID(ctx, owner.ID())
+}
+
+// ContextForRuntimeOwnedSessionID also supports an exact receiver admitted by
+// the caller's runtime view, after its resource has been retained.
+func ContextForRuntimeOwnedSessionID(ctx context.Context, id adapter.RuntimeResourceID) (context.Context, error) {
+	lease, ok := adapter.RuntimeResourceLeaseFromContext(ctx, id)
 	if !ok {
 		return nil, errors.New("owned session requires its admitted owner continuation")
 	}
@@ -539,7 +545,7 @@ func ContextForRuntimeOwnedSession(ctx context.Context, owner adapter.RuntimeRes
 		return nil, err
 	}
 	proof.Release()
-	return context.WithValue(ctx, runtimeOwnedSessionKey{}, runtimeOwnedSession{owner: owner.ID()}), nil
+	return context.WithValue(ctx, runtimeOwnedSessionKey{}, runtimeOwnedSession{owner: id}), nil
 }
 
 func ValidateRuntimeOwnedSession(ctx context.Context, receiver adapter.RuntimeResourceSource) (bool, error) {

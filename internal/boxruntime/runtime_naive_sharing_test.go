@@ -43,7 +43,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 
-	mdns "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
 
@@ -147,7 +146,7 @@ func TestRuntimeNaiveSharedClientThroughPublication(t *testing.T) {
 			protocol = 3
 		}
 		t.Run(fmt.Sprint("h", protocol), func(t *testing.T) {
-			dnsPort, dnsQueries := runtimeNaiveDNS(t)
+			dnsPort, dnsQueries := runtimeTestLoopbackDNS(t, runtimeNaiveProxyHost)
 			port, root, sessions := runtimeNaiveEchoProxy(t, protocol)
 			// proxy-a and proxy-b are different servers of one engine group.
 			// proxy-c names proxy-a's server with another address, so it keeps a
@@ -334,40 +333,6 @@ func TestRuntimeNaiveSharedClientThroughPublication(t *testing.T) {
 			require.NoError(t, conn.Close())
 		})
 	}
-}
-
-func runtimeNaiveDNS(t *testing.T) (int, *atomic.Int32) {
-	t.Helper()
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	var queries atomic.Int32
-	started := make(chan struct{})
-	server := &mdns.Server{
-		PacketConn:        conn,
-		NotifyStartedFunc: func() { close(started) },
-		Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, request *mdns.Msg) {
-			reply := new(mdns.Msg).SetReply(request)
-			if len(request.Question) == 1 {
-				q := request.Question[0]
-				if strings.EqualFold(q.Name, runtimeNaiveProxyHost+".") && q.Qtype == mdns.TypeA {
-					queries.Add(1)
-					reply.Answer = []mdns.RR{&mdns.A{
-						Hdr: mdns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: q.Qclass, Ttl: 60},
-						A:   net.IPv4(127, 0, 0, 1),
-					}}
-				}
-			}
-			_ = w.WriteMsg(reply)
-		}),
-	}
-	done := make(chan error, 1)
-	go func() { done <- server.ActivateAndServe() }()
-	t.Cleanup(func() {
-		require.NoError(t, server.Shutdown())
-		require.NoError(t, <-done)
-	})
-	runtimeTestWait(t, started, "Naive DNS resolver listening")
-	return conn.LocalAddr().(*net.UDPAddr).Port, &queries
 }
 
 func runtimeNaiveEchoProxy(t *testing.T, protocol int) (port int, root string, sessions <-chan uint64) {
