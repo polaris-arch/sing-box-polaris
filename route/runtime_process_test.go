@@ -16,13 +16,15 @@ import (
 )
 
 type runtimeProcessFixture struct {
+	lookup   processCacheKey
 	closed   int
 	closeErr error
 	entered  chan struct{}
 	proceed  chan struct{}
 }
 
-func (f *runtimeProcessFixture) FindProcessInfo(context.Context, string, netip.AddrPort, netip.AddrPort) (*adapter.ConnectionOwner, error) {
+func (f *runtimeProcessFixture) FindProcessInfo(_ context.Context, network string, source, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
+	f.lookup = processCacheKey{Network: network, Source: source, Destination: destination}
 	if f.entered != nil {
 		close(f.entered)
 		<-f.proceed

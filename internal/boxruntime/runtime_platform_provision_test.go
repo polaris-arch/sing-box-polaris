@@ -282,6 +282,53 @@ func TestRuntimeFirstWIFIAbortLeavesPublishedGraphAndReaderUnchanged(t *testing.
 	}
 }
 
+func TestRuntimeFirstProcessRuleOnOpenDNSStream(t *testing.T) {
+	if !runtimeCanPrepareProcessSearcher() {
+		t.Skip("desktop process searcher")
+	}
+	config := func(rule, fallback string) []byte {
+		return []byte(fmt.Sprintf(`{
+			"log":{"disabled":true},
+			"dns":{"servers":[{"type":"udp","tag":"resolver","server":"192.0.2.53"}],"rules":[
+				%s{"domain":"owner.test","action":"predefined","rcode":"%s"}]},
+			"outbounds":[{"type":"direct","tag":"direct"}],
+			"route":{"rules":[{"port":53,"action":"hijack-dns"}]}
+		}`, rule, fallback))
+	}
+	f := newRuntimeTestFixture(t, config("", "NOERROR"), nil)
+	f.start(t)
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// The platform fixture cannot attribute this local client.
+		f.box.Router().RouteConnectionEx(f.box.runtime.ctx, server, adapter.InboundContext{
+			Source: M.ParseSocksaddr("127.0.0.1:1234"), Destination: M.ParseSocksaddr("192.0.2.53:53"),
+		}, nil)
+	}()
+	defer func() {
+		client.Close()
+		runtimeTestWait(t, done, "DNS stream")
+	}()
+	wire := &mdns.Conn{Conn: client}
+	query := func(want int) {
+		t.Helper()
+		msg := new(mdns.Msg).SetQuestion("owner.test.", mdns.TypeA)
+		reply, _, err := new(mdns.Client).ExchangeWithConn(msg, wire)
+		if err != nil || reply.Rcode != want {
+			t.Fatalf("DNS response %v, err %v, want %s", reply, err, mdns.RcodeToString[want])
+		}
+	}
+	query(mdns.RcodeSuccess)
+	content := config(`{"process_name":"worker","invert":true,"action":"predefined","rcode":"REFUSED"},`, "NXDOMAIN")
+	_, request := runtimeClientPlan(t, f, content)
+	op, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", request)
+	if err != nil || op.Active.Revision != request.Expected.Revision+1 {
+		t.Fatal(op, err)
+	}
+	query(mdns.RcodeNameError)
+}
+
 func TestRuntimeFirstProcessPublicPreparationKeepsOriginalStableOwner(t *testing.T) {
 	if !runtimeCanPrepareProcessSearcher() {
 		t.Skip("no independently owned desktop process searcher")

@@ -17,8 +17,23 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
+func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.InboundContext) {
+	if metadata.ProcessLookupAttempted || metadata.ProcessInfo != nil {
+		return
+	}
+	// A later DNS policy can require an owner. Keep the original socket
+	// tuple before the carrier clears Destination, even after route overrides.
+	if !metadata.OriginDestination.IsValid() {
+		metadata.OriginDestination = metadata.RouteOriginalDestination
+		if !metadata.OriginDestination.IsValid() {
+			metadata.OriginDestination = metadata.Destination
+		}
+	}
+	r.searchProcessInfo(ctx, metadata)
+}
+
 func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	r.searchProcessInfo(ctx, &metadata)
+	r.prepareDNSProcess(ctx, &metadata)
 	err := N.ReportConnHandshakeSuccess(conn, conn)
 	if err != nil {
 		return E.Cause(err, "report handshake success")
@@ -33,7 +48,7 @@ func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata ad
 }
 
 func (r *Router) hijackDNSPacket(ctx context.Context, conn N.PacketConn, packetBuffers []*N.PacketBuffer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
-	r.searchProcessInfo(ctx, &metadata)
+	r.prepareDNSProcess(ctx, &metadata)
 	err := N.ReportPacketConnHandshakeSuccess(conn, nil)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
@@ -56,7 +71,7 @@ func (r *Router) HijackDNSPacket(ctx context.Context, payload []byte, writer N.P
 		r.logger.ErrorContext(ctx, E.Cause(err, "process DNS packet: unpack request"))
 		return
 	}
-	r.searchProcessInfo(ctx, &metadata)
+	r.prepareDNSProcess(ctx, &metadata)
 	destination := metadata.Destination
 	metadata.Destination = M.Socksaddr{}
 	var operation adapter.RuntimeLease

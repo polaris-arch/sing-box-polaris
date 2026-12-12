@@ -187,6 +187,48 @@ func TestUnavailableProcessRuleSetNeverProvesInverse(t *testing.T) {
 	}
 }
 
+func TestInvertedProcessAfterLocalLookup(t *testing.T) {
+	if C.IsAndroid || C.IsIos {
+		t.Skip("desktop process lookup")
+	}
+	pathRegex, err := NewProcessPathRegexItem([]string{"worker$"})
+	require.NoError(t, err)
+	for _, item := range []RuleItem{NewProcessItem([]string{"worker"}), NewProcessPathItem([]string{"/bin/worker"}), pathRegex} {
+		owner := headlessDefaultRule(t, func(r *abstractDefaultRule) { addOtherItem(r, item) })
+		inverse := headlessLogicalRule(C.LogicalTypeOr, true, owner)
+		build := func(r *abstractDefaultRule) {
+			addRuleSetItem(r, &RuleSetItem{setList: []adapter.RuleSet{newLocalRuleSetForTest("owner", inverse)}})
+		}
+		direct := func(r *abstractDefaultRule) {
+			r.invert = true
+			addOtherItem(r, item)
+		}
+		merged := func(r *abstractDefaultRule) {
+			r.invert = true
+			addRuleSetItem(r, &RuleSetItem{setList: []adapter.RuleSet{newLocalRuleSetForTest("owner", owner)}})
+		}
+		for _, matcher := range []adapter.HeadlessRule{routeRuleForTest(build), dnsRuleForTest(build), routeRuleForTest(direct), dnsRuleForTest(merged)} {
+			forwarded := testMetadata("known.example")
+			require.True(t, matcher.Match(&forwarded))
+			for _, tc := range []struct {
+				info *adapter.ConnectionOwner
+				want bool
+			}{
+				{nil, false},
+				{&adapter.ConnectionOwner{UserId: 501}, false},
+				{&adapter.ConnectionOwner{ProcessPaths: []string{"/bin/worker"}}, false},
+				{&adapter.ConnectionOwner{ProcessPaths: []string{"/bin/other"}}, true},
+			} {
+				metadata := testMetadata("known.example")
+				metadata.ProcessLookupAttempted = true
+				metadata.ProcessInfo = tc.info
+				require.Equal(t, tc.want, matcher.Match(&metadata), "%s owner=%+v", item, tc.info)
+				require.False(t, metadata.OwnerPredicateInverted)
+			}
+		}
+	}
+}
+
 type androidOwnerFinderForTest struct{ adapter.PlatformInterface }
 
 func (androidOwnerFinderForTest) UsePlatformConnectionOwnerFinder() bool { return true }

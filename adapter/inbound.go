@@ -97,6 +97,7 @@ type InboundContext struct {
 	SourceGeoIPCode                     string
 	GeoIPCode                           string
 	ProcessInfo                         *ConnectionOwner
+	ProcessLookupAttempted              bool
 	SourceMACAddress                    net.HardwareAddr
 	SourceHostname                      string
 	NetworkCanary                       bool
@@ -113,7 +114,7 @@ type InboundContext struct {
 
 	// rule cache
 
-	// OwnerPredicateInverted tracks the polarity of nested matches on mobile, where
+	// OwnerPredicateInverted tracks the polarity of nested matches, where
 	// missing process ownership cannot establish either a predicate or its negation.
 	OwnerPredicateInverted bool
 

@@ -58,7 +58,7 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 	if len(r.allItems) == 0 {
 		return true
 	}
-	if (C.IsIos || C.IsAndroid) && r.invert {
+	if r.invert {
 		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
 		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
 	}
@@ -96,7 +96,7 @@ func (r *abstractDefaultRule) matchItems(metadata *adapter.InboundContext) bool 
 	for _, item := range r.items {
 		if !item.Match(metadata) {
 			// An unknown owner condition cannot establish its own negation.
-			if metadata.OwnerPredicateInverted && (C.IsIos || C.IsAndroid && r.androidPlatformOwner) && ownerDataMissing(item, metadata.ProcessInfo) {
+			if metadata.OwnerPredicateInverted && r.ownerDataMissing(item, metadata) {
 				continue
 			}
 			return false
@@ -113,7 +113,20 @@ func usesAndroidPlatformOwner(ctx context.Context) bool {
 	return platform != nil && platform.UsePlatformConnectionOwnerFinder()
 }
 
-func ownerDataMissing(item RuleItem, owner *adapter.ConnectionOwner) bool {
+func (r *abstractDefaultRule) ownerDataMissing(item RuleItem, metadata *adapter.InboundContext) bool {
+	owner := metadata.ProcessInfo
+	if !C.IsIos && !C.IsAndroid {
+		// A failed local lookup or a UID alone says nothing about the executable.
+		// Preserve normal inversion for forwarded traffic without a local lookup.
+		switch item.(type) {
+		case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem:
+			return metadata.ProcessLookupAttempted && (owner == nil || len(owner.ProcessPaths) == 0)
+		}
+		return false
+	}
+	if C.IsAndroid && !r.androidPlatformOwner {
+		return false
+	}
 	switch matcher := item.(type) {
 	case *ProcessItem, *ProcessPathRegexItem:
 		return owner == nil || len(owner.ProcessPaths) == 0
@@ -242,7 +255,7 @@ func (r *abstractLogicalRule) Close() error {
 }
 
 func (r *abstractLogicalRule) Match(metadata *adapter.InboundContext) bool {
-	if (C.IsIos || C.IsAndroid) && r.invert {
+	if r.invert {
 		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
 		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
 	}

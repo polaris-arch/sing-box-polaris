@@ -46,6 +46,7 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 		originDestination = metadata.Destination.AddrPort()
 	}
 	processInfo, err := r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination)
+	metadata.ProcessLookupAttempted = true
 	if err != nil {
 		r.logger.InfoContext(ctx, "failed to search process: ", err)
 		return

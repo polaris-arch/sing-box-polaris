@@ -57,7 +57,16 @@ func (r *RuntimeDNSRouter) ExchangeAsync(ctx context.Context, message *dns.Msg, 
 			panic(recovered)
 		}
 	}()
-	invocation.View().DNSRouter().ExchangeAsync(adapter.ContextWithRuntimeLease(ctx, invocation), message, options, finished)
+	ctx = adapter.ContextWithRuntimeLease(ctx, invocation)
+	// A DNS carrier can outlive the policy that admitted it. Resolve a
+	// previously unqueried owner with the same graph as this DNS request.
+	if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.Source.Addr.IsValid() && !metadata.ProcessLookupAttempted && metadata.ProcessInfo == nil {
+		if leaf, ok := invocation.View().Router().(*Router); ok && leaf.NeedFindProcess() {
+			ctx, metadata = adapter.ExtendContext(ctx)
+			leaf.searchProcessInfo(ctx, metadata)
+		}
+	}
+	invocation.View().DNSRouter().ExchangeAsync(ctx, message, options, finished)
 }
 
 func (r *RuntimeDNSRouter) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {

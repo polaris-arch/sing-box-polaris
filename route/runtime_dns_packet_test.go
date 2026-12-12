@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/buf"
@@ -20,17 +21,21 @@ type packetQueryView struct {
 	adapter.RuntimeView
 	identity adapter.RuntimeRevision
 	dns      adapter.DNSRouter
+	router   adapter.Router
 }
 
 func (v *packetQueryView) Identity() adapter.RuntimeRevision { return v.identity }
 func (v *packetQueryView) DNSRouter() adapter.DNSRouter      { return v.dns }
+func (v *packetQueryView) Router() adapter.Router            { return v.router }
 
 type packetQueryDNS struct {
 	adapter.DNSRouter
-	calls chan func(*mDNS.Msg, error)
+	calls    chan func(*mDNS.Msg, error)
+	metadata *adapter.InboundContext
 }
 
-func (d *packetQueryDNS) ExchangeAsync(_ context.Context, _ *mDNS.Msg, _ adapter.DNSQueryOptions, cb func(*mDNS.Msg, error)) {
+func (d *packetQueryDNS) ExchangeAsync(ctx context.Context, _ *mDNS.Msg, _ adapter.DNSQueryOptions, cb func(*mDNS.Msg, error)) {
+	d.metadata = adapter.ContextFrom(ctx)
 	d.calls <- cb
 }
 
@@ -86,7 +91,14 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 		t.Fatal(err)
 	}
 	defer oldLease.Release()
-	newGraph, err := runtimegraph.NewGraph(&packetQueryView{identity: adapter.RuntimeRevision{Incarnation: "packet-test", Revision: 2}, dns: newDNS}, nil)
+	current := &Router{logger: log.NewNOPFactory().Logger(), needFindProcess: true}
+	scope := adapter.NewScope(context.Background(), current.logger)
+	defer scope.Close()
+	finder := &runtimeProcessFixture{}
+	if err := current.initializeProcessSearcher(scope, func(process.Config) (process.Searcher, error) { return finder, nil }); err != nil {
+		t.Fatal(err)
+	}
+	newGraph, err := runtimegraph.NewGraph(&packetQueryView{identity: adapter.RuntimeRevision{Incarnation: "packet-test", Revision: 2}, dns: newDNS, router: current}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,10 +124,19 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 			packetQueryWait(t, done)
 		}
 	})
-	leaf.HijackDNSPacket(ctx, payload, writer, adapter.InboundContext{})
+	metadata := adapter.InboundContext{
+		Network: N.NetworkUDP, Source: M.ParseSocksaddr("127.0.0.1:1234"),
+		RouteOriginalDestination: M.ParseSocksaddr("192.0.2.53:53"),
+		Destination:              M.ParseSocksaddr("192.0.2.53:5353"),
+	}
+	leaf.HijackDNSPacket(ctx, payload, writer, metadata)
 	var callback func(*mDNS.Msg, error)
 	select {
 	case callback = <-newDNS.calls:
+		want := processCacheKey{Network: N.NetworkUDP, Source: metadata.Source.AddrPort(), Destination: metadata.RouteOriginalDestination.AddrPort()}
+		if current.NeedFindProcess() && (newDNS.metadata.ProcessInfo == nil || finder.lookup != want) {
+			t.Errorf("current DNS policy owner lookup = %v, want %v", finder.lookup, want)
+		}
 	default:
 		t.Fatal("query did not admit current DNS")
 	}

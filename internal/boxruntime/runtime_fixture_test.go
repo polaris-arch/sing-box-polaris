@@ -72,6 +72,9 @@ func (*runtimeTestPlatform) ClearDNSCache()                                     
 func (*runtimeTestPlatform) UsePlatformConnectionOwnerFinder() bool                 { return true }
 func (*runtimeTestPlatform) UsePlatformWIFIMonitor() bool                           { return true }
 func (*runtimeTestPlatform) UsePlatformNeighborResolver() bool                      { return false }
+func (*runtimeTestPlatform) FindConnectionOwner(*adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
+	return nil, os.ErrNotExist
+}
 
 type runtimeTestBarrier struct {
 	entered     chan struct{}
