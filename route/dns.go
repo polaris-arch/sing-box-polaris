@@ -18,7 +18,8 @@ import (
 )
 
 func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.InboundContext) {
-	if metadata.ProcessLookupAttempted || metadata.ProcessInfo != nil {
+	if metadata.ProcessLookupLevel == adapter.ProcessLookupPath ||
+		metadata.ProcessLookupLevel == adapter.ProcessLookupNone && metadata.ProcessInfo != nil {
 		return
 	}
 	// A later DNS policy can require an owner. Keep the original socket

@@ -790,8 +790,8 @@ func TestDistributionAssessmentAndUnknownModuleRemainUnapproved(t *testing.T) {
 func TestOwnedReplacementRequiresPinnedSourceAndUnchangedNotices(t *testing.T) {
 	root := t.TempDir()
 	original := materialIdentity{
-		module: originalOpenConnect, version: "v0.1.1-0.20261130041732-acaff5a92919",
-		h1: "h1:sZTw+b6oWT1MWzJZXyE/FENMnV8hHPl9pzQe3fqwEhg=",
+		module: originalOpenConnect, version: "v0.1.1-0.20261212042432-a68be7bbf3dd",
+		h1: "h1:X18z1+2upofLVC2CRVZfSuNRyAub914YzDXHeCoSky0=",
 	}
 	historical := materialIdentity{
 		module: originalOpenConnect, version: "v0.1.1-0.20260929151226-29757281a247",
@@ -877,6 +877,7 @@ func TestOwnedReplacementRequiresPinnedSourceAndUnchangedNotices(t *testing.T) {
 	}
 	for _, identity := range []materialIdentity{
 		{module: original.module, version: original.version},
+		{module: original.module, version: "v0.1.1-0.20261130041732-acaff5a92919", h1: "h1:sZTw+b6oWT1MWzJZXyE/FENMnV8hHPl9pzQe3fqwEhg="},
 		historical,
 	} {
 		if _, _, err := ownedExpectedNotices(notice, identity); err != nil {

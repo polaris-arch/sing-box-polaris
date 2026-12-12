@@ -36,6 +36,7 @@ type http3ClientImpl struct {
 	headers       http.Header
 	authorization string
 	quicConfig    *quic.Config
+	allowFallback bool
 	transport     *http3.Transport
 	closeIdle     *atomic.Bool
 	access        sync.Mutex
@@ -61,6 +62,9 @@ func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atom
 		dialer = N.SystemDialer
 	}
 	quicConfig := httpclient.NewQUICConfig(options.HTTP3Options)
+	if timeout := options.TLSConfig.HandshakeTimeout(); timeout > 0 {
+		quicConfig.HandshakeIdleTimeout = timeout
+	}
 	quicConfig.EnableDatagrams = true
 	headers := options.Headers.Clone()
 	authority := options.Server.String()
@@ -81,6 +85,7 @@ func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atom
 		headers:       headers,
 		authorization: authorization,
 		quicConfig:    quicConfig,
+		allowFallback: !options.DisableVersionFallback,
 		transport:     &http3.Transport{EnableDatagrams: true, DisableCompression: true},
 		closeIdle:     closeIdle,
 	}, nil
@@ -133,7 +138,13 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 	c.access.Unlock()
 	c.closeDrained(previous)
 
-	raw, err := c.dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkUDP, c.server)
+	dialCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && c.allowFallback {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	raw, err := c.dialer.DialContext(adapter.ContextForMultiplexSession(dialCtx), N.NetworkUDP, c.server)
 	var quicSession *httpclient.RuntimeQUICSession
 	if err == nil {
 		stdConfig, configErr := c.tlsConfig.STDConfig()
@@ -141,7 +152,7 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 			c.recordClose(closeHTTPResource(raw.Close))
 			err = configErr
 		} else {
-			quicSession, err = httpclient.DialRuntimeQUIC(ctx, raw, stdConfig, c.quicConfig, nil, c.recordClose)
+			quicSession, err = httpclient.DialRuntimeQUIC(dialCtx, raw, stdConfig, c.quicConfig, nil, c.recordClose)
 		}
 	}
 	c.access.Lock()
@@ -298,7 +309,7 @@ func (c *http3ClientImpl) DialContext(ctx context.Context, destination M.Socksad
 	}, nil
 }
 
-func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request tunnelRequest) (DatagramStream, error) {
+func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request *ClientTunnelRequest) (DatagramStream, error) {
 	requestURL := *request.url
 	requestURL.Scheme = "https"
 	requestURL.Host = c.authority

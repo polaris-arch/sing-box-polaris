@@ -179,13 +179,27 @@ func newTaildropManager(ctx context.Context, logger logger.ContextLogger, tag st
 	return manager
 }
 
+func (m *taildropManager) readDirectory() ([]os.DirEntry, error) {
+	root, err := filemanager.OpenRoot(m.ctx, m.directory)
+	if err != nil {
+		return nil, err
+	}
+	defer m.closeFile(root)
+	return m.readDir(root)
+}
+
 func (m *taildropManager) start() {
 	if !m.beginIO() {
 		return
 	}
 	defer m.endIO()
 
-	entries, err := m.readDir(m.directory)
+	root, err := filemanager.OpenRoot(m.ctx, m.directory)
+	if err != nil {
+		return
+	}
+	defer m.closeFile(root)
+	entries, err := m.readDir(root)
 	if err != nil {
 		return
 	}
@@ -204,9 +218,9 @@ func (m *taildropManager) start() {
 			m.scheduleDelete(name, taildropDeleteDelay-now.Sub(information.ModTime()))
 		case strings.HasSuffix(name, taildropDeletedSuffix):
 			baseName := strings.TrimSuffix(name, taildropDeletedSuffix)
-			baseErr := os.Remove(filepath.Join(m.directory, baseName))
+			baseErr := root.Remove(baseName)
 			if baseErr == nil || os.IsNotExist(baseErr) {
-				markerErr := os.Remove(filepath.Join(m.directory, name))
+				markerErr := root.Remove(name)
 				if markerErr == nil || os.IsNotExist(markerErr) {
 					continue
 				}
@@ -291,8 +305,16 @@ func (m *taildropManager) deleteExpired(name string) {
 		m.scheduleDelete(name, taildropDeleteDelay)
 		return
 	}
+	root, err := filemanager.OpenRoot(m.ctx, m.directory)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			m.scheduleDelete(name, taildropDeleteDelay)
+		}
+		return
+	}
+	defer m.closeFile(root)
 	if baseName, isMarker := strings.CutSuffix(name, taildropDeletedSuffix); isMarker {
-		baseErr := os.Remove(filepath.Join(m.directory, baseName))
+		baseErr := root.Remove(baseName)
 		if baseErr != nil && !os.IsNotExist(baseErr) {
 			m.scheduleDelete(name, taildropDeleteDelay)
 			return
@@ -302,7 +324,7 @@ func (m *taildropManager) deleteExpired(name string) {
 		delete(m.unreadFiles, baseName)
 		m.access.Unlock()
 	}
-	err := os.Remove(filepath.Join(m.directory, name))
+	err = root.Remove(name)
 	if err != nil && !os.IsNotExist(err) {
 		m.scheduleDelete(name, taildropDeleteDelay)
 	}
@@ -449,8 +471,18 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 		m.access.Unlock()
 		m.notifyFilesChanged()
 	}()
-	partialPath := filepath.Join(m.directory, partialName)
-	file, err := filemanager.OpenFile(m.ctx, partialPath, os.O_CREATE|os.O_RDWR, 0o666)
+	err = filemanager.MkdirAll(m.ctx, m.directory, 0o700)
+	if err != nil {
+		m.scheduleDelete(partialName, taildropDeleteDelay)
+		return E.Cause(err, "taildrop: create directory")
+	}
+	root, err := filemanager.OpenRoot(m.ctx, m.directory)
+	if err != nil {
+		m.scheduleDelete(partialName, taildropDeleteDelay)
+		return E.Cause(err, "taildrop: open directory")
+	}
+	defer m.closeFile(root)
+	file, err := root.OpenFile(partialName, os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		m.scheduleDelete(partialName, taildropDeleteDelay)
 		return E.Cause(err, "taildrop: create partial file")
@@ -498,7 +530,7 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 	if err != nil {
 		m.closeFile(file)
 		if errors.Is(err, errTaildropCanceled) {
-			removeErr := os.Remove(partialPath)
+			removeErr := root.Remove(partialName)
 			if removeErr != nil && !os.IsNotExist(removeErr) {
 				m.scheduleDelete(partialName, taildropDeleteDelay)
 			}
@@ -512,7 +544,7 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 		m.scheduleDelete(partialName, taildropDeleteDelay)
 		return E.Cause(err, "taildrop: close partial file")
 	}
-	finalName, err := m.renamePartial(partialPath, baseName)
+	finalName, err := m.renamePartial(root, partialName, baseName)
 	if err != nil {
 		m.scheduleDelete(partialName, taildropDeleteDelay)
 		return err
@@ -528,18 +560,17 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 	return nil
 }
 
-func (m *taildropManager) renamePartial(partialPath string, baseName string) (string, error) {
-	partialInfo, err := os.Stat(partialPath)
+func (m *taildropManager) renamePartial(root *filemanager.Root, partialName string, baseName string) (string, error) {
+	partialInfo, err := root.Stat(partialName)
 	if err != nil {
 		return "", E.Cause(err, "taildrop: stat partial file")
 	}
 	finalName := baseName
 	for range 10 {
-		finalPath := filepath.Join(m.directory, finalName)
 		m.renameAccess.Lock()
-		_, statErr := os.Stat(finalPath)
+		_, statErr := root.Stat(finalName)
 		if os.IsNotExist(statErr) {
-			renameErr := filemanager.Rename(m.ctx, partialPath, finalPath)
+			renameErr := root.Rename(partialName, finalName)
 			m.renameAccess.Unlock()
 			if renameErr != nil {
 				return "", E.Cause(renameErr, "taildrop: rename partial file")
@@ -550,12 +581,12 @@ func (m *taildropManager) renamePartial(partialPath string, baseName string) (st
 		if statErr != nil {
 			return "", E.Cause(statErr, "taildrop: stat received file")
 		}
-		identical, compareErr := filesIdentical(partialPath, finalPath, partialInfo.Size(), m.failIO)
+		identical, compareErr := m.filesIdentical(root, partialName, finalName, partialInfo.Size())
 		if compareErr != nil {
 			return "", E.Cause(compareErr, "taildrop: compare received file")
 		}
 		if identical {
-			removeErr := os.Remove(partialPath)
+			removeErr := root.Remove(partialName)
 			if removeErr != nil {
 				return "", E.Cause(removeErr, "taildrop: remove partial file")
 			}
@@ -566,36 +597,32 @@ func (m *taildropManager) renamePartial(partialPath string, baseName string) (st
 	return "", E.New("taildrop: too many rename attempts for ", baseName)
 }
 
-func filesIdentical(leftPath string, rightPath string, leftSize int64, failures ...func(error)) (bool, error) {
-	rightInfo, err := os.Stat(rightPath)
+func (m *taildropManager) filesIdentical(root *filemanager.Root, leftName string, rightName string, leftSize int64) (bool, error) {
+	rightInfo, err := root.Stat(rightName)
 	if err != nil {
 		return false, err
 	}
 	if rightInfo.Size() != leftSize {
 		return false, nil
 	}
-	leftSum, err := fileChecksum(leftPath, failures...)
+	leftSum, err := m.fileChecksum(root, leftName)
 	if err != nil {
 		return false, err
 	}
-	rightSum, err := fileChecksum(rightPath, failures...)
+	rightSum, err := m.fileChecksum(root, rightName)
 	if err != nil {
 		return false, err
 	}
 	return leftSum == rightSum, nil
 }
 
-func fileChecksum(filePath string, failures ...func(error)) (sum [sha256.Size]byte, resultErr error) {
-	file, err := os.Open(filePath)
+func (m *taildropManager) fileChecksum(root *filemanager.Root, name string) (sum [sha256.Size]byte, resultErr error) {
+	file, err := root.Open(name)
 	if err != nil {
 		return sum, err
 	}
 	defer func() {
-		closeErr := file.Close()
-		for _, fail := range failures {
-			fail(closeErr)
-		}
-		resultErr = errors.Join(resultErr, closeErr)
+		resultErr = errors.Join(resultErr, m.closeFile(file))
 	}()
 	hash := sha256.New()
 	_, err = io.Copy(hash, file)
@@ -664,7 +691,7 @@ func (m *taildropManager) inbox() *adapter.TaildropInbox {
 	defer m.endIO()
 
 	inbox := &adapter.TaildropInbox{}
-	entries, err := m.readDir(m.directory)
+	entries, err := m.readDirectory()
 	if err == nil {
 		deletedNames := make(map[string]bool)
 		fileNames := make(map[string]bool, len(entries))
@@ -751,7 +778,7 @@ func (m *taildropManager) waitingFileCount() int32 {
 	if totalReceived == m.emptySince.Load() {
 		return 0
 	}
-	entries, err := m.readDir(m.directory)
+	entries, err := m.readDirectory()
 	if err != nil {
 		return 0
 	}
@@ -798,7 +825,7 @@ func (m *taildropManager) partialFileNames(senderID string) []string {
 	defer m.endIO()
 
 	fileNames := make([]string, 0)
-	entries, err := m.readDir(m.directory)
+	entries, err := m.readDirectory()
 	if err != nil {
 		return fileNames
 	}
@@ -827,11 +854,16 @@ func (m *taildropManager) openFile(baseName string) (io.ReadCloser, int64, error
 	if err != nil {
 		return nil, 0, err
 	}
-	_, markerErr := os.Stat(filepath.Join(m.directory, baseName+taildropDeletedSuffix))
+	root, err := filemanager.OpenRoot(m.ctx, m.directory)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer m.closeFile(root)
+	_, markerErr := root.Stat(baseName + taildropDeletedSuffix)
 	if markerErr == nil {
 		return nil, 0, E.Extend(os.ErrNotExist, baseName)
 	}
-	file, err := os.Open(filepath.Join(m.directory, baseName))
+	file, err := root.Open(baseName)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -863,12 +895,17 @@ func (m *taildropManager) deleteFile(baseName string) error {
 	if err != nil {
 		return err
 	}
+	root, err := filemanager.OpenRoot(m.ctx, m.directory)
+	if err != nil {
+		return E.Cause(err, "taildrop: delete received file")
+	}
+	defer m.closeFile(root)
 	var (
 		removeBackoff *backoff.Backoff
 		startedAt     = time.Now()
 	)
 	for {
-		err = os.Remove(filepath.Join(m.directory, baseName))
+		err = root.Remove(baseName)
 		if err == nil || os.IsNotExist(err) {
 			break
 		}
@@ -887,7 +924,7 @@ func (m *taildropManager) deleteFile(baseName string) error {
 			}
 			continue
 		}
-		marker, markerErr := filemanager.OpenFile(m.ctx, filepath.Join(m.directory, baseName+taildropDeletedSuffix), os.O_CREATE|os.O_WRONLY, 0o666)
+		marker, markerErr := root.OpenFile(baseName+taildropDeletedSuffix, os.O_CREATE|os.O_WRONLY, 0o666)
 		if markerErr != nil {
 			return E.Cause(err, "taildrop: delete received file")
 		}
@@ -1026,7 +1063,12 @@ func (m *taildropManager) writePartialChecksums(w http.ResponseWriter, senderID 
 		http.Error(w, errTaildropInvalidFileName.Error(), http.StatusBadRequest)
 		return
 	}
-	file, err := os.Open(filepath.Join(m.directory, baseName+"."+senderID+taildropPartialSuffix))
+	var file *os.File
+	root, err := filemanager.OpenRoot(m.ctx, m.directory)
+	if err == nil {
+		file, err = root.Open(baseName + "." + senderID + taildropPartialSuffix)
+		defer m.closeFile(root)
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			return

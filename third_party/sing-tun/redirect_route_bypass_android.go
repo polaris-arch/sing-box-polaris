@@ -122,9 +122,25 @@ func (r *autoRedirect) rebuildBypassRouteFamilyLocked(family int) error {
 		r.logger.Debug("bypass route family ", family, ": no routes built from ", len(sources), " sources, keeping current routes")
 		return nil
 	}
-	changed, err := r.bypassOwned.reconcile(family, routes, rule, bypassKernelOps(r.bypassRouteTableIndex))
+	ops := bypassKernelOps(r.bypassRouteTableIndex)
+	changed, err := r.bypassOwned.reconcile(family, routes, rule, ops)
 	if err != nil {
 		return err
+	}
+	if rule.Dport != nil {
+		liveRules, err := ops.rules(family)
+		if err != nil {
+			return E.Cause(err, "read back bypass rule")
+		}
+		if r.bypassOwned.readBackPortlessRule(rule, liveRules) {
+			r.bypassRouteDportUnsupported = true
+			r.logger.Warn("bypass rule: destination port match unsupported by kernel, DNS queries to bypassed addresses skip hijack")
+			fallbackChanged, err := r.bypassOwned.reconcile(family, routes, r.bypassRouteRule(family), ops)
+			if err != nil {
+				return err
+			}
+			changed += fallbackChanged
+		}
 	}
 	if changed > 0 {
 		r.logger.Debug("bypass route family ", family, ": ", changed, " of ", len(routes), " routes changed, from ", len(sources), " sources")
@@ -134,9 +150,20 @@ func (r *autoRedirect) rebuildBypassRouteFamilyLocked(family int) error {
 
 func (r *autoRedirect) bypassRouteRule(family int) *netlink.Rule {
 	rule := netlink.NewRule()
-	rule.Priority = r.androidVPNServiceRulePriority()
+	rule.Priority = r.androidVPNServiceRulePriority() + 1
 	rule.Family = family
 	rule.Table = r.bypassRouteTableIndex
+	if !r.bypassRouteDportUnsupported && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+		dnsAddress := r.tunOptions.Inet4DNSAddress
+		if family == unix.AF_INET6 {
+			dnsAddress = r.tunOptions.Inet6DNSAddress
+		}
+		dnsServers, _ := dnsAddress()
+		if len(dnsServers) > 0 {
+			rule.Invert = true
+			rule.Dport = netlink.NewRulePortRange(53, 53)
+		}
+	}
 	return rule
 }
 
@@ -211,17 +238,17 @@ func buildBypassRoutes(family int, set *netipx.IPSet, sources []netlink.Route, t
 
 func bypassAddressSet(family int, include []netip.Prefix, exclude []netip.Prefix, tunPrefixes []netip.Prefix) (*netipx.IPSet, error) {
 	var builder netipx.IPSetBuilder
-	for _, prefix := range exclude {
-		if prefixMatchesFamily(family, prefix) {
-			builder.AddPrefix(prefix)
-		}
-	}
 	if len(include) > 0 {
 		builder.AddPrefix(unspecifiedPrefix(family))
 		for _, prefix := range include {
 			if prefixMatchesFamily(family, prefix) {
 				builder.RemovePrefix(prefix)
 			}
+		}
+	}
+	for _, prefix := range exclude {
+		if prefixMatchesFamily(family, prefix) {
+			builder.AddPrefix(prefix)
 		}
 	}
 	for _, prefix := range tunPrefixes {

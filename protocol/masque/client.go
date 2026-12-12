@@ -184,12 +184,16 @@ func newPhysicalClient(ctx context.Context, router adapter.Router, logger log.Co
 		}
 	}
 	clientEndpoint.client, err = masque.NewClient(masque.ClientOptions{
-		Context:         nativeContext,
-		Logger:          logger,
-		HTTPClient:      httpClient,
-		Path:            options.Path,
-		AdvertiseRoutes: options.AdvertiseRoutes,
-		Handler:         clientEndpoint,
+		Context:              nativeContext,
+		Logger:               logger,
+		HTTPClient:           httpClient,
+		Protocol:             options.Protocol,
+		Path:                 options.Path,
+		HTTP2ConnectMode:     options.HTTP2ConnectMode,
+		OmitCapsuleContextID: options.CapsuleIncludeContextID != nil && !*options.CapsuleIncludeContextID,
+		Address:              options.Address,
+		AdvertiseRoutes:      options.AdvertiseRoutes,
+		Handler:              clientEndpoint,
 		// The reference manager can resume this client after PostStart.
 		StartSuspended: clientEndpoint.onDemand,
 		ScopedProbes:   clientEndpoint.scopedProbes,

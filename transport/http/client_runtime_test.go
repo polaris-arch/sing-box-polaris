@@ -315,7 +315,7 @@ func (*incompleteHTTP3) DialContext(context.Context, M.Socksaddr) (net.Conn, err
 	return nil, os.ErrInvalid
 }
 
-func (*incompleteHTTP3) OpenTunnel(context.Context, tunnelRequest) (DatagramStream, error) {
+func (*incompleteHTTP3) OpenTunnel(context.Context, *ClientTunnelRequest) (DatagramStream, error) {
 	return nil, os.ErrInvalid
 }
 func (*incompleteHTTP3) CloseIdleConnections() {}
@@ -402,7 +402,11 @@ func testHTTPForegroundSlotRefusalKeepsHTTP3Available(t *testing.T, tcp bool) {
 					_, err := client.DialContext(ctx, "tcp", M.ParseSocksaddr("example.org:443"))
 					return err
 				}
-				_, err := client.OpenTunnel(ctx, "connect-ip", "/")
+				request, err := NewClientTunnelRequest("connect-ip", "/", "")
+				if err != nil {
+					return err
+				}
+				_, err = client.OpenTunnel(ctx, request)
 				return err
 			}
 			if err := dial(ctx); !errors.Is(err, context.Canceled) {

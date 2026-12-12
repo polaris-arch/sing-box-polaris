@@ -10,6 +10,8 @@ import (
 	"os"
 	"sort"
 	"sync"
+
+	"github.com/sagernet/sing/service/filemanager"
 )
 
 // This sentinel must not unwrap context.Canceled/DeadlineExceeded: Scope.Close
@@ -208,8 +210,8 @@ func (m *taildropManager) closeFile(file io.Closer) error {
 }
 
 // os.ReadDir hides its descriptor Close result; retain explicit ownership.
-func (m *taildropManager) readDir(path string) ([]os.DirEntry, error) {
-	file, err := os.Open(path)
+func (m *taildropManager) readDir(root *filemanager.Root) ([]os.DirEntry, error) {
+	file, err := root.Open(".")
 	if err != nil {
 		return nil, err
 	}

@@ -91,7 +91,7 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 		t.Fatal(err)
 	}
 	defer oldLease.Release()
-	current := &Router{logger: log.NewNOPFactory().Logger(), needFindProcess: true}
+	current := &Router{logger: log.NewNOPFactory().Logger(), staticFindProcessLevel: adapter.ProcessLookupPath}
 	scope := adapter.NewScope(context.Background(), current.logger)
 	defer scope.Close()
 	finder := &runtimeProcessFixture{}
@@ -129,13 +129,20 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 		RouteOriginalDestination: M.ParseSocksaddr("192.0.2.53:53"),
 		Destination:              M.ParseSocksaddr("192.0.2.53:5353"),
 	}
+	owner, err := current.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), metadata.RouteOriginalDestination.AddrPort(), adapter.ProcessLookupOwner)
+	if err != nil || len(owner.ProcessPaths) > 0 {
+		t.Fatal("expected owner-level data for the old carrier", owner, err)
+	}
+	metadata.ProcessInfo = owner
+	metadata.ProcessLookupLevel = adapter.ProcessLookupOwner
 	leaf.HijackDNSPacket(ctx, payload, writer, metadata)
 	var callback func(*mDNS.Msg, error)
 	select {
 	case callback = <-newDNS.calls:
-		want := processCacheKey{Network: N.NetworkUDP, Source: metadata.Source.AddrPort(), Destination: metadata.RouteOriginalDestination.AddrPort()}
-		if current.NeedFindProcess() && (newDNS.metadata.ProcessInfo == nil || finder.lookup != want) {
-			t.Errorf("current DNS policy owner lookup = %v, want %v", finder.lookup, want)
+		want := processCacheKey{Network: N.NetworkUDP, Source: metadata.Source.AddrPort(), Destination: metadata.RouteOriginalDestination.AddrPort(), Level: adapter.ProcessLookupPath}
+		if current.NeedFindProcess() && (newDNS.metadata.ProcessLookupLevel != want.Level ||
+			newDNS.metadata.ProcessInfo == nil || len(newDNS.metadata.ProcessInfo.ProcessPaths) == 0 || finder.lookup != want) {
+			t.Errorf("current DNS policy path lookup = %v, want %v", finder.lookup, want)
 		}
 	default:
 		t.Fatal("query did not admit current DNS")

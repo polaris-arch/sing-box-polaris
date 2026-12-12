@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -43,6 +45,35 @@ func TestJSONResolvedOwnershipReachesInboundNativeOptions(t *testing.T) {
 		if inbound.tunOptions.LinuxResolvedExternal != external || inbound.tunOptions.DNSModeOrDefault() != nativeTun.DNSModeHijack || !inbound.tunOptions.AutoRoute {
 			t.Fatalf("native options lost resolver ownership or DNS interception: %+v", inbound.tunOptions)
 		}
+	}
+}
+
+type distributionTestPlatform struct {
+	adapter.PlatformInterface
+	appStore bool
+}
+
+func (p distributionTestPlatform) UnderAppStore() bool      { return p.appStore }
+func (distributionTestPlatform) UsePlatformInterface() bool { return true }
+
+func TestTunLoopbackRequiresNonStorePlatform(t *testing.T) {
+	ctx := service.ContextWith[adapter.NetworkManager](t.Context(), &resolvedTestNetworkManager{})
+	options := option.TunInboundOptions{
+		MTU:             1500,
+		LoopbackAddress: []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+	}
+	logger := log.NewNOPFactory().Logger()
+	store := service.ContextWith[adapter.PlatformInterface](ctx, distributionTestPlatform{appStore: true})
+	if _, err := NewInbound(store, nil, logger, "test", options); err == nil || !strings.Contains(err.Error(), "App Store") {
+		t.Fatalf("store build accepted loopback_address: %v", err)
+	}
+	development := service.ContextWith[adapter.PlatformInterface](ctx, distributionTestPlatform{})
+	inbound, err := NewInbound(development, nil, logger, "test", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routes := inbound.(*Inbound).tunOptions.Inet4LoopbackAddress; len(routes) != 1 || routes[0] != options.LoopbackAddress[0] {
+		t.Fatalf("development build lost its loopback route: %v", routes)
 	}
 }
 

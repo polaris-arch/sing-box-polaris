@@ -120,7 +120,7 @@ func (r *abstractDefaultRule) ownerDataMissing(item RuleItem, metadata *adapter.
 		// Preserve normal inversion for forwarded traffic without a local lookup.
 		switch item.(type) {
 		case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem:
-			return metadata.ProcessLookupAttempted && (owner == nil || len(owner.ProcessPaths) == 0)
+			return metadata.ProcessLookupLevel != adapter.ProcessLookupNone && (owner == nil || len(owner.ProcessPaths) == 0)
 		}
 		return false
 	}

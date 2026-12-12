@@ -67,6 +67,7 @@ type autoRedirect struct {
 	bypassRouteAccess            sync.Mutex
 	bypassRouteActive            bool
 	bypassOwned                  bypassOwner
+	bypassRouteDportUnsupported  bool
 	bypassAddresses              routeAddresses
 	redirectServer               *RedirectServer
 	enableIPv4                   bool

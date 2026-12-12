@@ -40,35 +40,41 @@ type ClientHandler interface {
 }
 
 type ClientOptions struct {
-	Context         context.Context
-	Logger          logger.ContextLogger
-	HTTPClient      *transportHTTP.Client
-	Path            string
-	AdvertiseRoutes []netip.Prefix
-	Handler         ClientHandler
-	StartSuspended  bool
-	ScopedProbes    bool
+	Context              context.Context
+	Logger               logger.ContextLogger
+	HTTPClient           *transportHTTP.Client
+	Protocol             string
+	Path                 string
+	HTTP2ConnectMode     string
+	OmitCapsuleContextID bool
+	Address              []netip.Prefix
+	AdvertiseRoutes      []netip.Prefix
+	Handler              ClientHandler
+	StartSuspended       bool
+	ScopedProbes         bool
 }
 
 type Client struct {
-	ctx             context.Context
-	cancel          context.CancelFunc
-	logger          logger.ContextLogger
-	httpClient      *transportHTTP.Client
-	template        *Template
-	advertiseRoutes []AddressRange
-	handler         ClientHandler
-	access          sync.Mutex
-	current         *clientSession
-	probe           *probeActivation
-	dialCancel      context.CancelFunc
-	probePause      pause.Manager
-	stopProbePause  func()
-	suspended       bool
-	reset           *sessionReset
-	lastError       error
-	stateUpdated    chan struct{}
-	loopDone        chan struct{}
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	logger               logger.ContextLogger
+	httpClient           *transportHTTP.Client
+	request              *transportHTTP.ClientTunnelRequest
+	omitCapsuleContextID bool
+	staticAddresses      []netip.Prefix
+	advertiseRoutes      []AddressRange
+	handler              ClientHandler
+	access               sync.Mutex
+	current              *clientSession
+	probe                *probeActivation
+	dialCancel           context.CancelFunc
+	probePause           pause.Manager
+	stopProbePause       func()
+	suspended            bool
+	reset                *sessionReset
+	lastError            error
+	stateUpdated         chan struct{}
+	loopDone             chan struct{}
 }
 
 type sessionReset struct {
@@ -110,6 +116,13 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if options.Protocol == "" {
+		options.Protocol = upgradeToken
+	}
+	request, err := transportHTTP.NewClientTunnelRequest(options.Protocol, template.Expand(), options.HTTP2ConnectMode)
+	if err != nil {
+		return nil, err
+	}
 	advertiseRoutes, err := RangesFromPrefixes(options.AdvertiseRoutes, 0)
 	if err != nil {
 		return nil, E.Cause(err, "build advertised routes")
@@ -120,16 +133,18 @@ func NewClient(options ClientOptions) (*Client, error) {
 		probePause = service.FromContext[pause.Manager](ctx)
 	}
 	return &Client{
-		ctx:             ctx,
-		cancel:          cancel,
-		logger:          options.Logger,
-		httpClient:      options.HTTPClient,
-		template:        template,
-		advertiseRoutes: advertiseRoutes,
-		handler:         options.Handler,
-		probePause:      probePause,
-		suspended:       options.StartSuspended,
-		stateUpdated:    make(chan struct{}),
+		ctx:                  ctx,
+		cancel:               cancel,
+		logger:               options.Logger,
+		httpClient:           options.HTTPClient,
+		request:              request,
+		omitCapsuleContextID: options.OmitCapsuleContextID,
+		staticAddresses:      options.Address,
+		advertiseRoutes:      advertiseRoutes,
+		handler:              options.Handler,
+		stateUpdated:         make(chan struct{}),
+		probePause:           probePause,
+		suspended:            options.StartSuspended,
 	}, nil
 }
 
@@ -279,17 +294,28 @@ func (c *Client) connect(probe *probeActivation, reset *sessionReset) (bool, err
 		return false, nil
 	}
 	current.session = newSession(ownerCtx, stream, current, c.handler.FrontHeadroom)
+	current.omitCapsuleContextID = c.omitCapsuleContextID
 	c.current = current
 	c.access.Unlock()
 	err = current.run(func() error {
-		setupErr := current.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, []AssignedAddress{
-			{RequestID: 1, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 32)},
-			{RequestID: 2, Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 128)},
-		}))
-		if setupErr == nil && len(c.advertiseRoutes) > 0 {
-			setupErr = current.writeCapsule(newRouteCapsule(c.advertiseRoutes))
+		if len(c.staticAddresses) == 0 {
+			err := current.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, []AssignedAddress{
+				{RequestID: 1, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 32)},
+				{RequestID: 2, Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 128)},
+			}))
+			if err != nil {
+				return err
+			}
 		}
-		return setupErr
+		if len(c.advertiseRoutes) > 0 {
+			if err := current.writeCapsule(newRouteCapsule(c.advertiseRoutes)); err != nil {
+				return err
+			}
+		}
+		if len(c.staticAddresses) > 0 {
+			return current.setAddresses(c.staticAddresses)
+		}
+		return nil
 	})
 	c.access.Lock()
 	c.current = nil
@@ -315,7 +341,7 @@ func (c *Client) connect(probe *probeActivation, reset *sessionReset) (bool, err
 func (c *Client) openTunnel(ctx context.Context) (io.ReadWriteCloser, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
-	return c.httpClient.OpenTunnel(dialCtx, upgradeToken, c.template.Expand())
+	return c.httpClient.OpenTunnel(dialCtx, c.request)
 }
 
 func (c *Client) activeSession() *clientSession {
@@ -623,6 +649,9 @@ func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool)
 }
 
 func (s *clientSession) handleAddressAssign(addresses []AssignedAddress) error {
+	if len(s.client.staticAddresses) > 0 {
+		return nil
+	}
 	var assigned []netip.Prefix
 	for _, address := range addresses {
 		if address.RequestID != 0 && address.Prefix.Addr().IsUnspecified() && address.Prefix.IsSingleIP() {
@@ -634,12 +663,16 @@ func (s *clientSession) handleAddressAssign(addresses []AssignedAddress) error {
 		}
 		assigned = append(assigned, netip.PrefixFrom(localAddress, address.Prefix.Bits()))
 	}
+	return s.setAddresses(assigned)
+}
+
+func (s *clientSession) setAddresses(addresses []netip.Prefix) error {
 	s.access.Lock()
-	if slices.Equal(s.configuration.Address, assigned) {
+	if slices.Equal(s.configuration.Address, addresses) {
 		s.access.Unlock()
 		return nil
 	}
-	s.configuration.Address = assigned
+	s.configuration.Address = addresses
 	configuration := s.configuration
 	s.access.Unlock()
 	return s.updateConfiguration(configuration)

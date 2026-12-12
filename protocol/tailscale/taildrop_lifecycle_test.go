@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -93,6 +95,34 @@ func TestTaildropSealClosesReturnedFiles(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(m.directory, "received")); err != nil {
 		t.Fatalf("closed operation changed file: %v", err)
+	}
+}
+
+func TestTaildropFileOperationsStayWithinInbox(t *testing.T) {
+	m := lifecycleManager(t)
+	defer m.close()
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"received", "upload.peer.partial"} {
+		if err := os.Symlink(outside, filepath.Join(m.directory, name)); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create symlinks: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	if file, _, err := m.openFile("received"); err == nil {
+		file.Close()
+		t.Fatal("read escaped the inbox")
+	}
+	if err := m.putFile("peer", "fixture", "upload", strings.NewReader("replacement"), 0, -1, nil); err == nil {
+		t.Fatal("write escaped the inbox")
+	}
+	contents, err := os.ReadFile(outside)
+	if err != nil || string(contents) != "unchanged" {
+		t.Fatalf("external file changed: contents=%q err=%v", contents, err)
 	}
 }
 

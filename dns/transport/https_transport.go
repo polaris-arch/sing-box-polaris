@@ -12,14 +12,12 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 var errFallback = E.New("fallback to HTTP/1.1")
 
 type HTTPSTransportWrapper struct {
-	http2Transport *http2.Transport
+	http2Transport *http.Transport
 	httpTransport  *http.Transport
 	fallback       *atomic.Bool
 	boundary       *httpclient.RuntimeTransportBoundary
@@ -28,33 +26,32 @@ type HTTPSTransportWrapper struct {
 func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback *atomic.Bool) *HTTPSTransportWrapper {
 	wrapper := &HTTPSTransportWrapper{fallback: fallback}
 	wrapper.boundary = httpclient.NewRuntimeTransportBoundary(func() error { wrapper.CloseIdleConnections(); return nil })
-	wrapper.http2Transport = &http2.Transport{
-		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
-			if err != nil {
-				return nil, err
-			}
-			if tlsConn, ok := conn.(tls.Conn); ok && tlsConn.ConnectionState().NegotiatedProtocol != http2.NextProtoTLS {
-				closeErr := tlsConn.Close()
-				if closeErr != nil {
-					return nil, tls.NewRuntimeCleanupError(closeErr)
-				}
-				fallback.Store(true)
-				return nil, errFallback
-			}
-			return conn, nil
-		},
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 	}
 	wrapper.httpTransport = &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
-		},
-		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
-		},
+		DialContext:    dial,
+		DialTLSContext: dial,
 	}
+	wrapper.http2Transport = httpclient.NewHTTP2Transport(nil, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if fallback.Load() {
+			return nil, errFallback
+		}
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if tlsConn, ok := conn.(tls.Conn); ok && tlsConn.ConnectionState().NegotiatedProtocol != "h2" {
+			if closeErr := tlsConn.Close(); closeErr != nil {
+				return nil, tls.NewRuntimeCleanupError(closeErr)
+			}
+			fallback.Store(true)
+			return nil, errFallback
+		}
+		return conn, nil
+	})
 	wrapper.boundary.BindHTTP1(wrapper.httpTransport)
-	wrapper.boundary.BindHTTP2(wrapper.http2Transport)
+	wrapper.boundary.BindHTTP1(wrapper.http2Transport)
 	return wrapper
 }
 

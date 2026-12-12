@@ -507,62 +507,63 @@ func (t *NativeTun) TXChecksumOffload() bool {
 }
 
 func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
-	t.options = tunOptions
-	if t.options.EXP_ExternalConfiguration {
-		return nil
-	}
 	err := t.unsetRoutes()
+	t.options = tunOptions
 	if err != nil {
 		return err
+	}
+	if t.options.EXP_ExternalConfiguration {
+		return nil
 	}
 	return t.setRoutes()
 }
 
 func (t *NativeTun) setRoutes() error {
-	if t.options.FileDescriptor == 0 {
-		routeRanges, err := t.options.BuildAutoRouteRanges(false)
-		if err != nil {
-			return err
-		}
-		if len(routeRanges) > 0 {
-			gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-			for _, destination := range routeRanges {
-				var gateway netip.Addr
-				if destination.Addr().Is4() {
-					gateway = gateway4
-				} else {
-					gateway = gateway6
-				}
-				var interfaceIndex int
-				if t.options.InterfaceScope {
-					// A runtime handoff can recreate this name under a new index
-					// before the cached finder refreshes.
-					iff, err := net.InterfaceByName(t.options.Name)
-					if err != nil {
-						return err
-					}
-					interfaceIndex = iff.Index
-				}
-				err = execRoute(unix.RTM_ADD, interfaceIndex, destination, gateway)
-				if err != nil {
-					if errors.Is(err, unix.EEXIST) {
-						err = execRoute(unix.RTM_DELETE, interfaceIndex, destination, gateway)
-						if err != nil {
-							return E.Cause(err, "remove existing route: ", destination)
-						}
-						err = execRoute(unix.RTM_ADD, interfaceIndex, destination, gateway)
-						if err != nil {
-							return E.Cause(err, "re-add route: ", destination)
-						}
-					} else {
-						return E.Cause(err, "add route: ", destination)
-					}
-				}
-				t.routes = append(t.routes, darwinRoute{destination, gateway, interfaceIndex})
-			}
-			flushDNSCache()
-		}
+	if t.options.FileDescriptor != 0 {
+		return nil
 	}
+	routeRanges, err := t.options.BuildAutoRouteRanges(false)
+	if err != nil {
+		return err
+	}
+	if len(routeRanges) == 0 {
+		return nil
+	}
+	var interfaceIndex int
+	if t.options.InterfaceScope {
+		tunInterface, err := net.InterfaceByName(t.options.Name)
+		if err != nil {
+			return E.Cause(err, "find tun interface")
+		}
+		interfaceIndex = tunInterface.Index
+	}
+	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
+	for _, destination := range common.Uniq(routeRanges) {
+		installed := darwinRoute{
+			destination:    destination,
+			interfaceIndex: interfaceIndex,
+		}
+		if destination.Addr().Is4() {
+			installed.gateway = gateway4
+		} else {
+			installed.gateway = gateway6
+		}
+		err = execRoute(unix.RTM_ADD, installed.interfaceIndex, installed.destination, installed.gateway)
+		if errors.Is(err, unix.EEXIST) {
+			err = execRoute(unix.RTM_DELETE, installed.interfaceIndex, installed.destination, installed.gateway)
+			if err != nil {
+				return E.Cause(err, "remove existing route: ", destination)
+			}
+			err = execRoute(unix.RTM_ADD, installed.interfaceIndex, installed.destination, installed.gateway)
+			if err != nil {
+				return E.Cause(err, "re-add route: ", destination)
+			}
+		} else if err != nil {
+			return E.Cause(err, "add route: ", destination)
+		}
+		t.routes = append(t.routes, installed)
+	}
+	flushDNSCache()
 	return nil
 }
 
@@ -570,7 +571,7 @@ func (t *NativeTun) unsetRoutes() error {
 	var err error
 	for _, installed := range t.routes {
 		deleteErr := execRoute(unix.RTM_DELETE, installed.interfaceIndex, installed.destination, installed.gateway)
-		if deleteErr != nil {
+		if deleteErr != nil && !errors.Is(deleteErr, unix.ESRCH) {
 			err = E.Errors(err, E.Cause(deleteErr, "delete route: ", installed.destination))
 		}
 	}
@@ -612,6 +613,10 @@ func newRouteMessage(rtmType int, interfaceIndex int, destination netip.Prefix, 
 	}
 	if rtmType == unix.RTM_ADD {
 		routeMessage.Flags |= unix.RTF_UP
+	}
+	if interfaceIndex != 0 {
+		routeMessage.Flags |= unix.RTF_IFSCOPE
+		routeMessage.Index = interfaceIndex
 	}
 	if interfaceIndex != 0 {
 		routeMessage.Flags |= unix.RTF_IFSCOPE

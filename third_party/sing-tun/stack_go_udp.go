@@ -226,6 +226,9 @@ func (e *goEngine) demuxUDP(packetBuffer *buf.Buffer, meta ForwardFrameMeta, par
 			e.packetSpliceInput(writer, packetBuffer, parsed)
 			return
 		}
+		if !writer.inspect(payload, false) {
+			return
+		}
 		trackerPointer := writer.tracker.Load()
 		if trackerPointer != nil {
 			(*trackerPointer).CountForward(len(packet))
@@ -245,6 +248,10 @@ func (e *goEngine) packetSpliceInput(writer *GoPacketConn, packetBuffer *buf.Buf
 		return
 	}
 	defer releaseFlow(owner)
+	payload := header.UDP(parsed.transport).Payload()
+	if !writer.inspect(payload, false) {
+		return
+	}
 	trackerPointer := writer.tracker.Load()
 	if trackerPointer != nil {
 		(*trackerPointer).CountForward(packetBuffer.Len())
@@ -253,9 +260,8 @@ func (e *goEngine) packetSpliceInput(writer *GoPacketConn, packetBuffer *buf.Buf
 	if parsed.ipVersion == 4 {
 		headerLength = int(header.IPv4(parsed.network).HeaderLength())
 	}
-	payloadLength := len(header.UDP(parsed.transport).Payload())
 	packetBuffer.Advance(headerLength + header.UDPMinimumSize)
-	packetBuffer.Truncate(payloadLength)
+	packetBuffer.Truncate(len(payload))
 	e.packetSpliceUpload(writer, packetBuffer, M.SocksaddrFromNetIP(parsed.destination))
 }
 
@@ -276,6 +282,7 @@ func (e *goEngine) attachUDPSession(conn *UDPNatConn, writer *GoPacketConn, verd
 	if conn.isClosed() {
 		writer.handleSessionClose(io.ErrClosedPipe)
 	}
+	writer.inspection.attach(verdict)
 }
 
 func (s *Go) prepareUDPConnection(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
@@ -338,6 +345,7 @@ type GoPacketConn struct {
 	conn             atomic.Pointer[UDPNatConn]
 	tracker          atomic.Pointer[FlowTracker]
 	trackerClosed    atomic.Bool
+	inspection       goInspection
 	snapshotAccess   sync.Mutex
 	snapshot         []byte
 	snapshotMeta     ForwardFrameMeta
@@ -388,6 +396,9 @@ func (w *GoPacketConn) preparePacketHeader(packet []byte, payload []byte, destin
 	}
 	if w.ipVersion == 6 && destination.IsIPv4() {
 		destination = M.SocksaddrFrom(netip.AddrFrom16(destination.Addr.As16()), destination.Port)
+	}
+	if !w.inspect(payload, true) {
+		return ForwardFrameMeta{}, errGoFrameDropped
 	}
 	var meta ForwardFrameMeta
 	copy(packet, w.template[:w.templateLength])
@@ -600,6 +611,14 @@ func (w *GoPacketConn) CloseFlow() {
 	if conn != nil {
 		conn.Close()
 	}
+}
+
+func (w *GoPacketConn) inspect(payload []byte, reverse bool) bool {
+	if w.inspection.inspect(payload, reverse) {
+		return true
+	}
+	w.CloseFlow()
+	return false
 }
 
 func (w *GoPacketConn) handleSessionClose(err error) {

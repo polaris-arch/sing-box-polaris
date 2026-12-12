@@ -3,6 +3,23 @@
   "source": "Public Go proxy module ZIPs. The verified h1 is the Go directory hash of the ZIP. zipSha256 identifies the archive bytes. Each notice records its relative source member and exact bytes in the historical notice bundle or source tree.",
   "modules": [
     {
+      "module": "filippo.io/bigmod",
+      "version": "v0.1.0",
+      "h1": "h1:UNzDk7y9ADKST+axd9skUpBQeW7fG2KrTZyOE4uGQy8=",
+      "verifiedH1": "h1:UNzDk7y9ADKST+axd9skUpBQeW7fG2KrTZyOE4uGQy8=",
+      "zipUrl": "https://proxy.golang.org/filippo.io/bigmod/@v/v0.1.0.zip",
+      "zipBytes": 31256,
+      "zipSha256": "9ec2983484705ffc070add73d821264474b4f21574f36ac6dd4b9354067e04c5",
+      "noticeFiles": [
+        {
+          "sourcePath": "LICENSE",
+          "bytes": 1479,
+          "sha256": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+          "noticeRecordIndex": 0
+        }
+      ]
+    },
+    {
       "module": "github.com/alexbrainman/sspi",
       "version": "v0.0.0-20250919150558-7d374ff0d59e",
       "h1": "h1:4dAU9FXIyQktpoUAgOJK3OTFc/xug0PCXYCqU0FgDKI=",
@@ -107,6 +124,23 @@
           "bytes": 1220,
           "sha256": "4c9aa4187a0088cc5fd5914f89276463d0e1dc1c01d49bdac6fd5bd3d38db476",
           "noticeRecordIndex": 23
+        }
+      ]
+    },
+    {
+      "module": "github.com/ebitengine/purego",
+      "version": "v0.11.3",
+      "h1": "h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=",
+      "verifiedH1": "h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=",
+      "zipUrl": "https://proxy.golang.org/github.com/ebitengine/purego/@v/v0.11.3.zip",
+      "zipBytes": 263166,
+      "zipSha256": "794b433246c662b29a0b48f2f07b1814bfe15ca61744de88f05d18d7795f77c2",
+      "noticeFiles": [
+        {
+          "sourcePath": "LICENSE",
+          "bytes": 11357,
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+          "noticeRecordIndex": 24
         }
       ]
     },
@@ -460,6 +494,23 @@
       ]
     },
     {
+      "module": "github.com/sagernet/sing-ikev2",
+      "version": "v0.0.0-20261212033313-16fa337ebd5d",
+      "h1": "h1:Rothm3oqpwzrrcZyN/FLvxNxAkb6MFi1IL6WxF6Bluw=",
+      "verifiedH1": "h1:Rothm3oqpwzrrcZyN/FLvxNxAkb6MFi1IL6WxF6Bluw=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/sing-ikev2/@v/v0.0.0-20261212033313-16fa337ebd5d.zip",
+      "zipBytes": 153529,
+      "zipSha256": "91bf484a79f8289f0866c6767245542c3406f9f989fe21123bb1aad1e5a50b6c",
+      "noticeFiles": [
+        {
+          "sourcePath": "LICENSE",
+          "bytes": 674,
+          "sha256": "2f02b7486bcfa90d115c71a20437f3906b6fd5bef81c5dc0efd341399e89d0fd",
+          "noticeRecordIndex": 101
+        }
+      ]
+    },
+    {
       "module": "github.com/sagernet/sing-mux",
       "version": "v0.3.10-0.20261130041448-9cdc0254e52b",
       "h1": "h1:vRpvCumeLvtiKIWRFHjq3PG+cHuCAtzgHwFwo3nf9jY=",
@@ -478,12 +529,12 @@
     },
     {
       "module": "github.com/sagernet/sing-openvpn",
-      "version": "v0.1.1-0.20261125120933-28a40b4ceb1f",
-      "h1": "h1:v7anDtJ8NktAy6T2NfZKtrb7V7p8DbZBpuza+xrq8W8=",
-      "verifiedH1": "h1:v7anDtJ8NktAy6T2NfZKtrb7V7p8DbZBpuza+xrq8W8=",
-      "zipUrl": "https://proxy.golang.org/github.com/sagernet/sing-openvpn/@v/v0.1.1-0.20261125120933-28a40b4ceb1f.zip",
-      "zipBytes": 196455,
-      "zipSha256": "16f053b7ec63048d4499b4c8a9d71c2da6d4b1047c89ef726845235fdffdc6f3",
+      "version": "v0.1.1-0.20261212042432-d665e5f26dc0",
+      "h1": "h1:cG7FW9qYAlZkbAq/6ySUKy50SftDtZ5FyZluGH5UNyw=",
+      "verifiedH1": "h1:cG7FW9qYAlZkbAq/6ySUKy50SftDtZ5FyZluGH5UNyw=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/sing-openvpn/@v/v0.1.1-0.20261212042432-d665e5f26dc0.zip",
+      "zipBytes": 193349,
+      "zipSha256": "24891661623ba9aa438f7867b18bd78cbde143f4caa0b651e3ce3c331bf53b02",
       "noticeFiles": [
         {
           "sourcePath": "LICENSE",
@@ -541,6 +592,29 @@
           "bytes": 674,
           "sha256": "2f02b7486bcfa90d115c71a20437f3906b6fd5bef81c5dc0efd341399e89d0fd",
           "noticeRecordIndex": 122
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/sing-usbip",
+      "version": "v0.0.0-20261207105222-acdb2783a594",
+      "h1": "h1:djZJxejlivXfvy0aush/SZ4wd5ZEz1sfokdwuSiKaYU=",
+      "verifiedH1": "h1:djZJxejlivXfvy0aush/SZ4wd5ZEz1sfokdwuSiKaYU=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/sing-usbip/@v/v0.0.0-20261207105222-acdb2783a594.zip",
+      "zipBytes": 826520,
+      "zipSha256": "4267ac827ba5f4fe882d37d184c505da3a006be02f47800985ff93e76a6ad4ac",
+      "noticeFiles": [
+        {
+          "sourcePath": "LICENSE",
+          "bytes": 674,
+          "sha256": "2f02b7486bcfa90d115c71a20437f3906b6fd5bef81c5dc0efd341399e89d0fd",
+          "noticeRecordIndex": 123
+        },
+        {
+          "sourcePath": "internal/usbipvhci/assets/LICENSE.txt",
+          "bytes": 1356,
+          "sha256": "4a4d332cbf1c623639df7ffc756243d86462beb4c79c8b11081cb44a4792eda2",
+          "noticeRecordIndex": 124
         }
       ]
     },

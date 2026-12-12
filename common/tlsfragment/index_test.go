@@ -1,7 +1,11 @@
 package tf_test
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/hex"
+	"net"
 	"testing"
 
 	"github.com/sagernet/sing-box/common/tlsfragment"
@@ -17,4 +21,46 @@ func TestIndexTLSServerName(t *testing.T) {
 	require.NotNil(t, serverName)
 	require.Equal(t, serverName.ServerName, string(payload[serverName.Index:serverName.Index+serverName.Length]))
 	require.Equal(t, "github.com", serverName.ServerName)
+
+	t.Run("retry with dummy CCS and trailing record", func(t *testing.T) {
+		carrier := new(fragmentRecordCapture)
+		conn := tf.NewConn(carrier, context.Background(), false, true, 0)
+		_, err := conn.Write(payload)
+		require.NoError(t, err)
+		require.False(t, conn.WriterReplaceable())
+		carrier.written.Reset()
+
+		dummyCCS := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+		trailing := []byte{0x17, 0x03, 0x03, 0x00, 0x01, 0x00}
+		retry := append(bytes.Clone(dummyCCS), payload...)
+		retry = append(retry, trailing...)
+		written, err := conn.Write(retry)
+		require.NoError(t, err)
+		require.Equal(t, len(retry), written)
+		require.True(t, conn.WriterReplaceable())
+		wire := carrier.written.Bytes()
+		require.True(t, bytes.HasPrefix(wire, dummyCCS))
+		require.True(t, bytes.HasSuffix(wire, trailing))
+		fragments := wire[len(dummyCCS) : len(wire)-len(trailing)]
+		var hello []byte
+		for len(fragments) > 0 {
+			require.GreaterOrEqual(t, len(fragments), 5)
+			require.Equal(t, payload[:3], fragments[:3])
+			length := int(binary.BigEndian.Uint16(fragments[3:5]))
+			require.Less(t, length, len(payload)-5)
+			require.GreaterOrEqual(t, len(fragments), 5+length)
+			hello = append(hello, fragments[5:5+length]...)
+			fragments = fragments[5+length:]
+		}
+		require.Equal(t, payload[5:], hello)
+	})
+}
+
+type fragmentRecordCapture struct {
+	net.Conn
+	written bytes.Buffer
+}
+
+func (c *fragmentRecordCapture) Write(p []byte) (int, error) {
+	return c.written.Write(p)
 }

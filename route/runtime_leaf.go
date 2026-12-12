@@ -2,6 +2,7 @@ package route
 
 import (
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	R "github.com/sagernet/sing-box/route/rule"
@@ -46,14 +47,14 @@ func RuntimeDNSRuleSetTags(rules []option.DNSRule) map[string]bool {
 
 func RuntimeRequirementsFor(options option.RouteOptions, dns option.DNSOptions) RuntimeRequirements {
 	result := RuntimeRequirements{
-		Process:        options.FindProcess || hasRule(options.Rules, isProcessRule) || hasDNSRule(dns.Rules, isProcessDNSRule),
+		Process:        configuredProcessFindLevel(options, dns) != process.FindLevelNone,
 		Neighbor:       len(options.DHCPLeaseFiles) != 0 || options.FindNeighbor || hasRule(options.Rules, isNeighborRule) || hasDNSRule(dns.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dns.Servers),
 		WIFI:           hasRule(options.Rules, isWIFIRule) || hasDNSRule(dns.Rules, isWIFIDNSRule),
 		DHCPLeaseFiles: append([]string(nil), options.DHCPLeaseFiles...),
 	}
 	for _, set := range options.RuleSet {
 		metadata := R.RuntimeRuleSetMetadata(set.InlineOptions.Rules)
-		result.Process = result.Process || metadata.ContainsProcessRule
+		result.Process = result.Process || metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule
 		result.WIFI = result.WIFI || metadata.ContainsWIFIRule
 	}
 	// PacketTunnel has no source-app identity, including after a rule-set update.

@@ -49,11 +49,11 @@ on:
       base_ref:
         description: 'Upstream baseline tag the queue is stacked on'
         type: string
-        default: v1.15.0-alpha.16
+        default: v1.15.0-beta.1
       base_commit:
         description: 'Exact peeled upstream baseline commit; historical base_ref requires its matching SHA'
         type: string
-        default: '21ce047e1941eddc15f3bb99e77f99f3163a1f05'
+        default: 'f2f39e661e5cdc0afa08e5b5a35a2b8a0b736798'
       patch_only:
         description: 'Manual dispatch only: run the unchanged Patch tests job without platform builds'
         type: boolean
@@ -78,8 +78,8 @@ env:
   SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
   GO_VERSION: '1.27.4'
   GOTOOLCHAIN: local
-  BASE_REF: ${{ inputs.base_ref || 'v1.15.0-alpha.16' }}
-  BASE_COMMIT: ${{ inputs.base_commit || '21ce047e1941eddc15f3bb99e77f99f3163a1f05' }}
+  BASE_REF: ${{ inputs.base_ref || 'v1.15.0-beta.1' }}
+  BASE_COMMIT: ${{ inputs.base_commit || 'f2f39e661e5cdc0afa08e5b5a35a2b8a0b736798' }}
   EXPECTED_SYMBOLS: ${{ inputs.expected_symbols || 'mobile' }}
   # These tests start an instance in process, except the last one, which
   # constructs a TUN inbound without starting it. None of them has run on this
@@ -589,7 +589,7 @@ jobs:
               go work edit -replace "github.com/sagernet/sing-tun=$source_dir/third_party/sing-tun"
               go test -mod=readonly -race -count=1 -timeout=10m -v \
                 -tags "$tags" -ldflags "$ldflags" \
-                -run '^TestWireGuardEndpointDataPlane$/^system=false$' ./test |
+                -run '^TestWireGuardEndpointDataPlane$/^system=false$|^TestMASQUEHTTP2ConnectMode$' ./test |
                 tee "$selection_dir/wireguard-integration-test.log"
               cronet_dir="$(cronet_library_dir)"
               LD_LIBRARY_PATH="$cronet_dir" go test -mod=readonly -race -count=1 -timeout=10m -v \
@@ -597,6 +597,8 @@ jobs:
                 tee "$selection_dir/naive-integration-test.log"
             )
             grep -Eq '^[[:space:]]*--- PASS: TestWireGuardEndpointDataPlane/system=false ' "$selection_dir/wireguard-integration-test.log"
+            grep -Eq '^[[:space:]]*--- PASS: TestMASQUEHTTP2ConnectMode/plain ' "$selection_dir/wireguard-integration-test.log"
+            grep -Eq '^[[:space:]]*--- PASS: TestMASQUEHTTP2ConnectMode/extended ' "$selection_dir/wireguard-integration-test.log"
             grep -q '^--- PASS: TestNaiveSelfQUIC ' "$selection_dir/naive-integration-test.log"
             grep -q '^--- PASS: TestNaiveSelfQUICCongestionControl ' "$selection_dir/naive-integration-test.log"
             printf '%s\n' 'WireGuard integration: userspace raced; kernel TUN variant compiled.' >> "$GITHUB_STEP_SUMMARY"

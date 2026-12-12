@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,6 +53,7 @@ type System struct {
 	tcpNat6              *TCPNat
 	udpNat               *UDPNat
 	udpNATOptions        UDPNatOptions
+	udpDelivered         atomic.Bool
 	dispatcher           *ForwardDispatcher
 	dispatchStage        *ForwardStage
 	bindInterface        bool
@@ -89,6 +92,8 @@ func NewSystem(options StackOptions) (Stack, error) {
 			Filtering:       options.UDPFiltering,
 			MaxSize:         options.UDPNATMax,
 			InterfaceFinder: options.InterfaceFinder,
+			Logger:          options.Logger,
+			MemoryPressure:  options.MemoryPressure,
 		},
 		bindInterface:       options.ForwarderBindInterface,
 		interfaceFinder:     options.InterfaceFinder,
@@ -252,6 +257,7 @@ func (s *System) tunLoop() {
 			}
 		}
 		s.dispatchStage.Flush()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -272,6 +278,7 @@ func (s *System) wintunLoop(winTun WinTun) {
 			}
 		}
 		s.dispatchStage.Flush()
+		s.yieldUDPDelivery()
 		release()
 	}
 }
@@ -320,6 +327,7 @@ func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 			writeBuffers = writeBuffers[:0]
 		}
 		s.dispatchStage.Flush()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -366,7 +374,14 @@ func (s *System) batchLoopDarwin(darwinTUN DarwinTUN) {
 			buf.ReleaseMulti(writeBuffers)
 		}
 		s.dispatchStage.Flush()
+		s.yieldUDPDelivery()
 		buf.ReleaseMulti(releaseBuffers)
+	}
+}
+
+func (s *System) yieldUDPDelivery() {
+	if s.udpDelivered.Swap(false) {
+		runtime.Gosched()
 	}
 }
 
@@ -404,7 +419,11 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat) {
 			continue
 		}
 		launch, err := verdict.CloneForDelivery()
-		if err != nil { verdict.Release(); conn.Close(); continue }
+		if err != nil {
+			verdict.Release()
+			conn.Close()
+			continue
+		}
 		owned := &ownedSystemConn{Conn: conn, ownership: verdict.Ownership}
 		ctx := launch.BindContext(s.ctx)
 		go func() {
@@ -544,7 +563,10 @@ func (s *System) processIPv4TCP(ipHdr header.IPv4, tcpHdr header.TCP) (bool, err
 		}
 		if !loopback {
 			verdict, _ := s.dispatcher.cachedVerdict(uint8(header.TCPProtocolNumber), source, destination)
-			if verdict.Action == ActionDrop { verdict.Release(); return false, nil }
+			if verdict.Action == ActionDrop {
+				verdict.Release()
+				return false, nil
+			}
 			natPort := s.tcpNat4.lookupOwned(source, destination, &verdict)
 			if natPort == 0 {
 				return false, E.New("ipv4: tcp: NAT port space exhausted")
@@ -589,7 +611,10 @@ func (s *System) processIPv6TCP(ipHdr header.IPv6, tcpHdr header.TCP) (bool, err
 		}
 		if !loopback {
 			verdict, _ := s.dispatcher.cachedVerdict(uint8(header.TCPProtocolNumber), source, destination)
-			if verdict.Action == ActionDrop { verdict.Release(); return false, nil }
+			if verdict.Action == ActionDrop {
+				verdict.Release()
+				return false, nil
+			}
 			natPort := s.tcpNat6.lookupOwned(source, destination, &verdict)
 			if natPort == 0 {
 				return false, E.New("ipv6: tcp: NAT port space exhausted")
@@ -691,6 +716,7 @@ func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
 		return nil
 	}
 	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, ipHdr)
+	s.udpDelivered.Store(true)
 	return nil
 }
 
@@ -704,6 +730,7 @@ func (s *System) processIPv6UDP(ipHdr header.IPv6, udpHdr header.UDP) error {
 		return nil
 	}
 	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, ipHdr)
+	s.udpDelivered.Store(true)
 	return nil
 }
 
@@ -735,7 +762,10 @@ func (s *System) preparePacketConnection(source M.Socksaddr, destination M.Socks
 		}
 	}
 	verdict, _ := s.dispatcher.cachedVerdict(uint8(header.UDPProtocolNumber), source.AddrPort(), destination.AddrPort())
-	if verdict.Action == ActionDrop || verdict.Action == ActionReject { verdict.Release(); return false, nil, nil, nil }
+	if verdict.Action == ActionDrop || verdict.Action == ActionReject {
+		verdict.Release()
+		return false, nil, nil, nil
+	}
 	owned := &ownedPacketWriter{PacketWriter: writer}
 	owned.ownership.owner = verdict.Ownership
 	return true, verdict.BindContext(s.ctx), owned, nil
@@ -1029,10 +1059,18 @@ func (w *systemWriteback) WriteReturnPackets(packets [][]byte) error {
 }
 
 func (s *System) WaitDetached(ctx context.Context) error {
-	if err := s.dispatcher.WaitDetached(ctx); err != nil { return err }
+	if err := s.dispatcher.WaitDetached(ctx); err != nil {
+		return err
+	}
 	for _, nat := range []*TCPNat{s.tcpNat4, s.tcpNat6} {
-		if nat == nil { continue }
-		select { case <-nat.done: case <-ctx.Done(): return ctx.Err() }
+		if nat == nil {
+			continue
+		}
+		select {
+		case <-nat.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }

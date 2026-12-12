@@ -23,13 +23,17 @@ type runtimeProcessFixture struct {
 	proceed  chan struct{}
 }
 
-func (f *runtimeProcessFixture) FindProcessInfo(_ context.Context, network string, source, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
-	f.lookup = processCacheKey{Network: network, Source: source, Destination: destination}
+func (f *runtimeProcessFixture) FindProcessInfo(_ context.Context, network string, source, destination netip.AddrPort, level process.FindLevel) (*adapter.ConnectionOwner, error) {
+	f.lookup = processCacheKey{Network: network, Source: source, Destination: destination, Level: level}
 	if f.entered != nil {
 		close(f.entered)
 		<-f.proceed
 	}
-	return &adapter.ConnectionOwner{UserId: -1, ProcessPaths: []string{"fixture"}}, nil
+	owner := &adapter.ConnectionOwner{ProcessID: 42, UserId: -1}
+	if level == process.FindLevelPath {
+		owner.ProcessPaths = []string{"fixture"}
+	}
+	return owner, nil
 }
 func (*runtimeProcessFixture) ResetCache()    {}
 func (f *runtimeProcessFixture) Close() error { f.closed++; return f.closeErr }
@@ -107,7 +111,7 @@ func TestRuntimeProcessQueryRetainsPrivateOwner(t *testing.T) {
 	go func() {
 		defer close(done)
 		defer lease.Release()
-		_, _ = leaf.findProcessInfoCached(adapter.ContextWithRuntimeResourceLease(ctx, lease), "tcp", netip.AddrPort{}, netip.AddrPort{})
+		_, _ = leaf.findProcessInfoCached(adapter.ContextWithRuntimeResourceLease(ctx, lease), "tcp", netip.AddrPort{}, netip.AddrPort{}, process.FindLevelPath)
 	}()
 	select {
 	case <-fixture.entered:
@@ -160,12 +164,12 @@ func TestProcessRequirementsFollowOwnerAvailability(t *testing.T) {
 			t.Fatal("native preparation disagrees with platform availability")
 		}
 	}
-	router := &Router{needFindProcess: true}
+	router := &Router{staticFindProcessLevel: process.FindLevelOwner}
 	if router.NeedFindProcess() == C.IsIos {
 		t.Fatal("unexpected explicit process lookup")
 	}
-	router.needFindProcess = false
-	router.ruleSetNeedFindProcess.Store(true)
+	router.staticFindProcessLevel = process.FindLevelNone
+	router.ruleSetFindProcessLevel.Store(uint32(process.FindLevelPath))
 	if router.NeedFindProcess() == C.IsIos {
 		t.Fatal("unexpected lookup after rule-set update")
 	}

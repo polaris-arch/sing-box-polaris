@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 )
 
 type runtimeProviderFixture struct {
@@ -131,6 +132,9 @@ func TestRuntimeCertificateInventoryNeverCallsLegacyConstructor(t *testing.T) {
 	manager := NewRuntimeManager(nil)
 	if err := manager.Create(context.Background(), nil, "tag", "fixture", nil); err == nil {
 		t.Fatal("unrestricted Create admitted")
+	}
+	if _, err := manager.Resolve(context.Background(), nil, &option.CertificateProviderOptions{Type: "fixture"}); err == nil {
+		t.Fatal("unrestricted inline certificate resolution admitted")
 	}
 	if _, err := manager.PreparedProviders(); err == nil {
 		t.Fatal("unfrozen inventory escaped")

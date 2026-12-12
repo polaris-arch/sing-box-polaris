@@ -220,7 +220,7 @@ func TestInvertedProcessAfterLocalLookup(t *testing.T) {
 				{&adapter.ConnectionOwner{ProcessPaths: []string{"/bin/other"}}, true},
 			} {
 				metadata := testMetadata("known.example")
-				metadata.ProcessLookupAttempted = true
+				metadata.ProcessLookupLevel = adapter.ProcessLookupPath
 				metadata.ProcessInfo = tc.info
 				require.Equal(t, tc.want, matcher.Match(&metadata), "%s owner=%+v", item, tc.info)
 				require.False(t, metadata.OwnerPredicateInverted)

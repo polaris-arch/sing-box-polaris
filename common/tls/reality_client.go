@@ -37,7 +37,6 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/crypto/hkdf"
-	"golang.org/x/net/http2"
 )
 
 var _ ConfigCompat = (*RealityClientConfig)(nil)
@@ -221,16 +220,18 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 		fmt.Printf("REALITY Conn.Verified: %v\n", verifier.verified)
 	}
 
+	clientConn := &realityClientConnWrapper{uConn}
 	if !verifier.verified {
 		// The disguise request remains within the admitted handshake. It must not
 		// borrow e.ctx after the handshake reservation has been released.
-		if closeErr := realityClientFallback(ctx, runtimeProviderCloseConn(uConn, conn), e.uClient.ServerName(), e.uClient.id); closeErr != nil {
+		provider := runtimeProviderCloseConn(uConn, conn)
+		if closeErr := realityClientFallback(ctx, provider, clientConn.ConnectionState(), e.HandshakeTimeout(), e.uClient.ServerName(), e.uClient.id); closeErr != nil {
 			return nil, NewRuntimeCleanupError(errors.Join(errRealityVerification, E.New("reality fallback cleanup incomplete: ", closeErr)))
 		}
 		return nil, errRealityVerification
 	}
 
-	return &realityClientConnWrapper{uConn}, nil
+	return clientConn, nil
 }
 
 // REALITY authentication remains classical X25519; template PQ offers are not
@@ -250,16 +251,17 @@ func filterRealityKeyShares(uConn *utls.UConn) {
 	}
 }
 
-func realityClientFallback(ctx context.Context, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) (closeErr error) {
+func realityClientFallback(ctx context.Context, uConn net.Conn, state tls.ConnectionState, timeout time.Duration, serverName string, fingerprint utls.ClientHelloID) (closeErr error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	guarded, fence := outbound.WrapRuntimeOwnedConn(uConn)
 	defer func() { closeErr = fence.RuntimeCloseAndWait() }()
-	uConn = guarded
-	transport := &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
-			return uConn, nil
-		},
-	}
-	serverAddress := M.ParseSocksaddrHostPort(serverName, 0)
+	stop := context.AfterFunc(ctx, func() { _ = fence.Close() })
+	defer stop()
+	serverAddress := M.ParseSocksaddrHostPort(serverName, 443)
 	host := serverAddress.AddrString()
 	if serverAddress.IsIPv6() {
 		host = "[" + host + "]"
@@ -270,7 +272,24 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 	}
 	request.Header.Set("User-Agent", fingerprint.Client)
 	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", mRand.Intn(32)+30)})
-	response, err := transport.RoundTrip(request)
+	var protocols http.Protocols
+	if state.NegotiatedProtocol == "h2" {
+		protocols.SetHTTP2(true)
+	} else {
+		protocols.SetHTTP1(true)
+	}
+	transport := http.Transport{
+		Protocols: &protocols,
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return outbound.PreserveRuntimeTLSState(guarded, state), nil
+		},
+	}
+	clientConn, err := transport.NewClientConn(ctx, "https", serverAddress.String())
+	if err != nil {
+		return
+	}
+	defer clientConn.Close()
+	response, err := clientConn.RoundTrip(request)
 	if err != nil {
 		return
 	}

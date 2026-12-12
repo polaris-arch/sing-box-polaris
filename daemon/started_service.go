@@ -39,7 +39,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-const APIVersion = 4
+const APIVersion = 5
 
 const (
 	urlTestPushMinInterval = 250 * time.Millisecond
@@ -2215,6 +2215,29 @@ func (s *StartedService) TailscaleLogout(ctx context.Context, request *Tailscale
 	return &emptypb.Empty{}, nil
 }
 
+func (s *StartedService) TailscaleReauthenticate(ctx context.Context, request *TailscaleReauthenticateRequest) (*emptypb.Empty, error) {
+	boxService, release, err := s.startedGraphInstance(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx = boxService.runtimeOperationContext(ctx)
+
+	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
+	if err != nil {
+		return nil, err
+	}
+	tsEndpoint, loaded := endpoint.(adapter.TailscaleEndpoint)
+	if !loaded {
+		return nil, status.Error(codes.FailedPrecondition, "endpoint does not support tailscale")
+	}
+	err = tsEndpoint.Reauthenticate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
 func (s *StartedService) GetTailscaleCertificate(ctx context.Context, request *TailscaleCertificateRequest) (*TailscaleCertificate, error) {
 	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
@@ -2483,6 +2506,56 @@ func (s *StartedService) CancelOpenVPNChallenge(ctx context.Context, request *Op
 		return nil, err
 	}
 	return &emptypb.Empty{}, nil
+}
+
+func (s *StartedService) SubscribeIKEv2Status(
+	_ *emptypb.Empty,
+	server grpc.ServerStreamingServer[IKEv2StatusUpdate],
+) error {
+	err := s.waitForStarted(server.Context())
+	if err != nil {
+		return err
+	}
+	selectedLocale := locale.FromContext(server.Context())
+	return subscribeEndpointStatus(server.Context(), s, C.TypeIKEv2Client, func(endpoints []adapter.IKEv2Endpoint) error {
+		return server.Send(&IKEv2StatusUpdate{
+			Endpoints: common.Map(endpoints, func(endpoint adapter.IKEv2Endpoint) *IKEv2EndpointStatus {
+				endpointStatus := endpoint.IKEv2Status()
+				return &IKEv2EndpointStatus{
+					EndpointTag: endpoint.Tag(),
+					State:       endpointStatus.State,
+					StateText:   selectedLocale.VPNStateText(endpointStatus.State),
+					Error:       endpointStatus.Error,
+					LastError:   endpointStatus.LastError,
+					TunnelInfo:  ikev2TunnelInfoToProto(endpointStatus.TunnelInfo),
+				}
+			}),
+		})
+	})
+}
+
+func ikev2TunnelInfoToProto(tunnelInfo *adapter.IKEv2TunnelInfo) *IKEv2TunnelInfo {
+	if tunnelInfo == nil {
+		return nil
+	}
+	result := &IKEv2TunnelInfo{
+		Server:    tunnelInfo.Server,
+		Transport: tunnelInfo.Transport,
+		Mtu:       tunnelInfo.MTU,
+	}
+	if tunnelInfo.LocalAddress.IsValid() {
+		result.LocalAddress = tunnelInfo.LocalAddress.String()
+	}
+	if tunnelInfo.RemoteAddress.IsValid() {
+		result.RemoteAddress = tunnelInfo.RemoteAddress.String()
+	}
+	if !tunnelInfo.ConnectedSince.IsZero() {
+		result.ConnectedSince = tunnelInfo.ConnectedSince.Unix()
+	}
+	result.Ipv4 = common.Map(tunnelInfo.IPv4, netip.Prefix.String)
+	result.Ipv6 = common.Map(tunnelInfo.IPv6, netip.Prefix.String)
+	result.Dns = common.Map(tunnelInfo.DNS, netip.Addr.String)
+	return result
 }
 
 func (s *StartedService) SendNotification(notification *adapter.Notification) error {

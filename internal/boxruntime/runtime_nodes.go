@@ -158,7 +158,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			node.Dependencies = append(node.Dependencies, "platform-runtime")
 		}
 		configs[name] = runtimeNodeOptions{node: node, ruleSet: &set}
-		if metadata.ContainsProcessRule || metadata.ContainsWIFIRule ||
+		if metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule || metadata.ContainsWIFIRule ||
 			dnsRuleSets[set.Tag[0]] && (metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule) {
 			dnsDeps = append(dnsDeps, name)
 		}

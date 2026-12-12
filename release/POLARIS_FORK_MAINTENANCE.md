@@ -1,12 +1,12 @@
 # Polaris fork maintenance and scope
 
-The source-owned production plan pins upstream `v1.15.0-alpha.16` / `21ce047e1941eddc15f3bb99e77f99f3163a1f05`. The pinned upstream release is the production baseline. Self-check fetches it into `refs/polaris/upstream-baseline` and compares the exact peeled commit.
+The source-owned production plan pins upstream `v1.15.0-beta.1` / `f2f39e661e5cdc0afa08e5b5a35a2b8a0b736798`. The pinned upstream release is the production baseline. Self-check fetches it into `refs/polaris/upstream-baseline` and compares the exact peeled commit.
 
 ## Core release versions
 
-Publish integration candidates from the work branch. Keep the Polaris product tag and append a dot and an iteration number to the upstream version suffix. For example, candidates for an upstream `v1.15.0-alpha.17` would use `v1.15.0-polaris-alpha.17.1`, `v1.15.0-polaris-alpha.17.2`, and so on.
+Publish integration candidates from the work branch. Keep the Polaris product tag and append a dot and an iteration number to the upstream version suffix. For example, candidates for an upstream `v1.15.0-beta.1` would use `v1.15.0-polaris-beta.1.1`, `v1.15.0-polaris-beta.1.2`, and so on.
 
-After the candidate passes all acceptance for that release, merge the accepted revision into `polaris-main`. Publish the formal Core release from that revision on `polaris-main` with the upstream version suffix, `v1.15.0-polaris-alpha.17` in this example. Keep existing tags and their artifacts at their original revisions.
+After the candidate passes all acceptance for that release, merge the accepted revision into `polaris-main`. Publish the formal Core release from that revision on `polaris-main` with the upstream version suffix, `v1.15.0-polaris-beta.1` in this example. Keep existing tags and their artifacts at their original revisions.
 
 Reuse each verified platform archive for the frozen release, including archives from separate workflow runs or attempts. A failed sibling job leaves a successful platform's archive eligible. Record the original build and native test for each platform and verify that the test covered the exact archive being published. Build only missing or invalid archives and repeat only the checks whose evidence is missing or no longer applies.
 

@@ -2,27 +2,18 @@ package v2raygrpclite
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
-	"os"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
-	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/tls"
-	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing-box/transport/http2client"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
@@ -34,15 +25,10 @@ var defaultClientHeader = http.Header{
 }
 
 type Client struct {
-	boundary   *httpclient.RuntimeTransportBoundary
-	source     adapter.RuntimeResourceSource
-	ctx        context.Context
-	serverAddr M.Socksaddr
-	transport  *http2.Transport
-	options    option.V2RayGRPCOptions
-	url        *url.URL
-	host       string
-	closeIdle  atomic.Bool
+	*http2client.Client
+	url    *url.URL
+	host   string
+	source adapter.RuntimeResourceSource
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayGRPCOptions, tlsConfig tls.Config) adapter.V2RayClientTransport {
@@ -52,15 +38,22 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	} else {
 		host = serverAddr.String()
 	}
-	client := &Client{
-		ctx:        ctx,
-		serverAddr: serverAddr,
-		options:    options,
-		transport: &http2.Transport{
-			ReadIdleTimeout:    time.Duration(options.IdleTimeout),
-			PingTimeout:        time.Duration(options.PingTimeout),
+	if tlsConfig != nil {
+		if len(tlsConfig.NextProtos()) == 0 {
+			tlsConfig.SetNextProtos([]string{"h2"})
+		}
+		dialer = tls.NewDialer(dialer, tlsConfig)
+	}
+	source, _ := adapter.RuntimeResourceSourceFromContext(ctx)
+	return &Client{
+		source: source,
+		Client: http2client.NewClient(dialer, serverAddr, &http.Transport{
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout: time.Duration(options.IdleTimeout),
+				PingTimeout:     time.Duration(options.PingTimeout),
+			},
 			DisableCompression: true,
-		},
+		}),
 		url: &url.URL{
 			Scheme:  "https",
 			Host:    serverAddr.String(),
@@ -69,24 +62,6 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		},
 		host: host,
 	}
-	if tlsConfig == nil {
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-			return dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, M.ParseSocksaddr(addr))
-		}
-	} else {
-		if len(tlsConfig.NextProtos()) == 0 {
-			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
-		}
-		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-			return tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), M.ParseSocksaddr(addr))
-		}
-	}
-
-	client.source, _ = adapter.RuntimeResourceSourceFromContext(ctx)
-	client.boundary = httpclient.NewRuntimeTransportBoundary(func() error { client.transport.CloseIdleConnections(); return nil })
-	client.boundary.BindHTTP2(client.transport)
-	return client
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
@@ -94,12 +69,6 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	leave, err := c.boundary.Acquire()
-	if err != nil {
-		release()
-		return nil, err
-	}
-	defer leave()
 	if c.source != nil {
 		ctx, err = outbound.ContextForRuntimeOwnedSession(ctx, c.source)
 		if err != nil {
@@ -116,106 +85,18 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) dialContextOwned(ctx context.Context) (net.Conn, error) {
-	pipeInReader, pipeInWriter := io.Pipe()
-	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	request := &http.Request{
+	stream, err := c.Open(ctx, &http.Request{
 		Method: http.MethodPost,
-		Body:   pipeInReader,
 		URL:    c.url,
 		Header: defaultClientHeader,
 		Host:   c.host,
+	}, true)
+	if err != nil {
+		return nil, err
 	}
-	conn := newLateGunConn(pipeInWriter, cancel)
-	keepSession := adapter.KeepSessionFromContext(ctx)
-	conn.onClose = func() {
-		if c.closeIdle.Load() && !keepSession {
-			c.transport.CloseIdleConnections()
-		}
-	}
-	handshakeTimeout := C.TCPTimeout
-	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
-		handshakeTimeout = time.Until(deadline)
-	}
-	var handshakeTimedOut atomic.Bool
-	timerDone := make(chan struct{})
-	var timerOnce sync.Once
-	handshakeTimer := time.AfterFunc(handshakeTimeout, func() {
-		defer timerOnce.Do(func() { close(timerDone) })
-		handshakeTimedOut.Store(true)
-		cancel()
-	})
-	// gRPC servers send the response headers together with the first message, so RoundTrip
-	// returning does not mark the stream as established; the request headers being written does.
-	request = request.WithContext(httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
-		WroteHeaders: func() {
-			if handshakeTimer.Stop() {
-				timerOnce.Do(func() { close(timerDone) })
-			}
-		},
-	}))
-	workerCtx, releaseWorker, workerErr := adapter.AcquireRuntimeOperation(ctx, nil)
-	if workerErr != nil {
-		if handshakeTimer.Stop() {
-			timerOnce.Do(func() { close(timerDone) })
-		}
-		<-timerDone
-		cancel()
-		_ = pipeInWriter.Close()
-		_ = pipeInReader.Close()
-		return nil, workerErr
-	}
-	leaveWorker, workerErr := c.boundary.Acquire()
-	if workerErr != nil {
-		if handshakeTimer.Stop() {
-			timerOnce.Do(func() { close(timerDone) })
-		}
-		<-timerDone
-		releaseWorker()
-		cancel()
-		_ = pipeInWriter.Close()
-		_ = pipeInReader.Close()
-		return nil, workerErr
-	}
-	_ = workerCtx // The retained capability owns the existing request context.
-	go func() {
-		defer leaveWorker()
-		defer releaseWorker()
-		response, err := c.boundary.RoundTrip(request, c.transport.RoundTrip)
-		if handshakeTimer.Stop() {
-			timerOnce.Do(func() { close(timerDone) })
-		}
-		<-timerDone
-		if err != nil {
-			if handshakeTimedOut.Load() {
-				err = os.ErrDeadlineExceeded
-			}
-			conn.setup(nil, err)
-		} else if response.StatusCode != 200 {
-			response.Body.Close()
-			conn.setup(nil, E.New("v2ray-grpc: unexpected status: ", response.Status))
-		} else {
-			conn.setup(response.Body, nil)
-		}
-	}()
-	return conn, nil
+	return newGunConn(stream, stream, nil), nil
 }
 
 func (c *Client) MultiplexEnabled() bool {
 	return true
 }
-
-func (c *Client) SetKeepIdleConnections(keep bool) {
-	c.closeIdle.Store(!keep)
-	if !keep {
-		c.CloseIdleConnections()
-	}
-}
-
-func (c *Client) CloseIdleConnections() {
-	c.transport.CloseIdleConnections()
-}
-
-func (c *Client) Close() error               { return c.boundary.RuntimeCloseAndWait() }
-func (c *Client) RuntimeCloseAndWait() error { return c.Close() }
-
-func (c *Client) StopRuntimeOperations() { c.boundary.StopRuntimeOperations() }

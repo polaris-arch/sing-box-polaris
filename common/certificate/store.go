@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -66,13 +65,29 @@ func NewStore(ctx context.Context, logger logger.Logger, options option.Certific
 	default:
 		return nil, E.New("unknown certificate store: ", options.Store)
 	}
+	certificatePaths := make([]string, 0, len(options.CertificatePath))
+	for _, path := range options.CertificatePath {
+		absolutePath, err := filepath.Abs(filemanager.BasePath(ctx, path))
+		if err != nil {
+			return nil, E.Cause(err, "resolve certificate watch path")
+		}
+		certificatePaths = append(certificatePaths, absolutePath)
+	}
+	certificateDirectoryPaths := make([]string, 0, len(options.CertificateDirectoryPath))
+	for _, path := range options.CertificateDirectoryPath {
+		absolutePath, err := filepath.Abs(filemanager.BasePath(ctx, path))
+		if err != nil {
+			return nil, E.Cause(err, "resolve certificate directory watch path")
+		}
+		certificateDirectoryPaths = append(certificateDirectoryPaths, absolutePath)
+	}
 	store := &Store{
 		ctx:                       ctx,
 		storeType:                 storeType,
 		systemPool:                systemPool,
 		certificate:               strings.Join(options.Certificate, "\n"),
-		certificatePaths:          slices.Clone(options.CertificatePath),
-		certificateDirectoryPaths: slices.Clone(options.CertificateDirectoryPath),
+		certificatePaths:          certificatePaths,
+		certificateDirectoryPaths: certificateDirectoryPaths,
 	}
 	if adapter.IsRuntimePreparation(ctx) {
 		if err := store.initializeRuntime(ctx); err != nil {
@@ -80,26 +95,10 @@ func NewStore(ctx context.Context, logger logger.Logger, options option.Certific
 		}
 		logger = &runtimeStoreLogger{Logger: logger, fence: store.runtime.callbacks}
 	}
-	var watchPaths []string
-	for _, target := range store.certificatePaths {
-		path, err := filepath.Abs(filemanager.BasePath(ctx, target))
-		if err != nil {
-			return nil, E.Cause(err, "resolve certificate watch path")
-		}
-		watchPaths = append(watchPaths, path)
-	}
-	var watchDirectories []string
-	for _, target := range store.certificateDirectoryPaths {
-		path, err := filepath.Abs(filemanager.BasePath(ctx, target))
-		if err != nil {
-			return nil, E.Cause(err, "resolve certificate directory watch path")
-		}
-		watchDirectories = append(watchDirectories, path)
-	}
-	if len(watchPaths) > 0 || len(watchDirectories) > 0 {
+	if len(certificatePaths) > 0 || len(certificateDirectoryPaths) > 0 {
 		watcher, err := fswatch.NewWatcher(fswatch.Options{
-			Path:      watchPaths,
-			Directory: watchDirectories,
+			Path:      certificatePaths,
+			Directory: certificateDirectoryPaths,
 			Logger:    logger,
 			Callback: func(_ string) {
 				err := store.update()

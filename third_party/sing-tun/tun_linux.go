@@ -69,13 +69,21 @@ func New(options Options) (Tun, error) {
 			}, netlink.LinkByName, (*NativeTun).configure)
 		})
 	}
+	vnetHdrEnabled, err := checkVNETHDREnabled(options.FileDescriptor)
+	if err != nil {
+		return nil, E.Cause(err, "check IFF_VNET_HDR enabled")
+	}
+	err = unix.SetNonblock(options.FileDescriptor, true)
+	if err != nil {
+		return nil, E.Cause(err, "set nonblock")
+	}
 	nativeTun := &NativeTun{
 		tunFd:   options.FileDescriptor,
 		tunFile: os.NewFile(uintptr(options.FileDescriptor), "tun"),
 		options: options,
 	}
-	if options.GSO {
-		err := nativeTun.enableGSO()
+	if vnetHdrEnabled {
+		err = nativeTun.enableGSO()
 		if err != nil {
 			if options.Logger != nil {
 				options.Logger.Warn(err)
@@ -247,10 +255,18 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 	}
 
 	if t.options.GSO {
-		err = t.enableGSO()
-		if err != nil {
+		vnetHdrEnabled, vnetErr := checkVNETHDREnabled(t.tunFd)
+		if vnetErr != nil {
 			if t.options.Logger != nil {
-				t.options.Logger.Warn(err)
+				t.options.Logger.Warn(E.Cause(vnetErr, "enable offload: check IFF_VNET_HDR enabled"))
+			}
+		} else if !vnetHdrEnabled {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn("enable offload: IFF_VNET_HDR not enabled")
+			}
+		} else if vnetErr = t.enableGSO(); vnetErr != nil {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn(vnetErr)
 			}
 		}
 	}
@@ -280,13 +296,11 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 }
 
 func (t *NativeTun) enableGSO() error {
-	vnetHdrEnabled, err := checkVNETHDREnabled(t.tunFd, t.options.Name)
+	readRawConn, err := t.tunFile.SyscallConn()
 	if err != nil {
-		return E.Cause(err, "enable offload: check IFF_VNET_HDR enabled")
+		return E.Cause(err, "enable offload: get raw conn")
 	}
-	if !vnetHdrEnabled {
-		return E.New("enable offload: IFF_VNET_HDR not enabled")
-	}
+	t.readRawConn = readRawConn
 	t.vnetHdr = true
 	t.tcpGROTable = newTCPGROTable()
 	t.udpGROTable = newUDPGROTable()
@@ -301,10 +315,6 @@ func (t *NativeTun) enableGSO() error {
 		}
 	} else if setUDPOffload(t.tunFd) != nil {
 		t.gro.disableUDPGRO()
-	}
-	t.readRawConn, err = t.tunFile.SyscallConn()
-	if err != nil {
-		return E.Cause(err, "enable offload: get raw conn")
 	}
 	return nil
 }
@@ -493,7 +503,7 @@ func (t *NativeTun) Close() error {
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
-	if t.options.EXP_ExternalConfiguration {
+	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		err := common.Close(common.PtrOrNil(t.tunFile))
 		if t.networkNamespace != nil {
 			err = E.Errors(err, t.networkNamespace.close())
@@ -724,7 +734,7 @@ func (t *NativeTun) detachRuntimePoller() error {
 }
 
 func (t *NativeTun) vnetHeaderEnabled() (bool, error) {
-	return checkVNETHDREnabled(t.tunFd, t.options.Name)
+	return checkVNETHDREnabled(t.tunFd)
 }
 
 func prefixToIPNet(prefix netip.Prefix) *net.IPNet {
@@ -812,6 +822,29 @@ func routesForOptions(options Options, tunLink netlink.Link) ([]netlink.Route, e
 	}
 	if !options.AutoRoute && options.InterfaceScope && len(options.Inet4Address) > 0 && len(options.Inet4RouteAddress) == 0 {
 		routeRanges = append(routeRanges, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+	}
+	if options.AutoRedirectMarkMode && options.DNSModeOrDefault() == DNSModeHijack {
+		for _, family := range []struct {
+			customized bool
+			dnsAddress func() ([]netip.Addr, error)
+		}{
+			{len(options.Inet4RouteAddress) > 0 || len(options.Inet4RouteExcludeAddress) > 0, options.Inet4DNSAddress},
+			{len(options.Inet6RouteAddress) > 0 || len(options.Inet6RouteExcludeAddress) > 0, options.Inet6DNSAddress},
+		} {
+			if !family.customized {
+				continue
+			}
+			dnsServers, err := family.dnsAddress()
+			if err != nil {
+				return nil, err
+			}
+			if len(dnsServers) == 0 || common.Any(routeRanges, func(it netip.Prefix) bool {
+				return it.Contains(dnsServers[0])
+			}) {
+				continue
+			}
+			routeRanges = append(routeRanges, netip.PrefixFrom(dnsServers[0], dnsServers[0].BitLen()))
+		}
 	}
 	// Do not create gateway on linux by default
 	gateway4, gateway6 := options.Inet4GatewayAddr(), options.Inet6GatewayAddr()

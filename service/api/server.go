@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
 	boxService "github.com/sagernet/sing-box/adapter/service"
@@ -19,8 +20,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
-
-	"golang.org/x/net/http2"
 )
 
 func RegisterService(registry *boxService.Registry) {
@@ -125,10 +124,10 @@ func (s *Service) startTLS() error {
 	if err := s.tlsConfig.Start(); err != nil {
 		return E.Cause(err, "create TLS config")
 	}
-	if !common.Contains(s.tlsConfig.NextProtos(), http2.NextProtoTLS) {
-		s.tlsConfig.SetNextProtos(append([]string{http2.NextProtoTLS}, s.tlsConfig.NextProtos()...))
+	if !slices.Contains(s.tlsConfig.NextProtos(), "h2") {
+		s.tlsConfig.SetNextProtos(append([]string{"h2"}, s.tlsConfig.NextProtos()...))
 	}
-	if !common.Contains(s.tlsConfig.NextProtos(), "http/1.1") {
+	if !slices.Contains(s.tlsConfig.NextProtos(), "http/1.1") {
 		s.tlsConfig.SetNextProtos(append(s.tlsConfig.NextProtos(), "http/1.1"))
 	}
 	return nil

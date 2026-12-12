@@ -2,6 +2,7 @@ package tun
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"os"
 	"runtime"
@@ -28,8 +29,8 @@ type goLinuxDevice struct {
 	offloadProbePending atomic.Bool
 	transmitOffload     atomic.Bool
 	udpTransmitDisabled atomic.Bool
-	droppedEngineFrames goDropCounter
-	droppedDataFrames   goDropCounter
+	droppedEngineFrames dropCounter
+	droppedDataFrames   dropCounter
 	closing             atomic.Bool
 }
 
@@ -65,7 +66,11 @@ func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
 			offloadErr = setTCPOffload(nativeTun.rawFileDescriptor())
 		}
 		if offloadErr != nil {
-			stack.logger.Warn(E.Cause(offloadErr, "go: set TSO offload"))
+			if errors.Is(offloadErr, unix.EPERM) && nativeTun.options.FileDescriptor != 0 {
+				device.offloadProbePending.Store(true)
+			} else {
+				stack.logger.Warn(E.Cause(offloadErr, "go: set TSO offload"))
+			}
 		} else {
 			device.offloadProbePending.Store(true)
 		}
@@ -315,7 +320,7 @@ func (o *goLinuxIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 				return os.ErrClosed
 			}
 		case unix.EAGAIN:
-			o.device.droppedEngineFrames.record(o.device.stack.logger, "engine frames")
+			o.device.droppedEngineFrames.record(o.device.stack.logger, "go: ", "engine frames")
 			return errGoFrameDropped
 		default:
 			if errno == unix.EBADF && o.device.closing.Load() {
@@ -350,7 +355,7 @@ func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoCo
 				return os.ErrClosed
 			}
 			if waited >= goTransmitBackoffBudget {
-				o.device.droppedDataFrames.record(o.device.stack.logger, "data frames")
+				o.device.droppedDataFrames.record(o.device.stack.logger, "go: ", "data frames")
 				return errGoFrameDropped
 			}
 			time.Sleep(delay)
@@ -554,7 +559,7 @@ func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
 			}
 		}
 		if errno == unix.EAGAIN {
-			o.device.droppedEngineFrames.record(o.device.stack.logger, "UDP frames")
+			o.device.droppedEngineFrames.record(o.device.stack.logger, "go: ", "UDP frames")
 			writeError = E.Errors(writeError, errGoFrameDropped)
 		} else if errno != 0 {
 			writeError = E.Errors(writeError, E.Cause(errno, "go: write UDP batch"))

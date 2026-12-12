@@ -28,7 +28,8 @@ func TestDirectoryOnlyConfigurationKeepsRequiredParent(t *testing.T){
  directory:=filepath.Join(string(filepath.Separator),"trust","roots")
  watcher,err:=NewWatcher(Options{Directory:[]string{directory,directory},Callback:func(string){}})
  if err!=nil{t.Fatal(err)}
- if len(watcher.watchDirectory)!=1||len(watcher.watchTarget)!=1||watcher.watchTarget[0]!=filepath.Dir(directory){t.Fatal("directory targets not exact and deduplicated")}
+ roots:=(&notifyBackend{watcher:watcher}).watchRoots()
+ if len(watcher.watchDirectory)!=1||len(roots)!=1||roots[0]!=filepath.Dir(directory){t.Fatal("directory targets not exact and deduplicated")}
 }
 type directoryStartFixture struct{adds,closes int;errors map[int]error;closeErr error}
 func(f *directoryStartFixture)Add(string)error{f.adds++;return f.errors[f.adds]}
@@ -55,10 +56,11 @@ func TestDirectoryDeletionAndRecreationReattachesExactBackend(t *testing.T){
  calls,adds:=0,0
  w,err:=NewWatcher(Options{Directory:[]string{directory},WaitTimeout:time.Hour,Callback:func(path string){if path!=directory{t.Error("wrong directory callback",path)};calls++}});if err!=nil{t.Fatal(err)};defer w.Close()
  add:=func(path string)error{if path!=directory{t.Error("unrelated directory reattached",path)};adds++;return nil}
- if !w.handleDirectoryEvent(fsnotify.Event{Name:directory,Op:fsnotify.Remove},add){t.Fatal("directory removal not handled")}
+ reattach:=func(path string){w.reattachDirectory(path,add)}
+ if !w.handleDirectoryEvent(fsnotify.Event{Name:directory,Op:fsnotify.Remove},reattach){t.Fatal("directory removal not handled")}
  flushDirectoryFixture(t,w,directory)
  if adds!=0||calls!=1{t.Fatal("removal reattached backend or lost reload")}
- if !w.handleDirectoryEvent(fsnotify.Event{Name:directory,Op:fsnotify.Create},add){t.Fatal("directory recreation not handled")}
+ if !w.handleDirectoryEvent(fsnotify.Event{Name:directory,Op:fsnotify.Create},reattach){t.Fatal("directory recreation not handled")}
  flushDirectoryFixture(t,w,directory)
  if adds!=1||calls!=2{t.Fatal("recreation did not reattach and reload exactly once")}
 }
@@ -74,7 +76,7 @@ func TestCloseRacingDirectoryReAddCannotScheduleLateCallback(t *testing.T){
   if err:=w.Close();err!=nil{t.Error(err)}
   select{case <-done:case <-time.After(5*time.Second):t.Error("dynamic add fixture did not unwind")}
  })
- go func(){w.handleDirectoryEvent(fsnotify.Event{Name:directory,Op:fsnotify.Create},func(string)error{close(entered);<-finish;return nil});close(done)}()
+ go func(){w.reattachDirectory(directory,func(string)error{close(entered);<-finish;return nil});close(done)}()
  select{case <-entered:case <-time.After(5*time.Second):t.Fatal("dynamic add not entered")}
  if err:=w.Close();err!=nil{t.Fatal(err)}
  releaseFinish()
@@ -82,5 +84,5 @@ func TestCloseRacingDirectoryReAddCannotScheduleLateCallback(t *testing.T){
  w.stateAccess.Lock();pending:=len(w.timerMap);w.stateAccess.Unlock()
  if pending!=0{t.Fatal("close race scheduled a late directory callback")}
  select{case <-callbacks:t.Fatal("late directory callback executed");default:}
- if err:=w.addDirectoryIfOpen(directory,func(string)error{t.Fatal("closed watcher re-added native directory");return nil});!errors.Is(err,os.ErrClosed){t.Fatal("closed add did not fail",err)}
+ w.reattachDirectory(directory,func(string)error{t.Fatal("closed watcher re-added native directory");return nil})
 }

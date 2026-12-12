@@ -301,7 +301,7 @@ func newRuntimeRequestBoundary(request *http.Request) *runtimeRequestBoundary {
 	r := &runtimeRequestBoundary{cancel: cancel}
 	r.callbacks = outbound.NewRuntimeIOFence(func() error { return nil })
 	r.request = request.Clone(ctx)
-	if request.Body != nil {
+	if request.Body != nil && request.Body != http.NoBody {
 		r.body = newRuntimeBody(request.Body)
 		r.request.Body = r.body
 	}

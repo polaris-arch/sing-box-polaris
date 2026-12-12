@@ -78,7 +78,7 @@ func (s *linuxSearcher) Close() error {
 	return E.Errors(errs...)
 }
 
-func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
+func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error) {
 	inode, uid, err := s.resolveSocketByNetlink(network, source, destination)
 	if err != nil {
 		return nil, err
@@ -86,15 +86,17 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 	processInfo := &adapter.ConnectionOwner{
 		UserId: int32(uid),
 	}
-	processPaths, err := s.findProcessPaths(inode, uid)
-	if err != nil {
-		s.logger.DebugContext(ctx, "find process path: ", err)
-	} else if C.IsAndroid {
-		processInfo.ProcessPaths = common.Filter(processPaths, func(processPath string) bool {
-			return !strings.HasPrefix(processPath, "/system/bin/app_process")
-		})
-	} else {
-		processInfo.ProcessPaths = processPaths
+	if level >= FindLevelPath {
+		processPaths, err := s.findProcessPaths(inode, uid)
+		if err != nil {
+			s.logger.DebugContext(ctx, "find process path: ", err)
+		} else if C.IsAndroid {
+			processInfo.ProcessPaths = common.Filter(processPaths, func(processPath string) bool {
+				return !strings.HasPrefix(processPath, "/system/bin/app_process")
+			})
+		} else {
+			processInfo.ProcessPaths = processPaths
+		}
 	}
 	if s.packageManager != nil {
 		appID := uid % 100000

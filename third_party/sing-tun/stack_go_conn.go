@@ -279,6 +279,7 @@ type GoConn struct {
 	transmitterRunning bool
 	err                error
 	splicePending      *goSpliceStream
+	inspection         goInspection
 	establishedSignal  chan struct{}
 	finAckedSignal     chan struct{}
 	closeSignal        chan struct{}

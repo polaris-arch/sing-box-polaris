@@ -7,12 +7,13 @@ import (
 )
 
 type FlowVerdict struct {
-	Ownership   FlowOwnership
-	Action      FlowAction
-	Port        Port
-	Destination netip.AddrPort
-	UDPTimeout  time.Duration
-	NewTracker  func() FlowTracker
+	Ownership    FlowOwnership
+	Action       FlowAction
+	Port         Port
+	Destination  netip.AddrPort
+	UDPTimeout   time.Duration
+	NewTracker   func() FlowTracker
+	NewInspector func() Inspector
 }
 
 type FlowAction uint8
@@ -48,6 +49,19 @@ func FlowHasRetainedPort(handle FlowHandle, port Port) bool {
 	attachment := flow.portAttachment()
 	return attachment != nil && attachment.owner != nil && attachment.returnPath.port == port
 }
+
+type Inspector interface {
+	InspectForward(data []byte) InspectAction
+	InspectReverse(data []byte) InspectAction
+}
+
+type InspectAction uint8
+
+const (
+	InspectAccept InspectAction = iota
+	InspectContinue
+	InspectReject
+)
 
 type FlowCloseReason uint8
 

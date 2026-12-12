@@ -232,6 +232,31 @@ func TestRuntimeTLSFailureActualStandardAndUTLSCancellation(t *testing.T) {
 	}
 }
 
+func TestRuntimeTLSRealityFallbackHTTP1(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.ProtoMajor != 1 || r.TLS == nil {
+			t.Error("fallback did not send a TLS-protected HTTP/1 GET")
+		}
+		requests.Add(1)
+		_, _ = io.WriteString(w, "controlled fallback only")
+	}))
+	defer server.Close()
+	dialer := net.Dialer{Timeout: pinnedCertificateTestTimeout}
+	clientConfig := server.Client().Transport.(*http.Transport).TLSClientConfig
+	conn, err := stdtls.DialWithDialer(&dialer, "tcp", server.Listener.Addr().String(), clientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := realityClientFallback(context.Background(), conn, conn.ConnectionState(), pinnedCertificateTestTimeout, "localhost", utls.HelloChrome_Auto); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatal("HTTP/1 fallback request not observed exactly once")
+	}
+}
+
 func TestRuntimeTLSFailureRealityUntrustedBeforeFallback(t *testing.T) {
 	cert := newPinnedTestCertificate(t, "localhost")
 	var requests atomic.Int32

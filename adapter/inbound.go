@@ -44,6 +44,14 @@ type InboundManager interface {
 	Create(ctx context.Context, router Router, logger log.ContextLogger, tag string, inboundType string, options any) error
 }
 
+type ProcessLookupLevel uint8
+
+const (
+	ProcessLookupNone ProcessLookupLevel = iota
+	ProcessLookupOwner
+	ProcessLookupPath
+)
+
 type InboundContext struct {
 	Inbound     string
 	InboundType string
@@ -97,17 +105,19 @@ type InboundContext struct {
 	SourceGeoIPCode                     string
 	GeoIPCode                           string
 	ProcessInfo                         *ConnectionOwner
-	ProcessLookupAttempted              bool
-	SourceMACAddress                    net.HardwareAddr
-	SourceHostname                      string
-	NetworkCanary                       bool
-	NetworkCanaryDNSUnconfirmed         bool
-	NetworkCanarySSIDConfirmed          bool
-	QueryType                           uint16
-	QueryClientSubnet                   netip.Prefix
-	QueryDNSSEC                         bool
-	FakeIP                              bool
-	PreMatch                            bool
+	// ProcessLookupLevel records the highest attempted socket lookup. An
+	// owner supplied directly by an inbound has no socket lookup level.
+	ProcessLookupLevel          ProcessLookupLevel
+	SourceMACAddress            net.HardwareAddr
+	SourceHostname              string
+	NetworkCanary               bool
+	NetworkCanaryDNSUnconfirmed bool
+	NetworkCanarySSIDConfirmed  bool
+	QueryType                   uint16
+	QueryClientSubnet           netip.Prefix
+	QueryDNSSEC                 bool
+	FakeIP                      bool
+	PreMatch                    bool
 	// RuleSetRouter is the admitted view's route leaf while a DNS router serves
 	// that view. Rule-set items match its sets by tag instead of captured ones.
 	RuleSetRouter Router

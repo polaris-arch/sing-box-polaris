@@ -34,6 +34,7 @@ var (
 	sCrashReportSource       string
 	sAppVersion              string
 	sAppMarketingVersion     string
+	sUnderAppStore           bool
 	sOOMKillerEnabled        bool
 	sOOMKillerDisabled       bool
 	sOOMMemoryLimit          int64
@@ -58,6 +59,7 @@ type SetupOptions struct {
 	CrashReportSource       string
 	AppVersion              string
 	AppMarketingVersion     string
+	UnderAppStore           bool
 	OomKillerEnabled        bool
 	OomKillerDisabled       bool
 	OomMemoryLimit          int64
@@ -84,6 +86,7 @@ func applySetupOptions(options *SetupOptions) {
 	sCrashReportSource = options.CrashReportSource
 	sAppVersion = options.AppVersion
 	sAppMarketingVersion = options.AppMarketingVersion
+	sUnderAppStore = options.UnderAppStore
 	ReloadSetupOptions(options)
 }
 

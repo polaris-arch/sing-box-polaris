@@ -30,6 +30,7 @@ const (
 	DNSTypeDHCP        = "dhcp"
 	DNSTypeMDNS        = "mdns"
 	DNSTypeTailscale   = "tailscale"
+	DNSTypeIKEv2       = "ikev2"
 	DNSTypeOpenConnect = "openconnect"
 	DNSTypeOpenVPN     = "openvpn"
 )

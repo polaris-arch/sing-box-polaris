@@ -140,6 +140,34 @@ func bypassRuleKey(r *netlink.Rule) bypassRuleSlotKey {
 	return bypassRuleSlotKey{r.Family, r.Table, r.Priority}
 }
 
+// Older kernels silently omit FRA_DPORT_RANGE while keeping the invert flag.
+// Normalize the receipt only if its slot contains one exact portless match.
+func (o *bypassOwner) readBackPortlessRule(wanted *netlink.Rule, liveRules []netlink.Rule) bool {
+	portless := *wanted
+	portless.Dport = nil
+	slot := bypassRuleKey(wanted)
+	matches := 0
+	for i := range liveRules {
+		if bypassRuleKey(&liveRules[i]) != slot {
+			continue
+		}
+		if !bypassRuleSame(&liveRules[i], &portless) {
+			return false
+		}
+		matches++
+	}
+	if matches != 1 {
+		return false
+	}
+	for i, receipt := range o.rules {
+		if bypassRuleSame(receipt, wanted) {
+			o.rules[i] = cloneBypassRule(&portless)
+			return true
+		}
+	}
+	return false
+}
+
 func (o *bypassOwner) reconcile(family int, desired []netlink.Route, wanted *netlink.Rule, ops bypassOps) (int, error) {
 	current, err := ops.routes(family)
 	if err != nil {

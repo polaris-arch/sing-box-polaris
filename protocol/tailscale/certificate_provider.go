@@ -41,24 +41,16 @@ var (
 type CertificateProvider struct {
 	runtime *runtimeCertificateProvider
 	certificate.Adapter
-	endpointTag string
-	endpoint    *Endpoint
-	dialer      N.Dialer
-	localClient atomic.Pointer[local.Client]
+	endpointTag     string
+	endpointManager adapter.EndpointManager
+	endpoint        *Endpoint
+	dialer          N.Dialer
+	localClient     atomic.Pointer[local.Client]
 }
 
 func NewCertificateProvider(ctx context.Context, _ log.ContextLogger, tag string, options option.TailscaleCertificateProviderOptions) (adapter.CertificateProviderService, error) {
 	if options.Endpoint == "" {
 		return nil, E.New("missing tailscale endpoint tag")
-	}
-	endpointManager := service.FromContext[adapter.EndpointManager](ctx)
-	rawEndpoint, loaded := endpointManager.Get(options.Endpoint)
-	if !loaded {
-		return nil, E.New("endpoint not found: ", options.Endpoint)
-	}
-	endpoint, isTailscale := rawEndpoint.(*Endpoint)
-	if !isTailscale {
-		return nil, E.New("endpoint is not Tailscale: ", options.Endpoint)
 	}
 	providerDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:        ctx,
@@ -69,13 +61,16 @@ func NewCertificateProvider(ctx context.Context, _ log.ContextLogger, tag string
 		return nil, E.Cause(err, "create tailscale certificate provider dialer")
 	}
 	result := &CertificateProvider{
-		Adapter:     certificate.NewAdapter(C.TypeTailscale, tag),
-		endpointTag: options.Endpoint,
-		endpoint:    endpoint,
-		dialer:      providerDialer,
+		Adapter:         certificate.NewAdapter(C.TypeTailscale, tag),
+		endpointTag:     options.Endpoint,
+		endpointManager: service.FromContext[adapter.EndpointManager](ctx),
+		dialer:          providerDialer,
 	}
 	if adapter.IsRuntimePreparation(ctx) {
-		if err := result.initializeRuntime(ctx); err != nil {
+		if err = result.resolveEndpoint(); err != nil {
+			return nil, err
+		}
+		if err = result.initializeRuntime(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -86,9 +81,28 @@ func (p *CertificateProvider) References() ([]string, []string) {
 	return []string{p.endpointTag}, nil
 }
 
+func (p *CertificateProvider) resolveEndpoint() error {
+	if p.endpointManager == nil {
+		return E.New("missing endpoint manager in context")
+	}
+	rawEndpoint, loaded := p.endpointManager.Get(p.endpointTag)
+	if !loaded {
+		return E.New("endpoint not found: ", p.endpointTag)
+	}
+	endpoint, isTailscale := rawEndpoint.(*Endpoint)
+	if !isTailscale {
+		return E.New("endpoint is not Tailscale: ", p.endpointTag)
+	}
+	p.endpoint = endpoint
+	return nil
+}
+
 func (p *CertificateProvider) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if p.runtime != nil {
 		return p.PrepareRuntime(stage, scope)
+	}
+	if stage == adapter.StartStateInitialize {
+		return p.resolveEndpoint()
 	}
 	if stage != adapter.StartStateStart {
 		return nil

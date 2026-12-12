@@ -18,13 +18,12 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/badhttp"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/option"
 	N "github.com/sagernet/sing/common/network"
 
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -492,20 +491,9 @@ func (e *apiEndpoint) startHandler(ctx context.Context, next http.Handler) {
 	if e.closing {
 		return
 	}
-	handler := h2c.NewHandler(next, new(http2.Server))
 	e.server = &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			e.mu.Lock()
-			if e.closing {
-				e.mu.Unlock()
-				http.Error(w, "API closing", http.StatusServiceUnavailable)
-				return
-			}
-			e.requests.Add(1)
-			e.mu.Unlock()
-			defer e.requests.Done()
-			handler.ServeHTTP(w, r)
-		}), BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler:     next,
+		BaseContext: func(net.Listener) context.Context { return ctx },
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, apiConnContextKey{}, conn)
 		},
@@ -517,6 +505,21 @@ func (e *apiEndpoint) startHandler(ctx context.Context, next http.Handler) {
 			}
 		},
 	}
+	badhttp.ConfigureHTTP2(e.server, true)
+	// An h2c upgrade hijacks the connection before dispatching the first stream.
+	handler := e.server.Handler
+	e.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		if e.closing {
+			e.mu.Unlock()
+			http.Error(w, "API closing", http.StatusServiceUnavailable)
+			return
+		}
+		e.requests.Add(1)
+		e.mu.Unlock()
+		defer e.requests.Done()
+		handler.ServeHTTP(w, r)
+	})
 	go func() {
 		defer close(e.serveDone)
 		err := e.server.Serve(apiAccept{Listener: e.listener, endpoint: e})

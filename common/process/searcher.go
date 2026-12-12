@@ -13,8 +13,16 @@ import (
 	F "github.com/sagernet/sing/common/format"
 )
 
+type FindLevel = adapter.ProcessLookupLevel
+
+const (
+	FindLevelNone  = adapter.ProcessLookupNone
+	FindLevelOwner = adapter.ProcessLookupOwner
+	FindLevelPath  = adapter.ProcessLookupPath
+)
+
 type Searcher interface {
-	FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error)
+	FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error)
 	ResetCache()
 	Close() error
 }
@@ -26,8 +34,8 @@ type Config struct {
 	PackageManager tun.PackageManager
 }
 
-func FindProcessInfo(searcher Searcher, ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
-	info, err := searcher.FindProcessInfo(ctx, network, source, destination)
+func FindProcessInfo(searcher Searcher, ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error) {
+	info, err := searcher.FindProcessInfo(ctx, network, source, destination, level)
 	if err != nil {
 		return nil, err
 	}

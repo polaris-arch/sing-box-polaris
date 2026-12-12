@@ -2,9 +2,7 @@ package v2raygrpclite
 
 import (
 	std_bufio "bufio"
-	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -28,15 +26,9 @@ type GunConn struct {
 	reader        *std_bufio.Reader
 	writer        io.Writer
 	flusher       http.Flusher
-	create        chan struct{}
-	err           error
-	cancel        context.CancelFunc
 	readRemaining uint64
-	onClose       func()
 	closeOnce     sync.Once
 	closeErr      error
-	access        sync.Mutex
-	closed        bool
 }
 
 func newGunConn(reader io.Reader, writer io.Writer, flusher http.Flusher) *GunConn {
@@ -48,63 +40,32 @@ func newGunConn(reader io.Reader, writer io.Writer, flusher http.Flusher) *GunCo
 	}
 }
 
-func newLateGunConn(writer io.Writer, cancel context.CancelFunc) *GunConn {
-	return &GunConn{
-		create: make(chan struct{}),
-		writer: writer,
-		cancel: cancel,
-	}
-}
-
-func (c *GunConn) setup(reader io.Reader, err error) {
-	c.access.Lock()
-	// Publish the raw reader even after cancellation so Close joins its cleanup.
-	c.rawReader = reader
-	if c.closed {
-		err = net.ErrClosed
-	} else if reader != nil {
-		c.reader = std_bufio.NewReader(reader)
-	}
-	c.err = err
-	close(c.create)
-	c.access.Unlock()
-}
-
 func (c *GunConn) Read(b []byte) (n int, err error) {
 	n, err = c.read(b)
 	return n, baderror.WrapH2(err)
 }
 
 func (c *GunConn) read(b []byte) (n int, err error) {
-	if c.create != nil {
-		<-c.create
-		if c.err != nil {
-			return 0, c.err
+	for c.readRemaining == 0 {
+		header, err := c.reader.Peek(5)
+		if err != nil {
+			return 0, err
+		}
+		if binary.BigEndian.Uint32(header[1:]) == 0 {
+			c.reader.Discard(5)
+			continue
+		}
+		_, err = c.reader.Discard(6)
+		if err != nil {
+			return 0, err
+		}
+		c.readRemaining, err = binary.ReadUvarint(c.reader)
+		if err != nil {
+			return 0, err
 		}
 	}
-
-	if c.readRemaining > 0 {
-		if uint64(len(b)) > c.readRemaining {
-			b = b[:c.readRemaining]
-		}
-		n, err = c.reader.Read(b)
-		c.readRemaining -= uint64(n)
-		return
-	}
-
-	_, err = c.reader.Discard(6)
-	if err != nil {
-		return
-	}
-
-	dataLen, err := binary.ReadUvarint(c.reader)
-	if err != nil {
-		return
-	}
-
-	c.readRemaining = dataLen
-	if uint64(len(b)) > dataLen {
-		b = b[:dataLen]
+	if uint64(len(b)) > c.readRemaining {
+		b = b[:c.readRemaining]
 	}
 
 	n, err = c.reader.Read(b)
@@ -115,6 +76,7 @@ func (c *GunConn) read(b []byte) (n int, err error) {
 func (c *GunConn) Write(b []byte) (n int, err error) {
 	varLen := varbin.UvarintLen(uint64(len(b)))
 	buffer := buf.NewSize(6 + varLen + len(b))
+	defer buffer.Release()
 	header := buffer.Extend(6 + varLen)
 	header[0] = 0x00
 	binary.BigEndian.PutUint32(header[1:5], uint32(1+varLen+len(b)))
@@ -155,24 +117,7 @@ func (c *GunConn) FrontHeadroom() int {
 }
 
 func (c *GunConn) Close() error {
-	c.closeOnce.Do(func() {
-		c.access.Lock()
-		c.closed = true
-		c.access.Unlock()
-		if c.cancel != nil {
-			c.cancel()
-		}
-		// Interrupt the request pipe before joining setup. A setup response
-		// racing cancellation must be observed and closed, never abandoned.
-		c.closeErr = common.Close(c.writer)
-		if c.create != nil {
-			<-c.create
-		}
-		c.closeErr = errors.Join(c.closeErr, common.Close(c.rawReader))
-		if c.onClose != nil {
-			c.onClose()
-		}
-	})
+	c.closeOnce.Do(func() { c.closeErr = common.Close(c.rawReader) })
 	return c.closeErr
 }
 

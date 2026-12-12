@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,12 +13,10 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/runtimeingress"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
-	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
@@ -39,7 +38,7 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 	var transportCredentials credentials.TransportCredentials
 	var tlsCredentials *TLSTransportCredentials
 	if tlsConfig != nil {
-		if !common.Contains(tlsConfig.NextProtos(), http2.NextProtoTLS) {
+		if !slices.Contains(tlsConfig.NextProtos(), "h2") {
 			tlsConfig.SetNextProtos(append([]string{"h2"}, tlsConfig.NextProtos()...))
 		}
 		tlsCredentials = &TLSTransportCredentials{config: tlsConfig}

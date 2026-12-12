@@ -37,6 +37,7 @@ import (
 	"github.com/pires/go-proxyproto"
 	"github.com/sagernet/tailscale/envknob"
 	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/net/netaddr"
 	"github.com/sagernet/tailscale/net/netmon"
 	"github.com/sagernet/tailscale/net/netutil"
 	"github.com/sagernet/tailscale/syncs"
@@ -730,8 +731,17 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 				}, nil))
 			}
 
-			// TODO(bradfitz): do the RegisterIPPortIdentity and
-			// UnregisterIPPortIdentity stuff that netstack does
+			// Register the client's address so a loopback backend can WhoIs it.
+			// Funnel sources are internet addresses, so they never get an identity.
+			if la, ok := backConn.LocalAddr().(*net.TCPAddr); ok && la.IP.IsLoopback() && httpCtx.Funnel == nil {
+				backLocal := netaddr.Unmap(la.AddrPort())
+				if err := b.sys.ProxyMapper().RegisterIPPortIdentity("tcp", backLocal, srcAddr.Addr().Unmap()); err != nil {
+					b.logf("localbackend: could not register TCP mapping %v: %v", backLocal, err)
+					return nil
+				}
+				defer b.sys.ProxyMapper().UnregisterIPPortIdentity("tcp", backLocal)
+			}
+
 			return b.forwardTCPWithProxyProtocol(conn, backConn, tcph.ProxyProtocol(), srcAddr, dport, backDst)
 		}
 	}

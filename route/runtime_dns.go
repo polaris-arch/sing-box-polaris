@@ -58,10 +58,10 @@ func (r *RuntimeDNSRouter) ExchangeAsync(ctx context.Context, message *dns.Msg, 
 		}
 	}()
 	ctx = adapter.ContextWithRuntimeLease(ctx, invocation)
-	// A DNS carrier can outlive the policy that admitted it. Resolve a
-	// previously unqueried owner with the same graph as this DNS request.
-	if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.Source.Addr.IsValid() && !metadata.ProcessLookupAttempted && metadata.ProcessInfo == nil {
-		if leaf, ok := invocation.View().Router().(*Router); ok && leaf.NeedFindProcess() {
+	// A DNS carrier can outlive the policy that admitted it. Enrich its
+	// ownership data to the level required by this query's graph.
+	if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.Source.Addr.IsValid() {
+		if leaf, ok := invocation.View().Router().(*Router); ok && leaf.findProcessLevel() > metadata.ProcessLookupLevel {
 			ctx, metadata = adapter.ExtendContext(ctx)
 			leaf.searchProcessInfo(ctx, metadata)
 		}

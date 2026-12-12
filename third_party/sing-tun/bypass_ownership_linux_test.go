@@ -190,6 +190,44 @@ func TestBypassChangedSelectorsDoNotDeleteReplacement(t *testing.T) {
 		})
 	}
 }
+
+func TestBypassPortlessReadback(t *testing.T) {
+	for _, scenario := range []string{"exact", "foreign", "ambiguous"} {
+		t.Run(scenario, func(t *testing.T) {
+			var owner bypassOwner
+			fixture := &bypassFixture{}
+			rule := bypassTestRule()
+			if _, err := owner.reconcile(rule.Family, nil, rule, fixture.ops()); err != nil {
+				t.Fatal(err)
+			}
+			fixture.rules[0].Dport = nil
+			switch scenario {
+			case "foreign":
+				fixture.rules[0].Invert = false
+			case "ambiguous":
+				fixture.rules = append(fixture.rules, fixture.rules[0])
+			}
+			mutations := fixture.mutations
+			if readBack := owner.readBackPortlessRule(rule, fixture.rules); readBack != (scenario == "exact") {
+				t.Fatalf("read back portless rule = %v", readBack)
+			}
+			if scenario == "exact" {
+				fallback := cloneBypassRule(rule)
+				fallback.Dport = nil
+				fallback.Invert = false
+				if _, err := owner.reconcile(rule.Family, nil, fallback, fixture.ops()); err != nil {
+					t.Fatal(err)
+				}
+				if len(fixture.rules) != 1 || !bypassRuleSame(&fixture.rules[0], fallback) {
+					t.Fatal("fallback did not replace the owned rule")
+				}
+			} else if err := owner.clear(fixture.ops()); err == nil || fixture.mutations != mutations {
+				t.Fatal("cleanup changed a foreign or ambiguous rule")
+			}
+		})
+	}
+}
+
 func TestBypassRouteUpdateAndMissingRepair(t *testing.T) {
 	var o bypassOwner
 	f := &bypassFixture{}

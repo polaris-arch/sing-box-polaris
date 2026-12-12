@@ -149,7 +149,6 @@ func TestServerClientCertificateSHA256(t *testing.T) {
 		ServerName:              "localhost",
 		Certificate:             badoption.Listable[string]{serverCertificate.certificatePEM},
 		Key:                     badoption.Listable[string]{serverCertificate.privateKeyPEM},
-		ClientAuthentication:    option.ClientAuthType(stdtls.RequireAndVerifyClientCert),
 		ClientCertificateSHA256: badoption.Listable[[]byte]{clientHash[:]},
 	}
 	require.NoError(t, acceptPinnedTestClient(t, serverOptions, &stdtls.Config{
@@ -172,4 +171,7 @@ func TestServerClientCertificateSHA256(t *testing.T) {
 		InsecureSkipVerify: true,
 		Certificates:       []stdtls.Certificate{otherCertificate.Certificate},
 	}))
+	serverOptions.ClientCertificate = badoption.Listable[string]{clientCertificate.certificatePEM}
+	_, err := NewSTDServer(context.Background(), log.NewNOPFactory().Logger(), serverOptions)
+	require.ErrorContains(t, err, "conflicts with client_certificate")
 }

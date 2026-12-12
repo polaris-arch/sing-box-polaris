@@ -228,7 +228,7 @@ func (s *serverSession[U]) loopStreams() {
 func (s *serverSession[U]) handleStream(ctx context.Context, stream *quic.Stream) error {
 	request, err := ReadClientRequest(stream)
 	if err != nil {
-		return E.New("read TCP request")
+		return E.Cause(err, "read TCP request")
 	}
 	destination := M.ParseSocksaddrHostPort(request.Host, request.Port).Unwrap()
 	if len(destination.Fqdn) > 255 {

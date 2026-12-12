@@ -10,7 +10,7 @@ released-baseline policy and invalidated receipt responsibilities.
 
 ## gVisor and stack selection
 
-The upstream `sing-tun` baseline is `f1dd9d4d8bb9b62ab9134ba0d71b220c87af20c3`.
+The upstream `sing-tun` baseline is `5f062b671157e46f8e3fbd1ec6e998014f21c4e0`.
 The product's `go.mod` selects the local replacement under `third_party/sing-tun`,
 including the Windows DNS changes. The product source commit identifies the
 exact replacement tree.
