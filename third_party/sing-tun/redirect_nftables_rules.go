@@ -1339,11 +1339,16 @@ func (r *autoRedirect) nftablesCreateReclassifiedReset(nft *nftables.Conn, table
 				r.nftablesMarkSet(true, r.tunOptions.AutoRedirectResetMark),
 			),
 		})
-		nft.AddRule(&nftables.Rule{
-			Table: table,
-			Chain: chain,
-			Exprs: append(nftablesJoinedUDPPickup(joinedFlows, family), &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}),
-		})
+		// A late direct reply can arrive either before the client sends
+		// again or on the new redirected socket's established tuple.
+		// Keep replies from the tun and flows that still bypass it.
+		for _, match := range r.nftablesJoinedUDPPickup(joinedFlows, family) {
+			nft.AddRule(&nftables.Rule{
+				Table: table,
+				Chain: chain,
+				Exprs: append(match, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}),
+			})
+		}
 		nft.AddRule(&nftables.Rule{
 			Table: table,
 			Chain: chain,
@@ -1378,18 +1383,23 @@ func nftablesReclassifiedSets(table *nftables.Table, family nftables.TableFamily
 		&nftables.Set{Table: table, ID: id + 2, Name: name + "_left_address_set", KeyType: address}
 }
 
-// nftablesNewFlow matches a packet of family and protocol that starts a
-// conntrack entry.
-func nftablesNewFlow(family nftables.TableFamily, protocol byte) []expr.Any {
+func nftablesFlow(family nftables.TableFamily, protocol byte) []expr.Any {
 	return []expr.Any{
 		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{byte(family)}},
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{protocol}},
+	}
+}
+
+// nftablesNewFlow matches a packet of family and protocol that starts a
+// conntrack entry.
+func nftablesNewFlow(family nftables.TableFamily, protocol byte) []expr.Any {
+	return append(nftablesFlow(family, protocol),
 		&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
 		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW), Xor: make([]byte, 4)},
 		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
-	}
+	)
 }
 
 // nftablesJoinedTCPPickup matches a TCP packet without SYN to an address in set
@@ -1406,20 +1416,25 @@ func nftablesJoinedTCPPickup(set *nftables.Set, family nftables.TableFamily) []e
 	)
 }
 
-// nftablesJoinedUDPPickup matches a UDP packet of a flow in set that starts a
-// conntrack entry. The key fills the 32-bit registers from 8, each field
-// padded.
-func nftablesJoinedUDPPickup(set *nftables.Set, family nftables.TableFamily) []expr.Any {
+// The server-to-client key fills the 32-bit registers from 8, each field padded.
+func (r *autoRedirect) nftablesJoinedUDPPickup(set *nftables.Set, family nftables.TableFamily) [][]expr.Any {
 	source, length := uint32(12), uint32(4)
 	if family == nftables.TableFamilyIPv6 {
 		source, length = 8, 16
 	}
 	words := length / 4
-	return append(nftablesNewFlow(family, unix.IPPROTO_UDP),
+	key := []expr.Any{
 		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 8, Base: expr.PayloadBaseNetworkHeader, Offset: source, Len: length},
 		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 8 + words, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
 		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 9 + words, Base: expr.PayloadBaseNetworkHeader, Offset: source + length, Len: length},
 		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 9 + 2*words, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
 		&expr.Lookup{SourceRegister: 8, SetID: set.ID, SetName: set.Name},
-	)
+	}
+	return [][]expr.Any{
+		slices.Concat(nftablesNewFlow(family, unix.IPPROTO_UDP), key),
+		slices.Concat(nftablesFlow(family, unix.IPPROTO_UDP), []expr.Any{
+			&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: nftablesIfname(r.tunOptions.Name)},
+		}, r.nftablesMarkMatch(true, expr.CmpOpEq, r.tunOptions.AutoRedirectInputMark), key),
+	}
 }

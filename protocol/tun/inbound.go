@@ -725,8 +725,8 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 	if err := t.releaseConntrackHold(); err != nil {
 		t.logger.Warn("release forwarded flow tracking: ", err)
 	}
-	if resetter, ok := t.autoRedirect.(interface{ ResetReclassified(*tun.Options) }); ok {
-		resetter.ResetReclassified(redirected)
+	if resetter, ok := t.autoRedirect.(interface{ ResetReclassified(*tun.Options, tun.Stack) }); ok {
+		resetter.ResetReclassified(redirected, t.tunStack)
 	}
 	return nil
 }

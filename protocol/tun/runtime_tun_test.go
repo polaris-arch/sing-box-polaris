@@ -1187,7 +1187,7 @@ type runtimeTunReplacerFixture struct {
 	previous []*nativeTun.Options
 }
 
-func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options) {
+func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options, _ nativeTun.Stack) {
 	r.previous = append(r.previous, previous)
 }
 

@@ -63,6 +63,11 @@ func (m *Mixed) Start() error {
 	return nil
 }
 
+func (m *Mixed) resetUDPClients(clients udpClients) {
+	m.udpForwarder.udpNat.resetUDPClients(clients)
+	m.System.resetUDPClients(clients)
+}
+
 func (m *Mixed) ResetNetwork() {
 	m.System.ResetNetwork()
 	if m.udpForwarder != nil {

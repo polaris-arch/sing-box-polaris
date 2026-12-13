@@ -119,6 +119,13 @@ func NewSystem(options StackOptions) (Stack, error) {
 	return stack, nil
 }
 
+func (s *System) resetUDPClients(clients udpClients) {
+	if s.udpNat != nil {
+		s.udpNat.resetUDPClients(clients)
+	}
+	s.dispatcher.resetUDPClients(clients)
+}
+
 func (s *System) ResetNetwork() {
 	if s.udpNat != nil {
 		s.udpNat.Purge()

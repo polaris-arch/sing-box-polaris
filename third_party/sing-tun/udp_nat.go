@@ -630,6 +630,18 @@ func (s *UDPNat) filterPeer(destination M.Socksaddr) netip.AddrPort {
 	return netip.AddrPortFrom(destination.Addr.Unmap(), destination.Port)
 }
 
+type udpClients map[netip.Addr]bool
+
+func (s *UDPNat) resetUDPClients(clients udpClients) {
+	for _, key := range s.cache.Keys() {
+		if clients[key.sourceAddr] {
+			if conn, ok := s.cache.Peek(key); ok {
+				conn.Close()
+			}
+		}
+	}
+}
+
 func (s *UDPNat) Purge() {
 	if s.filterCache != nil {
 		s.filterCache.Purge()

@@ -108,7 +108,15 @@ func TestNFTJoinedPickup(t *testing.T) {
 		// A new UDP flow in the joined flow set: source . source port .
 		// destination . destination port, from the server to the device,
 		// filling the registers from 8 up to the key length.
-		exprs = nftablesJoinedUDPPickup(joinedFlows, test.family)
+		r := autoRedirect{tunOptions: &Options{Name: "tun0", AutoRedirectInputMark: 0x2023}, ctMarkMask: 0x2027}
+		rules := r.nftablesJoinedUDPPickup(joinedFlows, test.family)
+		exprs = rules[0]
+		late := rules[1]
+		if late[4].(*expr.Meta).Key != expr.MetaKeyIIFNAME || late[5].(*expr.Cmp).Op != expr.CmpOpNeq ||
+			late[6].(*expr.Ct).Key != expr.CtKeyMARK || binaryutil.NativeEndian.Uint32(late[8].(*expr.Cmp).Data) != r.tunOptions.AutoRedirectInputMark ||
+			late[len(late)-1].(*expr.Lookup).SetID != joinedFlows.ID {
+			t.Fatalf("%s: late direct reply must match the redirected tuple outside tun", test.name)
+		}
 		if protocol = exprs[3].(*expr.Cmp); len(exprs) != 12 || protocol.Data[0] != unix.IPPROTO_UDP {
 			t.Fatalf("%s: udp %d exprs, protocol %v", test.name, len(exprs), protocol.Data)
 		}

@@ -286,6 +286,14 @@ func TestUDPNatReplacesClosedSocketAndRejectsLateReply(t *testing.T) {
 	if err := replacement.WritePacket(buf.New(), destination); err != nil || nextWriter.writes != 1 {
 		t.Fatalf("closing the old session affected its replacement: %v, writes %d", err, nextWriter.writes)
 	}
+	nat.resetUDPClients(udpClients{destination.Addr: true})
+	if replacement.isClosed() {
+		t.Fatal("resetting a different client closed this session")
+	}
+	nat.resetUDPClients(udpClients{source.Addr: true})
+	if err := replacement.WritePacket(buf.New(), destination); !errors.Is(err, os.ErrClosed) || nextWriter.writes != 1 {
+		t.Fatalf("late reply after client stopped using tun: %v, writes %d", err, nextWriter.writes)
+	}
 }
 
 func TestIdleSweepReleasesAcceptedUDP(t *testing.T) {

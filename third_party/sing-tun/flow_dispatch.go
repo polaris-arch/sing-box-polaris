@@ -707,16 +707,35 @@ func (d *ForwardDispatcher) natFor(port Port, ownership FlowOwnership) *attachme
 // entries would pin it until the idle timeout. TCP flows answer their next
 // packet with a reset; other flows are judged again on their next packet.
 func (d *ForwardDispatcher) failFlows(r *portReturn) {
+	d.resetFlows(func(_ flowKey, entry *flowEntry) bool {
+		return entry.flow != nil && entry.flow.attachment.returnPath == r
+	})
+}
+
+func (d *ForwardDispatcher) resetUDPClients(clients udpClients) {
+	d.resetFlows(func(key flowKey, _ *flowEntry) bool {
+		return key.protocol == uint8(header.UDPProtocolNumber) && clients[key.source.Addr()]
+	})
+}
+
+func (d *ForwardDispatcher) resetFlows(match func(flowKey, *flowEntry) bool) {
+	if d == nil {
+		return
+	}
 	d.stagesAccess.Lock()
-	stages := append([]*ForwardStage(nil), d.stages...)
+	stages := slices.Clone(d.stages)
 	d.stagesAccess.Unlock()
 	for _, s := range stages {
 		s.access.Lock()
 		now := d.now()
 		for key, entry := range s.table {
-			if entry.flow == nil || entry.flow.attachment.returnPath != r { continue }
+			if !match(key, entry) {
+				continue
+			}
 			s.removeEntry(key, entry, FlowCloseReset)
-			if entry.flow.protocol == uint8(header.TCPProtocolNumber) { s.installSimple(key, ActionReject, entry.flow.protocol, now) }
+			if key.protocol == uint8(header.TCPProtocolNumber) {
+				s.installSimple(key, ActionReject, key.protocol, now)
+			}
 		}
 		s.access.Unlock()
 		s.drainRetired()

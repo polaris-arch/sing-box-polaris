@@ -383,7 +383,7 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // The sets follow the latest classification of each neighbor while the
 // current options bear it out. Failures are only logged: the rules are
 // already in place.
-func (r *autoRedirect) ResetReclassified(previous *Options) {
+func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
 		if err != nil {
@@ -412,6 +412,17 @@ func (r *autoRedirect) ResetReclassified(previous *Options) {
 				}
 			}
 			return nil
+		}
+		// A live userspace mapping can outlast its conntrack entry. Match
+		// its own source against the departing neighbors before filtering
+		// kernel flows, which may also include replies from neighboring servers.
+		if owner, ok := stack.(interface{ resetUDPClients(udpClients) }); ok && len(left) != 0 {
+			clients := make(udpClients, len(left))
+			for _, neighbor := range left {
+				addr, _ := netip.AddrFromSlice(neighbor.IP)
+				clients[addr.Unmap()] = true
+			}
+			owner.resetUDPClients(clients)
 		}
 		addresses, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
 		if err != nil {
