@@ -15,6 +15,7 @@ import (
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/sagernet/netlink"
+	"github.com/sagernet/nftables"
 	"golang.org/x/sys/unix"
 )
 
@@ -99,9 +100,8 @@ func TestRedirectReclassifiedUDPWithoutNeighbor(t *testing.T) {
 		{LinkIndex: int(lan), IPNet: common.Must1(netlink.ParseIPNet("10.10.0.1/24"))},
 		{LinkIndex: int(lan), IPNet: common.Must1(netlink.ParseIPNet("2001:db8:1::1/64"))},
 	}
-	clients := make(udpClients)
 	next := &Options{ExcludeMACAddress: []net.HardwareAddr{mac}}
-	queue.addDepartingUDPClients(clients, neighbors, links, addresses, &Options{}, next)
+	clients, _ := queue.reclassifiedUDPSources(neighbors, links, addresses, &Options{}, next)
 	if len(clients) != 2 || !clients[netip.MustParseAddr("10.10.0.10")] || !clients[netip.MustParseAddr("2001:db8:1::10")] {
 		t.Fatalf("only the two unlearned on-link sources should reset: %v", clients)
 	}
@@ -130,10 +130,28 @@ func TestRedirectReclassifiedUDPWithoutNeighbor(t *testing.T) {
 			t.Errorf("%+v: matched %v", tc, got)
 		}
 	}
-	clear(clients)
-	queue.addDepartingUDPClients(clients, neighbors, links, addresses, next, &Options{})
-	if len(clients) != 0 {
-		t.Fatalf("returning clients have no departing mapping to reset: %v", clients)
+	clients, joining := queue.reclassifiedUDPSources(neighbors, links, addresses, next, &Options{})
+	if len(clients) != 0 || len(joining) != 2 {
+		t.Fatalf("returning sources: left %v, joined %v", clients, joining)
+	}
+	filter.departingUDP, filter.outputMark = clients, 0x2024
+	bypass := &netlink.ConntrackFlow{Mark: 0x802024}
+	bypass.Forward.Protocol = unix.IPPROTO_UDP
+	bypass.Forward.SrcIP, bypass.Forward.SrcPort = net.ParseIP("10.10.0.10"), 45000
+	bypass.Forward.DstIP, bypass.Forward.DstPort = net.ParseIP("203.0.113.10"), 443
+	local, tcp, proxy, later := *bypass, *bypass, *bypass, *bypass
+	local.Forward.DstIP, tcp.Forward.Protocol, proxy.Mark = addresses[0].IP, unix.IPPROTO_TCP, 0x2023
+	later.Forward.SrcPort++
+	records := filter.joiningUDPReplies([]*netlink.ConntrackFlow{bypass, &local, &tcp, &proxy}, joining, links)
+	r := &autoRedirect{tunOptions: &Options{}, joinedAddresses: records}
+	elements := r.nftablesReclassifiedElements(nftables.TableFamilyIPv4)
+	if len(elements[0]) != 0 || len(elements[1]) != 1 || len(elements[2]) != 0 || !filter.MatchConntrackFlow(bypass) {
+		t.Fatalf("wanted only the direct UDP reply tuple: %v", elements)
+	}
+	for _, flow := range []*netlink.ConntrackFlow{&local, &tcp, &proxy, &later} {
+		if filter.MatchConntrackFlow(flow) {
+			t.Errorf("unexpected deletion: %v", flow)
+		}
 	}
 }
 

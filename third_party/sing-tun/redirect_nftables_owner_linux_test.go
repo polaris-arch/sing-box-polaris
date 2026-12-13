@@ -399,7 +399,7 @@ func TestNFTReclassifiedSetsFollowLatestClassification(t *testing.T) {
 	reclassify := func(stage string, exclude []net.HardwareAddr, online, joined, left []sagernetlink.Neigh, want map[string][]string) {
 		t.Helper()
 		r.tunOptions.ExcludeMACAddress = exclude
-		if err := r.nftablesReclassify(online, links, joined, left, []*sagernetlink.ConntrackFlow{flowE}); err != nil {
+		if err := r.nftablesReclassify(online, links, joined, left, []*sagernetlink.ConntrackFlow{flowE}, nil); err != nil {
 			t.Fatal(err)
 		}
 		wantFlushed := 6

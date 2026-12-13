@@ -4,6 +4,7 @@ package tun
 
 import (
 	"bytes"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -528,10 +529,10 @@ func (r *autoRedirect) nftablesReplaceTable(addresses routeAddresses) error {
 // then records the joined neighbors,
 // on their link in linkNames, with the UDP flow keys of their flows, and the
 // left neighbors, and rewrites the reclassified sets when the records change.
-func (r *autoRedirect) nftablesReclassify(neighbors []netlink.Neigh, linkNames map[int]string, joined, left []netlink.Neigh, flows []*netlink.ConntrackFlow) error {
+func (r *autoRedirect) nftablesReclassify(neighbors []netlink.Neigh, linkNames map[int]string, joined, left []netlink.Neigh, flows []*netlink.ConntrackFlow, returning map[string]reclassifiedNeighbor) error {
 	r.nftAccess.Lock()
 	defer r.nftAccess.Unlock()
-	changed := len(joined)+len(left) > 0
+	changed := len(joined)+len(left)+len(returning) > 0
 	forget := func(recorded map[string]reclassifiedNeighbor, redirected bool) {
 		for address, neighbor := range recorded {
 			moved := slices.ContainsFunc(neighbors, func(it netlink.Neigh) bool {
@@ -555,8 +556,9 @@ func (r *autoRedirect) nftablesReclassify(neighbors []netlink.Neigh, linkNames m
 	if r.joinedAddresses == nil {
 		r.joinedAddresses, r.leftAddresses = make(map[string]reclassifiedNeighbor), make(map[string]reclassifiedNeighbor)
 	}
+	maps.Copy(r.joinedAddresses, returning)
 	for _, neighbor := range joined {
-		r.joinedAddresses[string(neighbor.IP.To16())] = reclassifiedNeighbor{linkNames[neighbor.LinkIndex], neighbor.HardwareAddr, joinedFlowKeys(flows, neighbor.IP)}
+		r.joinedAddresses[string(neighbor.IP.To16())] = reclassifiedNeighbor{link: linkNames[neighbor.LinkIndex], mac: neighbor.HardwareAddr, flowKeys: joinedFlowKeys(flows, neighbor.IP)}
 	}
 	for _, neighbor := range left {
 		r.leftAddresses[string(neighbor.IP.To16())] = reclassifiedNeighbor{link: linkNames[neighbor.LinkIndex], mac: neighbor.HardwareAddr}
@@ -591,7 +593,9 @@ func (r *autoRedirect) nftablesReclassifiedElements(family nftables.TableFamily)
 		if !redirects(r.tunOptions, neighbor.link, neighbor.mac) {
 			continue
 		}
-		joined = append(joined, net.IP(address))
+		if !neighbor.udpOnly {
+			joined = append(joined, net.IP(address))
+		}
 		if (net.IP(address).To4() != nil) == (family == nftables.TableFamilyIPv4) {
 			elements[1] = append(elements[1], common.Map(neighbor.flowKeys, func(key []byte) nftables.SetElement { return nftables.SetElement{Key: key} })...)
 		}
