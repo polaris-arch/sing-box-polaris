@@ -385,8 +385,10 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // reclassified sets reset the flows that a server or the tun device resumes.
 // The sets follow the latest classification of each neighbor while the
 // current options bear it out. Failures are only logged: the rules are
-// already in place.
-func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
+// already in place. Report whether any session was targeted, not just
+// whether a neighbor changed classification.
+func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) bool {
+	reset := false
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
 		if err != nil {
@@ -413,7 +415,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 		r.closeAccess.Lock()
 		queue := r.nfqueueHandler
 		r.closeAccess.Unlock()
-		owner, tracksUDP := stack.(interface{ resetUDPClients(udpClients) })
+		owner, tracksUDP := stack.(interface{ resetUDPClients(udpClients) int })
 		hasSources := tracksUDP && previous != nil && queue != nil && queue.udpSources != nil && queue.udpSources.Len() != 0
 		changedNeighbors := len(joined)+len(left) != 0
 		var addresses []netlink.Addr
@@ -436,7 +438,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 				maps.Copy(clients, departingUDP)
 			}
 			if len(clients) != 0 {
-				owner.resetUDPClients(clients)
+				reset = owner.resetUDPClients(clients) != 0
 			}
 		}
 		if !changedNeighbors && len(departingUDP)+len(joiningUDP) == 0 {
@@ -482,13 +484,15 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 		changed := common.Map(slices.Concat(joined, left), func(it netlink.Neigh) net.IP { return it.IP })
 		if len(changed) != 0 {
 			r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
-			r.redirectServer.closeConnectionsFrom(changed)
+			reset = r.redirectServer.closeConnectionsFrom(changed) != 0 || reset
 		} else if len(departingUDP)+len(filter.joinedUDP) == 0 {
 			return err
 		}
 		filter.neighbors = changed
 		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
-			if _, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, filter); deleteErr != nil {
+			matched, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, filter)
+			reset = reset || matched != 0
+			if deleteErr != nil {
 				err = E.Errors(err, E.Cause(deleteErr, "delete conntrack entries"))
 			}
 		}
@@ -497,6 +501,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 	if err != nil {
 		r.logger.Warn("reset flows of reclassified neighbors: ", err)
 	}
+	return reset
 }
 
 // Only supplement missing neighbors for UDP. A client may switch back to
@@ -937,6 +942,16 @@ func (r *autoRedirect) updateIPTablesNetwork() error {
 		}
 	}
 	return E.Errors(err, routeErr, vpnServiceErr, bypassErr)
+}
+
+// OnRedirectReset reports whether closing this owner actually targets
+// sessions, after separating out the local TCP flows kept by the NAT hold.
+func (r *autoRedirect) OnRedirectReset(notify func()) {
+	r.closeAccess.Lock()
+	defer r.closeAccess.Unlock()
+	if r.redirectServer != nil {
+		r.redirectServer.onReset = notify
+	}
 }
 
 // KeepLocalConnections makes the next Close leave accepted local flows open,

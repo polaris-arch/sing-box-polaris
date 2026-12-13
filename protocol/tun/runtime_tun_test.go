@@ -1027,6 +1027,9 @@ func TestRuntimeTunRoutesOnlyCanceledStageCompensatesAfterHandover(t *testing.T)
 	if err := next.RuntimeCloseAndWait(); err != nil {
 		t.Fatal(err)
 	}
+	if transaction.AffectedSessionsReset() {
+		t.Fatal("closing the unpublished redirect counted as an active reset")
+	}
 	if previous.activeRuntimePhysical() != physical {
 		t.Fatal("compensation did not return the live device to the previous owner")
 	}
@@ -1183,13 +1186,15 @@ func TestRuntimeTunRoutesOnlyHoldsNATOnlyForKeptFlows(t *testing.T) {
 // the previous ones, or at the fallback routes, after replacing the rules.
 type runtimeTunReplacerFixture struct {
 	nativeTun.AutoRedirect
-	replaced int
-	fail     string
-	previous []*nativeTun.Options
+	replaced   int
+	fail       string
+	previous   []*nativeTun.Options
+	activeFlow bool
 }
 
-func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options, _ nativeTun.Stack) {
+func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options, _ nativeTun.Stack) bool {
 	r.previous = append(r.previous, previous)
+	return r.activeFlow
 }
 
 func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
@@ -1220,7 +1225,7 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			}
 			publication.Publish()
 			// Both full owners use the nftables backend.
-			replacer := &runtimeTunReplacerFixture{AutoRedirect: physical.inbound.autoRedirect, fail: fail}
+			replacer := &runtimeTunReplacerFixture{AutoRedirect: physical.inbound.autoRedirect, fail: fail, activeFlow: fail == "routes" || fail == "rollback"}
 			physical.inbound.autoRedirect = replacer
 			physical.firstPublication = make(chan struct{})
 			close(physical.firstPublication)
@@ -1241,6 +1246,9 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 				replacer.fail = "rules"
 				if transaction.Compensate(context.Background()) == nil || physical.gate.Load() {
 					t.Fatal("failed compensation admitted new flows")
+				}
+				if !transaction.AffectedSessionsReset() {
+					t.Fatal("failed compensation lost the reset during staging")
 				}
 				select {
 				case <-*wait:
@@ -1265,11 +1273,14 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			if replacer.replaced != 1+map[string]int{"rules": 1, "routes": 1}[fail] || physical.inbound.autoRedirect != replacer || len(physical.inbound.tunOptions.ExcludeMACAddress) != wantMAC {
 				t.Fatalf("rules not replaced in place: replaced=%d excluded=%d", replacer.replaced, len(physical.inbound.tunOptions.ExcludeMACAddress))
 			}
-			if platform.created != 1 || platform.closed != 0 || *taken != 0 || transaction.AffectedSessionsReset() {
+			if platform.created != 1 || platform.closed != 0 || *taken != 0 {
 				t.Fatalf("auto-redirect rebuilt: created=%d closed=%d hold=%d", platform.created, platform.closed, *taken)
 			}
 			if applied := device.applied[len(device.applied)-1]; len(applied.ExcludeMACAddress) != wantMAC {
 				t.Fatalf("device routes %+v", applied)
+			}
+			if transaction.AffectedSessionsReset() != replacer.activeFlow {
+				t.Fatal("in-place flow reset misreported")
 			}
 			// Only the applied rules reset: failed rules left the previous
 			// ones, which compensation compares with themselves, while rules

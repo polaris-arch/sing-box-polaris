@@ -637,7 +637,7 @@ func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
 // applyRuntimeRoutes moves the running device to source's routing policy:
 // routes, rules, auto-redirect and its exclusion filter. The interface, its
 // addresses and stack stay in place.
-func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) error {
+func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope, transaction *RuntimeSetTransaction) error {
 	closeAutoRedirect := func() error {
 		// Local redirected flows survive while their NAT and redirect routes do:
 		// hold them until the last flow the closing redirect server keeps ends.
@@ -648,6 +648,17 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 					keeper.KeepLocalConnections(nil)
 					t.logger.Warn("hold auto-redirect NAT, local connections will be reset: ", err)
 				}
+			}
+		}
+		// Closing an unpublished candidate during compensation is not a
+		// reset of the previously active redirect.
+		if source == transaction.next[0] {
+			if observer, ok := t.autoRedirect.(interface{ OnRedirectReset(func()) }); ok {
+				reset := transaction.sessionsReset
+				observer.OnRedirectReset(func() { reset.Store(true) })
+			} else {
+				// A platform redirect invalidates the entire session context.
+				transaction.sessionsReset.Store(true)
 			}
 		}
 		t.autoRedirect = nil
@@ -726,8 +737,10 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope) erro
 	if err := t.releaseConntrackHold(); err != nil {
 		t.logger.Warn("release forwarded flow tracking: ", err)
 	}
-	if resetter, ok := t.autoRedirect.(interface{ ResetReclassified(*tun.Options, tun.Stack) }); ok {
-		resetter.ResetReclassified(redirected, t.tunStack)
+	if resetter, ok := t.autoRedirect.(interface {
+		ResetReclassified(*tun.Options, tun.Stack) bool
+	}); ok && resetter.ResetReclassified(redirected, t.tunStack) {
+		transaction.sessionsReset.Store(true)
 	}
 	return nil
 }

@@ -136,9 +136,8 @@ func (t *GVisor) Start() error {
 	return nil
 }
 
-func (t *GVisor) resetUDPClients(clients udpClients) {
-	t.udpForwarder.udpNat.resetUDPClients(clients)
-	t.dispatcher.resetUDPClients(clients)
+func (t *GVisor) resetUDPClients(clients udpClients) int {
+	return t.udpForwarder.udpNat.resetUDPClients(clients) + t.dispatcher.resetUDPClients(clients)
 }
 
 func (t *GVisor) ResetNetwork() {

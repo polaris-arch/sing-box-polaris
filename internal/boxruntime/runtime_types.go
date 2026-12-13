@@ -74,6 +74,7 @@ type RuntimeConfigOperation struct {
 	DesiredStateRevision    string             `json:"desired_state_revision"`
 	RetirementState         string             `json:"retirement_state"`
 	apiHandoffs             []adapter.RuntimeAPIHandoff
+	tunSessionReset         func() bool
 }
 type RuntimeConfigCapabilities struct {
 	ImplementationManifestDigest        string                             `json:"implementation_manifest_digest"`

@@ -755,16 +755,19 @@ func (d *ForwardDispatcher) failFlows(r *portReturn) {
 	})
 }
 
-func (d *ForwardDispatcher) resetUDPClients(clients udpClients) {
+func (d *ForwardDispatcher) resetUDPClients(clients udpClients) int {
+	reset := 0
 	d.resetFlows(clients, func(key flowKey, entry *flowEntry) bool {
 		if key.protocol != uint8(header.UDPProtocolNumber) || !clients[key.source.Addr()] {
 			return false
 		}
 		if flow := entry.flow; flow != nil {
 			flow.nat.retireUDPSelector(flow, time.Now().Add(d.flowIdle(flow)))
+			reset++
 		}
 		return true
 	})
+	return reset
 }
 
 func (d *ForwardDispatcher) resetFlows(clients udpClients, match func(flowKey, *flowEntry) bool) {

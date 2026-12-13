@@ -168,6 +168,12 @@ func cloneRuntimeOperation(operation RuntimeConfigOperation) RuntimeConfigOperat
 	}
 	operation.Impacts = cloneRuntimeImpacts(operation.Impacts)
 	operation.Errors = cloneRuntimePlan(RuntimeConfigPlan{Errors: operation.Errors}).Errors
+	if operation.tunSessionReset != nil {
+		if operation.tunSessionReset() {
+			operation.Errors = append(operation.Errors, RuntimePlanError{Code: "TUN_SESSIONS_RESET", Path: "inbounds", Message: "TUN session state was targeted for reset; restoring the previous policy cannot restore interrupted sessions"})
+		}
+		operation.tunSessionReset = nil
+	}
 	return operation
 }
 

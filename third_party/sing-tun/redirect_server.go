@@ -44,6 +44,7 @@ type RedirectServer struct {
 	access              sync.Mutex
 	connections         map[*net.TCPConn]struct{}
 	keepLocal           func()
+	onReset             func()
 	kept                map[*net.TCPConn]struct{}
 }
 
@@ -187,7 +188,7 @@ func isLocalRedirect(conn *net.TCPConn) bool {
 }
 
 // closeConnectionsFrom resets the accepted connections from sources.
-func (s *RedirectServer) closeConnectionsFrom(sources []net.IP) {
+func (s *RedirectServer) closeConnectionsFrom(sources []net.IP) int {
 	var closing []*net.TCPConn
 	s.access.Lock()
 	for conn := range s.connections {
@@ -200,6 +201,7 @@ func (s *RedirectServer) closeConnectionsFrom(sources []net.IP) {
 		_ = conn.SetLinger(0)
 		_ = conn.Close()
 	}
+	return len(closing)
 }
 
 func (s *RedirectServer) Close() error {
@@ -217,6 +219,18 @@ func (s *RedirectServer) Close() error {
 	}
 	keptNone := s.keepLocal != nil && len(s.kept) == 0
 	s.access.Unlock()
+	if s.onReset != nil {
+		if len(connections) != 0 {
+			s.onReset()
+		} else if s.udpNat != nil {
+			for _, key := range s.udpNat.cache.Keys() {
+				if conn, ok := s.udpNat.cache.Peek(key); ok && !conn.isClosed() {
+					s.onReset()
+					break
+				}
+			}
+		}
+	}
 	if keptNone {
 		s.keepLocal()
 	}

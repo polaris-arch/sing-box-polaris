@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 )
 
 // RuntimeSetTransaction replaces only physical TUN participants. Existing
@@ -17,7 +18,7 @@ type RuntimeSetTransaction struct {
 	attempted         []*Inbound
 	routesOnly        bool
 	queueOwner        *runtimeTunPhysical
-	closedRedirect    bool
+	sessionsReset     *atomic.Bool
 	staged            bool
 	stageComplete     bool
 	compensated       bool
@@ -25,7 +26,7 @@ type RuntimeSetTransaction struct {
 }
 
 func NewRuntimeSetTransaction(previous, next []*Inbound) *RuntimeSetTransaction {
-	return &RuntimeSetTransaction{previous: append([]*Inbound(nil), previous...), next: append([]*Inbound(nil), next...)}
+	return &RuntimeSetTransaction{sessionsReset: new(atomic.Bool), previous: append([]*Inbound(nil), previous...), next: append([]*Inbound(nil), next...)}
 }
 
 func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
@@ -60,9 +61,7 @@ func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
 			p.queueReady.Store(&wait)
 			t.queueOwner = p
 		}
-		var err error
-		t.closedRedirect, err = t.next[0].runtimeTakeRoutes(ctx, t.previous[0])
-		if err != nil {
+		if err := t.next[0].runtimeTakeRoutes(ctx, t.previous[0], t); err != nil {
 			return err
 		}
 		t.stageComplete = true
@@ -89,6 +88,7 @@ func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
 			return err
 		}
 		t.attempted = append(t.attempted, previous)
+		t.sessionsReset.Store(true)
 		if err := previous.RuntimeSuspendPhysical(ctx); err != nil {
 			return err
 		}
@@ -130,7 +130,7 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 			defer t.queueOwner.resumeQueue()
 		}
 		previous := t.previous[0]
-		_, t.compensationError = previous.runtimeTakeRoutes(ctx, t.next[0])
+		t.compensationError = previous.runtimeTakeRoutes(ctx, t.next[0], t)
 		if t.compensationError != nil {
 			return t.compensationError
 		}
@@ -178,12 +178,11 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 }
 
 func (t *RuntimeSetTransaction) AffectedSessionsReset() bool {
-	if t.routesOnly {
-		// A handover keeps the stack's flows and local redirected flows; closing
-		// the previous auto-redirect resets its forwarded ones (all of them on
-		// platform auto-redirect), including on the iptables backend, which
-		// cannot replace its rules in place.
-		return t.closedRedirect
-	}
-	return len(t.attempted) != 0
+	return t.sessionsReset.Load()
+}
+
+// SessionResetStatus keeps only the reset flag alive. The physical handover
+// can outlive cancellation of both staging and compensation.
+func (t *RuntimeSetTransaction) SessionResetStatus() func() bool {
+	return t.sessionsReset.Load
 }

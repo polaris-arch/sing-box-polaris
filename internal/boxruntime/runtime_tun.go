@@ -107,7 +107,5 @@ func (s *Box) recordRuntimeTunRestoration(record *runtimePlanRecord, g *prepared
 	if g.tunRestorationError != nil {
 		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "TUN_RESTORATION_INCOMPLETE", Path: "inbounds", Message: "candidate unpublished; previous TUN physical state could not be confirmed restored"})
 	}
-	if g.tunTransaction.AffectedSessionsReset() {
-		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "TUN_SESSIONS_RESET", Path: "inbounds", Message: "local TUN replacement interrupted affected sessions; restoration does not restore those sessions"})
-	}
+	record.operation.tunSessionReset = g.tunTransaction.SessionResetStatus()
 }

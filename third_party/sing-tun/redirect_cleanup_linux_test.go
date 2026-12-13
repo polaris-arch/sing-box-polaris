@@ -228,8 +228,10 @@ func TestRedirectServerCloseKeepsOnlyLocalConnections(t *testing.T) {
 	if !server.keepLocalConnections(func() { released++ }) {
 		t.Fatal("local flows not reported")
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
+	reset := false
+	(&autoRedirect{redirectServer: server}).OnRedirectReset(func() { reset = true })
+	if err := server.Close(); err != nil || !reset {
+		t.Fatal("missing forwarded reset on close:", err)
 	}
 	for client, wantKept := range clients {
 		_ = client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
@@ -279,6 +281,10 @@ func TestAutoRedirectCloseKeepsRedirectRoutesOfKeptFlows(t *testing.T) {
 	r.redirectOwnedRules.rules = []*netlink.Rule{{Priority: redirectRouteRulePriority, Table: r.redirectRouteTableIndex, Family: unix.AF_INET}}
 	r.KeepLocalConnections(func() {})
 	t.Cleanup(func() { r.KeepLocalConnections(nil) })
+	r.OnRedirectReset(func() { t.Fatal("retained local flow reported as reset") })
+	if err := r.redirectServer.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.cleanupRedirectRoutes(); err != nil || len(r.redirectOwnedRules.rules) != 1 {
 		t.Fatalf("close removed the redirect routes of kept flows: err=%v rules=%d", err, len(r.redirectOwnedRules.rules))
 	}
@@ -291,6 +297,7 @@ func TestRedirectServerCloseWithoutKeptFlowsReleasesAtOnce(t *testing.T) {
 	}
 	released := false
 	server := &RedirectServer{listener: listener, connections: make(map[*net.TCPConn]struct{}), keepLocal: func() { released = true }}
+	server.onReset = func() { t.Fatal("an empty listener reset no sessions") }
 	if err := server.Close(); err != nil || !released {
 		t.Fatal("flows that all ended before Close left the release pending:", err)
 	}

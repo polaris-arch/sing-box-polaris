@@ -287,11 +287,12 @@ func TestUDPNatReplacesClosedSocketAndRejectsLateReply(t *testing.T) {
 	if err := replacement.WritePacket(buf.New(), destination); err != nil || nextWriter.writes != 1 {
 		t.Fatalf("closing the old session affected its replacement: %v, writes %d", err, nextWriter.writes)
 	}
-	nat.resetUDPClients(udpClients{destination.Addr: true})
-	if replacement.isClosed() {
+	if nat.resetUDPClients(udpClients{destination.Addr: true}) != 0 || replacement.isClosed() {
 		t.Fatal("resetting a different client closed this session")
 	}
-	nat.resetUDPClients(udpClients{source.Addr: true})
+	if nat.resetUDPClients(udpClients{source.Addr: true}) != 1 {
+		t.Fatal("NAT session reset was not reported")
+	}
 	if err := replacement.WritePacket(buf.New(), destination); !errors.Is(err, os.ErrClosed) || nextWriter.writes != 1 {
 		t.Fatalf("late reply after client stopped using tun: %v, writes %d", err, nextWriter.writes)
 	}
@@ -534,7 +535,9 @@ func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
 					t.Fatalf("unexpected initial mapping: %v", forwarded)
 				}
 				reply(peer, 'a', 'A')
-				(&Go{dispatcher: d}).resetUDPClients(udpClients{client.Addr(): true})
+				if (&Go{dispatcher: d}).resetUDPClients(udpClients{client.Addr(): true}) == 0 {
+					t.Fatal("forwarded session reset was not reported")
+				}
 				// An unconsumed return goes to the endpoint's local stack. A late
 				// reply there can create a host flow before the client sends again.
 				unrelated := netip.AddrPortFrom(peer.Addr(), peer.Port()+1)

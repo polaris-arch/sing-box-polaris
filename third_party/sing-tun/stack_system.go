@@ -119,11 +119,12 @@ func NewSystem(options StackOptions) (Stack, error) {
 	return stack, nil
 }
 
-func (s *System) resetUDPClients(clients udpClients) {
+func (s *System) resetUDPClients(clients udpClients) int {
+	reset := 0
 	if s.udpNat != nil {
-		s.udpNat.resetUDPClients(clients)
+		reset = s.udpNat.resetUDPClients(clients)
 	}
-	s.dispatcher.resetUDPClients(clients)
+	return reset + s.dispatcher.resetUDPClients(clients)
 }
 
 func (s *System) ResetNetwork() {

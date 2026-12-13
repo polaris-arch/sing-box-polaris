@@ -384,13 +384,14 @@ func (s *Go) ReleaseSelector(protocol uint8, address netip.AddrPort) {
 	s.directory.access.Unlock()
 }
 
-func (s *Go) resetUDPClients(clients udpClients) {
+func (s *Go) resetUDPClients(clients udpClients) int {
 	s.access.Lock()
 	defer s.access.Unlock()
+	reset := 0
 	for _, nat := range s.udpNats {
-		nat.resetUDPClients(clients)
+		reset += nat.resetUDPClients(clients)
 	}
-	s.dispatcher.resetUDPClients(clients)
+	return reset + s.dispatcher.resetUDPClients(clients)
 }
 
 func (s *Go) ResetNetwork() {

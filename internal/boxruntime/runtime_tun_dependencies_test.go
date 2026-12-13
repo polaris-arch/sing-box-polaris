@@ -24,6 +24,21 @@ func tunDependencyFixtureNode(t *testing.T, ctx context.Context, options option.
 	return configs["inbound:tun"].node
 }
 
+func TestRuntimeTunRollbackReportsLateReset(t *testing.T) {
+	var reset bool
+	operation := RuntimeConfigOperation{
+		Errors:          []RuntimePlanError{{Code: "TUN_RESTORATION_INCOMPLETE"}},
+		tunSessionReset: func() bool { return reset },
+	}
+	first := cloneRuntimeOperation(operation)
+	reset = true
+	last := cloneRuntimeOperation(operation)
+	if len(first.Errors) != 1 || len(last.Errors) != 2 || last.Errors[0].Code != "TUN_RESTORATION_INCOMPLETE" ||
+		last.Errors[1].Code != "TUN_SESSIONS_RESET" || len(cloneRuntimeOperation(last).Errors) != 2 {
+		t.Fatal("rollback receipt lost or duplicated a reset", first.Errors, last.Errors)
+	}
+}
+
 func TestRuntimeTunDoesNotCaptureDefaultResolverOrProxyConfiguration(t *testing.T) {
 	options := option.Options{Inbounds: []option.Inbound{{Type: C.TypeTun, Tag: "tun", Options: &option.TunInboundOptions{}}}, Outbounds: []option.Outbound{{Type: C.TypeDirect, Tag: "direct", Options: &option.DirectOutboundOptions{}}}}
 	before := tunDependencyFixtureNode(t, context.Background(), options)
