@@ -144,6 +144,7 @@ func (s *System) Start() error {
 	if err != nil {
 		return err
 	}
+	s.dispatcher.startIdleSweep()
 	go s.tunLoop()
 	return nil
 }

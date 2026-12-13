@@ -132,6 +132,7 @@ func (t *GVisor) Start() error {
 	t.icmpForwarder = icmpForwarder
 	t.stack = ipStack
 	t.endpoint = linkEndpoint
+	t.dispatcher.startIdleSweep()
 	return nil
 }
 

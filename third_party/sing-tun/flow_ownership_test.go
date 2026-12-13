@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -160,6 +161,50 @@ func TestAcceptCacheDeliverySurvivesRemoval(t *testing.T) {
 		f.retire(); d.Close(); assertStillOwned(t,f)
 		if p.verdict.Ownership==nil { t.Fatal("cache hit lost admission") }
 		p.verdict.Release(); waitOwnership(t,f.closed)
+	}
+}
+
+func TestIdleSweepReleasesAcceptedUDP(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		refresh bool
+	}{
+		{name: "idle"},
+		{name: "recent_packet", refresh: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newOwnershipFixture()
+				d := NewForwardDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+					return FlowVerdict{Action: ActionAccept, Ownership: f.flow()}
+				}}, &ownershipWriteback{}, logger.NOP(), UDPNatOptions{Timeout: 2 * time.Second}, time.Minute)
+				defer d.Close()
+				s := d.NewStage(nil)
+				d.startIdleSweep()
+				raw, _ := ownershipPacket(uint8(header.UDPProtocolNumber))
+				s.Dispatch(raw)
+				if test.refresh {
+					for range int(flowSweepInterval/time.Second) - 1 {
+						time.Sleep(time.Second)
+						s.Dispatch(raw)
+					}
+				}
+				f.retire()
+				assertStillOwned(t, f)
+				if test.refresh {
+					time.Sleep(time.Second)
+					synctest.Wait()
+					assertStillOwned(t, f)
+				}
+				time.Sleep(flowSweepInterval + time.Second)
+				synctest.Wait()
+				select {
+				case <-f.closed:
+				default:
+					t.Fatal("idle accepted UDP verdict still owns the retired graph")
+				}
+			})
+		})
 	}
 }
 

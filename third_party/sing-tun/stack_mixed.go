@@ -57,6 +57,7 @@ func (m *Mixed) Start() error {
 	m.udpForwarder = udpForwarder
 	m.stack = ipStack
 	m.endpoint = endpoint
+	m.dispatcher.startIdleSweep()
 	go m.tunLoop()
 	go m.packetLoop()
 	return nil

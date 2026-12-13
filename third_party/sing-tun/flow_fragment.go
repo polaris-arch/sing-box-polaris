@@ -176,7 +176,7 @@ func (r *portReturn) expireFragments() {
 		case <-ticker.C:
 			now := r.dispatcher.now()
 			r.fragments.expire(now)
-			r.dispatcher.sweepIdle(now)
+			r.dispatcher.sweepIdle(now, 0)
 		case <-r.fragmentStop: return
 		}
 	}

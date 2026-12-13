@@ -164,6 +164,7 @@ type ForwardDispatcher struct {
 	returnsAccess   sync.Mutex
 	stagesAccess    sync.Mutex
 	stages          []*ForwardStage
+	idleSweepStop   chan struct{}
 	stageCount      atomic.Int32
 	resetGeneration atomic.Uint32
 }
@@ -239,9 +240,39 @@ func (d *ForwardDispatcher) now() int64 {
 	return int64(time.Since(d.epoch))
 }
 
+// The non-Go stacks can block in packet reads indefinitely. Sweep their
+// cached verdicts without taking over the packet write queues.
+func (d *ForwardDispatcher) startIdleSweep() {
+	if d == nil {
+		return
+	}
+	d.stagesAccess.Lock()
+	defer d.stagesAccess.Unlock()
+	if d.closed.Load() {
+		return
+	}
+	stop := make(chan struct{})
+	d.idleSweepStop = stop
+	go func() {
+		ticker := time.NewTicker(flowSweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				d.sweepIdle(d.now(), flowSweepInterval)
+			}
+		}
+	}()
+}
+
 func (d *ForwardDispatcher) Close() {
 	if d == nil || !d.closed.CompareAndSwap(false, true) { return }
 	d.stagesAccess.Lock()
+	if d.idleSweepStop != nil {
+		close(d.idleSweepStop)
+	}
 	stages := slices.Clone(d.stages)
 	d.stagesAccess.Unlock()
 	for _, stage := range stages {
@@ -884,7 +915,7 @@ func (s *ForwardStage) Flush() {
 	s.ports = nil // No reusable empty raw-NAT entries survive retirement.
 	writeback := s.writebackBatch
 	s.writebackBatch = nil
-	if now-s.lastSweep >= int64(flowSweepInterval) { s.lastSweep = now; s.sweep(now) }
+	if now-s.lastSweep >= int64(flowSweepInterval) { s.sweep(now) }
 	s.access.Unlock()
 	s.drainRetired()
 	for _, staged := range queued {
@@ -905,11 +936,12 @@ func (s *ForwardStage) sweepDue() (time.Duration, bool) {
 	}
 	s.access.Lock()
 	count := len(s.table)
+	lastSweep := s.lastSweep
 	s.access.Unlock()
 	if count == 0 {
 		return 0, false
 	}
-	return max(time.Duration(s.lastSweep+int64(flowSweepInterval)-s.dispatcher.now()), 0), true
+	return max(time.Duration(lastSweep+int64(flowSweepInterval)-s.dispatcher.now()), 0), true
 }
 
 func entryExpired(entry *flowEntry, now int64) bool {
@@ -1000,6 +1032,7 @@ func (s *ForwardStage) evictEntries(now int64) {
 }
 
 func (s *ForwardStage) sweep(now int64) {
+	s.lastSweep = max(s.lastSweep, now)
 	visited := 0
 	for key, entry := range s.table {
 		if entry.action == ActionFlow && entry.flow.closed.Load() {
@@ -1185,12 +1218,16 @@ func (r *portReturn) returnICMPError(parsed *forwardPacket) *forwardUse {
 	return use
 }
 
-func (d *ForwardDispatcher) sweepIdle(now int64) {
+func (d *ForwardDispatcher) sweepIdle(now int64, interval time.Duration) {
 	d.stagesAccess.Lock()
 	stages := slices.Clone(d.stages)
 	d.stagesAccess.Unlock()
 	for _, stage := range stages {
 		stage.access.Lock()
+		if d.closed.Load() || len(stage.table) == 0 || now-stage.lastSweep < int64(interval) {
+			stage.access.Unlock()
+			continue
+		}
 		stage.sweep(now)
 		stage.access.Unlock()
 		stage.drainRetired()
