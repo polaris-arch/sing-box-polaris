@@ -16,6 +16,7 @@ type RuntimeSetTransaction struct {
 	next              []*Inbound
 	attempted         []*Inbound
 	routesOnly        bool
+	queueOwner        *runtimeTunPhysical
 	closedRedirect    bool
 	staged            bool
 	stageComplete     bool
@@ -52,6 +53,13 @@ func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
 			return errors.New("TUN with external resolved DNS can change only routing in place")
 		}
 		t.staged, t.routesOnly = true, true
+		// Dropping old conntrack marks can send the first packet back to
+		// the same queue. Arm its reader before closing flow admission.
+		if p := t.previous[0].activeRuntimePhysical(); p != nil && p.firstPublication != nil {
+			wait := make(chan struct{})
+			p.queueReady.Store(&wait)
+			t.queueOwner = p
+		}
 		var err error
 		t.closedRedirect, err = t.next[0].runtimeTakeRoutes(ctx, t.previous[0])
 		if err != nil {
@@ -116,6 +124,11 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 	}
 	t.compensated = true
 	if t.routesOnly {
+		if t.queueOwner != nil {
+			// A failed rollback must not strand the reader. The admission
+			// gate stays closed unless publication actually succeeds.
+			defer t.queueOwner.resumeQueue()
+		}
 		previous := t.previous[0]
 		_, t.compensationError = previous.runtimeTakeRoutes(ctx, t.next[0])
 		if t.compensationError != nil {

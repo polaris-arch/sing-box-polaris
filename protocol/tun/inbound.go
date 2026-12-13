@@ -506,7 +506,8 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			}
 			if t.runtimePhysical != nil && tunOptions.AutoRoute {
 				t.runtimePhysical.firstPublication = make(chan struct{})
-				t.tunOptions.AutoRedirectReady = t.runtimePhysical.firstPublication
+				t.runtimePhysical.queueReady.Store(&t.runtimePhysical.firstPublication)
+				t.tunOptions.AutoRedirectReady = &t.runtimePhysical.queueReady
 			}
 		}
 		t.logger.Trace("creating stack")

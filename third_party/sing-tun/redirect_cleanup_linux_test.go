@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,10 +22,11 @@ import (
 
 func TestNFQueueFirstPacketWaitsForPublicationOrRollback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for _, publish := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		h := &nfqueueHandler{ctx: ctx, cancel: cancel, ready: new(atomic.Pointer[chan struct{}])}
+		for _, publish := range []bool{true, true, false} {
 			ready := make(chan struct{})
-			ctx, cancel := context.WithCancel(t.Context())
-			h := &nfqueueHandler{ctx: ctx, cancel: cancel, ready: ready}
+			h.ready.Store(&ready)
 			done := make(chan int, 1)
 			go func() { done <- h.handlePacket(nfqueue.Attribute{}) }()
 			synctest.Wait()
@@ -32,13 +34,14 @@ func TestNFQueueFirstPacketWaitsForPublicationOrRollback(t *testing.T) {
 				t.Fatal("reader advanced before publication")
 			}
 			if publish {
-				close(ready)
-				if <-done != 0 || h.ready != nil {
+				close(*h.ready.Swap(nil))
+				if <-done != 0 {
 					t.Fatal("reader did not resume after publication")
 				}
+				continue
 			}
 			h.Close()
-			if !publish && <-done != 1 {
+			if <-done != 1 {
 				t.Fatal("reader did not exit on rollback")
 			}
 		}

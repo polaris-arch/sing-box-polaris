@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -99,7 +100,7 @@ type Options struct {
 	AutoRedirectOutputMark                uint32
 	AutoRedirectResetMark                 uint32
 	AutoRedirectNFQueue                   uint16
-	AutoRedirectReady                     <-chan struct{} `json:"-"`
+	AutoRedirectReady                     *atomic.Pointer[chan struct{}] `json:"-"`
 	ExcludeMPTCP                          bool
 	Inet4LoopbackAddress                  []netip.Addr
 	Inet6LoopbackAddress                  []netip.Addr

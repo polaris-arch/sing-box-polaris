@@ -29,6 +29,7 @@ type (
 		release          func() bool
 		gate             atomic.Bool
 		firstPublication chan struct{}
+		queueReady       atomic.Pointer[chan struct{}]
 		once             sync.Once
 		done             chan struct{}
 		err              error
@@ -417,7 +418,7 @@ func (t *Inbound) runtimeTakeRoutes(ctx context.Context, from *Inbound) (bool, e
 			return false, ctx.Err()
 		}
 	}
-	var closedRedirect bool
+	var closedRedirect atomic.Bool
 	err := t.runtime.runPhysical(ctx, false, func() error {
 		from.runtime.mu.Lock()
 		p := from.runtime.physical
@@ -448,10 +449,10 @@ func (t *Inbound) runtimeTakeRoutes(ctx context.Context, from *Inbound) (bool, e
 		t.runtime.mu.Unlock()
 		redirect := p.inbound.autoRedirect
 		err = p.inbound.applyRuntimeRoutes(t, p.scope)
-		closedRedirect = redirect != nil && p.inbound.autoRedirect != redirect
+		closedRedirect.Store(redirect != nil && p.inbound.autoRedirect != redirect)
 		return err
 	})
-	return closedRedirect, err
+	return closedRedirect.Load(), err
 }
 
 // RuntimeShutdownPhysical stops the physical TUN before the graph drains at
@@ -534,13 +535,13 @@ func (p *RuntimeTunPublication) Publish() {
 	}
 	for _, physical := range p.physical {
 		physical.gate.Store(true)
-		if ready := physical.firstPublication; ready != nil {
-			select {
-			case <-ready: // A route-only handoff reuses the running device.
-			default:
-				close(ready)
-			}
-		}
+		physical.resumeQueue()
+	}
+}
+
+func (p *runtimeTunPhysical) resumeQueue() {
+	if ready := p.queueReady.Swap(nil); ready != nil {
+		close(*ready)
 	}
 }
 

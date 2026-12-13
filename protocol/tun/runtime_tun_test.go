@@ -145,6 +145,7 @@ func TestRuntimeTunFirstPacketWaitsForPublicationOrClose(t *testing.T) {
 		destination := netip.MustParseAddrPort("172.19.0.2:53")
 		owner := runtimeTunFixture(func(p *runtimeTunPhysical) error {
 			p.firstPublication = make(chan struct{})
+			p.queueReady.Store(&p.firstPublication)
 			p.inbound = &Inbound{ctx: p.scope.Context(), runtimePhysical: p, dnsHijackAddress: []netip.Addr{destination.Addr()}}
 			return nil
 		})
@@ -1203,8 +1204,8 @@ func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
 }
 
 func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
-	for _, fail := range []string{"", "rules", "routes"} {
-		t.Run(map[string]string{"": "replaced", "rules": "failed rules", "routes": "failed routes"}[fail], func(t *testing.T) {
+	for _, fail := range []string{"", "rules", "routes", "rollback"} {
+		t.Run(map[string]string{"": "replaced", "rules": "failed rules", "routes": "failed routes", "rollback": "failed compensation"}[fail], func(t *testing.T) {
 			taken, _ := runtimeTunNATHoldFixture(t)
 			current, device, platform, newOwner := runtimeTunRouteOwners(t)
 			physical := current.activeRuntimePhysical()
@@ -1221,12 +1222,33 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			// Both full owners use the nftables backend.
 			replacer := &runtimeTunReplacerFixture{AutoRedirect: physical.inbound.autoRedirect, fail: fail}
 			physical.inbound.autoRedirect = replacer
+			physical.firstPublication = make(chan struct{})
+			close(physical.firstPublication)
 			physical.inbound.usePlatformAutoRedirect, full.usePlatformAutoRedirect = false, false
 			next, _ := newOwner(true)
 			next.usePlatformAutoRedirect = false
 			next.tunOptions.ExcludeMACAddress = []net.HardwareAddr{{2, 0, 0, 0, 0, 0x0a}}
 			transaction = NewRuntimeSetTransaction([]*Inbound{full}, []*Inbound{next})
 			err = transaction.Stage(context.Background())
+			wait := physical.queueReady.Load()
+			if wait == nil {
+				t.Fatal("reclassified flow would reach an unpublished graph")
+			}
+			if fail == "rollback" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				replacer.fail = "rules"
+				if transaction.Compensate(context.Background()) == nil || physical.gate.Load() {
+					t.Fatal("failed compensation admitted new flows")
+				}
+				select {
+				case <-*wait:
+				default:
+					t.Fatal("failed compensation stranded the reader")
+				}
+				return
+			}
 			if fail != "" {
 				if err == nil {
 					t.Fatal("expected rule replacement failure")
@@ -1254,6 +1276,21 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			// replaced before failed routes are those compensation leaves.
 			if len(replacer.previous) != 1 || len(replacer.previous[0].ExcludeMACAddress) != map[string]int{"routes": 1}[fail] {
 				t.Fatalf("resets compared with %d previous options, excluded %v", len(replacer.previous), replacer.previous)
+			}
+			if fail == "" {
+				publication, err = transaction.PreparePublication()
+				if err != nil {
+					t.Fatal(err)
+				}
+				publication.Publish()
+				select {
+				case <-*wait:
+				default:
+					t.Fatal("publication did not resume the queue")
+				}
+			}
+			if physical.queueReady.Load() != nil {
+				t.Fatal("queue still waiting after publication or compensation")
 			}
 		})
 	}
