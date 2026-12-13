@@ -181,7 +181,16 @@ func (r *RuntimeRouter) RoutePacketConnection(ctx context.Context, conn N.Packet
 }
 
 func (r *RuntimeRouter) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
-	lease, err := r.admission.Acquire()
+	var lease adapter.RuntimeLease
+	var changed <-chan struct{}
+	var err error
+	if store, ok := r.admission.(interface {
+		AcquireWithChanges() (adapter.RuntimeLease, <-chan struct{}, error)
+	}); ok && metadata.Network == N.NetworkUDP {
+		lease, changed, err = store.AcquireWithChanges()
+	} else {
+		lease, err = r.admission.Acquire()
+	}
 	if err != nil {
 		return adapter.PreMatchResult{Action: adapter.PreMatchDrop}
 	}
@@ -197,6 +206,7 @@ func (r *RuntimeRouter) PreMatch(metadata adapter.InboundContext, firstPacket []
 	}
 	result := leaf.PreMatchContext(adapter.ContextWithRuntimeLease(context.Background(), lease), metadata, firstPacket)
 	result.Ownership = lease
+	result.ViewChanged = changed
 	return result
 }
 

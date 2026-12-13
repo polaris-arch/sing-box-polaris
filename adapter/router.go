@@ -43,6 +43,7 @@ const (
 type PreMatchResult struct {
 	// Ownership is moved into the verdict, including ordinary accept fallback.
 	Ownership   RuntimeLease
+	ViewChanged <-chan struct{}
 	Action      PreMatchAction
 	Outbound    Outbound
 	Destination netip.AddrPort
@@ -80,9 +81,9 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 		}
 		return verdict
 	case PreMatchReject:
-		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionReject}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionReject, ViewChanged: result.ViewChanged}
 	case PreMatchDrop:
-		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionDrop}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionDrop, ViewChanged: result.ViewChanged}
 	case PreMatchBypass:
 		port, isPort := result.Outbound.(tun.Port)
 		if !isPort {

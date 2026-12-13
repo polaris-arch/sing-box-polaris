@@ -207,9 +207,28 @@ func TestCreateFlowFallbackRetainsCaller(t *testing.T) {
 }
 
 func TestDecisionOnlyCacheHasNoGraphRetention(t *testing.T) {
-	for _,action:=range []FlowAction{ActionDrop,ActionReject} {
-		f:=newOwnershipFixture(); d,s:=ownershipDispatcher(&ownershipHandler{judge:func()FlowVerdict{return FlowVerdict{Action:action,Ownership:f.flow()}}},&ownershipWriteback{});t.Cleanup(d.Close)
-		raw,p:=ownershipPacket(uint8(header.UDPProtocolNumber));s.DispatchParsed(raw,ForwardFrameMeta{},&p);p.verdict.Release();f.retire();waitOwnership(t,f.closed)
+	for _, action := range []FlowAction{ActionDrop, ActionReject} {
+		f := newOwnershipFixture()
+		changed := make(chan struct{})
+		calls := 0
+		d, s := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+			calls++
+			if calls == 1 {
+				return FlowVerdict{Action: action, Ownership: f.flow(), ViewChanged: changed}
+			}
+			return FlowVerdict{Action: ActionAccept}
+		}}, &ownershipWriteback{})
+		t.Cleanup(d.Close)
+		raw, _ := ownershipPacket(uint8(header.UDPProtocolNumber))
+		if !s.Dispatch(raw) || !s.Dispatch(raw) || calls != 1 {
+			t.Fatalf("decision %d was not cached", action)
+		}
+		f.retire()
+		waitOwnership(t, f.closed)
+		close(changed)
+		if s.Dispatch(raw) || calls != 2 {
+			t.Fatalf("decision %d survived publication", action)
+		}
 	}
 }
 

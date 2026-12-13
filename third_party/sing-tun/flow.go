@@ -8,6 +8,7 @@ import (
 
 type FlowVerdict struct {
 	Ownership    FlowOwnership
+	ViewChanged  <-chan struct{} // invalidates cached rejects and drops without retaining the view
 	Action       FlowAction
 	Port         Port
 	Destination  netip.AddrPort

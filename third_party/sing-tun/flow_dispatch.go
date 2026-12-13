@@ -397,7 +397,8 @@ func (s *ForwardStage) judgeAndInstall(key flowKey, packet *forwardPacket, raw [
 	if action == ActionFlow && result == createFlowExhausted { action = ActionReject }
 	switch action {
 	case ActionReject, ActionDrop:
-		s.installSimple(key, action, packet.protocol, now)
+		entry := s.installSimple(key, action, packet.protocol, now)
+		entry.verdict.ViewChanged = verdict.ViewChanged
 	case ActionHijackDNS:
 		if packet.protocol == uint8(header.UDPProtocolNumber) { packet.verdict = verdict.Take() } else { s.installAccept(key, packet, &verdict, now) }
 	default: s.installAccept(key, packet, &verdict, now)
@@ -912,6 +913,13 @@ func (s *ForwardStage) sweepDue() (time.Duration, bool) {
 }
 
 func entryExpired(entry *flowEntry, now int64) bool {
+	if entry.verdict.ViewChanged != nil {
+		select {
+		case <-entry.verdict.ViewChanged:
+			return true
+		default:
+		}
+	}
 	if now <= entry.deadline {
 		return false
 	}
