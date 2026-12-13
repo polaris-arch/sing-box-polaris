@@ -6,10 +6,14 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/contrab/freelru"
+	"github.com/sagernet/sing/contrab/maphash"
 
+	"github.com/florianl/go-nfqueue/v2"
 	"github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -57,6 +61,54 @@ func TestRedirectReclassifiedNeighbors(t *testing.T) {
 		if got := addresses(left); got != test.wantLeft {
 			t.Errorf("%s: left %s, want %s", test.name, got, test.wantLeft)
 		}
+	}
+}
+
+func TestRedirectReclassifiedUDPWithoutNeighbor(t *testing.T) {
+	queue := &nfqueueHandler{
+		udpSources: common.Must1(freelru.New[netip.Addr, queuedUDPSource](16, maphash.NewHasher[netip.Addr]().Hash32, false)),
+	}
+	mac := []byte{2, 0, 0, 0, 0, 0x0a}
+	other := []byte{2, 0, 0, 0, 0, 0x0b}
+	lan, otherLink := uint32(3), uint32(4)
+	prerouting, localOut := uint8(unix.NF_INET_PRE_ROUTING), uint8(unix.NF_INET_LOCAL_OUT)
+	ingress := nfqueue.Attribute{Hook: &prerouting, InDev: &lan, HwAddr: &mac}
+	observe := func(source string, attr nfqueue.Attribute, protocol uint8, action FlowAction) {
+		queue.rememberUDPSource(attr, preMatchPacket{
+			protocol: protocol,
+			source:   netip.AddrPortFrom(netip.MustParseAddr(source), 45000),
+		}, action)
+	}
+	for _, source := range []string{"10.10.0.10", "2001:db8:1::10", "10.10.0.11", "10.10.0.12", "10.10.0.15", "10.10.0.16", "10.10.0.1", "203.0.113.10"} {
+		observe(source, ingress, unix.IPPROTO_UDP, ActionFlow)
+	}
+	observe("10.10.0.12", nfqueue.Attribute{Hook: &prerouting, InDev: &lan, HwAddr: &other}, unix.IPPROTO_UDP, ActionFlow)
+	observe("10.10.0.15", nfqueue.Attribute{Hook: &prerouting, InDev: &otherLink, HwAddr: &mac}, unix.IPPROTO_UDP, ActionFlow)
+	observe("10.10.0.13", nfqueue.Attribute{Hook: &localOut, InDev: &lan, HwAddr: &mac}, unix.IPPROTO_UDP, ActionFlow)
+	observe("10.10.0.14", ingress, unix.IPPROTO_UDP, ActionBypass)
+	observe("10.10.0.17", ingress, unix.IPPROTO_TCP, ActionFlow)
+	observe("10.10.0.18", nfqueue.Attribute{Hook: &prerouting, InDev: &lan}, unix.IPPROTO_UDP, ActionFlow)
+	observe("10.10.0.19", nfqueue.Attribute{Hook: &prerouting, InDev: &lan, HwAddr: &other}, unix.IPPROTO_UDP, ActionFlow)
+	expired := netip.MustParseAddr("10.10.0.16")
+	source, _ := queue.udpSources.Peek(expired)
+	queue.udpSources.AddWithLifetime(expired, source, -time.Second)
+
+	neighbors := []netlink.Neigh{{LinkIndex: int(lan), HardwareAddr: other, IP: net.ParseIP("10.10.0.11")}}
+	links := map[int]string{int(lan): "lan0", int(otherLink): "lan1"}
+	addresses := []netlink.Addr{
+		{LinkIndex: int(lan), IPNet: common.Must1(netlink.ParseIPNet("10.10.0.1/24"))},
+		{LinkIndex: int(lan), IPNet: common.Must1(netlink.ParseIPNet("2001:db8:1::1/64"))},
+	}
+	clients := make(udpClients)
+	next := &Options{ExcludeMACAddress: []net.HardwareAddr{mac}}
+	queue.addDepartingUDPClients(clients, neighbors, links, addresses, &Options{}, next)
+	if len(clients) != 2 || !clients[netip.MustParseAddr("10.10.0.10")] || !clients[netip.MustParseAddr("2001:db8:1::10")] {
+		t.Fatalf("only the two unlearned on-link sources should reset: %v", clients)
+	}
+	clear(clients)
+	queue.addDepartingUDPClients(clients, neighbors, links, addresses, next, &Options{})
+	if len(clients) != 0 {
+		t.Fatalf("returning clients have no departing mapping to reset: %v", clients)
 	}
 }
 

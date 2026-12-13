@@ -26,6 +26,8 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
+	"github.com/sagernet/sing/contrab/freelru"
+	"github.com/sagernet/sing/contrab/maphash"
 
 	googlenft "github.com/google/nftables"
 	"golang.org/x/sys/unix"
@@ -392,12 +394,12 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 		var neighbors []netlink.Neigh
 		linkNames := make(map[int]string)
 		for _, link := range links {
-			linkNames[link.Attrs().Index] = link.Attrs().Name
 			// Only Ethernet devices carry the source MAC the rules match: the
 			// tun and loopback devices are left out.
 			if link.Attrs().EncapType != "ether" {
 				continue
 			}
+			linkNames[link.Attrs().Index] = link.Attrs().Name
 			linkNeighbors, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_ALL)
 			if err != nil {
 				return E.Cause(err, "list neighbors")
@@ -405,28 +407,44 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 			neighbors = append(neighbors, linkNeighbors...)
 		}
 		joined, left := reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
-		if len(joined)+len(left) == 0 {
-			if r.useNFTables {
-				if err = r.nftablesReclassify(neighbors, linkNames, nil, nil, nil); err != nil {
-					return E.Cause(err, "write reclassified neighbors")
-				}
+		// A live userspace mapping can outlast its conntrack entry and can
+		// belong to a LAN source whose reply has never needed a neighbor lookup.
+		r.closeAccess.Lock()
+		queue := r.nfqueueHandler
+		r.closeAccess.Unlock()
+		owner, tracksUDP := stack.(interface{ resetUDPClients(udpClients) })
+		hasSources := tracksUDP && previous != nil && queue != nil && queue.udpSources != nil && queue.udpSources.Len() != 0
+		changedNeighbors := len(joined)+len(left) != 0
+		var addresses []netlink.Addr
+		if changedNeighbors || hasSources {
+			addresses, err = netlink.AddrList(nil, netlink.FAMILY_ALL)
+			if err != nil {
+				err = E.Cause(err, "list local addresses")
 			}
-			return nil
 		}
-		// A live userspace mapping can outlast its conntrack entry. Match
-		// its own source against the departing neighbors before filtering
-		// kernel flows, which may also include replies from neighboring servers.
-		if owner, ok := stack.(interface{ resetUDPClients(udpClients) }); ok && len(left) != 0 {
+		if tracksUDP {
 			clients := make(udpClients, len(left))
 			for _, neighbor := range left {
 				addr, _ := netip.AddrFromSlice(neighbor.IP)
 				clients[addr.Unmap()] = true
 			}
-			owner.resetUDPClients(clients)
+			if hasSources && err == nil {
+				queue.addDepartingUDPClients(clients, neighbors, linkNames, addresses, previous, r.tunOptions)
+			}
+			if len(clients) != 0 {
+				owner.resetUDPClients(clients)
+			}
 		}
-		addresses, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
+		if !changedNeighbors {
+			if r.useNFTables {
+				if setErr := r.nftablesReclassify(neighbors, linkNames, nil, nil, nil); setErr != nil {
+					return E.Errors(err, E.Cause(setErr, "write reclassified neighbors"))
+				}
+			}
+			return err
+		}
 		if err != nil {
-			return E.Cause(err, "list local addresses")
+			return err
 		}
 		var local []net.IP
 		for _, address := range addresses {
@@ -462,6 +480,39 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 	})
 	if err != nil {
 		r.logger.Warn("reset flows of reclassified neighbors: ", err)
+	}
+}
+
+// Supplement userspace UDP resets only. An observed packet does not install
+// a neighbor or authorize deleting other kernel flows to that address.
+func (h *nfqueueHandler) addDepartingUDPClients(clients udpClients, neighbors []netlink.Neigh, linkNames map[int]string, addresses []netlink.Addr, previous, next *Options) {
+	known := make(map[netip.Addr]bool, len(neighbors)+len(addresses))
+	for _, neighbor := range neighbors {
+		if len(neighbor.HardwareAddr) != 0 {
+			addr, _ := netip.AddrFromSlice(neighbor.IP)
+			known[addr.Unmap()] = true
+		}
+	}
+	for _, address := range addresses {
+		addr, _ := netip.AddrFromSlice(address.IP)
+		known[addr.Unmap()] = true
+	}
+	for _, addr := range h.udpSources.Keys() {
+		if known[addr] {
+			continue
+		}
+		source, found := h.udpSources.Peek(addr)
+		link := linkNames[source.linkIndex]
+		if !found || link == "" || !redirects(previous, link, source.mac[:]) || redirects(next, link, source.mac[:]) {
+			continue
+		}
+		// An upstream router's MAC can also appear on queued packets. Their
+		// remote source addresses do not belong to the receiving link.
+		if slices.ContainsFunc(addresses, func(it netlink.Addr) bool {
+			return it.LinkIndex == source.linkIndex && it.Contains(addr.AsSlice())
+		}) {
+			clients[addr] = true
+		}
 	}
 }
 
@@ -744,6 +795,10 @@ func (r *autoRedirect) startNFQueue(addresses routeAddresses) error {
 		// A queue verdict leaves the whole iptables mangle hook, while nftables base chains
 		// continue on NF_ACCEPT.
 		repeatOnAccept: !r.useNFTables,
+	}
+	if r.useNFTables && r.tunOptions.AutoRedirectMarkMode {
+		handler.udpSources = common.Must1(freelru.New[netip.Addr, queuedUDPSource](4096, maphash.NewHasher[netip.Addr]().Hash32, false))
+		handler.udpSources.SetLifetime(defaultUDPTimeout)
 	}
 	if !r.useNFTables {
 		if r.tunOptions.DNSModeOrDefault() == DNSModeHijack {

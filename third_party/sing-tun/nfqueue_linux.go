@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
+	"github.com/sagernet/sing/contrab/freelru"
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/mdlayher/netlink"
@@ -104,6 +105,12 @@ type nfqueueHandler struct {
 	repeatOnAccept  bool
 	ready           <-chan struct{}
 	closed          atomic.Bool
+	udpSources      *freelru.Cache[netip.Addr, queuedUDPSource]
+}
+
+type queuedUDPSource struct {
+	linkIndex int
+	mac       [header.EthernetAddressSize]byte
 }
 
 type queuedPacket struct {
@@ -367,8 +374,34 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 		judgeDestination,
 		packet.firstPacket,
 	)
-	h.applyVerdict(queued, packet, verdict.ClassifyAndRelease())
+	action := verdict.ClassifyAndRelease()
+	h.rememberUDPSource(attr, packet, action)
+	h.applyVerdict(queued, packet, action)
 	return 0
+}
+
+// The nftables prerouting queue skips conntrack replies and packets already
+// on the TUN path. Keep the source evidence across same-owner rule replacement.
+func (h *nfqueueHandler) rememberUDPSource(attr nfqueue.Attribute, packet preMatchPacket, action FlowAction) {
+	if h.udpSources == nil || packet.protocol != unix.IPPROTO_UDP ||
+		attr.Hook == nil || *attr.Hook != unix.NF_INET_PRE_ROUTING || attr.InDev == nil || *attr.InDev == 0 ||
+		attr.HwAddr == nil || len(*attr.HwAddr) != header.EthernetAddressSize {
+		return
+	}
+	if action != ActionAccept && action != ActionFlow && action != ActionHijackDNS {
+		return
+	}
+	addr := packet.source.Addr().Unmap()
+	if !addr.IsGlobalUnicast() && !addr.IsLinkLocalUnicast() {
+		return
+	}
+	source := queuedUDPSource{linkIndex: int(*attr.InDev), mac: [header.EthernetAddressSize]byte(*attr.HwAddr)}
+	if previous, found := h.udpSources.Peek(addr); found && previous != source {
+		// An address observed on different links or MACs cannot identify a
+		// single client for the stack's address-based reset.
+		source = queuedUDPSource{}
+	}
+	h.udpSources.Add(addr, source)
 }
 
 func (h *nfqueueHandler) applyVerdict(queued queuedPacket, packet preMatchPacket, action FlowAction) {
