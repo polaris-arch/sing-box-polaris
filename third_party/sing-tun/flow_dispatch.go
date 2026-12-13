@@ -1288,7 +1288,7 @@ func (r *portReturn) unmatchedReturn(parsed *forwardPacket) returnDecision {
 		return returnPass
 	}
 	// The endpoint may have rebound this address after the NAT reservation ended.
-	if stack, ok := portCapability[*Go](r.nat.port); ok && stack.HasEndpoint(parsed.protocol, parsed.destination, parsed.source) {
+	if PortHasEndpoint(r.nat.port, parsed.protocol, parsed.destination, parsed.source) {
 		return returnPass
 	}
 	return returnDrop

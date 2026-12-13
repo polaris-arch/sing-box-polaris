@@ -126,6 +126,14 @@ type PortWithUpstream interface {
 	UpstreamPort() any
 }
 
+// PortHasEndpoint reports whether a local socket owns the return tuple.
+func PortHasEndpoint(port Port, protocol uint8, local, remote netip.AddrPort) bool {
+	stack, ok := portCapability[interface {
+		HasEndpoint(uint8, netip.AddrPort, netip.AddrPort) bool
+	}](port)
+	return ok && stack.HasEndpoint(protocol, local, remote)
+}
+
 func portCapability[T any](port any) (T, bool) {
 	for port != nil {
 		capability, matched := port.(T)

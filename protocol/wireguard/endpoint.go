@@ -303,6 +303,18 @@ func (w *Endpoint) UpstreamPort() any {
 	return w.endpoint
 }
 
+func (w *Endpoint) HasEndpoint(protocol uint8, local, remote netip.AddrPort) bool {
+	if w.runtime != nil {
+		child, leave, err := w.runtimeChild()
+		if err != nil {
+			return false
+		}
+		defer leave()
+		return child.HasEndpoint(protocol, local, remote)
+	}
+	return tun.PortHasEndpoint(w.endpoint, protocol, local, remote)
+}
+
 func (w *Endpoint) AttachReturn(returnPath tun.Return) error {
 	if w.runtime != nil {
 		child, leave, err := w.runtimeChild()
