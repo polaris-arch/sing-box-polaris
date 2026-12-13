@@ -62,6 +62,7 @@ func (c *ownedSystemConn) Close() error {
 }
 
 type ownedPacketWriter struct { N.PacketWriter; ownership flowOwnershipSlot }
+func (w *ownedPacketWriter) FrontHeadroom() int { return N.CalculateFrontHeadroom(w.PacketWriter) }
 func (w *ownedPacketWriter) retainFlowOwnership() (FlowOwnership, error) { return w.ownership.retain() }
 func (w *ownedPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	owner, err := w.ownership.retain()

@@ -10,6 +10,8 @@ import (
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // These vendor fixtures exercise the actual dispatcher/storage code through the
@@ -178,6 +180,17 @@ func TestDuplicateJudgeLosingVerdictReleased(t *testing.T) {
 	waitOwnership(t,entered); waitOwnership(t,entered); unblock(); waitOwnership(t,finished); waitOwnership(t,finished)
 	if f.count()!=1 { t.Fatalf("expected only winning cache handle, got %d",f.count()) }
 	f.retire(); d.Close(); waitOwnership(t,f.closed)
+}
+
+func TestSystemUDPReplyHeadroom(t *testing.T) {
+	raw, packet := ownershipPacket(uint8(header.UDPProtocolNumber))
+	stack := System{ctx: context.Background(), frontHeadroom: 8}
+	_, _, writer, _ := stack.preparePacketConnection(
+		M.SocksaddrFromNetIP(packet.source), M.SocksaddrFromNetIP(packet.destination), header.IPv4(raw))
+	want := stack.frontHeadroom + PacketOffset + header.IPv4MinimumSize + header.UDPMinimumSize
+	if got := N.CalculateFrontHeadroom(writer); got != want {
+		t.Fatalf("system UDP reply headroom = %d, want %d", got, want)
+	}
 }
 
 func TestCreateFlowFallbackRetainsCaller(t *testing.T) {
