@@ -346,6 +346,23 @@ func (s *ForwardStage) handleCached(key flowKey, packet *forwardPacket, raw []by
 		s.drainRetired()
 		return false, false
 	}
+	if valid := entry.verdict.SocketOwnerValid; valid != nil {
+		// The kernel lookup must not hold the table lock. Recheck the exact
+		// entry when it returns, since a reset or sweep may have removed it.
+		s.access.Unlock()
+		stillHeld := valid()
+		s.access.Lock()
+		if s.table[key] != entry {
+			s.access.Unlock()
+			return false, false
+		}
+		if !stillHeld || entryExpired(entry, now) {
+			s.removeEntry(key, entry, FlowCloseReset)
+			s.access.Unlock()
+			s.drainRetired()
+			return false, false
+		}
+	}
 	action := entry.action
 	var flow *forwardFlow
 	var owned *forwardUse
@@ -430,6 +447,7 @@ func (s *ForwardStage) judgeAndInstall(key flowKey, packet *forwardPacket, raw [
 	case ActionReject, ActionDrop:
 		entry := s.installSimple(key, action, packet.protocol, now)
 		entry.verdict.ViewChanged = verdict.ViewChanged
+		entry.verdict.SocketOwnerValid = verdict.SocketOwnerValid
 	case ActionHijackDNS:
 		if packet.protocol == uint8(header.UDPProtocolNumber) { packet.verdict = verdict.Take() } else { s.installAccept(key, packet, &verdict, now) }
 	default: s.installAccept(key, packet, &verdict, now)

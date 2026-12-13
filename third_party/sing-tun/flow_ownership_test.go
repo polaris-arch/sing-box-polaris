@@ -164,6 +164,29 @@ func TestAcceptCacheDeliverySurvivesRemoval(t *testing.T) {
 	}
 }
 
+func TestUDPNegativeVerdictTracksSocketOwner(t *testing.T) {
+	for _, action := range []FlowAction{ActionDrop, ActionReject} {
+		held := true
+		judgments := 0
+		d, stage := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+			judgments++
+			if judgments == 1 {
+				return FlowVerdict{Action: action, SocketOwnerValid: func() bool { return held }}
+			}
+			return FlowVerdict{Action: ActionAccept}
+		}}, &ownershipWriteback{})
+		raw, _ := ownershipPacket(uint8(header.UDPProtocolNumber))
+		if !stage.Dispatch(raw) || !stage.Dispatch(raw) || judgments != 1 {
+			t.Errorf("verdict %v: live holder did not keep its cached decision", action)
+		}
+		held = false
+		if stage.Dispatch(raw) || judgments != 2 {
+			t.Errorf("verdict %v: replacement holder did not get a fresh decision", action)
+		}
+		d.Close()
+	}
+}
+
 func TestIdleSweepReleasesAcceptedUDP(t *testing.T) {
 	for _, test := range []struct {
 		name    string

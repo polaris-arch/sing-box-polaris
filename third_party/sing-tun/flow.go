@@ -7,14 +7,15 @@ import (
 )
 
 type FlowVerdict struct {
-	Ownership    FlowOwnership
-	ViewChanged  <-chan struct{} // invalidates cached rejects and drops without retaining the view
-	Action       FlowAction
-	Port         Port
-	Destination  netip.AddrPort
-	UDPTimeout   time.Duration
-	NewTracker   func() FlowTracker
-	NewInspector func() Inspector
+	Ownership        FlowOwnership
+	ViewChanged      <-chan struct{} // invalidates cached rejects and drops without retaining the view
+	SocketOwnerValid func() bool     // invalidates a local UDP verdict when its recorded holder changes
+	Action           FlowAction
+	Port             Port
+	Destination      netip.AddrPort
+	UDPTimeout       time.Duration
+	NewTracker       func() FlowTracker
+	NewInspector     func() Inspector
 }
 
 type FlowAction uint8

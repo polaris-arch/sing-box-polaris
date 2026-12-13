@@ -112,10 +112,13 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 	require.Equal(t, []string{executable}, info.ProcessPaths)
 	if !C.IsAndroid {
 		// Losing the last known descriptor must invalidate a warm path entry.
+		require.NotNil(t, info.SocketOwnerValid)
+		require.True(t, info.SocketOwnerValid())
 		inode := socketInode(t, udpConn)
 		require.NoError(t, udpConn.Close())
+		require.False(t, info.SocketOwnerValid())
 		paths, err := searcher.(*linuxSearcher).findProcessPaths(inode, uint32(os.Getuid()))
 		require.Error(t, err)
-		require.Empty(t, paths)
+		require.Empty(t, paths.paths)
 	}
 }

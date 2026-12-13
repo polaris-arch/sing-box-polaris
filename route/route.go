@@ -590,10 +590,14 @@ func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundCo
 			if rejectErr == nil && metadata.Network == N.NetworkICMP {
 				return continueResult
 			}
-			if errors.Is(rejectErr, R.ErrDrop) {
-				return adapter.PreMatchResult{Action: adapter.PreMatchDrop}
+			result := adapter.PreMatchResult{Action: adapter.PreMatchReject}
+			if metadata.InboundType == C.TypeTun && metadata.ProcessInfo != nil {
+				result.SocketOwnerValid = metadata.ProcessInfo.SocketOwnerValid
 			}
-			return adapter.PreMatchResult{Action: adapter.PreMatchReject}
+			if errors.Is(rejectErr, R.ErrDrop) {
+				result.Action = adapter.PreMatchDrop
+			}
+			return result
 		case *R.RuleActionHijackDNS:
 			if metadata.Network != N.NetworkUDP {
 				return continueResult
