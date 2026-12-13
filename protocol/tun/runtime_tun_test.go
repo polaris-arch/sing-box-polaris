@@ -78,11 +78,21 @@ func TestRuntimeTunStageDoesNotOpenPacketAdmission(t *testing.T) {
 	if owner.RuntimeHostPort() != nil || device.flushes != 0 {
 		t.Fatal("private stage opened host port or DNS admission")
 	}
+	child := owner.runtime.physical.inbound
+	early := child.JudgeFlow(6, netip.MustParseAddrPort("172.19.0.1:1234"), netip.MustParseAddrPort("198.51.100.11:443"), nil)
+	if early.Action != nativeTun.ActionDrop {
+		t.Fatal("staged device admitted an early SYN")
+	}
 	publication, err := PrepareRuntimeTunPublication([]*Inbound{owner})
 	if err != nil {
 		t.Fatal(err)
 	}
 	publication.Publish()
+	select {
+	case <-early.ViewChanged:
+	default:
+		t.Fatal("pre-publication drop can still suppress a retransmitted SYN")
+	}
 	port := owner.RuntimeHostPort()
 	if port == nil || owner.RuntimeHostPort() != port {
 		t.Fatal("publication did not expose one stable physical port")

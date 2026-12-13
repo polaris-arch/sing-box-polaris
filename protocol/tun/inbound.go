@@ -897,11 +897,19 @@ func (t *Inbound) FlushSystemDNSCache() {
 	linuxTUN.FlushDNSCache()
 }
 
+// A closed admission gate drops this packet only. The next packet on the
+// same flow must be judged again, including SYN retries after publication.
+var expiredTunView = func() <-chan struct{} {
+	changed := make(chan struct{})
+	close(changed)
+	return changed
+}()
+
 func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	if t.runtimePhysical != nil {
 		leave, err := t.runtimePhysical.admit()
 		if err != nil {
-			return tun.FlowVerdict{Action: tun.ActionDrop}
+			return tun.FlowVerdict{Action: tun.ActionDrop, ViewChanged: expiredTunView}
 		}
 		defer leave()
 	}
