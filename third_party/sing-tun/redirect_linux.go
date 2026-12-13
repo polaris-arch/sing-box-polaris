@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -422,6 +423,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 				err = E.Cause(err, "list local addresses")
 			}
 		}
+		var departingUDP udpClients
 		if tracksUDP {
 			clients := make(udpClients, len(left))
 			for _, neighbor := range left {
@@ -429,13 +431,15 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 				clients[addr.Unmap()] = true
 			}
 			if hasSources && err == nil {
-				queue.addDepartingUDPClients(clients, neighbors, linkNames, addresses, previous, r.tunOptions)
+				departingUDP = make(udpClients)
+				queue.addDepartingUDPClients(departingUDP, neighbors, linkNames, addresses, previous, r.tunOptions)
+				maps.Copy(clients, departingUDP)
 			}
 			if len(clients) != 0 {
 				owner.resetUDPClients(clients)
 			}
 		}
-		if !changedNeighbors {
+		if !changedNeighbors && len(departingUDP) == 0 {
 			if r.useNFTables {
 				if setErr := r.nftablesReclassify(neighbors, linkNames, nil, nil, nil); setErr != nil {
 					return E.Errors(err, E.Cause(setErr, "write reclassified neighbors"))
@@ -451,26 +455,32 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 			local = append(local, address.IP)
 		}
 		var flows []*netlink.ConntrackFlow
-		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
-			familyFlows, err := netlink.ConntrackTableList(netlink.ConntrackTable, family)
-			if err != nil {
-				return E.Cause(err, "list conntrack entries")
+		if changedNeighbors {
+			for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
+				familyFlows, err := netlink.ConntrackTableList(netlink.ConntrackTable, family)
+				if err != nil {
+					return E.Cause(err, "list conntrack entries")
+				}
+				flows = append(flows, familyFlows...)
 			}
-			flows = append(flows, familyFlows...)
+			joined, left = reclassifiedClients(joined, left, flows, local, r.tunOptions)
 		}
-		joined, left = reclassifiedClients(joined, left, flows, local, r.tunOptions)
 		if r.useNFTables {
 			if setErr := r.nftablesReclassify(neighbors, linkNames, joined, left, flows); setErr != nil {
 				err = E.Cause(setErr, "write reclassified neighbors")
 			}
 		}
 		changed := common.Map(slices.Concat(joined, left), func(it netlink.Neigh) net.IP { return it.IP })
-		if len(changed) == 0 {
+		if len(changed) != 0 {
+			r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
+			r.redirectServer.closeConnectionsFrom(changed)
+		} else if len(departingUDP) == 0 {
 			return err
 		}
-		r.logger.Info("reset flows of reclassified neighbors: ", fmt.Sprint(changed))
-		r.redirectServer.closeConnectionsFrom(changed)
-		filter := reclassifiedFlows{neighbors: changed, local: local}
+		filter := reclassifiedFlows{
+			neighbors: changed, local: local, departingUDP: departingUDP,
+			mask: r.ctMarkMask, inputMark: r.tunOptions.AutoRedirectInputMark,
+		}
 		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
 			if _, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, filter); deleteErr != nil {
 				err = E.Errors(err, E.Cause(deleteErr, "delete conntrack entries"))
@@ -483,8 +493,8 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) {
 	}
 }
 
-// Supplement userspace UDP resets only. An observed packet does not install
-// a neighbor or authorize deleting other kernel flows to that address.
+// Observed UDP sources supplement departing clients without installing
+// a neighbor or changing policy for other protocols.
 func (h *nfqueueHandler) addDepartingUDPClients(clients udpClients, neighbors []netlink.Neigh, linkNames map[int]string, addresses []netlink.Addr, previous, next *Options) {
 	known := make(map[netip.Addr]bool, len(neighbors)+len(addresses))
 	for _, neighbor := range neighbors {
@@ -622,11 +632,25 @@ func redirects(options *Options, link string, mac net.HardwareAddr) bool {
 // route.
 type reclassifiedFlows struct {
 	neighbors, local []net.IP
+	departingUDP     udpClients
+	mask, inputMark  uint32
 }
 
 func (f reclassifiedFlows) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
-	return !slices.ContainsFunc(f.local, flow.Forward.SrcIP.Equal) &&
-		(slices.ContainsFunc(f.neighbors, flow.Forward.SrcIP.Equal) || slices.ContainsFunc(f.neighbors, flow.Forward.DstIP.Equal))
+	tuple := flow.Forward
+	if slices.ContainsFunc(f.local, tuple.SrcIP.Equal) {
+		return false
+	}
+	if slices.ContainsFunc(f.neighbors, tuple.SrcIP.Equal) || slices.ContainsFunc(f.neighbors, tuple.DstIP.Equal) {
+		return true
+	}
+	// A surviving input mark would steer the next datagram back into the
+	// tunnel. Without a neighbor we only know the original UDP sender.
+	if len(f.departingUDP) == 0 || tuple.Protocol != unix.IPPROTO_UDP || flow.Mark&f.mask != f.inputMark {
+		return false
+	}
+	src, _ := netip.AddrFromSlice(tuple.SrcIP)
+	return f.departingUDP[src.Unmap()] && !slices.ContainsFunc(f.local, tuple.DstIP.Equal)
 }
 
 func (r *autoRedirect) registerNetworkCallback(callback NetworkUpdateCallback) {

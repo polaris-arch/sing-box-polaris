@@ -105,6 +105,31 @@ func TestRedirectReclassifiedUDPWithoutNeighbor(t *testing.T) {
 	if len(clients) != 2 || !clients[netip.MustParseAddr("10.10.0.10")] || !clients[netip.MustParseAddr("2001:db8:1::10")] {
 		t.Fatalf("only the two unlearned on-link sources should reset: %v", clients)
 	}
+	filter := reclassifiedFlows{
+		departingUDP: clients, local: []net.IP{addresses[0].IP},
+		mask: 0x2027, inputMark: 0x2023,
+	}
+	for _, tc := range []struct {
+		src, dst string
+		protocol uint8
+		mark     uint32
+		want     bool
+	}{
+		{"10.10.0.10", "203.0.113.10", unix.IPPROTO_UDP, 0x802023, true},
+		{"2001:db8:1::10", "2001:db8:2::10", unix.IPPROTO_UDP, 0x2023, true},
+		{"10.10.0.10", "203.0.113.10", unix.IPPROTO_UDP, 0x2024, false},
+		{"10.10.0.10", "203.0.113.10", unix.IPPROTO_TCP, 0x2023, false},
+		{"203.0.113.10", "10.10.0.10", unix.IPPROTO_UDP, 0x2023, false},
+		{"10.10.0.10", "10.10.0.1", unix.IPPROTO_UDP, 0x2023, false},
+		{"10.10.0.11", "203.0.113.10", unix.IPPROTO_UDP, 0x2023, false},
+	} {
+		flow := &netlink.ConntrackFlow{Mark: tc.mark}
+		flow.Forward.SrcIP, flow.Forward.DstIP = net.ParseIP(tc.src), net.ParseIP(tc.dst)
+		flow.Forward.Protocol = tc.protocol
+		if got := filter.MatchConntrackFlow(flow); got != tc.want {
+			t.Errorf("%+v: matched %v", tc, got)
+		}
+	}
 	clear(clients)
 	queue.addDepartingUDPClients(clients, neighbors, links, addresses, next, &Options{})
 	if len(clients) != 0 {
