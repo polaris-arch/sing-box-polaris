@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -56,30 +57,74 @@ type socketPaths struct {
 // snapshot only when a recorded descriptor no longer refers to it.
 func (p socketPaths) stillHeld(inode uint32) bool {
 	for _, holder := range p.holders {
-		var link [32]byte
-		n, err := syscall.Readlink(holder.fd, link[:])
-		if err != nil {
-			return false
-		}
-		if current, ok := parseSocketInode(link[:n]); !ok || current != inode {
-			return false
-		}
-		// exec can preserve the descriptor, but change the executable.
-		var exeLink [512]byte
-		n, err = syscall.Readlink(holder.exeLink, exeLink[:])
-		if err != nil {
-			return false
-		}
-		if n == len(exeLink) {
-			path, err := os.Readlink(holder.exeLink)
-			if err != nil || strings.TrimSuffix(path, " (deleted)") != holder.exe {
-				return false
-			}
-		} else if strings.TrimSuffix(string(exeLink[:n]), " (deleted)") != holder.exe {
+		if !holder.holds(inode) || !holder.sameExecutable() {
 			return false
 		}
 	}
 	return true
+}
+
+func (h socketHolder) holds(inode uint32) bool {
+	var link [32]byte
+	n, err := syscall.Readlink(h.fd, link[:])
+	if err != nil {
+		return false
+	}
+	current, ok := parseSocketInode(link[:n])
+	return ok && current == inode
+}
+
+// exec can preserve the descriptor while changing the process policy.
+func (h socketHolder) sameExecutable() bool {
+	var exeLink [512]byte
+	n, err := syscall.Readlink(h.exeLink, exeLink[:])
+	if err != nil {
+		return false
+	}
+	if n == len(exeLink) {
+		path, err := os.Readlink(h.exeLink)
+		return err == nil && strings.TrimSuffix(path, " (deleted)") == h.exe
+	}
+	return strings.TrimSuffix(string(exeLink[:n]), " (deleted)") == h.exe
+}
+
+func (p socketPaths) ownerCheck(inode uint32) func() bool {
+	var current atomic.Pointer[socketPaths]
+	current.Store(&p)
+	return func() bool {
+		snapshot := current.Load()
+		if snapshot.stillHeld(inode) {
+			return true
+		}
+		// dup can move a live socket to another fd. Look only in the
+		// recorded processes, and keep their original executable identity.
+		refreshed := socketPaths{holders: slices.Clone(snapshot.holders)}
+		for i, holder := range refreshed.holders {
+			if !holder.sameExecutable() {
+				return false
+			}
+			if holder.holds(inode) {
+				continue
+			}
+			dir := filepath.Dir(holder.fd)
+			fds, err := os.ReadDir(dir)
+			if err != nil {
+				return false
+			}
+			for _, fd := range fds {
+				holder.fd = filepath.Join(dir, fd.Name())
+				if holder.holds(inode) {
+					refreshed.holders[i] = holder
+					break
+				}
+			}
+		}
+		if !refreshed.stillHeld(inode) {
+			return false
+		}
+		current.CompareAndSwap(snapshot, &refreshed)
+		return true
+	}
 }
 
 type uidProcessPaths struct {
@@ -151,7 +196,7 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 		} else {
 			processInfo.ProcessPaths = socket.paths
 			if network == N.NetworkUDP && len(socket.holders) > 0 {
-				processInfo.SocketOwnerValid = func() bool { return socket.stillHeld(inode) }
+				processInfo.SocketOwnerValid = socket.ownerCheck(inode)
 			}
 		}
 	}
