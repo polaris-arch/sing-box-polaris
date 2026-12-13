@@ -5,30 +5,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/log"
-	"github.com/sagernet/sing-box/option"
 )
-
-func newTestListener(t *testing.T) (*listener.Listener, net.Listener) {
-	t.Helper()
-	wrapped := listener.New(listener.Options{
-		Context: context.Background(),
-		Logger:  log.NewNOPFactory().Logger(),
-		Network: []string{"tcp"},
-		Listen:  option.ListenOptions{},
-	})
-	tcpListener, err := wrapped.ListenTCP()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return wrapped, tcpListener
-}
 
 func requireNotAccepting(t *testing.T, address string) {
 	t.Helper()
@@ -39,93 +21,61 @@ func requireNotAccepting(t *testing.T, address string) {
 	}
 }
 
-func TestScopeCloseAfterHTTPServerServesClosesListenerOnce(t *testing.T) {
-	wrapped, tcpListener := newTestListener(t)
-	served := make(chan struct{})
-	httpServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		close(served)
-		w.WriteHeader(http.StatusNoContent)
-	})}
-	scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
-	scope.Add(func() error {
-		return closeHTTPListener(httpServer, wrapped)
-	})
-	go httpServer.Serve(tcpListener)
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: time.Second}
-	response, err := client.Get("http://" + tcpListener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	<-served
-	err = scope.Close()
-	if err != nil {
-		t.Fatalf("scope.Close() = %v; want nil", err)
-	}
-	requireNotAccepting(t, tcpListener.Addr().String())
-}
-
-func TestScopeCloseBeforeHTTPServeStillClosesListener(t *testing.T) {
-	wrapped, tcpListener := newTestListener(t)
-	scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
-	// Start can reach ListenTCP before the Serve goroutine registers the socket.
-	scope.Add(func() error {
-		return closeHTTPListener(&http.Server{}, wrapped)
-	})
-	err := scope.Close()
-	if err != nil {
-		t.Fatalf("scope.Close() before Serve = %v; want nil", err)
-	}
-	requireNotAccepting(t, tcpListener.Addr().String())
-}
-
 type failingHTTPListener struct {
-	entered   chan struct{}
-	closed    chan struct{}
-	closeOnce sync.Once
-	failure   error
-}
-
-func (l *failingHTTPListener) Accept() (net.Conn, error) {
-	close(l.entered)
-	<-l.closed
-	return nil, net.ErrClosed
+	net.Listener
+	failure error
 }
 
 func (l *failingHTTPListener) Close() error {
-	l.closeOnce.Do(func() { close(l.closed) })
+	if err := l.Listener.Close(); err != nil {
+		return err
+	}
 	return l.failure
 }
 
-func (l *failingHTTPListener) Addr() net.Addr { return &net.TCPAddr{} }
-
-type closerFunc func() error
-
-func (f closerFunc) Close() error { return f() }
-
-func TestCloseHTTPListenerPreservesHTTPListenerFailure(t *testing.T) {
-	failure := errors.New("HTTP listener close failed")
-	httpListener := &failingHTTPListener{entered: make(chan struct{}), closed: make(chan struct{}), failure: failure}
-	httpServer := &http.Server{}
-	go httpServer.Serve(httpListener)
-	<-httpListener.entered
-	listenerClosed := false
-	err := closeHTTPListener(httpServer, closerFunc(func() error {
-		listenerClosed = true
-		return net.ErrClosed
-	}))
-	if !errors.Is(err, failure) {
-		t.Fatalf("closeHTTPListener() = %v; want original HTTP close failure", err)
-	}
-	if !listenerClosed {
-		t.Fatal("listener was not closed after the HTTP server failed to close")
-	}
-}
-
-func TestCloseHTTPListenerPreservesListenerFailure(t *testing.T) {
+func TestScopeCloseReleasesAPIEndpoint(t *testing.T) {
 	failure := errors.New("API listener close failed")
-	err := closeHTTPListener(&http.Server{}, closerFunc(func() error { return failure }))
-	if !errors.Is(err, failure) {
-		t.Fatalf("closeHTTPListener() = %v; want original listener close failure", err)
+	for _, tt := range []struct {
+		name  string
+		serve bool
+		want  error
+	}{
+		{name: "before Serve"},
+		{name: "after Serve", serve: true},
+		{name: "listener failure before Serve", want: failure},
+		{name: "listener failure after Serve", serve: true, want: failure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			address := listener.Addr().String()
+			if tt.want != nil {
+				listener = &failingHTTPListener{Listener: listener, failure: tt.want}
+			}
+			endpoint := &apiEndpoint{listener: listener, conns: make(map[*apiOwnedConn]struct{}), serveDone: make(chan struct{})}
+			scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
+			scope.Add(endpoint.close)
+			t.Cleanup(func() { _ = scope.Close() })
+			if tt.serve {
+				endpoint.startHandler(scope.Context(), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: time.Second}
+				response, err := client.Get("http://" + address)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response.Body.Close()
+				if response.StatusCode != http.StatusNoContent {
+					t.Fatalf("HTTP status = %d; want %d", response.StatusCode, http.StatusNoContent)
+				}
+			}
+			if err := scope.Close(); !errors.Is(err, tt.want) {
+				t.Fatalf("scope.Close() = %v; want %v", err, tt.want)
+			}
+			requireNotAccepting(t, address)
+		})
 	}
 }

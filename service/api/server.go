@@ -2,10 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
-	"io"
-	"net"
-	"net/http"
 	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -131,18 +127,4 @@ func (s *Service) startTLS() error {
 		s.tlsConfig.SetNextProtos(append(s.tlsConfig.NextProtos(), "http/1.1"))
 	}
 	return nil
-}
-
-// closeHTTPListener closes the HTTP server and then the listener it serves.
-// http.Server.Close also closes the listener once Serve has registered it, so
-// a net.ErrClosed from the listener only confirms that the socket is gone. The
-// listener is still closed explicitly because Serve runs in its own goroutine
-// and may not have registered the socket yet.
-func closeHTTPListener(httpServer *http.Server, listener io.Closer) error {
-	httpErr := httpServer.Close()
-	listenerErr := listener.Close()
-	if errors.Is(listenerErr, net.ErrClosed) {
-		listenerErr = nil
-	}
-	return E.Errors(httpErr, listenerErr)
 }
