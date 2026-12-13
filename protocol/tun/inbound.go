@@ -502,6 +502,9 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if err := t.networkManager.InterfaceFinder().Update(); err != nil {
 				return E.Cause(err, "refresh TUN interface addresses")
 			}
+			if t.runtimePhysical != nil && tunOptions.AutoRoute {
+				t.runtimePhysical.firstPublication = make(chan struct{})
+			}
 		}
 		t.logger.Trace("creating stack")
 		t.tunIf = tunInterface
@@ -906,6 +909,19 @@ var expiredTunView = func() <-chan struct{} {
 }()
 
 func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	// Linux installs routes during staging. Keep the first packet in its
+	// reader until publication, without holding a callback lease.
+	if p := t.runtimePhysical; p != nil && p.firstPublication != nil && !p.gate.Load() {
+		select {
+		case <-p.firstPublication:
+		case <-t.ctx.Done():
+			return tun.FlowVerdict{Action: tun.ActionDrop, ViewChanged: expiredTunView}
+		}
+	}
+	return t.judgeFlow(network, source, destination, firstPacket)
+}
+
+func (t *Inbound) judgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	if t.runtimePhysical != nil {
 		leave, err := t.runtimePhysical.admit()
 		if err != nil {
@@ -1005,7 +1021,8 @@ func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 type autoRedirectHandler Inbound
 
 func (t *autoRedirectHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return (*Inbound)(t).JudgeFlow(network, source, destination, firstPacket)
+	// Redirect startup failure joins NFQUEUE callbacks before the device can close.
+	return (*Inbound)(t).judgeFlow(network, source, destination, firstPacket)
 }
 
 func (t *autoRedirectHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {

@@ -22,17 +22,18 @@ import (
 type (
 	runtimePhysicalTunKey struct{}
 	runtimeTunPhysical    struct {
-		inbound     *Inbound
-		scope       *adapter.Scope
-		callbacks   *outbound.RuntimeIOFence
-		cancel      context.CancelFunc
-		release     func() bool
-		gate        atomic.Bool
-		once        sync.Once
-		done        chan struct{}
-		err         error
-		nativeOwner *Inbound
-		hostPort    *runtimeTunHostPort
+		inbound          *Inbound
+		scope            *adapter.Scope
+		callbacks        *outbound.RuntimeIOFence
+		cancel           context.CancelFunc
+		release          func() bool
+		gate             atomic.Bool
+		firstPublication chan struct{}
+		once             sync.Once
+		done             chan struct{}
+		err              error
+		nativeOwner      *Inbound
+		hostPort         *runtimeTunHostPort
 	}
 )
 
@@ -533,6 +534,13 @@ func (p *RuntimeTunPublication) Publish() {
 	}
 	for _, physical := range p.physical {
 		physical.gate.Store(true)
+		if ready := physical.firstPublication; ready != nil {
+			select {
+			case <-ready: // A route-only handoff reuses the running device.
+			default:
+				close(ready)
+			}
+		}
 	}
 }
 

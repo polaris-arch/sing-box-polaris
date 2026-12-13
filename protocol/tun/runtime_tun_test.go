@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -136,6 +137,50 @@ func TestRuntimeTunStageDoesNotOpenPacketAdmission(t *testing.T) {
 		stack.detached != 0 || stack.released != 0 {
 		t.Fatal("old return or selector cleanup did not stay with its original stack")
 	}
+}
+
+func TestRuntimeTunFirstPacketWaitsForPublicationOrClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := netip.MustParseAddrPort("172.19.0.1:1234")
+		destination := netip.MustParseAddrPort("172.19.0.2:53")
+		owner := runtimeTunFixture(func(p *runtimeTunPhysical) error {
+			p.firstPublication = make(chan struct{})
+			p.inbound = &Inbound{ctx: p.scope.Context(), runtimePhysical: p, dnsHijackAddress: []netip.Addr{destination.Addr()}}
+			return nil
+		})
+		defer owner.RuntimeCloseAndWait()
+		for _, publish := range []bool{true, false} {
+			if err := owner.RuntimeStagePhysical(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			child := owner.runtime.physical.inbound
+			if (*autoRedirectHandler)(child).JudgeFlow(6, source, destination, nil).Action != nativeTun.ActionDrop {
+				t.Fatal("auto-redirect admitted a packet during startup")
+			}
+			result := make(chan nativeTun.FlowVerdict, 1)
+			go func() { result <- child.JudgeFlow(6, source, destination, nil) }()
+			synctest.Wait()
+			if len(result) != 0 {
+				t.Fatal("first packet was decided before publication")
+			}
+			if publish {
+				publication, err := PrepareRuntimeTunPublication([]*Inbound{owner})
+				if err != nil {
+					t.Fatal(err)
+				}
+				publication.Publish()
+				if (<-result).Action != nativeTun.ActionAccept {
+					t.Fatal("first packet did not reach the published policy")
+				}
+			}
+			if err := owner.RuntimeSuspendPhysical(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !publish && (<-result).Action != nativeTun.ActionDrop {
+				t.Fatal("unpublished device admitted a packet on close")
+			}
+		}
+	})
 }
 
 func TestRuntimeTunCanceledWaitRetainsRunningConstruction(t *testing.T) {
