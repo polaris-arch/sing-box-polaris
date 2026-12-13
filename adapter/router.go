@@ -88,13 +88,13 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 	case PreMatchBypass:
 		port, isPort := result.Outbound.(tun.Port)
 		if !isPort {
-			return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass}
+			return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass, SocketOwnerValid: result.SocketOwnerValid}
 		}
 		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
 	case PreMatchHijackDNS:
 		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionHijackDNS}
 	default:
-		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionAccept}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionAccept, SocketOwnerValid: result.SocketOwnerValid}
 	}
 }
 

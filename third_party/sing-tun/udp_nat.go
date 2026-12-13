@@ -45,6 +45,15 @@ const (
 
 type UDPNatPrepareFunc func(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc)
 
+type udpSocketOwnerKey struct{}
+
+func withUDPSocketOwner(ctx context.Context, valid func() bool) context.Context {
+	if valid == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, udpSocketOwnerKey{}, valid)
+}
+
 type UDPNatOptions struct {
 	Handler   N.UDPConnectionHandlerEx
 	Prepare   UDPNatPrepareFunc
@@ -387,7 +396,7 @@ func (s *UDPNat) getOrCreate(key udpNatSessionKey, source M.Socksaddr, destinati
 		launchOwner FlowOwnership
 	)
 	defer func() { releaseFlow(launchOwner) }()
-	conn, loaded, ok := s.cache.GetAndRefreshOrAdd(key, func() (*UDPNatConn, bool) {
+	create := func() (*UDPNatConn, bool) {
 		ok, ctx, writer, onClose := s.prepare(source, destination, userData)
 		if !ok {
 			return nil, false
@@ -409,16 +418,21 @@ func (s *UDPNat) getOrCreate(key udpNatSessionKey, source M.Socksaddr, destinati
 				originalClose(err)
 			}
 		}
+		var socketOwnerValid func() bool
+		if ctx != nil {
+			socketOwnerValid, _ = ctx.Value(udpSocketOwnerKey{}).(func() bool)
+		}
 		newConn := &UDPNatConn{
-			service:       s,
-			onClose:       onClose,
-			key:           key,
-			writer:        writer,
-			localAddr:     source,
-			readSignal:    make(chan struct{}, 1),
-			doneChan:      make(chan struct{}),
-			readDeadline:  pipe.MakeDeadline(),
-			writeDeadline: pipe.MakeDeadline(),
+			service:          s,
+			onClose:          onClose,
+			key:              key,
+			writer:           writer,
+			localAddr:        source,
+			readSignal:       make(chan struct{}, 1),
+			doneChan:         make(chan struct{}),
+			readDeadline:     pipe.MakeDeadline(),
+			writeDeadline:    pipe.MakeDeadline(),
+			socketOwnerValid: socketOwnerValid,
 		}
 		newConn.cleanupEntry = &udpNatCleanupEntry{
 			conn:  newConn,
@@ -448,9 +462,24 @@ func (s *UDPNat) getOrCreate(key udpNatSessionKey, source M.Socksaddr, destinati
 		newContext = ctx
 		newOnClose = onClose
 		return newConn, true
-	})
-	if !ok {
-		return nil, false
+	}
+	var conn *UDPNatConn
+	var loaded bool
+	for attempt := range 2 {
+		var ok bool
+		conn, loaded, ok = s.cache.GetAndRefreshOrAdd(key, create)
+		if !ok {
+			return nil, false
+		}
+		if conn.socketStillOwned() {
+			break
+		}
+		// Close the observed connection, even if another reader now owns
+		// this cache key. The liveness check evicts only closed entries.
+		conn.Close()
+		if !loaded || attempt == 1 {
+			return nil, false
+		}
 	}
 	if s.state.Load() != udpNatStateStarted {
 		conn.Close()
@@ -641,6 +670,8 @@ type UDPNatConn struct {
 	filterPeerValid bool
 	filterAccess    sync.Mutex
 	filterPeers     map[netip.AddrPort]struct{}
+
+	socketOwnerValid func() bool
 }
 
 type udpNatReadBatch struct {
@@ -797,7 +828,7 @@ func (w *udpNatPacketBatchWriter) Upstream() any {
 }
 
 func (c *UDPNatConn) writeError() error {
-	if c.isClosed() {
+	if c.isClosed() || !c.socketStillOwned() {
 		return os.ErrClosed
 	}
 	select {
@@ -806,6 +837,10 @@ func (c *UDPNatConn) writeError() error {
 	default:
 		return nil
 	}
+}
+
+func (c *UDPNatConn) socketStillOwned() bool {
+	return c.socketOwnerValid == nil || c.socketOwnerValid()
 }
 
 func (c *UDPNatConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {

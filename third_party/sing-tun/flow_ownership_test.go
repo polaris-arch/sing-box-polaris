@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -184,6 +186,68 @@ func TestUDPNegativeVerdictTracksSocketOwner(t *testing.T) {
 			t.Errorf("verdict %v: replacement holder did not get a fresh decision", action)
 		}
 		d.Close()
+	}
+}
+
+type ownerNATWriter struct {
+	writes int
+}
+
+func (w *ownerNATWriter) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	w.writes++
+	buffer.Release()
+	return nil
+}
+
+type ownerNATHandler struct {
+	N.UDPConnectionHandlerEx
+	handled chan N.PacketConn
+}
+
+func (h ownerNATHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
+	h.handled <- conn
+}
+
+func TestUDPNatReplacesClosedSocketAndRejectsLateReply(t *testing.T) {
+	held := true
+	firstWriter := &ownerNATWriter{}
+	nextWriter := &ownerNATWriter{}
+	handler := ownerNATHandler{handled: make(chan N.PacketConn, 2)}
+	nat := NewUDPNat(UDPNatOptions{
+		Timeout: time.Minute,
+		Handler: handler,
+		Prepare: func(_, _ M.Socksaddr, _ any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+			if held {
+				return true, withUDPSocketOwner(t.Context(), func() bool { return held }), firstWriter, nil
+			}
+			return true, t.Context(), nextWriter, nil
+		},
+	})
+	if err := nat.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer nat.Close()
+	source := M.ParseSocksaddr("192.0.2.1:40000")
+	destination := M.ParseSocksaddr("192.0.2.2:40001")
+	key := nat.sessionKey(source, destination)
+	conn, ok := nat.getOrCreate(key, source, destination, nil, nil)
+	if !ok {
+		t.Fatal("failed to create initial session")
+	}
+	if current, ok := nat.getOrCreate(key, source, destination, nil, nil); !ok || current != conn {
+		t.Fatal("open socket did not keep its NAT session")
+	}
+	held = false
+	if err := conn.WritePacket(buf.New(), destination); !errors.Is(err, os.ErrClosed) || firstWriter.writes != 0 {
+		t.Fatalf("late reply reached the old writer: %v, writes %d", err, firstWriter.writes)
+	}
+	replacement, ok := nat.getOrCreate(key, source, destination, nil, nil)
+	if !ok || replacement == conn || !conn.isClosed() {
+		t.Fatal("rebound socket did not get a new NAT session")
+	}
+	conn.Close()
+	if err := replacement.WritePacket(buf.New(), destination); err != nil || nextWriter.writes != 1 {
+		t.Fatalf("closing the old session affected its replacement: %v, writes %d", err, nextWriter.writes)
 	}
 }
 

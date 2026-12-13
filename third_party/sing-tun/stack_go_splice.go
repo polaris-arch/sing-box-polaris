@@ -879,6 +879,10 @@ func (e *goEngine) packetSpliceRead(w *GoPacketConn) {
 			e.packetSpliceClose(w, E.Cause(errno, "go: receive peer batch"))
 		}
 	}()
+	if count > 0 && (natConn.isClosed() || !natConn.socketStillOwned()) {
+		natConn.Close()
+		return
+	}
 	var delivered bool
 	for index := range count {
 		message := e.packetMessages[index]

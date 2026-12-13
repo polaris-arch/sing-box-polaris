@@ -95,15 +95,16 @@ func (f *UDPForwarder) PreparePacketConnection(source M.Socksaddr, destination M
 		return false, nil, nil, nil
 	}
 	writer := &UDPBackWriter{
-		stack:         f.stack,
-		packet:        userData.(*stack.PacketBuffer).IncRef(),
-		source:        AddressFromAddr(source.Addr),
-		sourcePort:    source.Port,
-		sourceNetwork: sourceNetwork,
+		stack:            f.stack,
+		packet:           userData.(*stack.PacketBuffer).IncRef(),
+		source:           AddressFromAddr(source.Addr),
+		sourcePort:       source.Port,
+		sourceNetwork:    sourceNetwork,
+		socketOwnerValid: verdict.SocketOwnerValid,
 	}
 	owned := verdict.Take()
 	writer.ownership.owner = owned.Ownership
-	return true, bindFlow(f.ctx, owned.Ownership), writer, nil
+	return true, withUDPSocketOwner(bindFlow(f.ctx, owned.Ownership), owned.SocketOwnerValid), writer, nil
 }
 
 type UDPBackWriter struct {
@@ -114,6 +115,8 @@ type UDPBackWriter struct {
 	source        tcpip.Address
 	sourcePort    uint16
 	sourceNetwork tcpip.NetworkProtocolNumber
+
+	socketOwnerValid func() bool
 }
 
 func (w *UDPBackWriter) HandshakeSuccess() error {
@@ -127,6 +130,9 @@ func (w *UDPBackWriter) HandshakeSuccess() error {
 }
 
 func (w *UDPBackWriter) HandshakeFailure(err error) error {
+	if w.socketOwnerValid != nil && !w.socketOwnerValid() {
+		return os.ErrClosed
+	}
 	w.access.Lock()
 	defer w.access.Unlock()
 	if w.packet == nil {

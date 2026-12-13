@@ -504,7 +504,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 	return r.PreMatchContext(r.ctx, metadata, firstPacket)
 }
 
-func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
+func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundContext, firstPacket []byte) (result adapter.PreMatchResult) {
 	ctx = log.ContextWithNewID(ctx)
 	metadata.PreMatch = true
 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
@@ -512,6 +512,18 @@ func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundCo
 	err := r.prepareMatchMetadata(ctx, &metadata)
 	if err != nil {
 		return continueResult
+	}
+	if metadata.InboundType == C.TypeTun && metadata.ProcessInfo != nil && metadata.ProcessInfo.SocketOwnerValid != nil {
+		defer func() {
+			switch result.Action {
+			case adapter.PreMatchContinue, adapter.PreMatchReject, adapter.PreMatchDrop:
+				result.SocketOwnerValid = metadata.ProcessInfo.SocketOwnerValid
+			case adapter.PreMatchBypass:
+				if result.Outbound == nil {
+					result.SocketOwnerValid = metadata.ProcessInfo.SocketOwnerValid
+				}
+			}
+		}()
 	}
 	for currentRuleIndex, currentRule := range r.rules {
 		metadata.ResetRuleCache()
@@ -590,14 +602,10 @@ func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundCo
 			if rejectErr == nil && metadata.Network == N.NetworkICMP {
 				return continueResult
 			}
-			result := adapter.PreMatchResult{Action: adapter.PreMatchReject}
-			if metadata.InboundType == C.TypeTun && metadata.ProcessInfo != nil {
-				result.SocketOwnerValid = metadata.ProcessInfo.SocketOwnerValid
-			}
 			if errors.Is(rejectErr, R.ErrDrop) {
-				result.Action = adapter.PreMatchDrop
+				return adapter.PreMatchResult{Action: adapter.PreMatchDrop}
 			}
-			return result
+			return adapter.PreMatchResult{Action: adapter.PreMatchReject}
 		case *R.RuleActionHijackDNS:
 			if metadata.Network != N.NetworkUDP {
 				return continueResult

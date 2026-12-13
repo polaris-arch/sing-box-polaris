@@ -769,7 +769,7 @@ func (s *System) preparePacketConnection(source M.Socksaddr, destination M.Socks
 	}
 	owned := &ownedPacketWriter{PacketWriter: writer}
 	owned.ownership.owner = verdict.Ownership
-	return true, verdict.BindContext(s.ctx), owned, nil
+	return true, withUDPSocketOwner(verdict.BindContext(s.ctx), verdict.SocketOwnerValid), owned, nil
 }
 
 func (s *System) processIPv4ICMP(ipHdr header.IPv4, icmpHdr header.ICMPv4) (bool, error) {

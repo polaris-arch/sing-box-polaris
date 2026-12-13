@@ -319,7 +319,8 @@ func (s *Go) prepareUDPConnection(source M.Socksaddr, destination M.Socksaddr, u
 	if directory.udpFlows != nil {
 		directory.udpFlows[data.key] = writer
 	}
-	return true, bindFlow(s.ctx, writer.ownership.owner), writer, writer.handleSessionClose
+	ctx := withUDPSocketOwner(bindFlow(s.ctx, writer.ownership.owner), writer.preparedVerdict.SocketOwnerValid)
+	return true, ctx, writer, writer.handleSessionClose
 }
 
 type goPacketCloseError struct {
@@ -568,6 +569,9 @@ func (w *GoPacketConn) HandshakeSuccess() error {
 }
 
 func (w *GoPacketConn) HandshakeFailure(err error) error {
+	if conn := w.conn.Load(); conn != nil && !conn.socketStillOwned() {
+		return os.ErrClosed
+	}
 	w.snapshotAccess.Lock()
 	snapshot := w.snapshot
 	snapshotMeta := w.snapshotMeta

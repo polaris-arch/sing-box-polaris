@@ -740,7 +740,7 @@ func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, pars
 		writer := e.packetFlows[parsed.flowKey()]
 		if writer != nil && writer.splice != nil {
 			conn := writer.conn.Load()
-			if conn != nil && !conn.isClosed() && conn.service.state.Load() == udpNatStateStarted {
+			if conn != nil && !conn.isClosed() && conn.service.state.Load() == udpNatStateStarted && conn.socketStillOwned() {
 				e.packetSpliceInput(writer, buffer, parsed)
 				return
 			}
