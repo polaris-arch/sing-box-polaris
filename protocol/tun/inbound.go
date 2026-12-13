@@ -497,6 +497,12 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return E.Cause(err, "configure tun interface")
 		}
+		if C.IsLinux && !C.IsAndroid && !t.usePlatformInterface && tunOptions.NetNs == "" {
+			// Process rules need the new local addresses before the first TUN packet.
+			if err := t.networkManager.InterfaceFinder().Update(); err != nil {
+				return E.Cause(err, "refresh TUN interface addresses")
+			}
+		}
 		t.logger.Trace("creating stack")
 		t.tunIf = tunInterface
 		if t.platformInterface != nil {
