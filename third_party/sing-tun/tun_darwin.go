@@ -548,13 +548,13 @@ func (t *NativeTun) setRoutes() error {
 		} else {
 			installed.gateway = gateway6
 		}
-		err = execRoute(unix.RTM_ADD, installed.interfaceIndex, installed.destination, installed.gateway)
+		err = installed.exec(unix.RTM_ADD)
 		if errors.Is(err, unix.EEXIST) {
-			err = execRoute(unix.RTM_DELETE, installed.interfaceIndex, installed.destination, installed.gateway)
+			err = installed.exec(unix.RTM_DELETE)
 			if err != nil {
 				return E.Cause(err, "remove existing route: ", destination)
 			}
-			err = execRoute(unix.RTM_ADD, installed.interfaceIndex, installed.destination, installed.gateway)
+			err = installed.exec(unix.RTM_ADD)
 			if err != nil {
 				return E.Cause(err, "re-add route: ", destination)
 			}
@@ -570,7 +570,7 @@ func (t *NativeTun) setRoutes() error {
 func (t *NativeTun) unsetRoutes() error {
 	var err error
 	for _, installed := range t.routes {
-		deleteErr := execRoute(unix.RTM_DELETE, installed.interfaceIndex, installed.destination, installed.gateway)
+		deleteErr := installed.exec(unix.RTM_DELETE)
 		if deleteErr != nil && !errors.Is(deleteErr, unix.ESRCH) {
 			err = E.Errors(err, E.Cause(deleteErr, "delete route: ", installed.destination))
 		}
@@ -588,8 +588,8 @@ func useSocket(domain, typ, proto int, block func(socketFd int) error) error {
 	return block(socketFd)
 }
 
-func execRoute(rtmType int, interfaceIndex int, destination netip.Prefix, gateway netip.Addr) error {
-	return writeRouteMessage(newRouteMessage(rtmType, interfaceIndex, destination, gateway))
+func (r darwinRoute) exec(rtmType int) error {
+	return writeRouteMessage(newRouteMessage(rtmType, r.interfaceIndex, r.destination, r.gateway))
 }
 
 func writeRouteMessage(message *route.RouteMessage) error {
@@ -613,10 +613,6 @@ func newRouteMessage(rtmType int, interfaceIndex int, destination netip.Prefix, 
 	}
 	if rtmType == unix.RTM_ADD {
 		routeMessage.Flags |= unix.RTF_UP
-	}
-	if interfaceIndex != 0 {
-		routeMessage.Flags |= unix.RTF_IFSCOPE
-		routeMessage.Index = interfaceIndex
 	}
 	if interfaceIndex != 0 {
 		routeMessage.Flags |= unix.RTF_IFSCOPE
