@@ -440,3 +440,170 @@ func TestSelectorExhaustionReleasesCandidateBeforeScalarReject(t *testing.T) {
 	s.access.Lock();entry:=s.table[key];scalar:=entry!=nil&&entry.action==ActionReject&&entry.flow==nil&&entry.verdict.Ownership==nil;s.access.Unlock();if !scalar{t.Fatal("exhaustion retained candidate in cache")}
 	f.retire();waitOwnership(t,f.closed)
 }
+
+func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
+	for _, version := range []uint8{4, 6} {
+		family := "IPv4"
+		if version == 6 {
+			family = "IPv6"
+		}
+		t.Run(family, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := netip.MustParseAddrPort("198.18.0.2:12345")
+				otherClient := netip.MustParseAddrPort("198.18.0.3:12346")
+				peer := netip.MustParseAddrPort("203.0.113.1:443")
+				secondPeer := netip.MustParseAddrPort("203.0.113.2:443")
+				ipHeader := header.IPv4MinimumSize
+				if version == 6 {
+					client = netip.MustParseAddrPort("[2001:db8:1::2]:12345")
+					otherClient = netip.MustParseAddrPort("[2001:db8:1::3]:12346")
+					peer = netip.MustParseAddrPort("[2001:db8:2::1]:443")
+					secondPeer = netip.MustParseAddrPort("[2001:db8:2::2]:443")
+					ipHeader = header.IPv6MinimumSize
+				}
+				encode := func(source, destination netip.AddrPort, value byte) []byte {
+					raw := make([]byte, ipHeader+header.UDPMinimumSize+1)
+					goEncodeUDPPacket(raw, version, source, destination, []byte{value}, 1)
+					return raw
+				}
+				forwarded := make(map[byte]netip.AddrPort)
+				port := &ownershipPort{
+					address: netip.MustParseAddr("192.0.2.1"),
+					mtu:     1500,
+					write: func(packets [][]byte) error {
+						for _, raw := range packets {
+							packet, ok := parseForwardPacket(raw)
+							if !ok {
+								t.Fatal("invalid forwarded packet")
+							}
+							forwarded[header.UDP(packet.transport).Payload()[0]] = packet.source
+						}
+						return nil
+					},
+				}
+				var replies []byte
+				d, stage := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+					return FlowVerdict{Action: ActionFlow, Port: port}
+				}}, &ownershipWriteback{write: func(packets [][]byte) error {
+					for _, raw := range packets {
+						packet, ok := parseForwardPacket(raw)
+						if !ok {
+							t.Fatal("invalid returned packet")
+						}
+						replies = append(replies, header.UDP(packet.transport).Payload()[0])
+					}
+					return nil
+				}})
+				defer d.Close()
+				const idle = 2 * time.Second
+				d.udpTimeout = idle
+				d.udpMapping = NATMappingEndpointIndependent
+				otherQueue := d.NewStage(nil)
+				send := func(queue *ForwardStage, source, destination netip.AddrPort, value byte) {
+					t.Helper()
+					if !queue.Dispatch(encode(source, destination, value)) {
+						t.Fatal("raw UDP was not handled")
+					}
+					queue.Flush()
+					if !forwarded[value].IsValid() {
+						t.Fatalf("packet %c did not reach the raw port", value)
+					}
+				}
+				reply := func(source netip.AddrPort, sent, value byte) {
+					port.copiedReturn().ReturnPackets([][]byte{encode(source, forwarded[sent], value)})
+				}
+				send(stage, client, peer, 'a')
+				send(otherQueue, client, secondPeer, 'x')
+				send(stage, otherClient, peer, 'u')
+				if forwarded['a'] != forwarded['x'] || forwarded['a'].Port() != client.Port() ||
+					forwarded['u'].Port() != otherClient.Port() {
+					t.Fatalf("unexpected initial mapping: %v", forwarded)
+				}
+				reply(peer, 'a', 'A')
+				(&Go{dispatcher: d}).resetUDPClients(udpClients{client.Addr(): true})
+				send(stage, client, peer, 'b')
+				reply(peer, 'a', 'O')
+				reply(secondPeer, 'x', 'P')
+				reply(peer, 'b', 'B')
+				reply(peer, 'u', 'U')
+				if string(replies) != "ABU" {
+					t.Fatalf("replies = %q, want ABU", replies)
+				}
+				if forwarded['b'] == forwarded['a'] {
+					t.Fatal("re-entry reused the old selector inside the UDP idle interval")
+				}
+				time.Sleep(idle + 2*fragmentSweepInterval)
+				send(stage, client, peer, 'c')
+				if forwarded['c'] != forwarded['a'] {
+					t.Fatal("selector was not reusable after the UDP idle interval")
+				}
+			})
+		})
+	}
+}
+
+func TestUDPClientReclassificationCancelsInFlightReservation(t *testing.T) {
+	raw, packet := ownershipPacket(uint8(header.UDPProtocolNumber))
+	otherClient := netip.MustParseAddrPort("198.18.0.3:12346")
+	otherPacket := func() []byte {
+		raw := make([]byte, len(raw))
+		goEncodeUDPPacket(raw, 4, otherClient, packet.destination, []byte{2}, 1)
+		return raw
+	}
+	var forwarded []byte
+	port := &ownershipPort{
+		address: netip.MustParseAddr("192.0.2.1"),
+		mtu:     1500,
+		write: func(packets [][]byte) error {
+			for _, raw := range packets {
+				forwarded = append(forwarded, raw[len(raw)-1])
+			}
+			return nil
+		},
+	}
+	var beforePublish func() FlowTracker
+	judgments := 0
+	d, stage := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+		judgments++
+		return FlowVerdict{Action: ActionFlow, Port: port, NewTracker: beforePublish}
+	}}, &ownershipWriteback{})
+	defer d.Close()
+	d.udpMapping = NATMappingEndpointIndependent
+	if !stage.Dispatch(otherPacket()) {
+		t.Fatal("unaffected client did not establish a flow")
+	}
+	d.portsAccess.Lock()
+	nat := d.ports[port].nat
+	d.portsAccess.Unlock()
+	mappingKey := natMappingKey{logicalPort: port, dispatcher: d, portAddress: port.address, client: packet.source}
+	beforePublish = func() FlowTracker {
+		// The first mapping is reserved, but its flow has not been published.
+		d.resetUDPClients(udpClients{packet.source.Addr(): true})
+		return nil
+	}
+	if !stage.Dispatch(raw) {
+		t.Fatal("in-flight packet was not consumed")
+	}
+	stage.Flush()
+	if string(forwarded) != "\x02" {
+		t.Errorf("forwarded payloads = %v, want only the unaffected client's packet", forwarded)
+	}
+	nat.access.RLock()
+	staleMapping := nat.mappings[mappingKey]
+	nat.access.RUnlock()
+	if staleMapping != nil {
+		t.Error("canceled reservation left its NAT mapping")
+	}
+	beforePublish = nil
+	raw, _ = ownershipPacket(uint8(header.UDPProtocolNumber))
+	if !stage.Dispatch(otherPacket()) || judgments != 2 {
+		t.Fatal("reset disturbed the unaffected client's flow")
+	}
+	if !stage.Dispatch(raw) {
+		t.Fatal("reset client could not establish a fresh flow")
+	}
+	stage.Flush()
+	if string(forwarded) != "\x02\x02\x01" || judgments != 3 {
+		t.Fatalf("forwarded payloads = %v, judgments = %d, want [2 2 1] and 3", forwarded, judgments)
+	}
+}

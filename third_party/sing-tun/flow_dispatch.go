@@ -78,10 +78,8 @@ type forwardFlow struct {
 	ownership FlowOwnership
 	attachment *attachmentUse
 	nat          *portNAT
-	mapping      *natMapping
-	selectorKey  natSelectorKey
+	natReservation
 	owner        *ForwardStage
-	reverseKey   flowKey
 	forwardRule  rewriteRule
 	reverseRule  rewriteRule
 	effectiveMTU uint32
@@ -181,6 +179,8 @@ type ForwardStage struct {
 	table      map[flowKey]*flowEntry
 	lastSweep  int64
 	resetSeen  uint32
+	udpSequence uint64
+	pendingUDP map[uint64]netip.Addr
 	retired []retiredFlowEntry
 
 	exhaustedLogAt int64
@@ -407,12 +407,35 @@ func (s *ForwardStage) handleCached(key flowKey, packet *forwardPacket, raw []by
 func (s *ForwardStage) judgeAndInstall(key flowKey, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta) bool {
 	d := s.dispatcher
 	var firstPacket []byte
-	if packet.protocol == uint8(header.UDPProtocolNumber) { firstPacket = header.UDP(packet.transport).Payload() }
+	var pending uint64
+	if packet.protocol == uint8(header.UDPProtocolNumber) {
+		firstPacket = header.UDP(packet.transport).Payload()
+		// Judgment and port reservation run unlocked. A client reset must
+		// also invalidate a first packet that has not reached the table yet.
+		s.access.Lock()
+		if s.pendingUDP == nil {
+			s.pendingUDP = make(map[uint64]netip.Addr)
+		}
+		s.udpSequence++
+		pending = s.udpSequence
+		s.pendingUDP[pending] = key.source.Addr()
+		s.access.Unlock()
+	}
 	verdict := d.handler.JudgeFlow(packet.protocol, packet.source, packet.destination, firstPacket)
 	defer verdict.Release()
 	if verdict.Action == ActionBypass && verdict.Port != nil { verdict.Action = ActionFlow }
-	if d.closed.Load() { return true }
-	if handled, found := s.handleCached(key, packet, raw, d.now(), meta); found { return handled }
+	handled, found := true, d.closed.Load()
+	if !found {
+		handled, found = s.handleCached(key, packet, raw, d.now(), meta)
+	}
+	if found {
+		if pending != 0 {
+			s.access.Lock()
+			delete(s.pendingUDP, pending)
+			s.access.Unlock()
+		}
+		return handled
+	}
 	var flow *forwardFlow
 	var result createFlowResult
 	if verdict.Action == ActionFlow && verdict.Port != nil {
@@ -423,15 +446,27 @@ func (s *ForwardStage) judgeAndInstall(key flowKey, packet *forwardPacket, raw [
 	s.access.Lock()
 	now := d.now()
 	if existing := s.table[key]; existing != nil && entryExpired(existing, now) { s.removeEntry(key, existing, FlowCloseTimeout) }
-	if d.closed.Load() || s.table[key] != nil {
+	var canceled bool
+	if pending != 0 {
+		_, active := s.pendingUDP[pending]
+		canceled = !active
+		delete(s.pendingUDP, pending)
+	}
+	if canceled || d.closed.Load() || s.table[key] != nil {
 		s.access.Unlock()
-		if flow != nil { s.releaseFlow(flow, FlowCloseReset) }
+		if flow != nil {
+			flow.close(FlowCloseReset)
+			flow.nat.cancelReservation(flow.protocol, flow.natReservation)
+			releaseFlow(flow.ownership)
+			flow.attachment.release()
+		}
 		s.drainRetired()
-		if d.closed.Load() { return true }
+		if canceled || d.closed.Load() { return true }
 		handled, _ := s.handleCached(key, packet, raw, now, meta)
 		return handled
 	}
 	if flow != nil {
+		flow.nat.publish(flow)
 		entry := &flowEntry{action: ActionFlow, flow: flow, idle: d.flowIdle(flow)}
 		entry.deadline = now + int64(entry.idle)
 		s.insertEntry(key, entry, now)
@@ -562,9 +597,8 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 			return nil, createFlowExhausted
 		}
 	}
-	published := false
 	defer func() {
-		if !published { nat.cancelReservation(packet.protocol, reservation) }
+		if !keepAttachment { nat.cancelReservation(packet.protocol, reservation) }
 	}()
 	var udpTimeout time.Duration
 	if packet.protocol == uint8(header.UDPProtocolNumber) {
@@ -574,6 +608,7 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 		ownership: owned.Ownership,
 		attachment: attachment,
 		nat:                      nat,
+		natReservation:           reservation,
 		owner:                    s,
 		effectiveMTU:             effectiveMTU,
 		protocol:                 packet.protocol,
@@ -586,7 +621,7 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 		dnatAddress:              serverAddress != clientDestinationAddress,
 		dnatPort:                 serverPort != clientDestinationPort && !isICMP,
 	}
-	flow.forwardRule = rewriteRule{rewriteSourcePort: true}
+	flow.forwardRule = rewriteRule{rewriteSourcePort: true, sourcePort: reservation.selectorKey.selector}
 	if !routed {
 		flow.forwardRule.sourceAddress = addrToTCPIP(portAddress)
 	}
@@ -615,8 +650,6 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 			flow.tracker.AttachFlow(flow)
 		}
 	}
-	nat.publish(flow, reservation)
-	published = true
 	owned.Ownership = nil
 	keepAttachment = true
 	return flow, createFlowOK
@@ -707,27 +740,40 @@ func (d *ForwardDispatcher) natFor(port Port, ownership FlowOwnership) *attachme
 // entries would pin it until the idle timeout. TCP flows answer their next
 // packet with a reset; other flows are judged again on their next packet.
 func (d *ForwardDispatcher) failFlows(r *portReturn) {
-	d.resetFlows(func(_ flowKey, entry *flowEntry) bool {
+	d.resetFlows(nil, func(_ flowKey, entry *flowEntry) bool {
 		return entry.flow != nil && entry.flow.attachment.returnPath == r
 	})
 }
 
 func (d *ForwardDispatcher) resetUDPClients(clients udpClients) {
-	d.resetFlows(func(key flowKey, _ *flowEntry) bool {
-		return key.protocol == uint8(header.UDPProtocolNumber) && clients[key.source.Addr()]
+	d.resetFlows(clients, func(key flowKey, entry *flowEntry) bool {
+		if key.protocol != uint8(header.UDPProtocolNumber) || !clients[key.source.Addr()] {
+			return false
+		}
+		if flow := entry.flow; flow != nil {
+			flow.nat.retireUDPSelector(flow, time.Now().Add(d.flowIdle(flow)))
+		}
+		return true
 	})
 }
 
-func (d *ForwardDispatcher) resetFlows(match func(flowKey, *flowEntry) bool) {
+func (d *ForwardDispatcher) resetFlows(clients udpClients, match func(flowKey, *flowEntry) bool) {
 	if d == nil {
 		return
 	}
 	d.stagesAccess.Lock()
 	stages := slices.Clone(d.stages)
 	d.stagesAccess.Unlock()
+	// A UDP mapping can span queues. Finish invalidating it on every
+	// stage before allowing the first queue to install a replacement.
 	for _, s := range stages {
 		s.access.Lock()
 		now := d.now()
+		for id, client := range s.pendingUDP {
+			if clients[client] {
+				delete(s.pendingUDP, id)
+			}
+		}
 		for key, entry := range s.table {
 			if !match(key, entry) {
 				continue
@@ -737,8 +783,18 @@ func (d *ForwardDispatcher) resetFlows(match func(flowKey, *flowEntry) bool) {
 				s.installSimple(key, ActionReject, key.protocol, now)
 			}
 		}
-		s.access.Unlock()
-		s.drainRetired()
+		if clients == nil {
+			s.access.Unlock()
+			s.drainRetired()
+		}
+	}
+	if clients != nil {
+		for _, s := range stages {
+			s.access.Unlock()
+		}
+		for _, s := range stages {
+			s.drainRetired()
+		}
 	}
 }
 

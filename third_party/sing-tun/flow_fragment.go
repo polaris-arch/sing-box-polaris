@@ -173,7 +173,8 @@ func (r *portReturn) expireFragments() {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ticker.C:
+		case tick := <-ticker.C:
+			r.nat.expireUDPSelectors(tick)
 			now := r.dispatcher.now()
 			r.fragments.expire(now)
 			r.dispatcher.sweepIdle(now, 0)

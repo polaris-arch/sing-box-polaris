@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/contrab/maphash"
@@ -31,6 +32,7 @@ type portNAT struct {
 
 	access         sync.RWMutex
 	selectors      map[natSelectorKey]*natSelector
+	retiredUDP     map[natSelectorKey]time.Time
 	mappings       map[natMappingKey]*natMapping
 	pendingMappings map[natMappingKey]chan struct{}
 	counter        uint32
@@ -276,6 +278,12 @@ func (n *portNAT) reserveForPort(dispatcher *ForwardDispatcher, logicalPort Port
 	}
 	claim := func(candidate uint16) bool {
 		selectorKey := natSelectorKey{protocol: protocol, portAddress: portAddress, selector: candidate}
+		if until, retired := n.retiredUDP[selectorKey]; retired {
+			if time.Now().Before(until) {
+				return false
+			}
+			delete(n.retiredUDP, selectorKey)
+		}
 		reverseKey := n.reverseKeyFor(protocol, portAddress, server, candidate)
 		entry := n.selectors[selectorKey]
 		if entry != nil {
@@ -331,23 +339,45 @@ func (n *portNAT) reserveForPort(dispatcher *ForwardDispatcher, logicalPort Port
 	return reservation, true
 }
 
-func (n *portNAT) publish(flow *forwardFlow, reservation natReservation) {
-	flow.selectorKey = reservation.selectorKey
-	flow.reverseKey = reservation.reverseKey
-	flow.forwardRule.sourcePort = reservation.selectorKey.selector
-	mapping := reservation.mapping
-	if mapping == nil {
-		n.replace(reservation.reverseKey, flow)
-		return
+func (n *portNAT) publish(flow *forwardFlow) {
+	if mapping := flow.mapping; mapping != nil {
+		n.access.Lock()
+		defer n.access.Unlock()
+		mapping.flows = append(mapping.flows, flow)
+		if mapping.anchor == nil || mapping.anchor.closed.Load() {
+			mapping.anchor = flow
+		}
 	}
+	n.replace(flow.reverseKey, flow)
+}
+
+// The selector space belongs to the physical port. Retire the mapping for
+// new flows but release native reservations and ownership normally.
+func (n *portNAT) retireUDPSelector(flow *forwardFlow, until time.Time) {
 	n.access.Lock()
 	defer n.access.Unlock()
-	flow.mapping = mapping
-	mapping.flows = append(mapping.flows, flow)
-	if mapping.anchor == nil || mapping.anchor.closed.Load() {
-		mapping.anchor = flow
+	if n.retiredUDP == nil {
+		n.retiredUDP = make(map[natSelectorKey]time.Time)
 	}
-	n.replace(reservation.reverseKey, flow)
+	if until.After(n.retiredUDP[flow.selectorKey]) {
+		n.retiredUDP[flow.selectorKey] = until
+	}
+	if mapping := flow.mapping; mapping != nil && n.mappings[mapping.key] == mapping {
+		delete(n.mappings, mapping.key)
+	}
+}
+
+func (n *portNAT) expireUDPSelectors(now time.Time) {
+	n.access.Lock()
+	defer n.access.Unlock()
+	for key, until := range n.retiredUDP {
+		if !now.Before(until) {
+			delete(n.retiredUDP, key)
+		}
+	}
+	if len(n.retiredUDP) == 0 {
+		n.retiredUDP = nil
+	}
 }
 
 func (n *portNAT) release(flow *forwardFlow) {
@@ -429,5 +459,5 @@ func (n *portNAT) lookupMappingOwned(portAddress netip.Addr, selector uint16, pe
 
 func (n *portNAT) cancelReservation(protocol uint8, reservation natReservation) {
 	n.delete(reservation.reverseKey, nil)
-	n.release(&forwardFlow{nat: n, protocol: protocol, selectorKey: reservation.selectorKey, reverseKey: reservation.reverseKey, mapping: reservation.mapping})
+	n.release(&forwardFlow{nat: n, protocol: protocol, natReservation: reservation})
 }
