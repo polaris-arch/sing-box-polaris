@@ -70,6 +70,10 @@ func packetQueryPending(t *testing.T, ch <-chan struct{}) {
 	}
 }
 
+type liveProcessFixture struct{ runtimeProcessFixture }
+
+func (*liveProcessFixture) RecheckSocketOwner() bool { return true }
+
 func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *testing.T) {
 	store, err := runtimegraph.NewStore("packet-test")
 	if err != nil {
@@ -94,7 +98,7 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 	current := &Router{logger: log.NewNOPFactory().Logger(), staticFindProcessLevel: adapter.ProcessLookupPath}
 	scope := adapter.NewScope(context.Background(), current.logger)
 	defer scope.Close()
-	finder := &runtimeProcessFixture{}
+	finder := &liveProcessFixture{}
 	if err := current.initializeProcessSearcher(scope, func(process.Config) (process.Searcher, error) { return finder, nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +136,27 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 	owner, err := current.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), metadata.RouteOriginalDestination.AddrPort(), adapter.ProcessLookupOwner)
 	if err != nil || len(owner.ProcessPaths) > 0 {
 		t.Fatal("expected owner-level data for the old carrier", owner, err)
+	}
+	if current.NeedFindProcess() {
+		// The carrier's path is already known, but the socket changed hands.
+		md := metadata
+		md.ProcessInfo, err = current.findProcessInfoCached(ctx, md.Network, md.Source.AddrPort(), md.RouteOriginalDestination.AddrPort(), adapter.ProcessLookupPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, level := range []adapter.ProcessLookupLevel{adapter.ProcessLookupPath, adapter.ProcessLookupNone} {
+			md.ProcessLookupLevel = level
+			current.HijackDNSPacket(ctx, payload, writer, md)
+			select {
+			case finish := <-newDNS.calls:
+				finish(nil, context.Canceled)
+				if newDNS.metadata.ProcessInfo == nil || (newDNS.metadata.ProcessInfo == md.ProcessInfo) != (level == adapter.ProcessLookupNone) {
+					t.Fatal("stale socket lookup or replaced inbound owner", level)
+				}
+			default:
+				t.Fatal("missing DNS query")
+			}
+		}
 	}
 	metadata.ProcessInfo = owner
 	metadata.ProcessLookupLevel = adapter.ProcessLookupOwner

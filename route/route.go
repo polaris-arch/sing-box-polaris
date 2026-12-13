@@ -745,7 +745,7 @@ func anchorRuntimeFlow(ctx context.Context, outbound adapter.Outbound) {
 }
 
 func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.InboundContext) error {
-	r.searchProcessInfo(ctx, metadata)
+	r.searchProcessInfo(ctx, metadata, false)
 	if r.neighborResolver != nil && metadata.SourceMACAddress == nil && metadata.Source.Addr.IsValid() {
 		mac, macFound := r.neighborResolver.LookupMAC(metadata.Source.Addr)
 		if macFound {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -36,11 +37,42 @@ type linuxSearcher struct {
 	logger           log.ContextLogger
 	packageManager   tun.PackageManager
 	diagConns        [4]*socketDiagConn
+	scanAccess       sync.Mutex
 	processPathCache *freelru.Cache[uint32, *uidProcessPaths]
+	missingPaths     *freelru.Cache[[2]uint32, struct{}]
+}
+
+type socketHolder struct {
+	fd, exe string
+}
+
+type socketPaths struct {
+	paths   []string
+	holders []socketHolder
+}
+
+// A socket may change hands without changing its inode. Rebuild the
+// snapshot only when a recorded descriptor no longer refers to it.
+func (p socketPaths) stillHeld(inode uint32) bool {
+	for _, holder := range p.holders {
+		link, err := os.Readlink(holder.fd)
+		if err != nil {
+			return false
+		}
+		if current, ok := parseSocketInode([]byte(link)); !ok || current != inode {
+			return false
+		}
+		// exec can preserve the descriptor, but change the executable.
+		path, err := os.Readlink(filepath.Join(filepath.Dir(holder.fd), "..", "exe"))
+		if err != nil || strings.TrimSuffix(path, " (deleted)") != holder.exe {
+			return false
+		}
+	}
+	return true
 }
 
 type uidProcessPaths struct {
-	entries map[uint32][]string
+	entries map[uint32]socketPaths
 }
 
 func NewSearcher(config Config) (Searcher, error) {
@@ -50,6 +82,10 @@ func NewSearcher(config Config) (Searcher, error) {
 		logger:           config.Logger,
 		packageManager:   config.PackageManager,
 		processPathCache: processPathCache,
+	}
+	if !C.IsAndroid {
+		searcher.missingPaths = common.Must1(freelru.New[[2]uint32, struct{}](256, maphash.NewHasher[[2]uint32]().Hash32, false))
+		searcher.missingPaths.SetLifetime(200 * time.Millisecond)
 	}
 	for _, family := range []uint8{syscall.AF_INET, syscall.AF_INET6} {
 		for _, protocol := range []uint8{syscall.IPPROTO_TCP, syscall.IPPROTO_UDP} {
@@ -63,8 +99,15 @@ func NewSearcher(config Config) (Searcher, error) {
 	return searcher, nil
 }
 
+func (*linuxSearcher) RecheckSocketOwner() bool { return !C.IsAndroid }
+
 func (s *linuxSearcher) ResetCache() {
+	s.scanAccess.Lock()
+	defer s.scanAccess.Unlock()
 	s.processPathCache.Purge()
+	if !C.IsAndroid {
+		s.missingPaths.Purge()
+	}
 }
 
 func (s *linuxSearcher) Close() error {
@@ -145,31 +188,58 @@ func (s *linuxSearcher) findProcessPaths(targetInode, uid uint32) ([]string, err
 		scanUIDs = append(scanUIDs, processPathsAllUsers)
 	}
 	for _, scanUID := range scanUIDs {
-		if cached, ok := s.processPathCache.Get(scanUID); ok {
-			if processPaths, found := cached.entries[targetInode]; found {
-				return processPaths, nil
-			}
-		}
-		processPaths, err := buildProcessPaths(scanUID)
-		if err != nil {
-			return nil, err
-		}
-		s.processPathCache.Add(scanUID, &uidProcessPaths{entries: processPaths})
-		inodePaths, found := processPaths[targetInode]
-		if found {
-			return inodePaths, nil
+		paths, err := s.pathsForUID(scanUID, targetInode)
+		if err != nil || len(paths) > 0 {
+			return paths, err
 		}
 	}
 	return nil, E.New("process of uid(", uid, "), inode(", targetInode, ") not found")
 }
 
-func buildProcessPaths(uid uint32) (map[uint32][]string, error) {
+func (s *linuxSearcher) pathsForUID(uid, inode uint32) ([]string, error) {
+	// Keep hits concurrent. After a cold miss, check the snapshot published
+	// by a preceding scan before walking /proc again.
+	if paths, ok := s.cachedPaths(uid, inode); ok {
+		return paths, nil
+	}
+	s.scanAccess.Lock()
+	defer s.scanAccess.Unlock()
+	if paths, ok := s.cachedPaths(uid, inode); ok {
+		return paths, nil
+	}
+	entries, err := buildProcessPaths(uid)
+	if err != nil {
+		return nil, err
+	}
+	s.processPathCache.Add(uid, &uidProcessPaths{entries: entries})
+	// Cache only an observed miss, not every inode absent from a snapshot.
+	// Another socket reusing the same addresses has its own inode.
+	if !C.IsAndroid && len(entries[inode].paths) == 0 {
+		s.missingPaths.Add([2]uint32{uid, inode}, struct{}{})
+	}
+	return entries[inode].paths, nil
+}
+
+func (s *linuxSearcher) cachedPaths(uid, inode uint32) ([]string, bool) {
+	if cached, ok := s.processPathCache.Get(uid); ok {
+		if row, found := cached.entries[inode]; found {
+			return row.paths, row.stillHeld(inode)
+		}
+	}
+	if !C.IsAndroid {
+		_, missed := s.missingPaths.Get([2]uint32{uid, inode})
+		return nil, missed
+	}
+	return nil, false
+}
+
+func buildProcessPaths(uid uint32) (map[uint32]socketPaths, error) {
 	files, err := os.ReadDir(pathProc)
 	if err != nil {
 		return nil, err
 	}
 	buffer := make([]byte, syscall.PathMax)
-	processPaths := make(map[uint32][]string)
+	processPaths := make(map[uint32]socketPaths)
 	for _, file := range files {
 		if !file.IsDir() || !isPid(file.Name()) {
 			continue
@@ -199,7 +269,8 @@ func buildProcessPaths(uid uint32) (map[uint32][]string, error) {
 			continue
 		}
 		for _, fd := range fds {
-			n, err := syscall.Readlink(filepath.Join(fdPath, fd.Name()), buffer)
+			filename := filepath.Join(fdPath, fd.Name())
+			n, err := syscall.Readlink(filename, buffer)
 			if err != nil {
 				continue
 			}
@@ -207,9 +278,19 @@ func buildProcessPaths(uid uint32) (map[uint32][]string, error) {
 			if !ok {
 				continue
 			}
-			if !slices.Contains(processPaths[inode], exePath) {
-				processPaths[inode] = append(processPaths[inode], exePath)
+			row := processPaths[inode]
+			// Different processes can start with the same executable and
+			// exec independently. Keep one descriptor per process and socket.
+			if !C.IsAndroid {
+				if count := len(row.holders); count > 0 && filepath.Dir(row.holders[count-1].fd) == fdPath {
+					continue
+				}
+				row.holders = append(row.holders, socketHolder{fd: filename, exe: exePath})
 			}
+			if !slices.Contains(row.paths, exePath) {
+				row.paths = append(row.paths, exePath)
+			}
+			processPaths[inode] = row
 		}
 	}
 	return processPaths, nil

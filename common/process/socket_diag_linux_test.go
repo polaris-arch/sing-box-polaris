@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -109,4 +110,12 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 	info, err = searcher.FindProcessInfo(context.Background(), N.NetworkUDP, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), M.AddrPortFromNet(udpConn.LocalAddr()).Port()), netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 53), FindLevelPath)
 	require.NoError(t, err)
 	require.Equal(t, []string{executable}, info.ProcessPaths)
+	if !C.IsAndroid {
+		// Losing the last known descriptor must invalidate a warm path entry.
+		inode := socketInode(t, udpConn)
+		require.NoError(t, udpConn.Close())
+		paths, err := searcher.(*linuxSearcher).findProcessPaths(inode, uint32(os.Getuid()))
+		require.Error(t, err)
+		require.Empty(t, paths)
+	}
 }

@@ -63,7 +63,7 @@ func (r *RuntimeDNSRouter) ExchangeAsync(ctx context.Context, message *dns.Msg, 
 	if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.Source.Addr.IsValid() {
 		if leaf, ok := invocation.View().Router().(*Router); ok && leaf.findProcessLevel() > metadata.ProcessLookupLevel {
 			ctx, metadata = adapter.ExtendContext(ctx)
-			leaf.searchProcessInfo(ctx, metadata)
+			leaf.searchProcessInfo(ctx, metadata, true)
 		}
 	}
 	invocation.View().DNSRouter().ExchangeAsync(ctx, message, options, finished)

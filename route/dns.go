@@ -18,8 +18,7 @@ import (
 )
 
 func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.InboundContext) {
-	if metadata.ProcessLookupLevel == adapter.ProcessLookupPath ||
-		metadata.ProcessLookupLevel == adapter.ProcessLookupNone && metadata.ProcessInfo != nil {
+	if metadata.ProcessLookupLevel == adapter.ProcessLookupNone && metadata.ProcessInfo != nil {
 		return
 	}
 	// A later DNS policy can require an owner. Keep the original socket
@@ -30,7 +29,15 @@ func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.Inboun
 			metadata.OriginDestination = metadata.Destination
 		}
 	}
-	r.searchProcessInfo(ctx, metadata)
+	// Resolve the local socket with each query's current policy. An inbound
+	// owner was preserved above; a socket lookup belongs to one admission.
+	if _, ok := adapter.RuntimeDNSIngressFromContext(ctx); ok && r.recheckSocketOwner() &&
+		metadata.OriginDestination.IsIP() {
+		metadata.ProcessInfo = nil
+		metadata.ProcessLookupLevel = adapter.ProcessLookupNone
+		return
+	}
+	r.searchProcessInfo(ctx, metadata, false)
 }
 
 func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {

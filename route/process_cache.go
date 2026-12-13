@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
+	N "github.com/sagernet/sing/common/network"
 )
 
 type processCacheKey struct {
@@ -37,7 +38,13 @@ func (r *Router) findProcessInfoCached(ctx context.Context, network string, sour
 	return result, err
 }
 
-func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext) {
+// Native Linux resolves the current socket inode before consulting its path cache.
+func (r *Router) recheckSocketOwner() bool {
+	s, ok := r.processSearcher.(interface{ RecheckSocketOwner() bool })
+	return ok && s.RecheckSocketOwner()
+}
+
+func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext, dnsQuery bool) {
 	level := r.findProcessLevel()
 	if r.processSearcher == nil || level <= metadata.ProcessLookupLevel ||
 		metadata.ProcessInfo != nil && metadata.ProcessLookupLevel == process.FindLevelNone ||
@@ -50,7 +57,15 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	} else if metadata.Destination.IsIP() {
 		originDestination = metadata.Destination.AddrPort()
 	}
-	processInfo, err := r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
+	var processInfo *adapter.ConnectionOwner
+	var err error
+	// UDP can reuse a tuple immediately. An open DNS carrier can also
+	// change hands between queries without changing the transport tuple.
+	if (dnsQuery || metadata.Network == N.NetworkUDP) && r.recheckSocketOwner() {
+		processInfo, err = process.FindProcessInfo(r.processSearcher, ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
+	} else {
+		processInfo, err = r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
+	}
 	metadata.ProcessLookupLevel = level
 	if err != nil {
 		r.logger.InfoContext(ctx, "failed to search process: ", err)
