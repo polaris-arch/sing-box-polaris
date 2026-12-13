@@ -149,7 +149,10 @@ func (r *portReturn) classifyFragment(parsed *forwardPacket, size int, now int64
 		var use *forwardUse
 		var rule *rewriteRule
 		if parsed.hasFlow { use, rule = r.matchReverse(parsed) }
-		if use == nil { r.fragments.remove(key); return returnPass, nil, nil }
+		if use == nil {
+			r.fragments.remove(key)
+			return r.unmatchedReturn(parsed), nil, nil
+		}
 		flow := use.flow
 		if info.more { r.fragments.insert(key, use, rule, len(info.payload), now) }
 		if flow.closed.Load() { return returnDrop, nil, use }

@@ -32,7 +32,7 @@ type portNAT struct {
 
 	access         sync.RWMutex
 	selectors      map[natSelectorKey]*natSelector
-	retiredUDP     map[natSelectorKey]time.Time
+	retiredUDP     map[natSelectorKey]*retiredUDPSelector
 	mappings       map[natMappingKey]*natMapping
 	pendingMappings map[natMappingKey]chan struct{}
 	counter        uint32
@@ -48,6 +48,11 @@ type natSelectorKey struct {
 	protocol    uint8
 	portAddress netip.Addr
 	selector    uint16
+}
+
+type retiredUDPSelector struct {
+	until time.Time
+	peers map[netip.AddrPort]struct{}
 }
 
 type natSelector struct {
@@ -278,8 +283,8 @@ func (n *portNAT) reserveForPort(dispatcher *ForwardDispatcher, logicalPort Port
 	}
 	claim := func(candidate uint16) bool {
 		selectorKey := natSelectorKey{protocol: protocol, portAddress: portAddress, selector: candidate}
-		if until, retired := n.retiredUDP[selectorKey]; retired {
-			if time.Now().Before(until) {
+		if retired := n.retiredUDP[selectorKey]; retired != nil {
+			if time.Now().Before(retired.until) {
 				return false
 			}
 			delete(n.retiredUDP, selectorKey)
@@ -357,10 +362,16 @@ func (n *portNAT) retireUDPSelector(flow *forwardFlow, until time.Time) {
 	n.access.Lock()
 	defer n.access.Unlock()
 	if n.retiredUDP == nil {
-		n.retiredUDP = make(map[natSelectorKey]time.Time)
+		n.retiredUDP = make(map[natSelectorKey]*retiredUDPSelector)
 	}
-	if until.After(n.retiredUDP[flow.selectorKey]) {
-		n.retiredUDP[flow.selectorKey] = until
+	retired := n.retiredUDP[flow.selectorKey]
+	if retired == nil {
+		retired = &retiredUDPSelector{peers: make(map[netip.AddrPort]struct{})}
+		n.retiredUDP[flow.selectorKey] = retired
+	}
+	retired.peers[flow.reverseKey.source] = struct{}{}
+	if until.After(retired.until) {
+		retired.until = until
 	}
 	if mapping := flow.mapping; mapping != nil && n.mappings[mapping.key] == mapping {
 		delete(n.mappings, mapping.key)
@@ -370,8 +381,8 @@ func (n *portNAT) retireUDPSelector(flow *forwardFlow, until time.Time) {
 func (n *portNAT) expireUDPSelectors(now time.Time) {
 	n.access.Lock()
 	defer n.access.Unlock()
-	for key, until := range n.retiredUDP {
-		if !now.Before(until) {
+	for key, retired := range n.retiredUDP {
+		if !now.Before(retired.until) {
 			delete(n.retiredUDP, key)
 		}
 	}

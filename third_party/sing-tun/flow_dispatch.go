@@ -1239,7 +1239,9 @@ func (r *portReturn) classifyParsedReturn(parsed *forwardPacket, length int, now
 		return returnPass, nil, nil
 	}
 	use, rule := r.matchReverse(parsed)
-	if use == nil { return returnPass, nil, nil }
+	if use == nil {
+		return r.unmatchedReturn(parsed), nil, nil
+	}
 	flow := use.flow
 	if flow.closed.Load() {
 		return returnDrop, nil, use
@@ -1266,6 +1268,30 @@ func (r *portReturn) classifyParsedReturn(parsed *forwardPacket, length int, now
 // preventing its callback and fragment table from retiring before continuation.
 func (r *portReturn) ownsReturnUse(use *forwardUse) bool {
  return use != nil && use.flow != nil && use.flow.attachment != nil && use.flow.attachment.returnPath == r
+}
+
+// A late reply passed to the endpoint can open a new flow toward the host.
+// Only consume replies from peers of the retired mapping, not new inbound traffic.
+func (r *portReturn) unmatchedReturn(parsed *forwardPacket) returnDecision {
+	if !parsed.hasFlow || parsed.protocol != uint8(header.UDPProtocolNumber) {
+		return returnPass
+	}
+	key := natSelectorKey{protocol: parsed.protocol, portAddress: parsed.destination.Addr(), selector: parsed.destination.Port()}
+	r.nat.access.RLock()
+	late := false
+	if retired := r.nat.retiredUDP[key]; retired != nil {
+		_, known := retired.peers[parsed.source]
+		late = known && time.Now().Before(retired.until)
+	}
+	r.nat.access.RUnlock()
+	if !late {
+		return returnPass
+	}
+	// The endpoint may have rebound this address after the NAT reservation ended.
+	if stack, ok := portCapability[*Go](r.nat.port); ok && stack.HasEndpoint(parsed.protocol, parsed.destination, parsed.source) {
+		return returnPass
+	}
+	return returnDrop
 }
 
 func (r *portReturn) matchReverse(parsed *forwardPacket) (*forwardUse, *rewriteRule) {

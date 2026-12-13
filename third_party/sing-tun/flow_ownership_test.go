@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/netip"
@@ -441,6 +442,13 @@ func TestSelectorExhaustionReleasesCandidateBeforeScalarReject(t *testing.T) {
 	f.retire();waitOwnership(t,f.closed)
 }
 
+type localUDPPort struct {
+	*ownershipPort
+	stack *Go
+}
+
+func (p *localUDPPort) UpstreamPort() any { return p.stack }
+
 func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
 	for _, version := range []uint8{4, 6} {
 		family := "IPv4"
@@ -481,9 +489,14 @@ func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
 						return nil
 					},
 				}
+				stack := &Go{directory: goFlowDirectory{
+					reserved:   make(map[goPortKey]struct{}),
+					udpSockets: make(map[netip.AddrPort]*GoUDPConn),
+				}}
+				endpoint := &localUDPPort{ownershipPort: port, stack: stack}
 				var replies []byte
 				d, stage := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
-					return FlowVerdict{Action: ActionFlow, Port: port}
+					return FlowVerdict{Action: ActionFlow, Port: endpoint}
 				}}, &ownershipWriteback{write: func(packets [][]byte) error {
 					for _, raw := range packets {
 						packet, ok := parseForwardPacket(raw)
@@ -521,6 +534,30 @@ func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
 				}
 				reply(peer, 'a', 'A')
 				(&Go{dispatcher: d}).resetUDPClients(udpClients{client.Addr(): true})
+				// An unconsumed return goes to the endpoint's local stack. A late
+				// reply there can create a host flow before the client sends again.
+				unrelated := netip.AddrPortFrom(peer.Addr(), peer.Port()+1)
+				pending := port.copiedReturn().ReturnPackets([][]byte{
+					encode(peer, forwarded['a'], 'O'),
+					encode(secondPeer, forwarded['x'], 'P'),
+					encode(unrelated, forwarded['a'], 'I'),
+				})
+				if len(pending) != 1 || !bytes.Equal(pending[0], encode(unrelated, forwarded['a'], 'I')) {
+					t.Fatalf("expected only unrelated UDP to reach the local stack, got %d packets", len(pending))
+				}
+				// A local socket can bind the released port during the forwarding idle interval.
+				engine := &goEngine{stack: stack}
+				socket := &GoUDPConn{engine: engine, local: forwarded['a'], remote: peer, connected: true, openSignal: make(chan struct{})}
+				engine.handleUDPOpen(socket)
+				if socket.openErr != nil {
+					t.Fatal(socket.openErr)
+				}
+				local := encode(peer, socket.local, 'L')
+				pending = port.copiedReturn().ReturnPackets([][]byte{local, encode(secondPeer, socket.local, 'P')})
+				if len(pending) != 1 || !bytes.Equal(pending[0], local) {
+					t.Fatal("return path did not respect the new local socket")
+				}
+				stack.directory.removeUDPSocket(socket)
 				send(stage, client, peer, 'b')
 				reply(peer, 'a', 'O')
 				reply(secondPeer, 'x', 'P')
