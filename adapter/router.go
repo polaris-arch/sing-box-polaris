@@ -70,9 +70,9 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 	case PreMatchFlow:
 		port, isPort := result.Outbound.(tun.Port)
 		if !isPort {
-			return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionAccept}
+			return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionAccept, SocketOwnerValid: result.SocketOwnerValid}
 		}
-		verdict := tun.FlowVerdict{Ownership: ownership, Action: tun.ActionFlow, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
+		verdict := tun.FlowVerdict{Ownership: ownership, Action: tun.ActionFlow, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker, SocketOwnerValid: result.SocketOwnerValid}
 		if result.Destination.IsValid() {
 			destinationPort := result.Destination.Port()
 			if networkName == N.NetworkICMP {
@@ -90,7 +90,7 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 		if !isPort {
 			return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass, SocketOwnerValid: result.SocketOwnerValid}
 		}
-		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker, SocketOwnerValid: result.SocketOwnerValid}
 	case PreMatchHijackDNS:
 		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionHijackDNS}
 	default:

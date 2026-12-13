@@ -75,6 +75,7 @@ type flowEntry struct {
 }
 
 type forwardFlow struct {
+	socketOwnerValid func() bool
 	ownership FlowOwnership
 	attachment *attachmentUse
 	nat          *portNAT
@@ -101,6 +102,10 @@ type forwardFlow struct {
 	reported    atomic.Bool
 	closed      atomic.Bool
 	lastReverse atomic.Int64
+}
+
+func (f *forwardFlow) canReturn() bool {
+	return (f.socketOwnerValid == nil || f.socketOwnerValid()) && !f.closed.Load()
 }
 
 func (f *forwardFlow) report(reason FlowCloseReason) {
@@ -357,6 +362,9 @@ func (s *ForwardStage) handleCached(key flowKey, packet *forwardPacket, raw []by
 			return false, false
 		}
 		if !stillHeld || entryExpired(entry, now) {
+			if !stillHeld && entry.flow != nil {
+				entry.flow.nat.retireUDPSelector(entry.flow, time.Now().Add(entry.idle))
+			}
 			s.removeEntry(key, entry, FlowCloseReset)
 			s.access.Unlock()
 			s.drainRetired()
@@ -468,6 +476,7 @@ func (s *ForwardStage) judgeAndInstall(key flowKey, packet *forwardPacket, raw [
 	if flow != nil {
 		flow.nat.publish(flow)
 		entry := &flowEntry{action: ActionFlow, flow: flow, idle: d.flowIdle(flow)}
+		entry.verdict.SocketOwnerValid = verdict.SocketOwnerValid
 		entry.deadline = now + int64(entry.idle)
 		s.insertEntry(key, entry, now)
 		owned, err := retainForward(flow)
@@ -587,11 +596,11 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if routed {
 		portAddress = packet.source.Addr()
 	}
-	reservation, reserved := nat.reserveForPort(s.dispatcher, verdict.Port, packet.protocol, portAddress, packet.source, server)
+	reservation, reserved := nat.reserveForPort(s.dispatcher, verdict.Port, packet.protocol, portAddress, packet.source, server, verdict.SocketOwnerValid)
 	if !reserved {
 		rangedPort, isRanged := portCapability[PortWithSelectorRange](verdict.Port)
 		if isRanged && rangedPort.ExpandSelectorRanges(packet.protocol) {
-			reservation, reserved = nat.reserveForPort(s.dispatcher, verdict.Port, packet.protocol, portAddress, packet.source, server)
+			reservation, reserved = nat.reserveForPort(s.dispatcher, verdict.Port, packet.protocol, portAddress, packet.source, server, verdict.SocketOwnerValid)
 		}
 		if !reserved {
 			return nil, createFlowExhausted
@@ -605,6 +614,7 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 		udpTimeout = verdict.UDPTimeout
 	}
 	flow := &forwardFlow{
+		socketOwnerValid: verdict.SocketOwnerValid,
 		ownership: owned.Ownership,
 		attachment: attachment,
 		nat:                      nat,
@@ -1243,7 +1253,7 @@ func (r *portReturn) classifyParsedReturn(parsed *forwardPacket, length int, now
 		return r.unmatchedReturn(parsed), nil, nil
 	}
 	flow := use.flow
-	if flow.closed.Load() {
+	if !flow.canReturn() {
 		return returnDrop, nil, use
 	}
 	if flow.tracker != nil {
@@ -1320,7 +1330,7 @@ func (r *portReturn) returnICMPError(parsed *forwardPacket) *forwardUse {
 	use := r.nat.lookupOwned(embedded.flowKey().reversed())
 	if use == nil { return nil }
 	flow := use.flow
-	if flow.owner.dispatcher != r.dispatcher || !r.ownsReturnUse(use) || flow.closed.Load() {
+	if flow.owner.dispatcher != r.dispatcher || !r.ownsReturnUse(use) || !flow.canReturn() {
 		use.release()
 		return nil
 	}

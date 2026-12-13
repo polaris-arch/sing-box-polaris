@@ -70,6 +70,7 @@ type natMappingKey struct {
 }
 
 type natMapping struct {
+	socketOwnerValid func() bool
 	key         natMappingKey
 	selector    uint16
 	reverseRule rewriteRule
@@ -229,10 +230,10 @@ func allocateSelector(ranges []SelectorRange, counter *uint32, claim func(candid
 }
 
 func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAddress netip.Addr, client netip.AddrPort, server netip.AddrPort) (natReservation, bool) {
- return n.reserveForPort(dispatcher,n.port,protocol,portAddress,client,server)
+ return n.reserveForPort(dispatcher,n.port,protocol,portAddress,client,server,nil)
 }
 
-func (n *portNAT) reserveForPort(dispatcher *ForwardDispatcher, logicalPort Port, protocol uint8, portAddress netip.Addr, client netip.AddrPort, server netip.AddrPort) (natReservation, bool) {
+func (n *portNAT) reserveForPort(dispatcher *ForwardDispatcher, logicalPort Port, protocol uint8, portAddress netip.Addr, client netip.AddrPort, server netip.AddrPort, socketOwnerValid func() bool) (natReservation, bool) {
 	reservation := natReservation{
 		selectorKey: natSelectorKey{protocol: protocol, portAddress: portAddress},
 	}
@@ -270,6 +271,16 @@ func (n *portNAT) reserveForPort(dispatcher *ForwardDispatcher, logicalPort Port
 	var existingMapping *natMapping
 	if isUDP {
 		existingMapping = n.mappings[mappingKey]
+		// A new peer can miss the flow cache but still share a UDP mapping.
+		// Check the original socket outside the lock before reusing its selector.
+		if existingMapping != nil && existingMapping.socketOwnerValid != nil {
+			n.access.Unlock()
+			held := existingMapping.socketOwnerValid()
+			n.access.Lock()
+			if !held || n.mappings[mappingKey] != existingMapping {
+				existingMapping = nil
+			}
+		}
 		if existingMapping != nil {
 			reverseKey := n.reverseKeyFor(protocol, portAddress, server, existingMapping.selector)
 			if n.insertIfAbsent(reverseKey, nil) {
@@ -330,8 +341,9 @@ func (n *portNAT) reserveForPort(dispatcher *ForwardDispatcher, logicalPort Port
 	}
 	if isUDP && existingMapping == nil {
 		reservation.mapping = &natMapping{
-			key:      mappingKey,
-			selector: reservation.selectorKey.selector,
+			socketOwnerValid: socketOwnerValid,
+			key:              mappingKey,
+			selector:         reservation.selectorKey.selector,
 			reverseRule: rewriteRule{
 				destinationAddress:     addrToTCPIP(client.Addr()),
 				destinationPort:        client.Port(),
@@ -368,6 +380,13 @@ func (n *portNAT) retireUDPSelector(flow *forwardFlow, until time.Time) {
 	if retired == nil {
 		retired = &retiredUDPSelector{peers: make(map[netip.AddrPort]struct{})}
 		n.retiredUDP[flow.selectorKey] = retired
+		// A selector can serve several peers. A sibling may be evicted
+		// on another queue before this retirement window ends.
+		if flow.mapping != nil {
+			for _, sibling := range flow.mapping.flows {
+				retired.peers[sibling.reverseKey.source] = struct{}{}
+			}
+		}
 	}
 	retired.peers[flow.reverseKey.source] = struct{}{}
 	if until.After(retired.until) {

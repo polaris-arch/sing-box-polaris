@@ -155,7 +155,7 @@ func (r *portReturn) classifyFragment(parsed *forwardPacket, size int, now int64
 		}
 		flow := use.flow
 		if info.more { r.fragments.insert(key, use, rule, len(info.payload), now) }
-		if flow.closed.Load() { return returnDrop, nil, use }
+		if !flow.canReturn() { return returnDrop, nil, use }
 		if flow.tracker != nil { flow.tracker.CountReverse(size) }
 		flow.observeReverse(parsed, now)
 		applyRewrite(parsed, rule)
@@ -163,7 +163,7 @@ func (r *portReturn) classifyFragment(parsed *forwardPacket, size int, now int64
 	}
 	entry := r.fragments.lookup(key, info, now)
 	if entry == nil { return returnPass, nil, nil }
-	if entry.flow.closed.Load() { return returnDrop, nil, entry.use }
+	if !entry.flow.canReturn() { return returnDrop, nil, entry.use }
 	if entry.flow.tracker != nil { entry.flow.tracker.CountReverse(size) }
 	entry.flow.lastReverse.Store(now)
 	applyRewriteAddresses(parsed, entry.rule)

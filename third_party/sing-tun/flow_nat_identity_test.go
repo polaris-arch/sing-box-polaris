@@ -100,8 +100,8 @@ func TestSharedPhysicalNATKeepsLogicalUDPMappingAuthority(t *testing.T) {
  // but a different logical graph must retain its own filtering/anchor authority.
  d.udpMapping=NATMappingEndpointIndependent
  protocol:=uint8(header.UDPProtocolNumber);address:=netip.MustParseAddr("192.0.2.1");client:=netip.MustParseAddrPort("198.18.0.1:1234")
- first,ok:=n.reserveForPort(d,p1,protocol,address,client,netip.MustParseAddrPort("203.0.113.1:443"));if !ok{t.Fatal("first reservation")};defer n.cancelReservation(protocol,first)
- second,ok:=n.reserveForPort(d,p2,protocol,address,client,netip.MustParseAddrPort("203.0.113.2:443"));if !ok{t.Fatal("second reservation")};defer n.cancelReservation(protocol,second)
+ first,ok:=n.reserveForPort(d,p1,protocol,address,client,netip.MustParseAddrPort("203.0.113.1:443"),nil);if !ok{t.Fatal("first reservation")};defer n.cancelReservation(protocol,first)
+ second,ok:=n.reserveForPort(d,p2,protocol,address,client,netip.MustParseAddrPort("203.0.113.2:443"),nil);if !ok{t.Fatal("second reservation")};defer n.cancelReservation(protocol,second)
  if first.mapping==second.mapping||first.selectorKey.selector==second.selectorKey.selector{t.Fatal("logical UDP mapping authority merged")}
  if first.mapping.key.logicalPort!=p1||second.mapping.key.logicalPort!=p2{t.Fatal("logical UDP owner missing")}
 }

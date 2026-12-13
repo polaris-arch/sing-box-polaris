@@ -495,8 +495,9 @@ func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
 				}}
 				endpoint := &localUDPPort{ownershipPort: port, stack: stack}
 				var replies []byte
+				var ownerValid func() bool
 				d, stage := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
-					return FlowVerdict{Action: ActionFlow, Port: endpoint}
+					return FlowVerdict{Action: ActionFlow, Port: endpoint, SocketOwnerValid: ownerValid}
 				}}, &ownershipWriteback{write: func(packets [][]byte) error {
 					for _, raw := range packets {
 						packet, ok := parseForwardPacket(raw)
@@ -570,9 +571,41 @@ func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
 					t.Fatal("re-entry reused the old selector inside the UDP idle interval")
 				}
 				time.Sleep(idle + 2*fragmentSweepInterval)
+				held := true
+				ownerValid = func() bool { return held }
 				send(stage, client, peer, 'c')
 				if forwarded['c'] != forwarded['a'] {
 					t.Fatal("selector was not reusable after the UDP idle interval")
+				}
+				// A local socket closes without an explicit gateway reset. Its
+				// replacement contacts a different peer before reusing the tuple.
+				send(otherQueue, client, unrelated, 's')
+				send(otherQueue, client, peer, 'q')
+				if forwarded['q'] == forwarded['c'] || forwarded['s'] != forwarded['c'] {
+					t.Fatal("unexpected multi-queue selectors")
+				}
+				reply(peer, 'q', 'Q')
+				held = false
+				ownerValid = nil
+				reply(peer, 'q', 'X')
+				reply(peer, 'c', 'O')
+				send(otherQueue, client, secondPeer, 'd')
+				send(stage, client, peer, 'e')
+				// The other queue evicts the old sibling inside the retirement window.
+				sibling, _ := parseForwardPacket(encode(client, unrelated, 's'))
+				otherQueue.access.Lock()
+				key := sibling.flowKey()
+				otherQueue.removeEntry(key, otherQueue.table[key], FlowCloseReset)
+				otherQueue.access.Unlock()
+				otherQueue.drainRetired()
+				if len(port.copiedReturn().ReturnPackets([][]byte{encode(unrelated, forwarded['s'], 'Y')})) != 0 {
+					t.Fatal("late sibling reply passed to the local stack")
+				}
+				reply(peer, 'c', 'P')
+				reply(secondPeer, 'd', 'D')
+				reply(peer, 'e', 'E')
+				if forwarded['c'] == forwarded['d'] || forwarded['d'] != forwarded['e'] || string(replies) != "ABUQDE" {
+					t.Fatalf("stale socket mapping: %v replies %q", forwarded, replies)
 				}
 			})
 		})

@@ -515,14 +515,7 @@ func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundCo
 	}
 	if metadata.InboundType == C.TypeTun && metadata.ProcessInfo != nil && metadata.ProcessInfo.SocketOwnerValid != nil {
 		defer func() {
-			switch result.Action {
-			case adapter.PreMatchContinue, adapter.PreMatchReject, adapter.PreMatchDrop:
-				result.SocketOwnerValid = metadata.ProcessInfo.SocketOwnerValid
-			case adapter.PreMatchBypass:
-				if result.Outbound == nil {
-					result.SocketOwnerValid = metadata.ProcessInfo.SocketOwnerValid
-				}
-			}
+			result.SocketOwnerValid = metadata.ProcessInfo.SocketOwnerValid
 		}()
 	}
 	for currentRuleIndex, currentRule := range r.rules {
