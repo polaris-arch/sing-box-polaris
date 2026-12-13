@@ -11,11 +11,39 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/florianl/go-nfqueue/v2"
 	"github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
 )
+
+func TestNFQueueFirstPacketWaitsForPublicationOrRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, publish := range []bool{true, false} {
+			ready := make(chan struct{})
+			ctx, cancel := context.WithCancel(t.Context())
+			h := &nfqueueHandler{ctx: ctx, cancel: cancel, ready: ready}
+			done := make(chan int, 1)
+			go func() { done <- h.handlePacket(nfqueue.Attribute{}) }()
+			synctest.Wait()
+			if len(done) != 0 {
+				t.Fatal("reader advanced before publication")
+			}
+			if publish {
+				close(ready)
+				if <-done != 0 || h.ready != nil {
+					t.Fatal("reader did not resume after publication")
+				}
+			}
+			h.Close()
+			if !publish && <-done != 1 {
+				t.Fatal("reader did not exit on rollback")
+			}
+		}
+	})
+}
 
 // The executable fake is the only available iptables implementation. It keeps
 // A's live rules in a file and changes them if B issues any cleanup mutation.

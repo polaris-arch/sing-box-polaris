@@ -102,6 +102,7 @@ type nfqueueHandler struct {
 	tproxyMark      uint32
 	markMask        func(mark uint32) uint32
 	repeatOnAccept  bool
+	ready           <-chan struct{}
 	closed          atomic.Bool
 }
 
@@ -162,6 +163,7 @@ func (h *nfqueueHandler) Start() error {
 	}
 
 	h.nfq = nfq
+	h.ready = h.tunOptions.AutoRedirectReady
 	err = nfq.RegisterWithErrorFunc(h.ctx, h.handlePacket, func(e error) int {
 		if h.ctx.Err() != nil {
 			return 1
@@ -326,6 +328,16 @@ func parsePreMatchIPv6Transport(packet []byte) (transportProto uint8, transportO
 func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 	if h.closed.Load() {
 		return 0
+	}
+	// One reader owns the queue. Startup rollback cancels it before
+	// joining the reader, even if the device never publishes.
+	if h.ready != nil {
+		select {
+		case <-h.ready:
+			h.ready = nil
+		case <-h.ctx.Done():
+			return 1
+		}
 	}
 	if attr.PacketID == nil || attr.Payload == nil {
 		return 0

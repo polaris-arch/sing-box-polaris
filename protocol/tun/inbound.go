@@ -504,6 +504,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			}
 			if t.runtimePhysical != nil && tunOptions.AutoRoute {
 				t.runtimePhysical.firstPublication = make(chan struct{})
+				t.tunOptions.AutoRedirectReady = t.runtimePhysical.firstPublication
 			}
 		}
 		t.logger.Trace("creating stack")
@@ -1021,7 +1022,7 @@ func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 type autoRedirectHandler Inbound
 
 func (t *autoRedirectHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	// Redirect startup failure joins NFQUEUE callbacks before the device can close.
+	// The queue waits on its own cancelable lifetime before calling us.
 	return (*Inbound)(t).judgeFlow(network, source, destination, firstPacket)
 }
 

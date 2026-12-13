@@ -98,6 +98,7 @@ type Options struct {
 	AutoRedirectOutputMark                uint32
 	AutoRedirectResetMark                 uint32
 	AutoRedirectNFQueue                   uint16
+	AutoRedirectReady                     <-chan struct{} `json:"-"`
 	ExcludeMPTCP                          bool
 	Inet4LoopbackAddress                  []netip.Addr
 	Inet6LoopbackAddress                  []netip.Addr
