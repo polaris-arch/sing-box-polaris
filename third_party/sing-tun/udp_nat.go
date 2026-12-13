@@ -471,13 +471,15 @@ func (s *UDPNat) getOrCreate(key udpNatSessionKey, source M.Socksaddr, destinati
 		if !ok {
 			return nil, false
 		}
-		if conn.socketStillOwned() {
+		// Prepare has admitted the first datagram. Its sender may close
+		// after a successful send; only reuse and replies require liveness.
+		if !loaded || conn.socketStillOwned() {
 			break
 		}
 		// Close the observed connection, even if another reader now owns
 		// this cache key. The liveness check evicts only closed entries.
 		conn.Close()
-		if !loaded || attempt == 1 {
+		if attempt == 1 {
 			return nil, false
 		}
 	}

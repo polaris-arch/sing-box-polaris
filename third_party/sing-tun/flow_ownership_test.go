@@ -208,6 +208,43 @@ func (h ownerNATHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketC
 	h.handled <- conn
 }
 
+func TestUDPNatDeliversAdmittedDatagramAfterSenderCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		writer := &ownerNATWriter{}
+		handler := ownerNATHandler{handled: make(chan N.PacketConn, 1)}
+		nat := NewUDPNat(UDPNatOptions{
+			Timeout: time.Minute,
+			Handler: handler,
+			Prepare: func(_, _ M.Socksaddr, _ any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+				// Admission saw the sender's socket before it closed.
+				return true, withUDPSocketOwner(t.Context(), func() bool { return false }), writer, nil
+			},
+		})
+		if err := nat.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer nat.Close()
+		source := M.ParseSocksaddr("192.0.2.1:40000")
+		destination := M.ParseSocksaddr("192.0.2.2:40001")
+		nat.NewPacket([][]byte{[]byte("datagram")}, source, destination, nil)
+		synctest.Wait()
+		select {
+		case conn := <-handler.handled:
+			packet := buf.New()
+			defer packet.Release()
+			peer, err := conn.ReadPacket(packet)
+			if err != nil || peer != destination || string(packet.Bytes()) != "datagram" {
+				t.Fatalf("admitted datagram missing: %v, %v, %q", err, peer, packet.Bytes())
+			}
+			if err := conn.WritePacket(buf.New(), destination); !errors.Is(err, os.ErrClosed) || writer.writes != 0 {
+				t.Fatalf("closed sender received a reply: %v, writes %d", err, writer.writes)
+			}
+		default:
+			t.Fatal("sender close discarded the already admitted datagram")
+		}
+	})
+}
+
 func TestUDPNatReplacesClosedSocketAndRejectsLateReply(t *testing.T) {
 	held := true
 	firstWriter := &ownerNATWriter{}
