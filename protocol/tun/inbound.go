@@ -157,7 +157,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			enableGSO = tunMTU < 49152
 		}
 	}
-	if platformInterface == nil && adapter.IsRuntimePreparation(ctx) && ReservesLinuxRuntimeFlow(tag, &options) {
+	managedLinuxTun := ReservesLinuxRuntimeFlow(tag, &options)
+	if platformInterface == nil && adapter.IsRuntimePreparation(ctx) && managedLinuxTun {
 		enableGSO = true
 	}
 	if options.MultiQueue {
@@ -240,6 +241,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Inet4Address:                          inet4Address,
 			Inet6Address:                          inet6Address,
 			LinuxResolvedExternal:                 options.LinuxResolvedExternal,
+			PreserveHostForwarding:                managedLinuxTun,
 			DNSMode:                               options.DNSMode,
 			DNSAddress:                            options.DNSAddress,
 			AutoRoute:                             options.AutoRoute,

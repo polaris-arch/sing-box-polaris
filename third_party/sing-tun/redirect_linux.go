@@ -1063,7 +1063,9 @@ func (r *autoRedirect) shouldSkipOutputChain() bool {
 }
 
 func (r *autoRedirect) enableForwarding() {
-	if runtime.GOOS == "android" {
+	// The managed gateway checks forwarding before applying MAC rules.
+	// NativeTun.start already handles strict rp_filter on the TUN itself.
+	if runtime.GOOS == "android" || r.tunOptions.PreserveHostForwarding {
 		return
 	}
 	write := func(path string, value string, prepare func()) {

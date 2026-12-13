@@ -48,6 +48,31 @@ func TestJSONResolvedOwnershipReachesInboundNativeOptions(t *testing.T) {
 	}
 }
 
+func TestManagedTunPreservesHostForwarding(t *testing.T) {
+	if !C.IsLinux || C.IsAndroid {
+		t.Skip("Linux gateway only")
+	}
+	ctx := service.ContextWith[adapter.NetworkManager](t.Context(), &resolvedTestNetworkManager{})
+	for _, tc := range []struct {
+		name     string
+		redirect bool
+		preserve bool
+	}{
+		{"polaris-tun0", true, true},
+		{"polaris-tun0", false, true}, // MAC filtering can be enabled on this device later.
+		{"tun0", true, false},
+	} {
+		options := option.TunInboundOptions{InterfaceName: tc.name, AutoRoute: true, AutoRedirect: tc.redirect}
+		value, err := NewInbound(ctx, nil, log.NewNOPFactory().Logger(), "tun-in", options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value.(*Inbound).tunOptions.PreserveHostForwarding != tc.preserve {
+			t.Fatalf("unexpected forwarding ownership on %s (auto_redirect=%t)", tc.name, tc.redirect)
+		}
+	}
+}
+
 type distributionTestPlatform struct {
 	adapter.PlatformInterface
 	appStore bool

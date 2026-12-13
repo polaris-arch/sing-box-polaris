@@ -88,6 +88,7 @@ type Options struct {
 	Inet4Gateway                          netip.Addr
 	Inet6Gateway                          netip.Addr
 	LinuxResolvedExternal                 bool
+	PreserveHostForwarding                bool `json:"-"`
 	DNSMode                               string
 	DNSAddress                            []netip.Addr
 	IPRoute2TableIndex                    int
