@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	dnsOutbound "github.com/sagernet/sing-box/protocol/dns"
 	R "github.com/sagernet/sing-box/route/rule"
@@ -84,6 +85,15 @@ func (r *Router) HijackDNSPacket(ctx context.Context, payload []byte, writer N.P
 	metadata.Destination = M.Socksaddr{}
 	var operation adapter.RuntimeLease
 	if borrowed, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
+		if packet, ok := borrowed.(*runtimeMappingLease); ok && metadata.InboundType == C.TypeTun && metadata.ProcessInfo == nil && r.recheckSocketOwner() {
+			m := packet.mappings
+			m.access.Lock()
+			if m.dnsPacketLevel != adapter.ProcessLookupNone {
+				metadata.ProcessInfo, metadata.ProcessLookupLevel = m.dnsPacketOwner, m.dnsPacketLevel
+				m.dnsPacketOwner, m.dnsPacketLevel = nil, adapter.ProcessLookupNone
+			}
+			m.access.Unlock()
+		}
 		operation, err = borrowed.Fork()
 		if err != nil {
 			return

@@ -603,6 +603,18 @@ func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundCo
 			if metadata.Network != N.NetworkUDP {
 				return continueResult
 			}
+			// TUN hands this verdict directly to one DNS datagram, without
+			// caching it as a flow. Keep the attempted level even when the
+			// sender was unknown. A stronger DNS policy can still look it up.
+			if metadata.InboundType == C.TypeTun && metadata.ProcessLookupLevel != adapter.ProcessLookupNone && r.recheckSocketOwner() {
+				lease, _ := adapter.RuntimeLeaseFromContext(ctx)
+				if packet, ok := lease.(*runtimeMappingLease); ok {
+					packet.mappings.access.Lock()
+					packet.mappings.dnsPacketLevel = metadata.ProcessLookupLevel
+					packet.mappings.dnsPacketOwner = metadata.ProcessInfo
+					packet.mappings.access.Unlock()
+				}
+			}
 			return adapter.PreMatchResult{Action: adapter.PreMatchHijackDNS}
 		case *R.RuleActionResolve:
 			resolveErr := r.actionResolve(adapter.WithContext(ctx, &metadata), &metadata, action)

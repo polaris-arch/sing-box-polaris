@@ -19,6 +19,7 @@ import (
 // supplied by the Box's stable-resource adapter; graph constructors use leaves.
 type RuntimeRouter struct {
 	admission  adapter.RuntimeAdmission
+	dns        *RuntimeDNSRouter
 	structural runtimeRouterStructure
 }
 
@@ -37,7 +38,7 @@ func NewRuntimeRouter(admission adapter.RuntimeAdmission, structure RuntimeRoute
 	rules := make(map[string]adapter.RuleSet, len(structure.RuleSets))
 	maps.Copy(rules, structure.RuleSets)
 	structure.RuleSets = rules
-	return &RuntimeRouter{admission: admission, structural: structure}
+	return &RuntimeRouter{admission: admission, dns: NewRuntimeDNSRouter(admission), structural: structure}
 }
 
 // BindInitialStructure is called once before inbound constructors or admissions.
@@ -216,6 +217,11 @@ func (r *RuntimeRouter) HijackDNSPacket(ctx context.Context, payload []byte, wri
 		return
 	}
 	defer lease.Release()
+	// A direct TUN verdict carries the writer's lease on a fresh context.
+	// As with other carriers, admit DNS policy at query time.
+	if _, ok := adapter.RuntimeDNSIngressFromContext(ctx); !ok {
+		ctx = adapter.ContextWithRuntimeDNSIngress(ctx, r.dns)
+	}
 	// The leaf forks before its asynchronous exchange and holds through write.
 	lease.View().Router().HijackDNSPacket(adapter.ContextWithRuntimeLease(ctx, lease), payload, writer, metadata)
 }

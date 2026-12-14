@@ -13,10 +13,12 @@ import (
 // Close callback does not release mappings still used by a copy or TUN verdict
 // continuation. The set contains acquired tokens, never tag-based lookups.
 type runtimeMappingSet struct {
-	access     sync.Mutex
-	references uint64
-	mappings   []adapter.FakeIPMappingLease
-	routed     bool
+	access         sync.Mutex
+	references     uint64
+	mappings       []adapter.FakeIPMappingLease
+	routed         bool
+	dnsPacketLevel adapter.ProcessLookupLevel
+	dnsPacketOwner *adapter.ConnectionOwner
 }
 type runtimeMappingLease struct {
 	access   sync.Mutex

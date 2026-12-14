@@ -8,9 +8,11 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -144,9 +146,45 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 			t.Fatal("missing original DNS query")
 		}
 	}
+	// TUN admits this datagram before publication, then delivers the bare
+	// verdict on a background context. DNS must still use the new graph.
+	leaf.ctx = adapter.ContextWithFakeIPProtection(context.Background(), mappingTestProtection{})
+	rule, err := R.NewRule(leaf.ctx, leaf.logger, option.Rule{DefaultOptions: option.DefaultRule{
+		RawDefaultRule: option.RawDefaultRule{Inbound: []string{"tun-in"}},
+		RuleAction:     option.RuleAction{Action: C.RuleActionTypeHijackDNS},
+	}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf.rules = []adapter.Rule{rule}
+	ingress := NewRuntimeRouter(store, RuntimeRouterStructure{})
+	packet := metadata
+	packet.Inbound, packet.InboundType, packet.Domain = "tun-in", C.TypeTun, "example.org"
+	verdict := ingress.PreMatch(packet, payload)
+	if verdict.Action != adapter.PreMatchHijackDNS || finder.lookup.Level != leaf.findProcessLevel(false) {
+		t.Fatal("missing TUN pre-match lookup", verdict.Action, finder.lookup)
+	}
+	ownership := adapter.RuntimeFlowOwnership(verdict.Ownership)
+	packetCtx := ownership.BindContext(context.Background())
 	if _, err := store.Publish(oldID, newGraph); err != nil {
 		t.Fatal(err)
 	}
+	if current.NeedFindProcess() {
+		for _, want := range []adapter.ProcessLookupLevel{adapter.ProcessLookupNone, adapter.ProcessLookupPath} {
+			finder.lookup = processCacheKey{}
+			ingress.HijackDNSPacket(packetCtx, payload, writer, packet)
+			select {
+			case finish := <-newDNS.calls:
+				finish(nil, context.Canceled)
+				if finder.lookup.Level != want || newDNS.metadata.ProcessLookupLevel != adapter.ProcessLookupPath || newDNS.metadata.ProcessInfo == nil {
+					t.Errorf("TUN DNS lookup = %v, want %v with a path-level result", finder.lookup.Level, want)
+				}
+			default:
+				t.Fatal("TUN verdict missed current DNS policy")
+			}
+		}
+	}
+	ownership.Release()
 	owner, err := current.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), metadata.RouteOriginalDestination.AddrPort(), adapter.ProcessLookupOwner)
 	if err != nil || len(owner.ProcessPaths) > 0 {
 		t.Fatal("expected owner-level data for the old carrier", owner, err)
