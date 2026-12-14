@@ -157,7 +157,7 @@ func TestRedirectReclassifiedUDPWithoutNeighbor(t *testing.T) {
 
 func TestRedirectReclassifiedFlows(t *testing.T) {
 	// 10.10.0.10 is a reclassified device; 10.10.0.1 is local.
-	filter := reclassifiedFlows{neighbors: []net.IP{net.ParseIP("10.10.0.10")}, local: []net.IP{net.ParseIP("10.10.0.1")}}
+	filter := reclassifiedFlows{joined: []net.IP{net.ParseIP("10.10.0.10")}, local: []net.IP{net.ParseIP("10.10.0.1")}}
 	for _, test := range []struct {
 		source, destination string
 		want                bool
@@ -171,6 +171,29 @@ func TestRedirectReclassifiedFlows(t *testing.T) {
 		flow.Forward.SrcIP, flow.Forward.DstIP = net.ParseIP(test.source), net.ParseIP(test.destination)
 		if got := filter.MatchConntrackFlow(flow); got != test.want {
 			t.Errorf("%s->%s: matched %v, want %v", test.source, test.destination, got, test.want)
+		}
+	}
+	// A new client flow may already use the replacement rules by the
+	// time conntrack is dumped for deletion.
+	filter.mask, filter.inputMark, filter.outputMark = 0x2027, 0x2023, 0x2024
+	filter.left = []net.IP{net.ParseIP("2001:db8::10"), net.ParseIP("10.20.0.10")}
+	filter.markMode = true
+	for _, test := range []struct {
+		src, dst     string
+		old, current uint32
+	}{
+		{"10.10.0.10", "203.0.113.10", 0x802024, 0x802023},
+		{"10.10.0.10", "10.20.0.10", 0x802024, 0x802023}, // both clients changed
+		{"2001:db8::10", "2001:db8:2::11", 0x802023, 0x802024},
+	} {
+		flow := &netlink.ConntrackFlow{Mark: test.old}
+		flow.Forward.Protocol, flow.Forward.SrcIP, flow.Forward.DstIP = unix.IPPROTO_UDP, net.ParseIP(test.src), net.ParseIP(test.dst)
+		if !filter.MatchConntrackFlow(flow) {
+			t.Errorf("%s: missed old mark %#x", test.src, flow.Mark)
+		}
+		flow.Mark = test.current
+		if filter.MatchConntrackFlow(flow) {
+			t.Errorf("%s: deleted current mark %#x", test.src, flow.Mark)
 		}
 	}
 }

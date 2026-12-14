@@ -513,7 +513,8 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) bool {
 		} else if len(departingUDP)+len(filter.joinedUDP) == 0 {
 			return err
 		}
-		filter.neighbors = changed
+		filter.joined, filter.left = changed[:len(joined)], changed[len(joined):]
+		filter.markMode = r.useNFTables && r.tunOptions.AutoRedirectMarkMode
 		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
 			matched, deleteErr := netlink.ConntrackDeleteFilter(netlink.ConntrackTable, family, filter)
 			reset = reset || matched != 0
@@ -676,7 +677,8 @@ func redirects(options *Options, link string, mac net.HardwareAddr) bool {
 // flows originated from a local address are the host's own and keep their
 // route.
 type reclassifiedFlows struct {
-	neighbors, local            []net.IP
+	joined, left, local         []net.IP
+	markMode                    bool
 	departingUDP                udpClients
 	joinedUDP                   map[string]bool
 	mask, inputMark, outputMark uint32
@@ -716,7 +718,15 @@ func (f reclassifiedFlows) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool 
 	if slices.ContainsFunc(f.local, tuple.SrcIP.Equal) {
 		return false
 	}
-	if slices.ContainsFunc(f.neighbors, tuple.SrcIP.Equal) || slices.ContainsFunc(f.neighbors, tuple.DstIP.Equal) {
+	// The rules are already live. Keep client UDP entries whose mark
+	// shows they took the new path before the deletion dump.
+	if slices.ContainsFunc(f.joined, tuple.SrcIP.Equal) {
+		return tuple.Protocol != unix.IPPROTO_UDP || !f.markMode || flow.Mark&f.mask != f.inputMark
+	}
+	if slices.ContainsFunc(f.left, tuple.SrcIP.Equal) {
+		return tuple.Protocol != unix.IPPROTO_UDP || !f.markMode || flow.Mark&f.mask != f.outputMark
+	}
+	if slices.ContainsFunc(f.joined, tuple.DstIP.Equal) || slices.ContainsFunc(f.left, tuple.DstIP.Equal) {
 		return true
 	}
 	if tuple.Protocol != unix.IPPROTO_UDP {
