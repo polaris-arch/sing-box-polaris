@@ -227,7 +227,24 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 			}
 			if level < FindLevelPath || time.Since(owner.checked) < udpHolderRefresh {
 				candidates, err := s.udpSocketCandidates(source)
-				return err == nil && maps.Equal(candidates, owner.bindings)
+				if err != nil || !maps.Equal(candidates, owner.bindings) {
+					return false
+				}
+				// Another lookup may have already seen a new holder of the
+				// same socket. Do not keep an obsolete path until the next scan.
+				if owner.path == "" {
+					return true
+				}
+				latest, ok := s.processPathCache.Peek(processPathsAllUsers)
+				if !ok || !latest.started.After(owner.checked) {
+					return true
+				}
+				for inode := range candidates {
+					if row, found := latest.entries[inode]; found && row.uniquePath() != owner.path {
+						return false
+					}
+				}
+				return true
 			}
 			current, err := s.readUDPSocketOwner(source, level, time.Now().Add(-udpHolderRefresh))
 			if err != nil || current.path != owner.path || !maps.Equal(current.bindings, owner.bindings) {
@@ -353,11 +370,15 @@ func (s *linuxSearcher) processPathsSince(since time.Time) (*uidProcessPaths, er
 	if snapshot, ok := s.processPathCache.Get(processPathsAllUsers); ok && !snapshot.started.Before(since) {
 		return snapshot, nil
 	}
+	return s.scanProcessPaths(processPathsAllUsers)
+}
+
+func (s *linuxSearcher) scanProcessPaths(uid uint32) (*uidProcessPaths, error) {
 	snapshot := &uidProcessPaths{started: time.Now()}
 	var err error
-	snapshot.entries, err = buildProcessPaths(processPathsAllUsers)
+	snapshot.entries, err = buildProcessPaths(uid)
 	if err == nil {
-		s.processPathCache.Add(processPathsAllUsers, snapshot)
+		s.processPathCache.Add(uid, snapshot)
 	}
 	return snapshot, err
 }
@@ -414,17 +435,17 @@ func (s *linuxSearcher) pathsForUID(uid, inode uint32) (socketPaths, error) {
 	if paths, ok := s.cachedPaths(uid, inode); ok {
 		return paths, nil
 	}
-	entries, err := buildProcessPaths(uid)
+	snapshot, err := s.scanProcessPaths(uid)
 	if err != nil {
 		return socketPaths{}, err
 	}
-	s.processPathCache.Add(uid, &uidProcessPaths{entries: entries})
+	row := snapshot.entries[inode]
 	// Cache only an observed miss, not every inode absent from a snapshot.
 	// Another socket reusing the same addresses has its own inode.
-	if !C.IsAndroid && len(entries[inode].paths) == 0 {
+	if !C.IsAndroid && len(row.paths) == 0 {
 		s.missingPaths.Add([2]uint32{uid, inode}, struct{}{})
 	}
-	return entries[inode], nil
+	return row, nil
 }
 
 func (s *linuxSearcher) cachedPaths(uid, inode uint32) (socketPaths, bool) {

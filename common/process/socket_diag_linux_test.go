@@ -220,10 +220,12 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 
 			require.NoError(t, otherPeer.Close())
 			released = lookup()
+			require.Equal(t, []string{executable}, lookup().ProcessPaths)
+			require.True(t, released.SocketOwnerValid(), "a new lookup confirmed the original owner")
 			// A single socket can itself be ambiguous while both holders live.
 			stopChild = holdSocketInChild(t, first.(*net.UDPConn))
 			require.Empty(t, lookup().ProcessPaths, "new DNS admission cannot reuse an earlier single-holder verdict")
-			require.Eventually(t, func() bool { return !released.SocketOwnerValid() }, 4*time.Second, 20*time.Millisecond)
+			require.False(t, released.SocketOwnerValid(), "a new lookup already observed the shared socket")
 			ambiguous = lookup()
 			require.Empty(t, ambiguous.ProcessPaths)
 			stopChild()
