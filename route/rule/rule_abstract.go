@@ -9,6 +9,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	F "github.com/sagernet/sing/common/format"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 )
 
@@ -118,9 +119,15 @@ func (r *abstractDefaultRule) ownerDataMissing(item RuleItem, metadata *adapter.
 	if !C.IsIos && !C.IsAndroid {
 		// A failed local lookup or a UID alone says nothing about the executable.
 		// Preserve normal inversion for forwarded traffic without a local lookup.
+		localUDP := C.IsLinux && metadata.Network == N.NetworkUDP && metadata.ProcessLookupLevel != adapter.ProcessLookupNone
 		switch item.(type) {
 		case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem:
 			return metadata.ProcessLookupLevel != adapter.ProcessLookupNone && (owner == nil || len(owner.ProcessPaths) == 0)
+		// A local Linux UDP lookup can fail or return no common UID.
+		case *UserIdItem:
+			return localUDP && (owner == nil || owner.UserId == -1)
+		case *UserItem:
+			return localUDP && (owner == nil || owner.UserName == "")
 		}
 		return false
 	}

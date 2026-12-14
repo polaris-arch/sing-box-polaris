@@ -7,15 +7,19 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func socketInode(t *testing.T, conn syscall.Conn) uint32 {
@@ -126,4 +130,156 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 		require.Error(t, err)
 		require.Empty(t, paths.paths)
 	}
+}
+
+func TestLinuxSearcherUDPOverlap(t *testing.T) {
+	if C.IsAndroid {
+		t.Skip("requires native Linux process lookup")
+	}
+	for _, network := range []string{"udp4", "udp6"} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			loopback, wildcard := "127.0.0.1:0", "0.0.0.0:0"
+			if network == "udp6" {
+				loopback, wildcard = "[::1]:0", "[::]:0"
+			}
+			listener, err := net.ListenPacket(network, loopback)
+			require.NoError(t, err)
+			t.Cleanup(func() { listener.Close() })
+
+			dialer := net.Dialer{Control: udpReusePort}
+			first, err := dialer.DialContext(ctx, network, listener.LocalAddr().String())
+			require.NoError(t, err)
+			t.Cleanup(func() { first.Close() })
+			source := M.AddrPortFromNet(first.LocalAddr())
+			destination := M.AddrPortFromNet(listener.LocalAddr())
+			searcher, err := NewSearcher(Config{Logger: log.NewNOPFactory().NewLogger("test")})
+			require.NoError(t, err)
+			t.Cleanup(func() { searcher.Close() })
+			before, err := searcher.FindProcessInfo(ctx, N.NetworkUDP, source, destination, FindLevelPath)
+			require.NoError(t, err)
+			require.True(t, before.SocketOwnerValid())
+			listenConfig := net.ListenConfig{Control: udpReusePort}
+			second, err := listenConfig.ListenPacket(ctx, network, netip.AddrPortFrom(netip.MustParseAddrPort(wildcard).Addr(), source.Port()).String())
+			require.NoError(t, err)
+			t.Cleanup(func() { second.Close() })
+			require.False(t, before.SocketOwnerValid(), "a new bind invalidates the original tuple even while its socket stays open")
+
+			executable, err := os.Executable()
+			require.NoError(t, err)
+			otherListener, err := net.ListenPacket(network, loopback)
+			require.NoError(t, err)
+			t.Cleanup(func() { otherListener.Close() })
+			dialer.LocalAddr = first.LocalAddr()
+			otherPeer, err := dialer.DialContext(ctx, network, otherListener.LocalAddr().String())
+			require.NoError(t, err)
+			t.Cleanup(func() { otherPeer.Close() })
+			candidates, err := searcher.(*linuxSearcher).udpSocketCandidates(source)
+			require.NoError(t, err)
+			require.Len(t, candidates, 3, "sendto can override a connected peer")
+
+			lookup := func() *adapter.ConnectionOwner {
+				info, err := searcher.FindProcessInfo(ctx, N.NetworkUDP, source, destination, FindLevelPath)
+				require.NoError(t, err)
+				return info
+			}
+			original := lookup()
+			require.Equal(t, []string{executable}, original.ProcessPaths)
+			stopChild := holdUDPSocketInChild(t, second.(*net.UDPConn))
+			// The original descriptors remain open, including the one shared
+			// with another executable. The active verdict must still expire.
+			require.Eventually(t, func() bool { return !original.SocketOwnerValid() }, 4*time.Second, 20*time.Millisecond)
+			ambiguous := lookup()
+			require.Empty(t, ambiguous.ProcessPaths)
+			require.True(t, ambiguous.SocketOwnerValid())
+			require.NoError(t, second.Close())
+			// Distinct inodes still overlap after only the parent's copy closes.
+			require.Empty(t, lookup().ProcessPaths)
+			stopChild()
+			require.False(t, ambiguous.SocketOwnerValid())
+			released := lookup()
+			require.Equal(t, []string{executable}, released.ProcessPaths)
+
+			require.NoError(t, otherPeer.Close())
+			released = lookup()
+			// A single socket can itself be ambiguous while both holders live.
+			stopChild = holdUDPSocketInChild(t, first.(*net.UDPConn))
+			require.Empty(t, lookup().ProcessPaths, "new DNS admission cannot reuse an earlier single-holder verdict")
+			require.Eventually(t, func() bool { return !released.SocketOwnerValid() }, 4*time.Second, 20*time.Millisecond)
+			ambiguous = lookup()
+			require.Empty(t, ambiguous.ProcessPaths)
+			stopChild()
+			require.False(t, ambiguous.SocketOwnerValid())
+			require.Equal(t, []string{executable}, lookup().ProcessPaths)
+		})
+	}
+}
+
+func TestLinuxSearcherUDPDualStackWildcard(t *testing.T) {
+	if C.IsAndroid {
+		t.Skip("requires native Linux process lookup")
+	}
+	t.Parallel()
+	ctx := context.Background()
+	config := net.ListenConfig{Control: udpReusePort}
+	v4, err := config.ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer v4.Close()
+	source := M.AddrPortFromNet(v4.LocalAddr())
+	searcher, err := NewSearcher(Config{Logger: log.NewNOPFactory().NewLogger("test")})
+	require.NoError(t, err)
+	defer searcher.Close()
+	for _, ipv6Only := range []int{0, 1} {
+		config.Control = func(network, address string, raw syscall.RawConn) error {
+			if err := udpReusePort(network, address, raw); err != nil {
+				return err
+			}
+			var socketErr error
+			if err := raw.Control(func(fd uintptr) {
+				socketErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, ipv6Only)
+			}); err != nil {
+				return err
+			}
+			return socketErr
+		}
+		v6, err := config.ListenPacket(ctx, "udp6", netip.AddrPortFrom(netip.IPv6Unspecified(), source.Port()).String())
+		require.NoError(t, err)
+		candidates, err := searcher.(*linuxSearcher).udpSocketCandidates(source)
+		require.NoError(t, v6.Close())
+		require.NoError(t, err)
+		require.Len(t, candidates, 2-ipv6Only)
+	}
+}
+
+func udpReusePort(_, _ string, raw syscall.RawConn) error {
+	var socketErr error
+	if err := raw.Control(func(fd uintptr) {
+		socketErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+	}); err != nil {
+		return err
+	}
+	return socketErr
+}
+
+func holdUDPSocketInChild(t *testing.T, conn *net.UDPConn) func() {
+	t.Helper()
+	alias, err := conn.File()
+	require.NoError(t, err)
+	defer alias.Close()
+	child := exec.Command("/bin/cat")
+	child.ExtraFiles = []*os.File{alias}
+	stdin, err := child.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, child.Start())
+	stopped := false
+	stop := func() {
+		if !stopped {
+			stopped = true
+			require.NoError(t, stdin.Close())
+			require.NoError(t, child.Wait())
+		}
+	}
+	t.Cleanup(stop)
+	return stop
 }

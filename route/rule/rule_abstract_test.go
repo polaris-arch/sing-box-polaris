@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 
@@ -190,6 +191,28 @@ func TestUnavailableProcessRuleSetNeverProvesInverse(t *testing.T) {
 func TestInvertedProcessAfterLocalLookup(t *testing.T) {
 	if C.IsAndroid || C.IsIos {
 		t.Skip("desktop process lookup")
+	}
+	if C.IsLinux {
+		for _, item := range []RuleItem{NewUserIDItem([]int32{501}), NewUserItem([]string{"worker"})} {
+			build := func(r *abstractDefaultRule) {
+				r.invert = true
+				addOtherItem(r, item)
+			}
+			for _, matcher := range []adapter.HeadlessRule{routeRuleForTest(build), dnsRuleForTest(build)} {
+				m := testMetadata("known.example")
+				m.Network = N.NetworkUDP
+				require.True(t, matcher.Match(&m), "forwarded traffic did not use local lookup")
+				m.ProcessLookupLevel = adapter.ProcessLookupOwner
+				require.False(t, matcher.Match(&m), "local lookup failed")
+				m.ProcessInfo = &adapter.ConnectionOwner{UserId: -1}
+				require.False(t, matcher.Match(&m))
+				m.ProcessInfo = &adapter.ConnectionOwner{UserId: 502}
+				_, byID := item.(*UserIdItem)
+				require.Equal(t, byID, matcher.Match(&m))
+				m.ProcessInfo = &adapter.ConnectionOwner{UserId: 502, UserName: "other"}
+				require.True(t, matcher.Match(&m))
+			}
+		}
 	}
 	pathRegex, err := NewProcessPathRegexItem([]string{"worker$"})
 	require.NoError(t, err)

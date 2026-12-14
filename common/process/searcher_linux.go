@@ -5,6 +5,7 @@ package process
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -31,6 +32,7 @@ const (
 	pathProc = "/proc"
 
 	processPathsAllUsers = ^uint32(0)
+	udpHolderRefresh     = 200 * time.Millisecond
 )
 
 var _ Searcher = (*linuxSearcher)(nil)
@@ -128,7 +130,25 @@ func (p socketPaths) ownerCheck(inode uint32) func() bool {
 }
 
 type uidProcessPaths struct {
+	started time.Time
 	entries map[uint32]socketPaths
+}
+
+type udpSocketOwner struct {
+	bindings map[uint32]uint32
+	checked  time.Time
+	uid      int32
+	path     string
+	checks   []func() bool
+}
+
+func (o *udpSocketOwner) stillHeld() bool {
+	for _, check := range o.checks {
+		if !check() {
+			return false
+		}
+	}
+	return true
 }
 
 func NewSearcher(config Config) (Searcher, error) {
@@ -178,6 +198,39 @@ func (s *linuxSearcher) Close() error {
 }
 
 func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error) {
+	if !C.IsAndroid && network == N.NetworkUDP {
+		source = netip.AddrPortFrom(source.Addr().Unmap().WithZone(""), source.Port())
+		owner, err := s.readUDPSocketOwner(source, level, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		info := &adapter.ConnectionOwner{UserId: owner.uid}
+		if owner.path != "" {
+			info.ProcessPaths = []string{owner.path}
+		}
+		// A new bind can change the sender while every old descriptor remains
+		// valid. Check this port even within a burst. Only the more expensive
+		// search for additional holders of an existing file is periodic.
+		var mu sync.Mutex
+		info.SocketOwnerValid = func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if !owner.stillHeld() {
+				return false
+			}
+			if level < FindLevelPath || time.Since(owner.checked) < udpHolderRefresh {
+				candidates, err := s.udpSocketCandidates(source)
+				return err == nil && maps.Equal(candidates, owner.bindings)
+			}
+			current, err := s.readUDPSocketOwner(source, level, time.Now().Add(-udpHolderRefresh))
+			if err != nil || current.path != owner.path || !maps.Equal(current.bindings, owner.bindings) {
+				return false
+			}
+			owner = current
+			return true
+		}
+		return info, nil
+	}
 	inode, uid, err := s.resolveSocketByNetlink(network, source, destination)
 	if err != nil {
 		return nil, err
@@ -195,9 +248,6 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 			})
 		} else {
 			processInfo.ProcessPaths = socket.paths
-			if network == N.NetworkUDP && len(socket.holders) > 0 {
-				processInfo.SocketOwnerValid = socket.ownerCheck(inode)
-			}
 		}
 	}
 	if s.packageManager != nil {
@@ -212,6 +262,86 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 		processInfo.PackageNames = common.Uniq(packageNames)
 	}
 	return processInfo, nil
+}
+
+func (s *linuxSearcher) udpSocketCandidates(source netip.AddrPort) (map[uint32]uint32, error) {
+	family, protocol, err := socketDiagSettings(N.NetworkUDP, source)
+	if err != nil {
+		return nil, err
+	}
+	candidates := make(map[uint32]uint32)
+	visit := func(entry socketDiagEntry) {
+		local := entry.source.Addr()
+		dualStack := local.Is6() && source.Addr().Is4() && !entry.ipv6Only
+		matchesWildcard := local.IsUnspecified() && (local.BitLen() == source.Addr().BitLen() || dualStack)
+		// A connected UDP socket can override its default peer with sendto.
+		if local == source.Addr() || matchesWildcard {
+			candidates[entry.inode] = entry.uid
+		}
+	}
+	if err := s.diagConns[socketDiagConnIndex(family, protocol)].walk(source, visit); err != nil {
+		return nil, err
+	}
+	// AF_INET6 also contains dual-stack senders using an IPv4 endpoint.
+	if family == syscall.AF_INET {
+		if err := s.diagConns[socketDiagConnIndex(syscall.AF_INET6, protocol)].walk(source, visit); err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, ErrNotFound
+	}
+	return candidates, nil
+}
+
+func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLevel, since time.Time) (*udpSocketOwner, error) {
+	candidates, err := s.udpSocketCandidates(source)
+	if err != nil {
+		return nil, err
+	}
+	owner := &udpSocketOwner{bindings: candidates}
+	var pathsByInode map[uint32]socketPaths
+	if level >= FindLevelPath {
+		// SCM_RIGHTS can add a holder while all previous descriptors remain
+		// valid. New admissions, including DNS queries, require a fresh
+		// snapshot. Active flows can share the last periodic scan.
+		s.scanAccess.Lock()
+		snapshot, ok := s.processPathCache.Get(processPathsAllUsers)
+		if !ok || snapshot.started.Before(since) {
+			owner.checked = time.Now()
+			pathsByInode, err = buildProcessPaths(processPathsAllUsers)
+			if err == nil {
+				s.processPathCache.Add(processPathsAllUsers, &uidProcessPaths{started: owner.checked, entries: pathsByInode})
+			}
+		} else {
+			owner.checked, pathsByInode = snapshot.started, snapshot.entries
+		}
+		s.scanAccess.Unlock()
+		// Even if /proc is unavailable, netlink can still provide the UID.
+	}
+	first := true
+	for inode, uid := range candidates {
+		paths := pathsByInode[inode]
+		var path string
+		if len(paths.holders) > 0 {
+			owner.checks = append(owner.checks, paths.ownerCheck(inode))
+			if len(paths.paths) == 1 {
+				path = paths.paths[0]
+			}
+		}
+		if first {
+			owner.uid, owner.path = int32(uid), path
+			first = false
+		} else {
+			if owner.uid != int32(uid) {
+				owner.uid = -1
+			}
+			if owner.path != path {
+				owner.path = ""
+			}
+		}
+	}
+	return owner, nil
 }
 
 func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
@@ -303,15 +433,17 @@ func buildProcessPaths(uid uint32) (map[uint32]socketPaths, error) {
 		if !file.IsDir() || !isPid(file.Name()) {
 			continue
 		}
-		info, err := file.Info()
-		if err != nil {
-			if isIgnorableProcError(err) {
+		if uid != processPathsAllUsers {
+			info, err := file.Info()
+			if err != nil {
+				if isIgnorableProcError(err) {
+					continue
+				}
+				return nil, err
+			}
+			if info.Sys().(*syscall.Stat_t).Uid != uid {
 				continue
 			}
-			return nil, err
-		}
-		if uid != processPathsAllUsers && info.Sys().(*syscall.Stat_t).Uid != uid {
-			continue
 		}
 		processPath := filepath.Join(pathProc, file.Name())
 		fdPath := filepath.Join(processPath, "fd")
