@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os/user"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -32,6 +33,14 @@ var ErrNotFound = E.New("process not found")
 type Config struct {
 	Logger         log.ContextLogger
 	PackageManager tun.PackageManager
+}
+
+type freshSocketPathsKey struct{}
+
+// ContextWithFreshSocketPaths requests a new executable snapshot for a
+// Linux TCP DNS query, even if all previously known holders remain open.
+func ContextWithFreshSocketPaths(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshSocketPathsKey{}, time.Now())
 }
 
 func FindProcessInfo(searcher Searcher, ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error) {

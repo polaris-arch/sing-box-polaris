@@ -55,6 +55,13 @@ type socketPaths struct {
 	holders []socketHolder
 }
 
+func (p socketPaths) uniquePath() string {
+	if len(p.paths) == 1 {
+		return p.paths[0]
+	}
+	return ""
+}
+
 // A socket may change hands without changing its inode. Rebuild the
 // snapshot only when a recorded descriptor no longer refers to it.
 func (p socketPaths) stillHeld(inode uint32) bool {
@@ -239,15 +246,24 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 		UserId: int32(uid),
 	}
 	if level >= FindLevelPath {
-		socket, err := s.findProcessPaths(inode, uid)
-		if err != nil {
-			s.logger.DebugContext(ctx, "find process path: ", err)
-		} else if C.IsAndroid {
-			processInfo.ProcessPaths = common.Filter(socket.paths, func(processPath string) bool {
-				return !strings.HasPrefix(processPath, "/system/bin/app_process")
-			})
+		if since, fresh := ctx.Value(freshSocketPathsKey{}).(time.Time); fresh && !C.IsAndroid && network == N.NetworkTCP {
+			snapshot, err := s.processPathsSince(since)
+			if err != nil {
+				s.logger.DebugContext(ctx, "find process path: ", err)
+			} else if path := snapshot.entries[inode].uniquePath(); path != "" {
+				processInfo.ProcessPaths = []string{path}
+			}
 		} else {
-			processInfo.ProcessPaths = socket.paths
+			socket, err := s.findProcessPaths(inode, uid)
+			if err != nil {
+				s.logger.DebugContext(ctx, "find process path: ", err)
+			} else if C.IsAndroid {
+				processInfo.ProcessPaths = common.Filter(socket.paths, func(processPath string) bool {
+					return !strings.HasPrefix(processPath, "/system/bin/app_process")
+				})
+			} else {
+				processInfo.ProcessPaths = socket.paths
+			}
 		}
 	}
 	if s.packageManager != nil {
@@ -302,22 +318,9 @@ func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLeve
 	owner := &udpSocketOwner{bindings: candidates}
 	var pathsByInode map[uint32]socketPaths
 	if level >= FindLevelPath {
-		// SCM_RIGHTS can add a holder while all previous descriptors remain
-		// valid. New admissions, including DNS queries, require a fresh
-		// snapshot. Active flows can share the last periodic scan.
-		s.scanAccess.Lock()
-		snapshot, ok := s.processPathCache.Get(processPathsAllUsers)
-		if !ok || snapshot.started.Before(since) {
-			owner.checked = time.Now()
-			pathsByInode, err = buildProcessPaths(processPathsAllUsers)
-			if err == nil {
-				s.processPathCache.Add(processPathsAllUsers, &uidProcessPaths{started: owner.checked, entries: pathsByInode})
-			}
-		} else {
-			owner.checked, pathsByInode = snapshot.started, snapshot.entries
-		}
-		s.scanAccess.Unlock()
 		// Even if /proc is unavailable, netlink can still provide the UID.
+		snapshot, _ := s.processPathsSince(since)
+		owner.checked, pathsByInode = snapshot.started, snapshot.entries
 	}
 	first := true
 	for inode, uid := range candidates {
@@ -325,9 +328,7 @@ func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLeve
 		var path string
 		if len(paths.holders) > 0 {
 			owner.checks = append(owner.checks, paths.ownerCheck(inode))
-			if len(paths.paths) == 1 {
-				path = paths.paths[0]
-			}
+			path = paths.uniquePath()
 		}
 		if first {
 			owner.uid, owner.path = int32(uid), path
@@ -342,6 +343,23 @@ func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLeve
 		}
 	}
 	return owner, nil
+}
+
+func (s *linuxSearcher) processPathsSince(since time.Time) (*uidProcessPaths, error) {
+	// SCM_RIGHTS can add a holder while all earlier descriptors remain
+	// valid. A query can share a concurrent scan started after its admission.
+	s.scanAccess.Lock()
+	defer s.scanAccess.Unlock()
+	if snapshot, ok := s.processPathCache.Get(processPathsAllUsers); ok && !snapshot.started.Before(since) {
+		return snapshot, nil
+	}
+	snapshot := &uidProcessPaths{started: time.Now()}
+	var err error
+	snapshot.entries, err = buildProcessPaths(processPathsAllUsers)
+	if err == nil {
+		s.processPathCache.Add(processPathsAllUsers, snapshot)
+	}
+	return snapshot, err
 }
 
 func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {

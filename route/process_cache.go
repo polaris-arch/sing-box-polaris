@@ -62,6 +62,9 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	// UDP can reuse a tuple immediately. An open DNS carrier can also
 	// change hands between queries without changing the transport tuple.
 	if (dnsQuery || metadata.Network == N.NetworkUDP) && r.recheckSocketOwner() {
+		if dnsQuery && metadata.Network == N.NetworkTCP && level == process.FindLevelPath {
+			ctx = process.ContextWithFreshSocketPaths(ctx)
+		}
 		processInfo, err = process.FindProcessInfo(r.processSearcher, ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
 	} else {
 		processInfo, err = r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)

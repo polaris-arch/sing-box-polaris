@@ -108,6 +108,23 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 	require.Empty(t, info.ProcessPaths)
 	require.Equal(t, int32(os.Getuid()), info.UserId)
 
+	if !C.IsAndroid {
+		lookup := func() *adapter.ConnectionOwner {
+			info, err := searcher.FindProcessInfo(ContextWithFreshSocketPaths(context.Background()), N.NetworkTCP,
+				M.AddrPortFromNet(tcpConn.LocalAddr()), M.AddrPortFromNet(listener.Addr()), FindLevelPath)
+			require.NoError(t, err)
+			require.Equal(t, int32(os.Getuid()), info.UserId)
+			return info
+		}
+		require.Equal(t, []string{executable}, lookup().ProcessPaths)
+		stopChild := holdSocketInChild(t, tcpConn.(*net.TCPConn))
+		// The warm snapshot's original descriptor still exists, so checking
+		// only that descriptor cannot discover the new holder.
+		require.Empty(t, lookup().ProcessPaths)
+		stopChild()
+		require.Equal(t, []string{executable}, lookup().ProcessPaths)
+	}
+
 	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{})
 	require.NoError(t, err)
 	defer udpConn.Close()
@@ -186,7 +203,7 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			}
 			original := lookup()
 			require.Equal(t, []string{executable}, original.ProcessPaths)
-			stopChild := holdUDPSocketInChild(t, second.(*net.UDPConn))
+			stopChild := holdSocketInChild(t, second.(*net.UDPConn))
 			// The original descriptors remain open, including the one shared
 			// with another executable. The active verdict must still expire.
 			require.Eventually(t, func() bool { return !original.SocketOwnerValid() }, 4*time.Second, 20*time.Millisecond)
@@ -204,7 +221,7 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			require.NoError(t, otherPeer.Close())
 			released = lookup()
 			// A single socket can itself be ambiguous while both holders live.
-			stopChild = holdUDPSocketInChild(t, first.(*net.UDPConn))
+			stopChild = holdSocketInChild(t, first.(*net.UDPConn))
 			require.Empty(t, lookup().ProcessPaths, "new DNS admission cannot reuse an earlier single-holder verdict")
 			require.Eventually(t, func() bool { return !released.SocketOwnerValid() }, 4*time.Second, 20*time.Millisecond)
 			ambiguous = lookup()
@@ -262,7 +279,7 @@ func udpReusePort(_, _ string, raw syscall.RawConn) error {
 	return socketErr
 }
 
-func holdUDPSocketInChild(t *testing.T, conn *net.UDPConn) func() {
+func holdSocketInChild(t *testing.T, conn interface{ File() (*os.File, error) }) func() {
 	t.Helper()
 	alias, err := conn.File()
 	require.NoError(t, err)
