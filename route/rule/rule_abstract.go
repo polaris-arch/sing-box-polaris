@@ -67,6 +67,7 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 	if r.invert {
 		if !matched {
 			metadata.DeferredIPCIDRMatchGroups = 0
+			metadata.OwnerPredicateUnknown = false
 			return true
 		}
 		return metadata.DeferredIPCIDRMatchGroups != 0
@@ -267,46 +268,33 @@ func (r *abstractLogicalRule) Match(metadata *adapter.InboundContext) bool {
 		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
 		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
 	}
-	var (
-		matched        bool
-		deferredGroups uint8
-	)
+	var result ruleMatchResult
 	snapshot := snapshotRuleMatch(metadata)
 	if r.mode == C.LogicalTypeAnd {
-		matched = true
+		result.matched = true
 		for _, rule := range r.rules {
 			metadata.ResetRuleCache()
 			if !rule.Match(metadata) {
-				matched = false
-				deferredGroups = 0
+				result.matched = false
 				break
 			}
-			deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+			result.deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+			result.ownerUnknown = result.ownerUnknown || metadata.OwnerPredicateUnknown
 		}
 	} else {
 		for _, rule := range r.rules {
 			metadata.ResetRuleCache()
-			if rule.Match(metadata) {
-				matched = true
-				if metadata.DeferredIPCIDRMatchGroups == 0 {
-					deferredGroups = 0
-					break
-				}
-				deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+			if rule.Match(metadata) && result.addAlternative(metadata, metadata.DeferredIPCIDRMatchGroups) {
+				break
 			}
 		}
 	}
 	snapshot.restore(metadata)
-	if matched {
-		metadata.DeferredIPCIDRMatchGroups |= deferredGroups
-	}
+	result.apply(metadata)
 	if r.invert {
-		if !matched {
-			return true
-		}
-		return deferredGroups != 0
+		return !result.matched || result.deferredGroups != 0
 	}
-	return matched
+	return result.matched
 }
 
 func (r *abstractLogicalRule) Action() adapter.RuleAction {

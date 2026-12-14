@@ -154,6 +154,7 @@ func (c *InboundContext) ResetRuleMatchCache() {
 	c.DestinationAddressMatch = false
 	c.DestinationPortMatch = false
 	c.DeferredIPCIDRMatchGroups = 0
+	c.OwnerPredicateUnknown = false
 }
 
 func (c *InboundContext) DNSResponseAddressesForMatch() []netip.Addr {

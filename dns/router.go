@@ -344,7 +344,6 @@ func (r *Router) matchDNS(ctx context.Context, rules []adapter.DNSRule, allowFak
 		}
 		metadata.ResetRuleCache()
 		metadata.DestinationAddressMatchFromResponse = false
-		metadata.OwnerPredicateUnknown = false
 		if currentRule.LegacyPreMatch(metadata) {
 			// Only a route can recheck a provisional match against the response.
 			// A missing owner cannot justify taking an immediate action.

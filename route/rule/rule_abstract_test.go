@@ -252,6 +252,36 @@ func TestInvertedProcessAfterLocalLookup(t *testing.T) {
 	}
 }
 
+func TestLegacyDNSOwnerAlternatives(t *testing.T) {
+	if C.IsAndroid || C.IsIos {
+		t.Skip("desktop process lookup")
+	}
+	unknown := headlessDefaultRule(t, func(r *abstractDefaultRule) {
+		r.invert = true
+		addOtherItem(r, NewProcessItem([]string{"worker"}))
+	})
+	domain := headlessDefaultRule(t, func(r *abstractDefaultRule) {
+		addDestinationAddressItem(t, r, []string{"node.example"}, nil)
+	})
+	address := dnsRuleForTest(func(r *abstractDefaultRule) {
+		addDestinationIPCIDRItem(t, r, []string{"192.0.2.0/24"})
+	})
+	for _, order := range [][]adapter.HeadlessRule{{unknown, domain}, {domain, unknown}} {
+		set := dnsRuleForTest(func(r *abstractDefaultRule) {
+			addRuleSetItem(r, &RuleSetItem{setList: []adapter.RuleSet{newLocalRuleSetForTest("nodes", order...)}})
+		})
+		for _, choice := range []adapter.HeadlessRule{headlessLogicalRule(C.LogicalTypeOr, false, order...), set} {
+			r := &LogicalDNSRule{mode: C.LogicalTypeAnd, rules: []adapter.HeadlessRule{choice, address}}
+			m := testMetadata("node.example")
+			m.ProcessLookupLevel = adapter.ProcessLookupPath
+			m.ProcessInfo = &adapter.ConnectionOwner{UserId: 501}
+			require.True(t, r.LegacyPreMatch(&m))
+			require.NotZero(t, m.DeferredIPCIDRMatchGroups)
+			require.False(t, m.OwnerPredicateUnknown, "%T", choice)
+		}
+	}
+}
+
 type androidOwnerFinderForTest struct{ adapter.PlatformInterface }
 
 func (androidOwnerFinderForTest) UsePlatformConnectionOwnerFinder() bool { return true }
