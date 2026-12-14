@@ -173,4 +173,44 @@ func TestProcessRequirementsFollowOwnerAvailability(t *testing.T) {
 	if router.NeedFindProcess() == C.IsIos {
 		t.Fatal("unexpected lookup after rule-set update")
 	}
+	if C.IsIos {
+		return
+	}
+	// Linux rechecks a hijacked query on the current graph. A process
+	// rule used only by the traffic router must not rescan the carrier.
+	var traffic option.Rule
+	traffic.Type = C.RuleTypeDefault
+	traffic.DefaultOptions.ProcessName = []string{"worker"}
+	var dnsRule option.DNSRule
+	dnsRule.Type = C.RuleTypeDefault
+	dnsRule.DefaultOptions.UserID = []int32{42}
+	dnsRule.DefaultOptions.RuleSet = []string{"dns"}
+	var dns option.DNSOptions
+	dns.Rules = []option.DNSRule{dnsRule}
+	cfg := option.RouteOptions{Rules: []option.Rule{traffic}}
+	finder := &liveProcessFixture{}
+	router = NewRouter(context.Background(), log.NewNOPFactory(), cfg, option.DNSOptions{})
+	router.processSearcher = finder
+	if router.findProcessLevel(false) != process.FindLevelPath || router.findProcessLevel(true) != process.FindLevelNone {
+		t.Fatal("traffic conditions leaked into DNS lookups")
+	}
+	router = NewRouter(context.Background(), log.NewNOPFactory(), cfg, dns)
+	router.processSearcher = finder
+	source.Type = C.RuleSetTypeInline
+	source.Tag = []string{"traffic"}
+	if err := router.Initialize(nil, []option.RuleSet{source}); err != nil {
+		t.Fatal(err)
+	}
+	router.updateRuleSetFindProcessLevel()
+	if router.findProcessLevel(true) != process.FindLevelOwner {
+		t.Fatal("unrelated rule set forced path lookup")
+	}
+	source.Tag = []string{"dns"}
+	if err := router.Initialize(nil, []option.RuleSet{source}); err != nil {
+		t.Fatal(err)
+	}
+	router.updateRuleSetFindProcessLevel()
+	if router.findProcessLevel(true) != process.FindLevelPath {
+		t.Fatal("DNS rule set needs the socket owner's path")
+	}
 }

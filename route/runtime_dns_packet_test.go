@@ -10,6 +10,7 @@ import (
 	"github.com/sagernet/sing-box/common/process"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -83,7 +84,9 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 	oldDNS := &packetQueryDNS{calls: make(chan func(*mDNS.Msg, error), 1)}
 	newDNS := &packetQueryDNS{calls: make(chan func(*mDNS.Msg, error), 1)}
 	oldID := adapter.RuntimeRevision{Incarnation: "packet-test", Revision: 1}
-	oldGraph, err := runtimegraph.NewGraph(&packetQueryView{identity: oldID, dns: oldDNS}, nil)
+	finder := &liveProcessFixture{}
+	leaf := &Router{dns: oldDNS, logger: log.NewNOPFactory().Logger(), processSearcher: finder, staticFindProcessLevel: process.FindLevelPath}
+	oldGraph, err := runtimegraph.NewGraph(&packetQueryView{identity: oldID, dns: oldDNS, router: leaf}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,10 +98,9 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 		t.Fatal(err)
 	}
 	defer oldLease.Release()
-	current := &Router{logger: log.NewNOPFactory().Logger(), staticFindProcessLevel: adapter.ProcessLookupPath}
+	current := NewRouter(context.Background(), log.NewNOPFactory(), option.RouteOptions{FindProcess: true}, option.DNSOptions{})
 	scope := adapter.NewScope(context.Background(), current.logger)
 	defer scope.Close()
-	finder := &liveProcessFixture{}
 	if err := current.initializeProcessSearcher(scope, func(process.Config) (process.Searcher, error) { return finder, nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -106,12 +108,8 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Publish(oldID, newGraph); err != nil {
-		t.Fatal(err)
-	}
 	ctx := adapter.ContextWithRuntimeLease(context.Background(), oldLease)
 	ctx = adapter.ContextWithRuntimeDNSIngress(ctx, NewRuntimeDNSRouter(store))
-	leaf := &Router{dns: oldDNS, logger: log.NewNOPFactory().Logger()}
 	message := new(mDNS.Msg)
 	message.SetQuestion("example.org.", mDNS.TypeA)
 	payload, err := message.Pack()
@@ -132,6 +130,22 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 		Network: N.NetworkUDP, Source: M.ParseSocksaddr("127.0.0.1:1234"),
 		RouteOriginalDestination: M.ParseSocksaddr("192.0.2.53:53"),
 		Destination:              M.ParseSocksaddr("192.0.2.53:5353"),
+	}
+	// A traffic-only path condition must not make a hijacked query scan the socket again.
+	for _, queryCtx := range []context.Context{context.Background(), ctx} {
+		leaf.HijackDNSPacket(queryCtx, payload, writer, metadata)
+		select {
+		case finish := <-oldDNS.calls:
+			finish(nil, context.Canceled)
+			if finder.lookup.Level != process.FindLevelNone {
+				t.Fatal("unexpected lookup for a traffic-only condition", finder.lookup)
+			}
+		default:
+			t.Fatal("missing original DNS query")
+		}
+	}
+	if _, err := store.Publish(oldID, newGraph); err != nil {
+		t.Fatal(err)
 	}
 	owner, err := current.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), metadata.RouteOriginalDestination.AddrPort(), adapter.ProcessLookupOwner)
 	if err != nil || len(owner.ProcessPaths) > 0 {
@@ -160,6 +174,7 @@ func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *tes
 	}
 	metadata.ProcessInfo = owner
 	metadata.ProcessLookupLevel = adapter.ProcessLookupOwner
+	finder.lookup = processCacheKey{}
 	leaf.HijackDNSPacket(ctx, payload, writer, metadata)
 	var callback func(*mDNS.Msg, error)
 	select {

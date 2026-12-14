@@ -45,7 +45,7 @@ func (r *Router) recheckSocketOwner() bool {
 }
 
 func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext, dnsQuery bool) {
-	level := r.findProcessLevel()
+	level := r.findProcessLevel(dnsQuery)
 	if r.processSearcher == nil || level <= metadata.ProcessLookupLevel ||
 		metadata.ProcessInfo != nil && metadata.ProcessLookupLevel == process.FindLevelNone ||
 		!r.isLocalSource(metadata.Source.Addr) {

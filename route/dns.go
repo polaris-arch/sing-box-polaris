@@ -37,7 +37,7 @@ func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.Inboun
 		metadata.ProcessLookupLevel = adapter.ProcessLookupNone
 		return
 	}
-	r.searchProcessInfo(ctx, metadata, false)
+	r.searchProcessInfo(ctx, metadata, true)
 }
 
 func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {

@@ -45,6 +45,9 @@ type Router struct {
 	rules                         []adapter.Rule
 	staticFindProcessLevel        process.FindLevel
 	ruleSetFindProcessLevel       atomic.Uint32
+	staticDNSProcessLevel         process.FindLevel
+	ruleSetDNSProcessLevel        atomic.Uint32
+	dnsRuleSetTags                map[string]bool
 	ruleSetFindProcessLevelAccess sync.Mutex
 	hasUpdatableRuleSet           bool
 	needFindNeighbor              bool
@@ -79,6 +82,8 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 		rules:                  make([]adapter.Rule, 0, len(options.Rules)),
 		ruleSetMap:             make(map[string]adapter.RuleSet),
 		staticFindProcessLevel: findProcessLevel,
+		staticDNSProcessLevel:  configuredProcessFindLevel(option.RouteOptions{FindProcess: options.FindProcess}, dnsOptions),
+		dnsRuleSetTags:         RuntimeDNSRuleSetTags(dnsOptions.Rules),
 		needFindNeighbor:       hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
 		leaseFiles:             options.DHCPLeaseFiles,
 		pauseManager:           service.FromContext[pause.Manager](ctx),
@@ -308,12 +313,17 @@ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
 }
 
 func (r *Router) NeedFindProcess() bool {
-	return r.findProcessLevel() != process.FindLevelNone
+	return r.findProcessLevel(false) != process.FindLevelNone
 }
 
-func (r *Router) findProcessLevel() process.FindLevel {
+func (r *Router) findProcessLevel(dnsQuery bool) process.FindLevel {
 	if C.IsIos {
 		return process.FindLevelNone
+	}
+	// On Linux a hijacked DNS query rechecks the socket independently of
+	// its carrier. Route-only conditions have already run at admission.
+	if dnsQuery && r.recheckSocketOwner() {
+		return max(r.staticDNSProcessLevel, process.FindLevel(r.ruleSetDNSProcessLevel.Load()))
 	}
 	return max(r.staticFindProcessLevel, process.FindLevel(r.ruleSetFindProcessLevel.Load()))
 }
@@ -321,18 +331,24 @@ func (r *Router) findProcessLevel() process.FindLevel {
 func (r *Router) updateRuleSetFindProcessLevel() {
 	r.ruleSetFindProcessLevelAccess.Lock()
 	defer r.ruleSetFindProcessLevelAccess.Unlock()
-	level := process.FindLevelNone
+	var level, dnsLevel process.FindLevel
 	for _, ruleSet := range r.ruleSets {
 		metadata := ruleSet.Metadata()
+		var required process.FindLevel
 		if metadata.ContainsProcessPathRule {
-			level = process.FindLevelPath
-			break
+			required = process.FindLevelPath
+		} else if metadata.ContainsProcessOwnerRule {
+			required = process.FindLevelOwner
+		} else {
+			continue
 		}
-		if metadata.ContainsProcessOwnerRule {
-			level = process.FindLevelOwner
+		level = max(level, required)
+		if r.dnsRuleSetTags[ruleSet.Name()] {
+			dnsLevel = max(dnsLevel, required)
 		}
 	}
 	r.ruleSetFindProcessLevel.Store(uint32(level))
+	r.ruleSetDNSProcessLevel.Store(uint32(dnsLevel))
 }
 
 func (r *Router) NeedFindNeighbor() bool {

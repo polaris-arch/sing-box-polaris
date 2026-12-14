@@ -61,7 +61,7 @@ func (r *RuntimeDNSRouter) ExchangeAsync(ctx context.Context, message *dns.Msg, 
 	// A DNS carrier can outlive the policy that admitted it. Enrich its
 	// ownership data to the level required by this query's graph.
 	if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.Source.Addr.IsValid() {
-		if leaf, ok := invocation.View().Router().(*Router); ok && leaf.findProcessLevel() > metadata.ProcessLookupLevel {
+		if leaf, ok := invocation.View().Router().(*Router); ok && leaf.findProcessLevel(true) > metadata.ProcessLookupLevel {
 			ctx, metadata = adapter.ExtendContext(ctx)
 			leaf.searchProcessInfo(ctx, metadata, true)
 		}
