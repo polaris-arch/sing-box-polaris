@@ -669,7 +669,7 @@ func runRuntimeClientCanaryPublicPlan(t *testing.T, meshPolicy, wifiCanary bool)
 	if id := prepared.view.componentIDs["outbound:direct"]; id != oldView.componentIDs["outbound:direct"] {
 		t.Fatal("withdrawing a canary rebuilt the direct outbound")
 	}
-	if err := instance.stageRuntimeListeners(ctx, prepared, withdrawal.Impacts); err != nil {
+	if err := instance.stageRuntimeIngress(ctx, prepared, withdrawal.Impacts); err != nil {
 		t.Fatal("stage the withdrawal without reconnect permission", err)
 	}
 	if phase := originalSocket.RuntimeStatus().Phase; phase != "paused" {

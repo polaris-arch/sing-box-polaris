@@ -251,7 +251,9 @@ func (t *ListenerSetTransaction) conflictsWithOld(spec runtimeTCPBindSpec) bool 
 	return false
 }
 
-func (t *ListenerSetTransaction) Stage(ctx context.Context) error {
+// PrebindTCP holds independent loopback and wildcard sockets across TUN
+// staging. Interface-bound listeners still need the candidate device.
+func (t *ListenerSetTransaction) PrebindTCP(ctx context.Context) error {
 	if err := t.begin(); err != nil {
 		return err
 	}
@@ -259,6 +261,10 @@ func (t *ListenerSetTransaction) Stage(ctx context.Context) error {
 	if t.staged {
 		return nil
 	}
+	return t.bindIndependentTCP(ctx, true)
+}
+
+func (t *ListenerSetTransaction) bindIndependentTCP(ctx context.Context, beforeTun bool) error {
 	for _, candidate := range t.next {
 		if err := candidate.ValidateRuntime(); err != nil {
 			return err
@@ -275,6 +281,9 @@ func (t *ListenerSetTransaction) Stage(ctx context.Context) error {
 				return err
 			}
 			spec := candidate.runtimeTCPExpected()[index]
+			if beforeTun && (candidate.listenOptions.BindInterface != "" || !spec.address.IsLoopback() && !spec.address.IsUnspecified()) {
+				continue
+			}
 			if candidate.hasRuntimeTCPMember(spec) || t.isTransferredSpec(candidate, spec) || t.conflictsWithOld(spec) {
 				continue
 			}
@@ -282,6 +291,20 @@ func (t *ListenerSetTransaction) Stage(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (t *ListenerSetTransaction) Stage(ctx context.Context) error {
+	if err := t.begin(); err != nil {
+		return err
+	}
+	defer t.end()
+	if t.staged {
+		return nil
+	}
+	if err := t.bindIndependentTCP(ctx, false); err != nil {
+		return err
 	}
 	for _, old := range t.previous {
 		if err := ctx.Err(); err != nil {

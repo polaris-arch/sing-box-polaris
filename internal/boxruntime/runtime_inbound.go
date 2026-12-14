@@ -42,7 +42,20 @@ func runtimeResourceListeners(resources []*runtimeResource) []*listener.Listener
 // Stage pauses only replaced/removed ingress. Retained listeners continue to
 // admit against the stable current-graph gateway. All physical bind effects
 // precede publication and remain owned by the compensation record on failure.
-func (s *Box) stageRuntimeListeners(ctx context.Context, g *preparedRuntimeGraph, impacts []RuntimeImpact) error {
+func (s *Box) stageRuntimeIngress(ctx context.Context, g *preparedRuntimeGraph, impacts []RuntimeImpact) error {
+	if err := s.reserveRuntimeListeners(g, impacts); err != nil {
+		return err
+	}
+	if err := s.stageRuntimeTun(ctx, g, runtimeAcceptedListenerReconnect(impacts)); err != nil {
+		return err
+	}
+	if g.listenerTransaction == nil {
+		return nil
+	}
+	return runtimeListenerPreparationError(g.listenerTransaction.Stage(ctx))
+}
+
+func (s *Box) reserveRuntimeListeners(g *preparedRuntimeGraph, impacts []RuntimeImpact) error {
 	current := make(map[*runtimeResource]bool, len(g.resources))
 	for _, r := range g.resources {
 		current[r] = true
@@ -99,7 +112,7 @@ func (s *Box) stageRuntimeListeners(ctx context.Context, g *preparedRuntimeGraph
 		return runtimeListenerPreparationError(err)
 	}
 	g.listenerTransaction = transaction
-	return runtimeListenerPreparationError(transaction.Stage(ctx))
+	return nil
 }
 
 func (g *preparedRuntimeGraph) restoreRuntimeListenersWithEffects(candidateAbsent bool) error {

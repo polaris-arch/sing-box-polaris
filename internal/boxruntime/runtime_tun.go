@@ -72,6 +72,13 @@ func (s *Box) stageRuntimeTun(ctx context.Context, g *preparedRuntimeGraph, allo
 		if problems := runtimeClientTunDependencyProblems(s.runtime.ctx, beforeOptions, g.options, captured, uint32(g.clientImpactPolicy)); len(problems) != 0 {
 			return errors.New(problems[0].Message)
 		}
+		// A route change can send traffic outside the TUN before publication.
+		// Catch a busy mixed port while the old policy and listeners are intact.
+		if g.listenerTransaction != nil {
+			if err := g.listenerTransaction.PrebindTCP(ctx); err != nil {
+				return runtimeListenerPreparationError(err)
+			}
+		}
 	}
 	g.tunTransaction = protocolTun.NewRuntimeSetTransaction(previous, next)
 	return g.tunTransaction.Stage(ctx)

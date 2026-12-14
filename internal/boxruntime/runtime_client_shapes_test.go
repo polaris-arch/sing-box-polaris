@@ -507,7 +507,7 @@ func (s *clientShapeNativeTunSession) Retire() error {
 	return nil
 }
 
-func clientShapeTunFixture(t *testing.T, platform adapter.PlatformInterface) (*runtimeTestFixture, Options) {
+func clientShapeTunFixture(t *testing.T, platform adapter.PlatformInterface, extra ...option.Inbound) (*runtimeTestFixture, Options) {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin" && runtime.GOOS != "android" && runtime.GOOS != "ios" {
 		t.Skip("client TUN geometry has no implementation on this platform")
@@ -521,6 +521,10 @@ func clientShapeTunFixture(t *testing.T, platform adapter.PlatformInterface) (*r
 		address = "172.19.0.1/30"
 	}
 	options.Inbounds = []option.Inbound{{Type: C.TypeTun, Tag: "tun-in", Options: &option.TunInboundOptions{Address: []netip.Prefix{netip.MustParsePrefix(address)}, MTU: 1500, AutoRoute: true}}}
+	if len(extra) > 0 {
+		mixed.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
+		options.Inbounds = append(options.Inbounds, extra...)
+	}
 	instance, err := New(options)
 	if err != nil {
 		t.Fatal(err)
@@ -537,7 +541,8 @@ func clientShapeTunCandidate(t *testing.T, f *runtimeTestFixture, options Option
 	next.MTU = 1600
 	next.Address = append(append([]netip.Prefix(nil), next.Address...), netip.MustParsePrefix("fdfe:dcba:9876::1/126"))
 	candidate := options.Options
-	candidate.Inbounds = []option.Inbound{{Type: C.TypeTun, Tag: "tun-in", Options: &next}}
+	candidate.Inbounds = slices.Clone(options.Inbounds)
+	candidate.Inbounds[0].Options = &next
 	content, err := json.MarshalContext(f.ctx, candidate)
 	if err != nil {
 		t.Fatal(err)
@@ -619,6 +624,41 @@ func TestRuntimeNativePublicPlanKeepsOriginalCapturedPhysicalDependencies(t *tes
 	plan, err := f.box.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "actor-a", f.identity(), clientShapeTunCandidate(t, f, options), nil, RuntimeClientImpactPolicyExplicit)
 	if err != nil || plan.Applicable || len(bridge.snapshot()) != 1 {
 		t.Fatal("V1 recaptured/ignored original physical closure", plan, err)
+	}
+}
+
+func TestRuntimeOccupiedMixedPortLeavesTunUntouched(t *testing.T) {
+	holder, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	bridge := &clientShapeNativeTunPlatform{clientShapeLegacyTunPlatform: &clientShapeLegacyTunPlatform{}}
+	bridge.version.Store(1)
+	port := runtimeClientFreePort(t)
+	f, options := clientShapeTunFixture(t, bridge, option.Inbound{Type: C.TypeMixed, Tag: "mixed-in", Options: clientShapeMixedOptions(t, "127.0.0.1", port)})
+	first := bridge.snapshot()[0]
+	options.Inbounds = slices.Clone(options.Inbounds)
+	options.Inbounds[1].Options = clientShapeMixedOptions(t, "127.0.0.1", holder.Addr().(*net.TCPAddr).Port)
+	_, request := runtimeClientPlan(t, f, clientShapeTunCandidate(t, f, options))
+	operation, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", request)
+	if err != nil || operation.Active != request.Expected || !slices.ContainsFunc(operation.Errors, func(problem RuntimePlanError) bool {
+		return problem.Code == "LISTENER_BIND_FAILED"
+	}) {
+		t.Fatal("expected an occupied mixed port", operation, err)
+	}
+	waitRetryState(t, f.box.runtime, func() bool {
+		record := f.box.runtime.plans[request.TransactionID]
+		return record.operation != nil && record.operation.State == "ABORTED_UNAPPLIED"
+	})
+	bridge.access.Lock()
+	untouched := len(bridge.sessions) == 1 && len(first.devices) == 1 && first.receipt.Published()
+	bridge.access.Unlock()
+	if !untouched {
+		t.Fatal("an unavailable mixed port disturbed the running TUN")
+	}
+	if err := clientShapeSOCKSGreeting("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
+		t.Fatal("previous mixed listener is unavailable", err)
 	}
 }
 
