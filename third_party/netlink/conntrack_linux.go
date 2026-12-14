@@ -87,7 +87,8 @@ func (h *Handle) ConntrackTableFlush(table ConntrackTableType) error {
 	return err
 }
 
-// ConntrackDeleteFilter deletes entries on the specified table on the base of the filter using the netlink handle passed
+// ConntrackDeleteFilter counts matching entries deleted or already gone.
+// It attempts all matches and returns the first deletion error.
 // conntrack -D [table] parameters         Delete conntrack or expectation
 func (h *Handle) ConntrackDeleteFilter(table ConntrackTableType, family InetFamily, filter CustomConntrackFilter) (uint, error) {
 	res, err := h.dumpConntrackTable(table, family)
@@ -96,18 +97,22 @@ func (h *Handle) ConntrackDeleteFilter(table ConntrackTableType, family InetFami
 	}
 
 	var matched uint
+	var deleteErr error
 	for _, dataRaw := range res {
 		flow := parseRawData(dataRaw)
 		if match := filter.MatchConntrackFlow(flow); match {
 			req2 := h.newConntrackRequest(table, family, nl.IPCTNL_MSG_CT_DELETE, unix.NLM_F_ACK)
 			// skip the first 4 byte that are the netfilter header, the newConntrackRequest is adding it already
 			req2.AddRawData(dataRaw[4:])
-			req2.Execute(unix.NETLINK_NETFILTER, 0)
-			matched++
+			if _, err := req2.Execute(unix.NETLINK_NETFILTER, 0); err == nil || errors.Is(err, unix.ENOENT) {
+				matched++
+			} else if deleteErr == nil {
+				deleteErr = err
+			}
 		}
 	}
 
-	return matched, nil
+	return matched, deleteErr
 }
 
 func (h *Handle) newConntrackRequest(table ConntrackTableType, family InetFamily, operation, flags int) *nl.NetlinkRequest {
