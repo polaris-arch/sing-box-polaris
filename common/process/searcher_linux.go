@@ -230,27 +230,30 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 				if err != nil || !maps.Equal(candidates, owner.bindings) {
 					return false
 				}
-				// Another lookup may have already seen a new holder of the
-				// same socket. Do not keep an obsolete path until the next scan.
-				if owner.path == "" {
-					return true
+			} else {
+				current, err := s.readUDPSocketOwner(source, level, time.Now().Add(-udpHolderRefresh))
+				if err != nil || current.path != owner.path || !maps.Equal(current.bindings, owner.bindings) {
+					return false
 				}
-				latest, ok := s.processPathCache.Peek(processPathsAllUsers)
-				if !ok || !latest.started.After(owner.checked) {
-					return true
-				}
-				for inode := range candidates {
+				owner = current
+			}
+			// Even a periodic refresh can reuse an earlier scan. Reject a
+			// newer conflicting observation, including a TCP lookup for this
+			// UID. A missing entry alone does not identify the holder.
+			if owner.path == "" {
+				return true
+			}
+			for inode, uid := range owner.bindings {
+				for _, key := range [...]uint32{processPathsAllUsers, uid} {
+					latest, ok := s.processPathCache.Peek(key)
+					if !ok || !latest.started.After(owner.checked) {
+						continue
+					}
 					if row, found := latest.entries[inode]; found && row.uniquePath() != owner.path {
 						return false
 					}
 				}
-				return true
 			}
-			current, err := s.readUDPSocketOwner(source, level, time.Now().Add(-udpHolderRefresh))
-			if err != nil || current.path != owner.path || !maps.Equal(current.bindings, owner.bindings) {
-				return false
-			}
-			owner = current
 			return true
 		}
 		return info, nil

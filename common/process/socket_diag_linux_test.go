@@ -177,6 +177,11 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			before, err := searcher.FindProcessInfo(ctx, N.NetworkUDP, source, destination, FindLevelPath)
 			require.NoError(t, err)
 			require.True(t, before.SocketOwnerValid())
+			// Keep a second verdict past the refresh interval below. By then
+			// the temporary overlapping sockets will have closed again.
+			periodic, err := searcher.FindProcessInfo(ctx, N.NetworkUDP, source, destination, FindLevelPath)
+			require.NoError(t, err)
+			require.True(t, periodic.SocketOwnerValid())
 			listenConfig := net.ListenConfig{Control: udpReusePort}
 			second, err := listenConfig.ListenPacket(ctx, network, netip.AddrPortFrom(netip.MustParseAddrPort(wildcard).Addr(), source.Port()).String())
 			require.NoError(t, err)
@@ -224,6 +229,14 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			require.True(t, released.SocketOwnerValid(), "a new lookup confirmed the original owner")
 			// A single socket can itself be ambiguous while both holders live.
 			stopChild = holdSocketInChild(t, first.(*net.UDPConn))
+			// A regular TCP lookup scans this UID without replacing the
+			// all-users snapshot used by UDP.
+			inode := socketInode(t, first.(*net.UDPConn))
+			paths, err := searcher.(*linuxSearcher).pathsForUID(uint32(os.Getuid()), inode)
+			require.NoError(t, err)
+			require.Len(t, paths.paths, 2)
+			require.False(t, periodic.SocketOwnerValid(), "a reusable global scan predates the UID conflict")
+			require.False(t, released.SocketOwnerValid(), "the UID scan already observed two owners")
 			require.Empty(t, lookup().ProcessPaths, "new DNS admission cannot reuse an earlier single-holder verdict")
 			require.False(t, released.SocketOwnerValid(), "a new lookup already observed the shared socket")
 			ambiguous = lookup()
