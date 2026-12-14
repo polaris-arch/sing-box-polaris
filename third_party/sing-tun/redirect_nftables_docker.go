@@ -25,40 +25,41 @@ const (
 func (r *autoRedirect) startDockerFirewallMonitor() {
 	r.dockerFirewallAccess.Lock()
 	defer r.dockerFirewallAccess.Unlock()
-	if r.dockerFirewallClosed {
+	if r.dockerFirewallClosed || r.dockerFirewallMonitor != nil {
 		return
 	}
-	if r.dockerFirewallMonitor != nil {
+	events := r.subscribeDockerFirewallLocked()
+	if events == nil {
 		return
 	}
-	doneCh := make(chan struct{})
-	r.dockerFirewallDone = doneCh
+	r.dockerFirewallDone = make(chan struct{})
+	go r.loopDockerFirewallMonitor(events, r.dockerFirewallDone)
+}
+
+func (r *autoRedirect) subscribeDockerFirewallLocked() <-chan *nftables.MonitorEvents {
 	monitor := nftables.NewMonitor(
 		nftables.WithMonitorAction(nftables.MonitorActionAny),
 		nftables.WithMonitorObject(nftables.MonitorObjectRuleset),
 		nftables.WithMonitorEventBuffer(16),
 	)
-	nft, err := nftables.New()
+	// Own the socket even if the monitor exits before Close is called.
+	nft, err := nftables.New(nftables.AsLasting())
 	if err != nil {
 		if r.logger != nil {
 			r.logger.Warn("create nftables monitor connection: ", err)
 		}
-		close(doneCh)
-		r.dockerFirewallDone = nil
-		return
+		return nil
 	}
 	events, err := nft.AddGenerationalMonitor(monitor)
-	_ = nft.CloseLasting()
 	if err != nil {
+		_ = nft.CloseLasting()
 		if r.logger != nil {
 			r.logger.Warn("start nftables monitor: ", err)
 		}
-		close(doneCh)
-		r.dockerFirewallDone = nil
-		return
+		return nil
 	}
-	r.dockerFirewallMonitor = monitor
-	go r.loopDockerFirewallMonitor(events, doneCh)
+	r.dockerFirewallMonitor = nft
+	return events
 }
 
 func (r *autoRedirect) stopDockerFirewallMonitor() {
@@ -68,26 +69,51 @@ func (r *autoRedirect) stopDockerFirewallMonitor() {
 	r.dockerFirewallMonitor, r.dockerFirewallDone = nil, nil
 	r.dockerFirewallAccess.Unlock()
 	if monitor != nil {
-		_ = monitor.Close()
+		_ = monitor.CloseLasting()
+	}
+	if done != nil {
 		<-done
 	}
 }
 
 func (r *autoRedirect) loopDockerFirewallMonitor(events <-chan *nftables.MonitorEvents, doneCh chan<- struct{}) {
 	defer close(doneCh)
-	for monitorEvents := range events {
-		if monitorEvents != nil && monitorEvents.GeneratedBy != nil && monitorEvents.GeneratedBy.Error != nil {
-			if r.logger != nil {
-				r.logger.Warn("nftables monitor closed: ", monitorEvents.GeneratedBy.Error)
-			}
-			return
-		}
-		if !nftablesDockerFirewallEventsRelevant(monitorEvents) {
-			continue
-		}
+	reconcile := func() {
 		err := r.configureDockerFirewall(false)
 		if err != nil && r.logger != nil {
 			r.logger.Warn("update docker firewall: ", err)
+		}
+	}
+	for events != nil {
+		var overflow bool
+		for batch := range events {
+			if batch != nil && batch.GeneratedBy != nil && batch.GeneratedBy.Error != nil {
+				event := batch.GeneratedBy
+				if event.Type == nftables.MonitorEventTypeOOB {
+					overflow = errors.Is(event.Error, syscall.ENOBUFS)
+				}
+				if r.logger != nil {
+					r.logger.Warn("nftables monitor: ", event.Error)
+				}
+				continue
+			}
+			if nftablesDockerFirewallEventsRelevant(batch) {
+				reconcile()
+			}
+		}
+		r.dockerFirewallAccess.Lock()
+		if r.dockerFirewallMonitor != nil {
+			_ = r.dockerFirewallMonitor.CloseLasting()
+			r.dockerFirewallMonitor = nil
+		}
+		events = nil
+		if overflow && !r.dockerFirewallClosed {
+			events = r.subscribeDockerFirewallLocked()
+		}
+		r.dockerFirewallAccess.Unlock()
+		if events != nil {
+			// Subscribe before reading the rules to cover changes lost on overflow.
+			reconcile()
 		}
 	}
 }

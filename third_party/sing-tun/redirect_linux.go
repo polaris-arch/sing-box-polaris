@@ -103,7 +103,7 @@ type autoRedirect struct {
 	dockerFirewallAccess         sync.Mutex
 	dockerFirewallClosed         bool
 	dockerFirewallState          dockerFirewallState
-	dockerFirewallMonitor        *googlenft.Monitor
+	dockerFirewallMonitor        *googlenft.Conn
 	dockerFirewallDone           chan struct{}
 	outputMarkMask               uint32
 	androidMarkMask              uint32
