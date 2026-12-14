@@ -105,10 +105,18 @@ func TestNFTJoinedPickup(t *testing.T) {
 		if destination.Offset != test.offset+test.length || destination.Len != test.length || lookup.SetName != joinedAddresses.Name || lookup.Invert {
 			t.Fatalf("%s: destination %+v lookup %+v", test.name, destination, lookup)
 		}
+		r := autoRedirect{tunOptions: &Options{Name: "tun0", AutoRedirectMarkMode: true, AutoRedirectInputMark: 0x2023, AutoRedirectOutputMark: 0x2024}, ctMarkMask: 0x2027}
+		fromTun := r.nftablesLeftUDPPickup(leftAddresses, test.family)[1]
+		if fromTun[0].(*expr.Meta).Key != expr.MetaKeyIIFNAME || fromTun[1].(*expr.Cmp).Op != expr.CmpOpEq ||
+			string(fromTun[1].(*expr.Cmp).Data) != string(nftablesIfname("tun0")) || fromTun[5].(*expr.Cmp).Data[0] != unix.IPPROTO_UDP ||
+			fromTun[6].(*expr.Ct).Key != expr.CtKeyMARK || fromTun[8].(*expr.Cmp).Op != expr.CmpOpEq ||
+			binaryutil.NativeEndian.Uint32(fromTun[8].(*expr.Cmp).Data) != r.tunOptions.AutoRedirectOutputMark ||
+			fromTun[len(fromTun)-1].(*expr.Lookup).SetID != leftAddresses.ID {
+			t.Fatalf("%s: late TUN reply must match bypass mark and departed client", test.name)
+		}
 		// A new UDP flow in the joined flow set: source . source port .
 		// destination . destination port, from the server to the device,
 		// filling the registers from 8 up to the key length.
-		r := autoRedirect{tunOptions: &Options{Name: "tun0", AutoRedirectInputMark: 0x2023}, ctMarkMask: 0x2027}
 		rules := r.nftablesJoinedUDPPickup(joinedFlows, test.family)
 		exprs = rules[0]
 		late := rules[1]

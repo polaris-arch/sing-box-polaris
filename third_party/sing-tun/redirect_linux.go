@@ -425,10 +425,10 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) bool {
 				err = E.Cause(err, "list local addresses")
 			}
 		}
-		var departingUDP udpClients
+		var clients, departingUDP udpClients
 		var joiningUDP map[netip.Addr]queuedUDPSource
 		if tracksUDP {
-			clients := make(udpClients, len(left))
+			clients = make(udpClients, len(left))
 			for _, neighbor := range left {
 				addr, _ := netip.AddrFromSlice(neighbor.IP)
 				clients[addr.Unmap()] = true
@@ -437,9 +437,13 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) bool {
 				departingUDP, joiningUDP = queue.reclassifiedUDPSources(neighbors, linkNames, addresses, previous, r.tunOptions)
 				maps.Copy(clients, departingUDP)
 			}
-			if len(clients) != 0 {
-				reset = owner.resetUDPClients(clients) != 0
-			}
+			// Keep mappings usable while conntrack still sends packets to
+			// the TUN. Also retire them on a failed conntrack read.
+			defer func() {
+				if len(clients) != 0 {
+					reset = owner.resetUDPClients(clients) != 0 || reset
+				}
+			}()
 		}
 		if !changedNeighbors && len(departingUDP)+len(joiningUDP) == 0 {
 			if r.useNFTables {
@@ -479,6 +483,27 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) bool {
 				// Keep these entries if their late replies could not be isolated.
 				filter.joinedUDP = nil
 				err = E.Cause(setErr, "write reclassified neighbors")
+			}
+		}
+		// Only the installed left set rejects late TUN replies once a
+		// bypass flow reuses the tuple. Retire uncovered mappings first.
+		if len(clients) != 0 {
+			uncovered := clients
+			clients = nil
+			if r.useNFTables && r.tunOptions.AutoRedirectMarkMode && err == nil && len(left) != 0 {
+				clients = make(udpClients, len(left))
+				for _, neighbor := range left {
+					addr, _ := netip.AddrFromSlice(neighbor.IP)
+					addr = addr.Unmap()
+					if addr.Is4() && !r.enableIPv4 || addr.Is6() && !r.enableIPv6 {
+						continue
+					}
+					clients[addr] = true
+					delete(uncovered, addr)
+				}
+			}
+			if len(uncovered) != 0 {
+				reset = owner.resetUDPClients(uncovered) != 0
 			}
 		}
 		changed := common.Map(slices.Concat(joined, left), func(it netlink.Neigh) net.IP { return it.IP })

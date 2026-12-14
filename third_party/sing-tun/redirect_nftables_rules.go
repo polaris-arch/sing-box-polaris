@@ -1349,19 +1349,13 @@ func (r *autoRedirect) nftablesCreateReclassifiedReset(nft *nftables.Conn, table
 				Exprs: append(match, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}),
 			})
 		}
-		nft.AddRule(&nftables.Rule{
-			Table: table,
-			Chain: chain,
-			Exprs: slices.Concat(
-				[]expr.Any{
-					&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: nftablesIfname(r.tunOptions.Name)},
-				},
-				nftablesNewFlow(family, unix.IPPROTO_UDP),
-				nftablesCreateDestinationIPSetExprs(leftAddresses.ID, leftAddresses.Name, family, false),
-				[]expr.Any{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}},
-			),
-		})
+		for _, match := range r.nftablesLeftUDPPickup(leftAddresses, family) {
+			nft.AddRule(&nftables.Rule{
+				Table: table,
+				Chain: chain,
+				Exprs: append(match, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}),
+			})
+		}
 	}
 	return nil
 }
@@ -1414,6 +1408,22 @@ func nftablesJoinedTCPPickup(set *nftables.Set, family nftables.TableFamily) []e
 		},
 		nftablesCreateDestinationIPSetExprs(set.ID, set.Name, family, false),
 	)
+}
+
+// A new bypass flow may already own the tuple when the last TUN reply
+// arrives. It then has the bypass mark instead of starting a new entry.
+func (r *autoRedirect) nftablesLeftUDPPickup(set *nftables.Set, family nftables.TableFamily) [][]expr.Any {
+	fromTun := []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: nftablesIfname(r.tunOptions.Name)},
+	}
+	dst := nftablesCreateDestinationIPSetExprs(set.ID, set.Name, family, false)
+	rules := [][]expr.Any{slices.Concat(fromTun, nftablesNewFlow(family, unix.IPPROTO_UDP), dst)}
+	if r.tunOptions.AutoRedirectMarkMode {
+		rules = append(rules, slices.Concat(fromTun, nftablesFlow(family, unix.IPPROTO_UDP),
+			r.nftablesMarkMatch(true, expr.CmpOpEq, r.tunOptions.AutoRedirectOutputMark), dst))
+	}
+	return rules
 }
 
 // The server-to-client key fills the 32-bit registers from 8, each field padded.
