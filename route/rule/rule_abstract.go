@@ -98,6 +98,7 @@ func (r *abstractDefaultRule) matchItems(metadata *adapter.InboundContext) bool 
 		if !item.Match(metadata) {
 			// An unknown owner condition cannot establish its own negation.
 			if metadata.OwnerPredicateInverted && r.ownerDataMissing(item, metadata) {
+				metadata.OwnerPredicateUnknown = true
 				continue
 			}
 			return false

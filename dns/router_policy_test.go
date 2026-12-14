@@ -451,6 +451,38 @@ func TestResolverPolicyDoesNotChangeOrdinaryLegacyMode(t *testing.T) {
 	require.Len(t, rules, len(raw), "all scoped rules remain lifecycle-owned")
 }
 
+func TestLegacyDNSInvertedProcessWithDeferredAddress(t *testing.T) {
+	if !C.IsLinux || C.IsAndroid {
+		t.Skip("Linux process lookup")
+	}
+	for _, action := range []string{C.RuleActionTypeReject, C.RuleActionTypePredefined} {
+		t.Run(action, func(t *testing.T) {
+			final := &fakeDNSTransport{tag: "final", address: netip.MustParseAddr("192.0.2.1")}
+			router := raceTestRouter(t, final)
+			raw := fmt.Sprintf(`[{"process_name":"worker","ip_cidr":"192.0.2.0/24","invert":true,"action":%q}]`, action)
+			require.NoError(t, json.UnmarshalContext(router.ctx, []byte(raw), &router.rawRules))
+			var err error
+			router.rules, router.legacyDNSMode, _, err = router.buildRules(true)
+			require.NoError(t, err)
+			require.True(t, router.legacyDNSMode)
+			defer closeRules(router.rules)
+			owner := &adapter.ConnectionOwner{UserId: 501}
+			ctx := adapter.WithContext(context.Background(), &adapter.InboundContext{
+				Network: "udp", ProcessLookupLevel: adapter.ProcessLookupPath, ProcessInfo: owner,
+			})
+			query := &mDNS.Msg{Question: []mDNS.Question{{Name: "node.example.", Qtype: mDNS.TypeA, Qclass: mDNS.ClassINET}}}
+			response, err := router.Exchange(ctx, query, adapter.DNSQueryOptions{})
+			require.NoError(t, err)
+			require.Equal(t, []netip.Addr{final.address}, MessageToAddresses(response))
+			owner.ProcessPaths = []string{"/bin/other"}
+			response, err = router.Exchange(ctx, query, adapter.DNSQueryOptions{})
+			require.NoError(t, err)
+			require.Empty(t, response.Answer)
+			require.EqualValues(t, 1, final.queryCount.Load())
+		})
+	}
+}
+
 func TestResolverPolicyNeverRunsForOrdinaryExchangeEvenInheritedMetadata(t *testing.T) {
 	node := policyReply("node", 0, 0, "192.0.2.1")
 	final := policyReply("final", 0, 0, "192.0.2.99")

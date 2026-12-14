@@ -127,6 +127,9 @@ type InboundContext struct {
 	// OwnerPredicateInverted tracks the polarity of nested matches, where
 	// missing process ownership cannot establish either a predicate or its negation.
 	OwnerPredicateInverted bool
+	// Legacy DNS needs to distinguish an unknown owner from a proven
+	// mismatch until the entire rule, including nested conditions, is done.
+	OwnerPredicateUnknown bool
 
 	IPCIDRMatchSource bool
 	IPCIDRAcceptEmpty bool
