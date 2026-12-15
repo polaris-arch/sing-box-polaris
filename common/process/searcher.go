@@ -37,8 +37,8 @@ type Config struct {
 
 type freshSocketPathsKey struct{}
 
-// ContextWithFreshSocketPaths requests a new executable snapshot for a
-// Linux TCP DNS query, even if all previously known holders remain open.
+// ContextWithFreshSocketPaths requests a new owner snapshot for a
+// DNS query, even if all previously known holders remain open.
 func ContextWithFreshSocketPaths(ctx context.Context) context.Context {
 	return context.WithValue(ctx, freshSocketPathsKey{}, time.Now())
 }

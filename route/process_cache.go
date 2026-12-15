@@ -38,10 +38,10 @@ func (r *Router) findProcessInfoCached(ctx context.Context, network string, sour
 	return result, err
 }
 
-// Native Linux resolves the current socket inode before consulting its path cache.
-func (r *Router) recheckSocketOwner() bool {
-	s, ok := r.processSearcher.(interface{ RecheckSocketOwner() bool })
-	return ok && s.RecheckSocketOwner()
+// Native searchers can recheck socket ownership independently of the transport tuple.
+func (r *Router) recheckSocketOwner(dnsQuery bool) bool {
+	s, ok := r.processSearcher.(interface{ RecheckSocketOwner(bool) bool })
+	return ok && s.RecheckSocketOwner(dnsQuery)
 }
 
 func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext, dnsQuery bool) {
@@ -61,8 +61,8 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	var err error
 	// UDP can reuse a tuple immediately. An open DNS carrier can also
 	// change hands between queries without changing the transport tuple.
-	if (dnsQuery || metadata.Network == N.NetworkUDP) && r.recheckSocketOwner() {
-		if dnsQuery && metadata.Network == N.NetworkTCP && level == process.FindLevelPath {
+	if (dnsQuery || metadata.Network == N.NetworkUDP) && r.recheckSocketOwner(dnsQuery) {
+		if dnsQuery {
 			ctx = process.ContextWithFreshSocketPaths(ctx)
 		}
 		processInfo, err = process.FindProcessInfo(r.processSearcher, ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)

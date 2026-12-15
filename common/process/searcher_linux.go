@@ -182,7 +182,7 @@ func NewSearcher(config Config) (Searcher, error) {
 	return searcher, nil
 }
 
-func (*linuxSearcher) RecheckSocketOwner() bool { return !C.IsAndroid }
+func (*linuxSearcher) RecheckSocketOwner(bool) bool { return !C.IsAndroid }
 
 func (s *linuxSearcher) ResetCache() {
 	s.scanAccess.Lock()

@@ -76,18 +76,27 @@ func newDarwinConnectionFinder(ttl time.Duration) *darwinConnectionFinder {
 }
 
 func FindDarwinConnectionOwner(network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
-	return sharedDarwinConnectionFinder.find(network, source, destination)
+	return sharedDarwinConnectionFinder.find(network, source, destination, false)
 }
 
-func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
+func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, destination netip.AddrPort, fresh bool) (*adapter.ConnectionOwner, error) {
 	networkName := N.NetworkName(network)
 	source = normalizeDarwinAddrPort(source)
 	destination = normalizeDarwinAddrPort(destination)
 	var lastOwner *adapter.ConnectionOwner
 	for attempt := range 2 {
-		snapshot, fromCache, err := f.loadSnapshot(networkName, source, destination, attempt > 0)
-		if err != nil {
-			return nil, err
+		var snapshot darwinSnapshot
+		var fromCache bool
+		// The PCB's last PID cannot show a handoff or concurrent holders.
+		// For same-user DNS lookups use the current descriptors alone.
+		if fresh {
+			snapshot.entries = appendDarwinUserSockets(nil, networkName, uint32(os.Getpid()))
+		} else {
+			var err error
+			snapshot, fromCache, err = f.loadSnapshot(networkName, source, destination, attempt > 0)
+			if err != nil {
+				return nil, err
+			}
 		}
 		entry, matchKind, err := matchDarwinConnectionEntry(snapshot.entries, networkName, source, destination)
 		if err != nil {

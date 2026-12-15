@@ -5,6 +5,8 @@ package process
 import (
 	"context"
 	"net/netip"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,8 +30,14 @@ func (d *darwinSearcher) Close() error {
 	return nil
 }
 
+func (*darwinSearcher) RecheckSocketOwner(dnsQuery bool) bool {
+	return dnsQuery && runtime.GOOS == "darwin" && os.Geteuid() != 0
+}
+
 func (d *darwinSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, _ FindLevel) (*adapter.ConnectionOwner, error) {
-	return FindDarwinConnectionOwner(network, source, destination)
+	// A cached exact match can still name a live process after it handed off the socket.
+	fresh := d.RecheckSocketOwner(true) && ctx.Value(freshSocketPathsKey{}) != nil
+	return sharedDarwinConnectionFinder.find(network, source, destination, fresh)
 }
 
 var structSize = func() int {

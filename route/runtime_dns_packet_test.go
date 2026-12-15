@@ -75,7 +75,7 @@ func packetQueryPending(t *testing.T, ch <-chan struct{}) {
 
 type liveProcessFixture struct{ runtimeProcessFixture }
 
-func (*liveProcessFixture) RecheckSocketOwner() bool { return true }
+func (*liveProcessFixture) RecheckSocketOwner(bool) bool { return true }
 
 func TestRuntimeDNSPacketUsesCurrentPolicyAndRetainsOldWriterThroughWrite(t *testing.T) {
 	store, err := runtimegraph.NewStore("packet-test")

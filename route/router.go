@@ -320,9 +320,9 @@ func (r *Router) findProcessLevel(dnsQuery bool) process.FindLevel {
 	if C.IsIos {
 		return process.FindLevelNone
 	}
-	// On Linux a hijacked DNS query rechecks the socket independently of
+	// A hijacked DNS query can recheck the socket independently of
 	// its carrier. Route-only conditions have already run at admission.
-	if dnsQuery && r.recheckSocketOwner() {
+	if dnsQuery && r.recheckSocketOwner(true) {
 		return max(r.staticDNSProcessLevel, process.FindLevel(r.ruleSetDNSProcessLevel.Load()))
 	}
 	return max(r.staticFindProcessLevel, process.FindLevel(r.ruleSetFindProcessLevel.Load()))

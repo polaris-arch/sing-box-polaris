@@ -18,9 +18,21 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
-func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.InboundContext) {
+// A static DNS carrier has no RuntimeDNSRouter to enrich each query.
+// Protocol handlers pass a private copy of the carrier metadata per request.
+type socketDNSRouter struct {
+	adapter.DNSRouter
+	router *Router
+}
+
+func (r socketDNSRouter) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions, callback func(*mDNS.Msg, error)) {
+	r.router.searchProcessInfo(ctx, adapter.ContextFrom(ctx), true)
+	r.DNSRouter.ExchangeAsync(ctx, message, options, callback)
+}
+
+func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.InboundContext) adapter.DNSRouter {
 	if metadata.ProcessLookupLevel == adapter.ProcessLookupNone && metadata.ProcessInfo != nil {
-		return
+		return r.dns
 	}
 	// A later DNS policy can require an owner. Keep the original socket
 	// tuple before the carrier clears Destination, even after route overrides.
@@ -32,22 +44,25 @@ func (r *Router) prepareDNSProcess(ctx context.Context, metadata *adapter.Inboun
 	}
 	// Resolve the local socket with each query's current policy. An inbound
 	// owner was preserved above; a socket lookup belongs to one admission.
-	if _, ok := adapter.RuntimeDNSIngressFromContext(ctx); ok && r.recheckSocketOwner() &&
-		metadata.OriginDestination.IsIP() {
+	if r.recheckSocketOwner(true) && metadata.OriginDestination.IsIP() {
 		metadata.ProcessInfo = nil
 		metadata.ProcessLookupLevel = adapter.ProcessLookupNone
-		return
+		if _, ok := adapter.RuntimeDNSIngressFromContext(ctx); !ok {
+			return socketDNSRouter{r.dns, r}
+		}
+		return r.dns
 	}
 	r.searchProcessInfo(ctx, metadata, true)
+	return r.dns
 }
 
 func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	r.prepareDNSProcess(ctx, &metadata)
+	queryRouter := r.prepareDNSProcess(ctx, &metadata)
 	err := N.ReportConnHandshakeSuccess(conn, conn)
 	if err != nil {
 		return E.Cause(err, "report handshake success")
 	}
-	ctx, queryRouter := adapter.RuntimeDNSCarrierContext(ctx, r.dns)
+	ctx, queryRouter = adapter.RuntimeDNSCarrierContext(ctx, queryRouter)
 	err = dnsOutbound.NewDNSConnection(ctx, queryRouter, conn, metadata)
 	if E.IsClosedOrCanceled(err) {
 		conn.Close()
@@ -57,13 +72,13 @@ func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata ad
 }
 
 func (r *Router) hijackDNSPacket(ctx context.Context, conn N.PacketConn, packetBuffers []*N.PacketBuffer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
-	r.prepareDNSProcess(ctx, &metadata)
+	queryRouter := r.prepareDNSProcess(ctx, &metadata)
 	err := N.ReportPacketConnHandshakeSuccess(conn, nil)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		err = E.Cause(err, "report handshake success")
 	} else {
-		ctx, queryRouter := adapter.RuntimeDNSCarrierContext(ctx, r.dns)
+		ctx, queryRouter = adapter.RuntimeDNSCarrierContext(ctx, queryRouter)
 		err = dnsOutbound.NewDNSPacketConnection(ctx, queryRouter, conn, packetBuffers, metadata)
 	}
 	N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -80,12 +95,12 @@ func (r *Router) HijackDNSPacket(ctx context.Context, payload []byte, writer N.P
 		r.logger.ErrorContext(ctx, E.Cause(err, "process DNS packet: unpack request"))
 		return
 	}
-	r.prepareDNSProcess(ctx, &metadata)
+	queryRouter := r.prepareDNSProcess(ctx, &metadata)
 	destination := metadata.Destination
 	metadata.Destination = M.Socksaddr{}
 	var operation adapter.RuntimeLease
 	if borrowed, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
-		if packet, ok := borrowed.(*runtimeMappingLease); ok && metadata.InboundType == C.TypeTun && metadata.ProcessInfo == nil && r.recheckSocketOwner() {
+		if packet, ok := borrowed.(*runtimeMappingLease); ok && metadata.InboundType == C.TypeTun && metadata.ProcessInfo == nil && r.recheckSocketOwner(false) {
 			m := packet.mappings
 			m.access.Lock()
 			if m.dnsPacketLevel != adapter.ProcessLookupNone {
@@ -103,7 +118,6 @@ func (r *Router) HijackDNSPacket(ctx context.Context, payload []byte, writer N.P
 	// A core-owned packet carrier admits current DNS policy for every query,
 	// even if its writer/port still belongs to a retained older flow. The old
 	// operation reservation above remains through the actual response write.
-	queryRouter := r.dns
 	if ingress, ok := adapter.RuntimeDNSIngressFromContext(ctx); ok {
 		queryRouter = ingress
 	}

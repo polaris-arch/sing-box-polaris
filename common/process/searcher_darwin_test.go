@@ -39,6 +39,20 @@ func TestDarwinClientProcess(t *testing.T) {
 	entries := appendDarwinUserSockets(nil, "udp", uint32(os.Getpid()))
 	native, _, nativeErr := matchDarwinConnectionEntry(entries, "udp", client, dst)
 	owner, lookupErr := FindDarwinConnectionOwner("udp", client, dst)
+	if os.Geteuid() != 0 {
+		// The previous owner can still be alive and match the entire cached tuple.
+		searcher := &darwinSearcher{}
+		require.True(t, searcher.RecheckSocketOwner(true))
+		require.False(t, searcher.RecheckSocketOwner(false))
+		stale := native
+		stale.pid = uint32(os.Getpid())
+		finder := newDarwinConnectionFinder(time.Hour)
+		finder.snapshots["udp"] = darwinSnapshot{createdAt: time.Now(), entries: []darwinConnectionEntry{stale}}
+		current, err := finder.find("udp", client, dst, searcher.RecheckSocketOwner(true))
+		require.NoError(t, err)
+		require.Equal(t, uint32(cmd.Process.Pid), current.ProcessID)
+		require.NotEmpty(t, current.ProcessPaths)
+	}
 	_, err = server.WriteToUDPAddrPort([]byte{1}, client)
 	require.NoError(t, err)
 	require.NoError(t, cmd.Wait())

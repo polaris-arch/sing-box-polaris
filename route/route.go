@@ -606,7 +606,7 @@ func (r *Router) PreMatchContext(ctx context.Context, metadata adapter.InboundCo
 			// TUN hands this verdict directly to one DNS datagram, without
 			// caching it as a flow. Keep the attempted level even when the
 			// sender was unknown. A stronger DNS policy can still look it up.
-			if metadata.InboundType == C.TypeTun && metadata.ProcessLookupLevel != adapter.ProcessLookupNone && r.recheckSocketOwner() {
+			if metadata.InboundType == C.TypeTun && metadata.ProcessLookupLevel != adapter.ProcessLookupNone && r.recheckSocketOwner(false) {
 				lease, _ := adapter.RuntimeLeaseFromContext(ctx)
 				if packet, ok := lease.(*runtimeMappingLease); ok {
 					packet.mappings.access.Lock()
