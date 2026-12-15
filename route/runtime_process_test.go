@@ -213,4 +213,25 @@ func TestProcessRequirementsFollowOwnerAvailability(t *testing.T) {
 	if router.findProcessLevel(true) != process.FindLevelPath {
 		t.Fatal("DNS rule set needs the socket owner's path")
 	}
+	// A DNS policy can change between queries on the same UDP carrier.
+	// Only a traffic predicate needs to invalidate the carrier itself.
+	traffic.DefaultOptions.ProcessName = nil
+	traffic.DefaultOptions.RuleSet = []string{"traffic"}
+	explicit.Rules = []option.Rule{traffic}
+	router = NewRouter(context.Background(), log.NewNOPFactory(), explicit, dns)
+	if err := router.Initialize(nil, []option.RuleSet{source}); err != nil {
+		t.Fatal(err)
+	}
+	router.updateRuleSetFindProcessLevel()
+	if router.hasProcessRoute || router.ruleSetProcessRoute.Load() {
+		t.Fatal("DNS-only process predicate or observation retired the relay")
+	}
+	source.Tag = []string{"traffic"}
+	if err := router.Initialize(nil, []option.RuleSet{source}); err != nil {
+		t.Fatal(err)
+	}
+	router.updateRuleSetFindProcessLevel()
+	if !router.ruleSetProcessRoute.Load() {
+		t.Fatal("traffic rule set needs relay owner tracking")
+	}
 }

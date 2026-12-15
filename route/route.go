@@ -839,6 +839,7 @@ func (r *Router) matchRule(
 	// A local SOCKS client can hand off both sockets without changing the
 	// relay or destination. Re-admit that target when its owner changes.
 	if (metadata.InboundType == C.TypeSOCKS || metadata.InboundType == C.TypeMixed) &&
+		(r.hasProcessRoute || r.ruleSetProcessRoute.Load()) &&
 		metadata.ProcessInfo != nil && metadata.ProcessInfo.RelayOwnerValid != nil {
 		relay := inputPacketConn
 		if owned, ok := relay.(*runtimePacketConn); ok {
