@@ -37,6 +37,7 @@ type natConn struct {
 	key             M.Socksaddr
 	cancel          context.CancelFunc
 	socketOwner     atomic.Pointer[func() bool]
+	relayWrite      *sync.Mutex
 	handlerAccess   sync.RWMutex
 	handler         N.UDPHandlerEx
 	readWaitOptions N.ReadWaitOptions
@@ -151,6 +152,8 @@ func (c *natConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error
 	if c.service.relayAddr != nil {
 		// A late reply must not use the relay or refresh a replacement flow.
 		c.service.cache.PurgeExpired()
+		c.relayWrite.Lock()
+		defer c.relayWrite.Unlock()
 		select {
 		case <-c.doneChan:
 			buffer.Release()

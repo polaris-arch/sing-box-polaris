@@ -3,6 +3,7 @@ package udpnat
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -84,6 +85,7 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		// goes idle the SOCKS carrier already closes all its destinations.
 		s.cache.PurgeExpired()
 	}
+	var relayWrite *sync.Mutex
 	create := func() (*natConn, bool) {
 		// The constructor runs under the cache lock. A slow dial can still
 		// be unwinding after eviction, so bound outstanding starts too.
@@ -105,6 +107,10 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		if s.relayAddr == nil {
 			go s.handler.NewPacketConnectionEx(ctx, newConn, source, destination, onClose)
 		} else {
+			if relayWrite == nil {
+				relayWrite = new(sync.Mutex)
+			}
+			newConn.relayWrite = relayWrite
 			ctx, newConn.cancel = context.WithCancel(ctx)
 			s.starting.Add(1)
 			go func() {
@@ -120,6 +126,9 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		// outside its lock and let the normal closed-entry check replace us.
 		if valid := conn.socketOwner.Load(); valid != nil && !(*valid)() {
 			conn.Close()
+			// Order replies with the old target's last in-flight write
+			// without blocking the relay reader or other destinations.
+			relayWrite = conn.relayWrite
 			conn, _, ok = s.cache.GetAndRefreshOrAdd(key, create)
 		}
 	}
