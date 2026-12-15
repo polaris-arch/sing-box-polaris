@@ -88,7 +88,7 @@ func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, des
 		var snapshot darwinSnapshot
 		var fromCache bool
 		// The PCB's last PID cannot show a handoff or concurrent holders.
-		// For same-user DNS lookups use the current descriptors alone.
+		// For a fresh same-user lookup use the current descriptors alone.
 		if fresh {
 			snapshot.entries = appendDarwinUserSockets(nil, networkName, uint32(os.Getpid()))
 		} else {

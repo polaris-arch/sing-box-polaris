@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
+	C "github.com/sagernet/sing-box/constant"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -39,9 +40,9 @@ func (r *Router) findProcessInfoCached(ctx context.Context, network string, sour
 }
 
 // Native searchers can recheck socket ownership independently of the transport tuple.
-func (r *Router) recheckSocketOwner(dnsQuery bool) bool {
+func (r *Router) recheckSocketOwner(fresh bool) bool {
 	s, ok := r.processSearcher.(interface{ RecheckSocketOwner(bool) bool })
-	return ok && s.RecheckSocketOwner(dnsQuery)
+	return ok && s.RecheckSocketOwner(fresh)
 }
 
 func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext, dnsQuery bool) {
@@ -59,10 +60,13 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	}
 	var processInfo *adapter.ConnectionOwner
 	var err error
-	// UDP can reuse a tuple immediately. An open DNS carrier can also
-	// change hands between queries without changing the transport tuple.
-	if (dnsQuery || metadata.Network == N.NetworkUDP) && r.recheckSocketOwner(dnsQuery) {
-		if dnsQuery {
+	// A SOCKS association can change hands between targets without changing
+	// the client/relay tuple. On macOS check current holders at admission,
+	// just as for a new query on an existing DNS carrier.
+	fresh := dnsQuery || C.IsDarwin && metadata.Network == N.NetworkUDP &&
+		(metadata.InboundType == C.TypeSOCKS || metadata.InboundType == C.TypeMixed)
+	if (fresh || metadata.Network == N.NetworkUDP) && r.recheckSocketOwner(fresh) {
+		if fresh {
 			ctx = process.ContextWithFreshSocketPaths(ctx)
 		}
 		processInfo, err = process.FindProcessInfo(r.processSearcher, ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
