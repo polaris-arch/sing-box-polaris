@@ -43,6 +43,8 @@ type darwinConnectionEntry struct {
 	pid          uint32
 	effectivePid uint32
 	uid          int32
+	socket       darwinSocketRef
+	conflict     *darwinSocketRef
 }
 
 type darwinConnectionMatchKind uint8
@@ -100,6 +102,14 @@ func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, des
 		}
 		entry, matchKind, err := matchDarwinConnectionEntry(snapshot.entries, networkName, source, destination)
 		if err != nil {
+			if fresh && networkName == N.NetworkUDP && entry.conflict != nil {
+				// Either holder may keep a duplicate after the other exits.
+				// Both must still be present to reuse the ambiguous verdict.
+				a, b := entry.socket, *entry.conflict
+				return &adapter.ConnectionOwner{UserId: -1, RelayOwnerValid: func() bool {
+					return a.valid() && b.valid()
+				}}, nil
+			}
 			if err == ErrNotFound && fromCache {
 				continue
 			}
@@ -110,6 +120,9 @@ func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, des
 		}
 		owner := &adapter.ConnectionOwner{
 			UserId: entry.uid,
+		}
+		if fresh && networkName == N.NetworkUDP {
+			owner.RelayOwnerValid = entry.socket.valid
 		}
 		lastOwner = owner
 		if entry.pid == 0 {
@@ -265,6 +278,10 @@ func matchDarwinConnectionEntry(entries []darwinConnectionEntry, network string,
 		// Unconnected UDP sockets, including wildcard bindings, can send
 		// the same tuple as a connected socket. Ranking cannot identify a sender.
 		if runtime.GOOS == "darwin" && found && (best.pid != entry.pid || best.effectivePid != entry.effectivePid || best.uid != entry.uid) {
+			if network == N.NetworkUDP && best.socket.pid != 0 && entry.socket.pid != 0 {
+				other := entry.socket
+				return darwinConnectionEntry{socket: best.socket, conflict: &other}, darwinConnectionMatchExact, ErrNotFound
+			}
 			return darwinConnectionEntry{}, darwinConnectionMatchExact, ErrNotFound
 		}
 		if !found || match < kind {
