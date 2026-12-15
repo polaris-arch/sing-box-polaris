@@ -200,6 +200,7 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { second.Close() })
 			require.False(t, before.SocketOwnerValid(), "a new bind invalidates the original tuple even while its socket stays open")
+			require.False(t, before.RelayOwnerValid(), "a SOCKS target must reject the same overlapping bind")
 
 			executable, err := os.Executable()
 			require.NoError(t, err)
