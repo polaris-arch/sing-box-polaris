@@ -183,6 +183,7 @@ func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	//nolint:staticcheck
 	metadata.Source = source
 	destination = i.listener.UDPAddr()
+	metadata.OriginDestination = destination
 	switch i.overrideOption {
 	case 1:
 		destination = i.overrideDestination
