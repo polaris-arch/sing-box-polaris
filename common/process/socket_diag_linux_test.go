@@ -128,7 +128,9 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{})
 	require.NoError(t, err)
 	defer udpConn.Close()
-	info, err = searcher.FindProcessInfo(context.Background(), N.NetworkUDP, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), M.AddrPortFromNet(udpConn.LocalAddr()).Port()), netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 53), FindLevelPath)
+	source := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), M.AddrPortFromNet(udpConn.LocalAddr()).Port())
+	destination := netip.MustParseAddrPort("127.0.0.1:53")
+	info, err = searcher.FindProcessInfo(context.Background(), N.NetworkUDP, source, destination, FindLevelPath)
 	require.NoError(t, err)
 	require.Equal(t, []string{executable}, info.ProcessPaths)
 	if !C.IsAndroid {
@@ -146,6 +148,17 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 		paths, err := searcher.(*linuxSearcher).findProcessPaths(inode, uint32(os.Getuid()))
 		require.Error(t, err)
 		require.Empty(t, paths.paths)
+
+		// The sender can close before the first packet reaches the TUN.
+		unknown, err := searcher.FindProcessInfo(context.Background(), N.NetworkUDP, source, destination, FindLevelPath)
+		require.NoError(t, err)
+		require.Equal(t, int32(-1), unknown.UserId)
+		require.Empty(t, unknown.ProcessPaths)
+		require.True(t, unknown.SocketOwnerValid())
+		rebound, err := net.ListenUDP("udp4", udpConn.LocalAddr().(*net.UDPAddr))
+		require.NoError(t, err)
+		defer rebound.Close()
+		require.False(t, unknown.SocketOwnerValid())
 	}
 }
 

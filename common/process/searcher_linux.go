@@ -225,7 +225,7 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 			if !owner.stillHeld() {
 				return false
 			}
-			if level < FindLevelPath || time.Since(owner.checked) < udpHolderRefresh {
+			if len(owner.bindings) == 0 || level < FindLevelPath || time.Since(owner.checked) < udpHolderRefresh {
 				candidates, err := s.udpSocketCandidates(source)
 				if err != nil || !maps.Equal(candidates, owner.bindings) {
 					return false
@@ -324,9 +324,6 @@ func (s *linuxSearcher) udpSocketCandidates(source netip.AddrPort) (map[uint32]u
 			return nil, err
 		}
 	}
-	if len(candidates) == 0 {
-		return nil, ErrNotFound
-	}
 	return candidates, nil
 }
 
@@ -334,6 +331,11 @@ func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLeve
 	candidates, err := s.udpSocketCandidates(source)
 	if err != nil {
 		return nil, err
+	}
+	// An empty port is an observed state. Keep its owner check so that
+	// a later bind cannot inherit the first packet's fallback route.
+	if len(candidates) == 0 {
+		return &udpSocketOwner{uid: -1}, nil
 	}
 	owner := &udpSocketOwner{bindings: candidates}
 	var pathsByInode map[uint32]socketPaths
