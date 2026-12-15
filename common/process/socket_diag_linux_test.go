@@ -159,6 +159,7 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 		require.NoError(t, err)
 		defer rebound.Close()
 		require.False(t, unknown.SocketOwnerValid())
+		require.False(t, unknown.RelayOwnerValid(), "an empty SOCKS source must observe its next bind")
 	}
 }
 

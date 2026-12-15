@@ -256,9 +256,7 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 			}
 			return true
 		}
-		if len(owner.bindings) > 0 && level >= FindLevelPath {
-			info.RelayOwnerValid = info.SocketOwnerValid
-		}
+		info.RelayOwnerValid = info.SocketOwnerValid
 		return info, nil
 	}
 	inode, uid, err := s.resolveSocketByNetlink(network, source, destination)
