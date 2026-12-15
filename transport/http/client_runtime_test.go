@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	stdhttp "net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -634,47 +635,53 @@ func TestHTTPNoTLSVersionFallbackUsesOwnedHTTP1(t *testing.T) {
 }
 
 func TestHTTP1CloseWritePreservesReverseStream(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	raw, err := net.Dial("tcp4", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	peer, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer peer.Close()
-	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
-	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
-	go func() {
-		_, _ = stdhttp.ReadRequest(bufio.NewReader(peer))
-		_, _ = io.WriteString(peer, "HTTP/1.1 200 OK\r\n\r\na")
-		if _, err := peer.Read(make([]byte, 1)); err == io.EOF {
-			_, _ = io.WriteString(peer, "b")
-		}
-	}()
-	client, err := NewClient(ClientOptions{Dialer: runtimeTestDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
-		return singbufio.NewCounterConn(raw, nil, nil), nil
-	})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	conn, err := client.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.org:443"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if err := conn.(*clientOwnedConn).CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	var reply [2]byte
-	if _, err := io.ReadFull(conn, reply[:]); err != nil || string(reply[:]) != "ab" {
-		t.Fatalf("reverse stream: %q, %v", reply, err)
+	for _, secure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%t", secure), func(t *testing.T) {
+			server := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+				peer, rw, err := w.(stdhttp.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer peer.Close()
+				_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = io.WriteString(peer, "HTTP/1.1 200 OK\r\n\r\na")
+				if _, err := rw.ReadByte(); err == io.EOF {
+					_, _ = io.WriteString(peer, "b")
+				}
+			}))
+			if secure {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			raw, err := net.Dial("tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+			dialer := runtimeTestDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+				return singbufio.NewCounterConn(raw, nil, nil), nil
+			})
+			client, err := NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), dialer, option.ServerOptions{Server: "127.0.0.1"}, option.OutboundTLSOptions{Enabled: secure, Insecure: secure}, nil, ClientOptions{Version: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			conn, err := client.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.org:443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.(*clientOwnedConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			var reply [2]byte
+			if _, err := io.ReadFull(conn, reply[:]); err != nil || string(reply[:]) != "ab" {
+				t.Fatalf("reverse stream: %q, %v", reply, err)
+			}
+		})
 	}
 }

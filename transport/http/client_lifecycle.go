@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/tls"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -371,9 +372,14 @@ func (c *clientOwnedConn) CloseWrite() error {
 		conn = buffered.Conn
 	}
 	writer, _ := N.UnwrapCountWriter(conn, nil)
-	if half, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok {
+	writer = N.UnwrapWriter(writer)
+	if half, ok := writer.(N.WriteCloser); ok {
 		defer c.leave()
 		return half.CloseWrite()
+	}
+	if closeWrite := tls.RuntimeTLSCloseWriter(writer); closeWrite != nil {
+		defer c.leave()
+		return closeWrite()
 	}
 	// Match the router's non-duplex fallback. Close waits for active calls.
 	c.leave()

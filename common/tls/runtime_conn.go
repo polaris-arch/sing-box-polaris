@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/sagernet/sing-box/adapter/outbound"
+	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
@@ -70,6 +71,27 @@ func RuntimeTLSCloseWaiter(conn net.Conn) func() error {
 		return nil
 	}
 	return runtime.RuntimeCloseAndWait
+}
+
+// RuntimeTLSCloseWriter lets a CONNECT stream finish its upload through the
+// provider, without exposing the raw socket or changing other TLS protocols.
+func RuntimeTLSCloseWriter(writer io.Writer) func() error {
+	c, ok := writer.(*runtimeTLSConn)
+	if !ok {
+		return nil
+	}
+	half, ok := c.tlsConn.(N.WriteCloser)
+	if !ok {
+		return nil
+	}
+	return func() error {
+		release, err := c.fence.Acquire()
+		if err != nil {
+			return err
+		}
+		defer release()
+		return half.CloseWrite()
+	}
 }
 
 // clientHandshakeOwned closes and joins the raw carrier on every failed
