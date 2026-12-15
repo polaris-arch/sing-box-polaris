@@ -119,6 +119,7 @@ type FindConnectionOwnerRequest struct {
 
 type ConnectionOwner struct {
 	SocketOwnerValid func() bool `json:"-"`
+	RelayOwnerValid  func() bool `json:"-"`
 	ProcessID        uint32
 	UserId           int32
 	UserName         string

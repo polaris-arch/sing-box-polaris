@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -35,6 +36,7 @@ type natConn struct {
 	writer          N.PacketWriter
 	key             M.Socksaddr
 	cancel          context.CancelFunc
+	socketOwner     atomic.Pointer[func() bool]
 	handlerAccess   sync.RWMutex
 	handler         N.UDPHandlerEx
 	readWaitOptions N.ReadWaitOptions
@@ -47,6 +49,11 @@ type natConn struct {
 	closeOnce       sync.Once
 	doneChan        chan struct{}
 	readDeadline    pipe.Deadline
+}
+
+// Routing runs concurrently with the association's packet reader.
+func (c *natConn) SetSocketOwnerCheck(valid func() bool) {
+	c.socketOwner.Store(&valid)
 }
 
 func (c *natConn) newPacket(bufferSlices [][]byte, destination M.Socksaddr) {

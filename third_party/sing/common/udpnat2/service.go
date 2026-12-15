@@ -84,7 +84,7 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		// goes idle the SOCKS carrier already closes all its destinations.
 		s.cache.PurgeExpired()
 	}
-	conn, _, ok := s.cache.GetAndRefreshOrAdd(key, func() (*natConn, bool) {
+	create := func() (*natConn, bool) {
 		// The constructor runs under the cache lock. A slow dial can still
 		// be unwinding after eviction, so bound outstanding starts too.
 		if s.relayAddr != nil && s.starting.Load() >= sessionCapacity {
@@ -113,7 +113,16 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 			}()
 		}
 		return newConn, true
-	})
+	}
+	conn, hit, ok := s.cache.GetAndRefreshOrAdd(key, create)
+	if hit && s.relayAddr != nil {
+		// The destination cache also serves replies. Keep process lookups
+		// outside its lock and let the normal closed-entry check replace us.
+		if valid := conn.socketOwner.Load(); valid != nil && !(*valid)() {
+			conn.Close()
+			conn, _, ok = s.cache.GetAndRefreshOrAdd(key, create)
+		}
+	}
 	if !ok {
 		return
 	}

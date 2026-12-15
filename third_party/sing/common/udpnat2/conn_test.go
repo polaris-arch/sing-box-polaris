@@ -80,6 +80,21 @@ func TestAssociationRoutesAndExpiresDestinationsIndependently(t *testing.T) {
 	default:
 		t.Fatal("idle target survived sibling traffic")
 	}
+	held := true
+	second.(*natConn).SetSocketOwnerCheck(func() bool { return held })
+	send(b)
+	buffer.Reset()
+	if dst, err := second.ReadPacket(buffer); err != nil || dst != b {
+		t.Fatalf("unchanged owner lost its route: %v %v", dst, err)
+	}
+	held = false
+	send(b)
+	if next() == second {
+		t.Fatal("reused a destination after its socket changed hands")
+	}
+	if err := second.WritePacket(buf.As([]byte{1}), b); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("retired owner wrote to the association: %v", err)
+	}
 }
 
 func TestNatConnPacketBatchReadWaiter(t *testing.T) {

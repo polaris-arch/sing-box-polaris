@@ -219,16 +219,18 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 		// valid. Check this port even within a burst. Only the more expensive
 		// search for additional holders of an existing file is periodic.
 		var mu sync.Mutex
-		info.SocketOwnerValid = func() bool {
+		valid := func(checkBindings bool) bool {
 			mu.Lock()
 			defer mu.Unlock()
 			if !owner.stillHeld() {
 				return false
 			}
 			if len(owner.bindings) == 0 || level < FindLevelPath || time.Since(owner.checked) < udpHolderRefresh {
-				candidates, err := s.udpSocketCandidates(source)
-				if err != nil || !maps.Equal(candidates, owner.bindings) {
-					return false
+				if checkBindings {
+					candidates, err := s.udpSocketCandidates(source)
+					if err != nil || !maps.Equal(candidates, owner.bindings) {
+						return false
+					}
 				}
 			} else {
 				current, err := s.readUDPSocketOwner(source, level, time.Now().Add(-udpHolderRefresh))
@@ -255,6 +257,13 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 				}
 			}
 			return true
+		}
+		info.SocketOwnerValid = func() bool { return valid(true) }
+		// An established SOCKS relay watches its recorded descriptors and
+		// newer observations. Reuse the periodic refresh for additional
+		// bindings instead of dumping the UDP tables on every datagram.
+		if len(owner.bindings) > 0 && level >= FindLevelPath {
+			info.RelayOwnerValid = func() bool { return valid(false) }
 		}
 		return info, nil
 	}

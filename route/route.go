@@ -836,6 +836,18 @@ func (r *Router) matchRule(
 	if fatalErr != nil {
 		return
 	}
+	// A local SOCKS client can hand off both sockets without changing the
+	// relay or destination. Re-admit that target when its owner changes.
+	if (metadata.InboundType == C.TypeSOCKS || metadata.InboundType == C.TypeMixed) &&
+		metadata.ProcessInfo != nil && metadata.ProcessInfo.RelayOwnerValid != nil {
+		relay := inputPacketConn
+		if owned, ok := relay.(*runtimePacketConn); ok {
+			relay = owned.PacketConn
+		}
+		if target, ok := relay.(interface{ SetSocketOwnerCheck(func() bool) }); ok {
+			target.SetSocketOwnerCheck(metadata.ProcessInfo.RelayOwnerValid)
+		}
+	}
 	probeSelector, scoped := ctx.Value(poolProbeRouteKey{}).(string)
 
 match:
