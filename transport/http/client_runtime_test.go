@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	singbufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -615,6 +616,13 @@ func TestHTTPNoTLSVersionFallbackUsesOwnedHTTP1(t *testing.T) {
 			if _, err := io.ReadFull(conn, payload); err != nil || string(payload) != "early" {
 				t.Fatalf("prefetched handshake data: %q, %v", payload, err)
 			}
+			// net.Pipe has no half-close. The router still needs a real close.
+			if err := conn.(*clientOwnedConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := right.Read(payload); err != io.EOF {
+				t.Fatalf("peer after full close: %v", err)
+			}
 			if err := conn.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -622,5 +630,51 @@ func TestHTTPNoTLSVersionFallbackUsesOwnedHTTP1(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestHTTP1CloseWritePreservesReverseStream(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	raw, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	peer, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	go func() {
+		_, _ = stdhttp.ReadRequest(bufio.NewReader(peer))
+		_, _ = io.WriteString(peer, "HTTP/1.1 200 OK\r\n\r\na")
+		if _, err := peer.Read(make([]byte, 1)); err == io.EOF {
+			_, _ = io.WriteString(peer, "b")
+		}
+	}()
+	client, err := NewClient(ClientOptions{Dialer: runtimeTestDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return singbufio.NewCounterConn(raw, nil, nil), nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	conn, err := client.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.org:443"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.(*clientOwnedConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	var reply [2]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil || string(reply[:]) != "ab" {
+		t.Fatalf("reverse stream: %q, %v", reply, err)
 	}
 }

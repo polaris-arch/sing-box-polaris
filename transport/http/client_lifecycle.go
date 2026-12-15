@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // ErrRuntimeWorkerCompletionUnknown is deliberately not a cancellation/closed
@@ -364,11 +365,19 @@ func (c *clientOwnedConn) CloseWrite() error {
 	if err := c.enter(); err != nil {
 		return err
 	}
-	defer c.leave()
-	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+	// CONNECT may have prefetched response bytes. Only the read side is buffered.
+	conn := c.Conn
+	if buffered, ok := conn.(*clientBufferedConn); ok {
+		conn = buffered.Conn
+	}
+	writer, _ := N.UnwrapCountWriter(conn, nil)
+	if half, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok {
+		defer c.leave()
 		return half.CloseWrite()
 	}
-	return os.ErrInvalid
+	// Match the router's non-duplex fallback. Close waits for active calls.
+	c.leave()
+	return c.Close()
 }
 
 func (c *clientOwnedConn) SetDeadline(t time.Time) error {
