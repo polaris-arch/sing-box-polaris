@@ -1,11 +1,68 @@
 package listener
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
 	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/auth"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/udpnat2"
+	"github.com/sagernet/sing/protocol/socks"
 )
+
+func (l *Listener) HandleSOCKS(ctx context.Context, conn net.Conn, reader *bufio.Reader, authenticator *auth.Authenticator, handler socks.HandlerEx, timeout time.Duration, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+	packets := NewSOCKSPacketListener(l.ListenPacket)
+	relay := &socksHandler{handler, l, timeout}
+	return packets.Finish(socks.HandleConnectionEx(ctx, conn, reader, authenticator, relay, packets, timeout, source, onClose))
+}
+
+type socksHandler struct {
+	socks.HandlerEx
+	listener *Listener
+	timeout  time.Duration
+}
+
+func (h *socksHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source, _ M.Socksaddr, onClose N.CloseHandlerFunc) {
+	// Keep the control socket in its original invocation. Admit new targets
+	// through the same listener, without inheriting the control close waiter.
+	base := h.listener.ctx
+	if user, ok := auth.UserFromContext[string](ctx); ok {
+		base = auth.ContextWithUser(base, user)
+	}
+	writer := struct{ N.PacketWriter }{conn}
+	sessions := udpnat.NewAssociation(h.HandlerEx, func(_, _ M.Socksaddr, _ any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+		if h.listener.runtime == nil {
+			return true, log.ContextWithNewID(base), writer, nil
+		}
+		owned, release, err := h.listener.runtime.gateway.Acquire(base)
+		if err != nil {
+			return false, nil, nil, nil
+		}
+		return true, log.ContextWithNewID(owned), writer, func(error) { release() }
+	}, h.timeout, conn.LocalAddr())
+	buffer := buf.NewPacket()
+	defer buffer.Release()
+	for {
+		buffer.Reset()
+		destination, err := conn.ReadPacket(buffer)
+		if err != nil {
+			sessions.Purge()
+			_ = conn.Close()
+			if onClose != nil {
+				onClose(err)
+			}
+			return
+		}
+		sessions.NewPacket([][]byte{buffer.Bytes()}, source, destination, nil)
+	}
+}
 
 // SOCKSPacketListener owns the single new UDP carrier during one SOCKS
 // handshake. The pinned SOCKS helper does not close it when writing the

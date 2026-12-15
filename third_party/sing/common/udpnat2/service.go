@@ -2,7 +2,7 @@ package udpnat
 
 import (
 	"context"
-	"net/netip"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -15,11 +15,16 @@ import (
 	"github.com/sagernet/sing/contrab/maphash"
 )
 
+const sessionCapacity = 1024
+
 type Service struct {
-	cache      *freelru.Cache[netip.AddrPort, *natConn]
-	handler    N.UDPConnectionHandlerEx
-	prepare    PrepareFunc
-	queueBytes atomic.Int64
+	cache        *freelru.Cache[M.Socksaddr, *natConn]
+	relayAddr    net.Addr
+	relayTimeout time.Duration
+	starting     atomic.Int32
+	handler      N.UDPConnectionHandlerEx
+	prepare      PrepareFunc
+	queueBytes   atomic.Int64
 }
 
 type PrepareFunc func(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc)
@@ -28,9 +33,13 @@ func New(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout time.Dur
 	if timeout == 0 {
 		panic("invalid timeout")
 	}
-	cache := common.Must1(freelru.New[netip.AddrPort, *natConn](1024, maphash.NewHasher[netip.AddrPort]().Hash32, shared))
+	return newService(handler, prepare, timeout, shared)
+}
+
+func newService(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout time.Duration, shared bool) *Service {
+	cache := common.Must1(freelru.New[M.Socksaddr, *natConn](sessionCapacity, maphash.NewHasher[M.Socksaddr]().Hash32, shared))
 	cache.SetLifetime(timeout)
-	cache.SetHealthCheck(func(port netip.AddrPort, conn *natConn) bool {
+	cache.SetHealthCheck(func(_ M.Socksaddr, conn *natConn) bool {
 		select {
 		case <-conn.doneChan:
 			return false
@@ -38,7 +47,7 @@ func New(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout time.Dur
 			return true
 		}
 	})
-	cache.SetOnEvict(func(_ netip.AddrPort, conn *natConn) {
+	cache.SetOnEvict(func(_ M.Socksaddr, conn *natConn) {
 		conn.Close()
 	})
 	return &Service{
@@ -46,6 +55,17 @@ func New(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout time.Dur
 		handler: handler,
 		prepare: prepare,
 	}
+}
+
+// NewAssociation serves one client of a UDP relay. Its destinations (including
+// domain names) need separate routes, but share the same local relay address.
+func NewAssociation(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout time.Duration, relayAddr net.Addr) *Service {
+	// SOCKS disables idle expiry for non-positive timeouts. The LRU uses zero.
+	timeout = max(timeout, 0)
+	s := newService(handler, prepare, timeout, false)
+	s.relayAddr = relayAddr
+	s.relayTimeout = timeout
+	return s
 }
 
 func (s *Service) reserveQueue(size int) bool {
@@ -57,7 +77,19 @@ func (s *Service) reserveQueue(size int) bool {
 }
 
 func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
-	conn, _, ok := s.cache.GetAndRefreshOrAdd(source.AddrPort(), func() (*natConn, bool) {
+	key := source
+	if s.relayAddr != nil {
+		key = destination
+		// Check on both traffic directions. When the whole association
+		// goes idle the SOCKS carrier already closes all its destinations.
+		s.cache.PurgeExpired()
+	}
+	conn, _, ok := s.cache.GetAndRefreshOrAdd(key, func() (*natConn, bool) {
+		// The constructor runs under the cache lock. A slow dial can still
+		// be unwinding after eviction, so bound outstanding starts too.
+		if s.relayAddr != nil && s.starting.Load() >= sessionCapacity {
+			return nil, false
+		}
 		ok, ctx, writer, onClose := s.prepare(source, destination, userData)
 		if !ok {
 			return nil, false
@@ -65,12 +97,21 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		newConn := &natConn{
 			service:      s,
 			writer:       writer,
-			localAddr:    source,
+			key:          key,
 			queueSignal:  make(chan struct{}, 1),
 			doneChan:     make(chan struct{}),
 			readDeadline: pipe.MakeDeadline(),
 		}
-		go s.handler.NewPacketConnectionEx(ctx, newConn, source, destination, onClose)
+		if s.relayAddr == nil {
+			go s.handler.NewPacketConnectionEx(ctx, newConn, source, destination, onClose)
+		} else {
+			ctx, newConn.cancel = context.WithCancel(ctx)
+			s.starting.Add(1)
+			go func() {
+				defer s.starting.Add(-1)
+				s.handler.NewPacketConnectionEx(ctx, newConn, source, destination, onClose)
+			}()
+		}
 		return newConn, true
 	})
 	if !ok {

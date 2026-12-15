@@ -1,6 +1,7 @@
 package udpnat
 
 import (
+	"context"
 	"io"
 	"net"
 	"os"
@@ -32,7 +33,8 @@ var (
 type natConn struct {
 	service         *Service
 	writer          N.PacketWriter
-	localAddr       M.Socksaddr
+	key             M.Socksaddr
+	cancel          context.CancelFunc
 	handlerAccess   sync.RWMutex
 	handler         N.UDPHandlerEx
 	readWaitOptions N.ReadWaitOptions
@@ -139,14 +141,32 @@ func (c *natConn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error) {
 }
 
 func (c *natConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if c.service.relayAddr != nil {
+		// A late reply must not use the relay or refresh a replacement flow.
+		c.service.cache.PurgeExpired()
+		select {
+		case <-c.doneChan:
+			buffer.Release()
+			return net.ErrClosed
+		default:
+		}
+		if !c.service.cache.UpdateLifetime(c.key, c, c.service.relayTimeout) {
+			buffer.Release()
+			return net.ErrClosed
+		}
+		return c.writer.WritePacket(buffer, destination)
+	}
 	err := c.writer.WritePacket(buffer, destination)
 	if err == nil {
-		c.service.cache.GetAndRefresh(c.localAddr.AddrPort())
+		c.service.cache.GetAndRefresh(c.key)
 	}
 	return err
 }
 
 func (c *natConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	if c.service.relayAddr != nil {
+		return nil, false
+	}
 	writer, created := bufio.CreatePacketBatchWriter(c.writer)
 	if !created {
 		return nil, false
@@ -162,7 +182,7 @@ type natPacketBatchWriter struct {
 func (w *natPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
 	err := w.writer.WritePacketBatch(buffers, destinations)
 	if err == nil {
-		w.conn.service.cache.GetAndRefresh(w.conn.localAddr.AddrPort())
+		w.conn.service.cache.GetAndRefresh(w.conn.key)
 	}
 	return err
 }
@@ -236,7 +256,7 @@ func (c *natConn) drainQueue(closeQueue bool) []N.PacketBuffer {
 }
 
 func (c *natConn) Timeout() time.Duration {
-	rawConn, lifetime, loaded := c.service.cache.PeekWithLifetime(c.localAddr.AddrPort())
+	rawConn, lifetime, loaded := c.service.cache.PeekWithLifetime(c.key)
 	if !loaded || rawConn != c {
 		return 0
 	}
@@ -244,12 +264,21 @@ func (c *natConn) Timeout() time.Duration {
 }
 
 func (c *natConn) SetTimeout(timeout time.Duration) bool {
-	return c.service.cache.UpdateLifetime(c.localAddr.AddrPort(), c, timeout)
+	// The association owns its idle budget. Let the route's canceler
+	// enforce a shorter timeout after sniffing, not during it.
+	if c.service.relayAddr != nil {
+		return false
+	}
+	return c.service.cache.UpdateLifetime(c.key, c, timeout)
 }
 
 func (c *natConn) Close() error {
 	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
 		close(c.doneChan)
+		c.readDeadline.Set(time.Time{})
 		for _, packet := range c.drainQueue(true) {
 			packet.Buffer.Release()
 		}
@@ -259,7 +288,10 @@ func (c *natConn) Close() error {
 }
 
 func (c *natConn) LocalAddr() net.Addr {
-	return c.localAddr
+	if c.service.relayAddr != nil {
+		return c.service.relayAddr
+	}
+	return c.key
 }
 
 func (c *natConn) RemoteAddr() net.Addr {

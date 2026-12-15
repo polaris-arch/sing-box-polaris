@@ -2,14 +2,85 @@ package udpnat
 
 import (
 	"context"
+	"errors"
+	"net"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/canceler"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
+
+func TestAssociationRoutesAndExpiresDestinationsIndependently(t *testing.T) {
+	handler := make(testConnectionHandler, 2)
+	source := M.ParseSocksaddr("127.0.0.1:51000")
+	relay := M.ParseSocksaddr("127.0.0.1:1080")
+	a, b := M.ParseSocksaddr("a.test:443"), M.ParseSocksaddr("b.test:443")
+	service := NewAssociation(handler, testPrepare(testPacketWriter{}), time.Second, relay)
+	defer service.Purge()
+	send := func(dst M.Socksaddr) { service.NewPacket([][]byte{{1}}, source, dst, nil) }
+	next := func() N.PacketConn {
+		select {
+		case c := <-handler:
+			if c.LocalAddr() != relay {
+				t.Fatal("lost the relay address")
+			}
+			return c
+		case <-time.After(time.Second):
+			t.Fatal("destination not dispatched")
+			return nil
+		}
+	}
+	send(a)
+	first := next()
+	send(b)
+	second := next()
+	buffer := buf.NewPacket()
+	defer buffer.Release()
+	if dst, err := first.ReadPacket(buffer); err != nil || dst != a {
+		t.Fatalf("first packet: %v %v", dst, err)
+	}
+	// A sniff deadline must not be overwritten by the longer relay timeout.
+	_ = first.SetReadDeadline(time.Now())
+	if _, err := first.ReadPacket(buffer); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("sniff: %v", err)
+	}
+	ctx, timed := canceler.NewPacketConn(context.Background(), first, 10*time.Millisecond)
+	if _, err := timed.ReadPacket(buffer); !errors.Is(err, os.ErrDeadlineExceeded) || ctx.Err() == nil {
+		t.Fatalf("route timeout: %v, context %v", err, ctx.Err())
+	}
+	timed.Close()
+	send(a)
+	replacement := next()
+	if err := first.WritePacket(buf.As([]byte{1}), a); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("retired destination wrote to the association: %v", err)
+	}
+	send(b)
+	for _, c := range []N.PacketConn{replacement, second, second} {
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		buffer.Reset()
+		dst, err := c.ReadPacket(buffer)
+		if err != nil || c == second && dst != b || c == replacement && dst != a {
+			t.Fatalf("unexpected destination %v: %v", dst, err)
+		}
+	}
+	// Downlink alone on B must also retire idle A.
+	if !service.cache.UpdateLifetime(a, replacement.(*natConn), -time.Millisecond) {
+		t.Fatal("replacement not cached")
+	}
+	if err := second.WritePacket(buf.As([]byte{1}), b); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-replacement.(*natConn).doneChan:
+	default:
+		t.Fatal("idle target survived sibling traffic")
+	}
+}
 
 func TestNatConnPacketBatchReadWaiter(t *testing.T) {
 	t.Parallel()

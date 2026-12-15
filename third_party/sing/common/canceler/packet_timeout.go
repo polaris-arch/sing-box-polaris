@@ -74,7 +74,13 @@ func (c *TimeoutPacketConn) SetTimeout(timeout time.Duration) bool {
 func (c *TimeoutPacketConn) setReadDeadline() error {
 	c.access.RLock()
 	defer c.access.RUnlock()
-	return c.PacketConn.SetReadDeadline(time.Now().Add(c.timeout))
+	// A reply during a blocked read moves the deadline to the last activity
+	// plus one timeout, not a full timeout after the old deadline fires.
+	start := c.active
+	if start.IsZero() {
+		start = time.Now()
+	}
+	return c.PacketConn.SetReadDeadline(start.Add(c.timeout))
 }
 
 func (c *TimeoutPacketConn) updateActive() {
