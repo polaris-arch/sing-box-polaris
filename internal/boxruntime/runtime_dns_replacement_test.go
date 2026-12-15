@@ -528,7 +528,7 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	if err != nil || len(addresses) != 1 || addresses[0].String() != "198.51.100.1" {
 		t.Fatal("lookup did not match the admitted view's rule set", addresses, err)
 	}
-	// Adding or removing a set, or an IP predicate used by DNS, still binds the router.
+	// Keep DNS dependencies for referenced sets, not route-only predicates.
 	router := func(content []byte) runtimeNodeOptions {
 		t.Helper()
 		options, err := json.UnmarshalExtendedContext[option.Options](f.ctx, content)
@@ -545,13 +545,16 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	if slices.Contains(current.node.Dependencies, "rule-set:sites") {
 		t.Fatal("pure-domain set remained a DNS router dependency")
 	}
+	withPlatform := config(1081, "old.test", `{"domain":["new.test"],"process_path":["/bin/example"],"wifi_ssid":["office"]}`)
 	withIP := config(1081, "old.test", sites("new.test")+`,{"ip_cidr":["192.0.2.0/24"]}`)
-	if !slices.Contains(router(withIP).node.Dependencies, "rule-set:sites") {
-		t.Fatal("IP predicate did not bind the set to the DNS router")
-	}
-	routeOnly := strings.Replace(string(withIP), `{"rule_set":"sites"}`, `{"domain":"dns-only.test"}`, 1)
-	if slices.Contains(router([]byte(routeOnly)).node.Dependencies, "rule-set:sites") {
-		t.Fatal("route-only IP rule set bound the DNS router")
+	for _, content := range [][]byte{withIP, withPlatform} {
+		if !slices.Contains(router(content).node.Dependencies, "rule-set:sites") {
+			t.Fatalf("missing DNS dependency for %s", content)
+		}
+		routeOnly := strings.Replace(string(content), `{"rule_set":"sites"}`, `{"domain":"dns-only.test"}`, 1)
+		if slices.Contains(router([]byte(routeOnly)).node.Dependencies, "rule-set:sites") {
+			t.Fatalf("unexpected DNS dependency for %s", routeOnly)
+		}
 	}
 	removed := strings.Replace(string(config(1081, "old.test", sites("new.test"))), `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["new.test"]}]}`, `{"type":"inline","tag":"other","rules":[{"domain_suffix":["new.test"]}]}`, 1)
 	if router([]byte(removed)).node.Fingerprint == current.node.Fingerprint {

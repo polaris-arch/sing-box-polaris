@@ -150,16 +150,16 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			return nil, nil, fmt.Errorf("duplicate runtime source")
 		}
 		sets = append(sets, name)
-		// Process and Wi-Fi requirements span all sets. DNS mode checks read
-		// IP and query-type predicates only from sets named by DNS rules.
 		metadata := R.RuntimeRuleSetMetadata(set.InlineOptions.Rules)
 		// Only SSID/BSSID matchers capture the generation's Wi-Fi reader.
 		if metadata.ContainsWIFIRule {
 			node.Dependencies = append(node.Dependencies, "platform-runtime")
 		}
 		configs[name] = runtimeNodeOptions{node: node, ruleSet: &set}
-		if metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule || metadata.ContainsWIFIRule ||
-			dnsRuleSets[set.Tag[0]] && (metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule) {
+		// platform-runtime tracks process and Wi-Fi requirements across all
+		// sets. A route-only set must not invalidate DNS and its endpoints.
+		if dnsRuleSets[set.Tag[0]] && (metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule ||
+			metadata.ContainsWIFIRule || metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule) {
 			dnsDeps = append(dnsDeps, name)
 		}
 	}
