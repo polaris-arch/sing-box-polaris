@@ -56,6 +56,27 @@ type sessionPhysical struct {
 
 func (p *sessionPhysical) Connected() bool { return p.connected.Load() }
 
+func (p *sessionPhysical) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+
+func (p *sessionPhysical) WaitHandoff(context.Context) error { return context.DeadlineExceeded }
+
+func TestRestoredRuntimeClientOutlivesUnreachableServer(t *testing.T) {
+	restored := fixtureRuntimeClient()
+	restored.physical = new(sessionPhysical)
+	r := fixtureRuntimeClient()
+	r.construction = t.Context()
+	r.handoff = &runtimeClientHandoff{open: func(context.Context) (*RuntimeClient, error) { return restored, nil }}
+	if err := r.RuntimeRestorePhysical(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("restoration hid the unreachable server: %v", err)
+	}
+	defer restored.close()
+	leave, err := r.active().Acquire()
+	if err != nil {
+		t.Fatal("restored client closed instead of reconnecting:", err)
+	}
+	leave()
+}
+
 func TestReplacedRuntimeClientClosesWithItsSession(t *testing.T) {
 	closed := func(r *RuntimeClient, timeout time.Duration) bool {
 		select {

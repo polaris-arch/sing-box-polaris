@@ -32,16 +32,17 @@ func (c *ClientEndpoint) WaitHandoff(ctx context.Context) error {
 func (c *ClientEndpoint) Connected() bool { return c.client.Ready() }
 
 func (c *ClientEndpoint) RuntimeRestorePhysical(ctx context.Context) error {
-	err := c.RuntimeClient.RuntimeRestorePhysical(ctx)
-	if err == nil {
-		c.notifyStatusUpdated()
-	}
-	return err
+	defer c.notifyStatusUpdated()
+	return c.RuntimeClient.RuntimeRestorePhysical(ctx)
 }
 
 // The carrier fence hides the socket; without its descriptor sing-ikev2 falls
-// back to one system call per packet.
-type batchDialer struct{ N.Dialer }
+// back to one system call per packet and reports no local address. A detour
+// must stay hidden: its descriptor bypasses the proxy protocol.
+type directDialer struct {
+	N.Dialer
+	localAddress *atomic.Pointer[netip.AddrPort]
+}
 
 func (d batchDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	conn, err := d.Dialer.DialContext(ctx, network, destination)

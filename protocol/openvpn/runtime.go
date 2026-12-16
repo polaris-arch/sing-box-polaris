@@ -40,11 +40,8 @@ func (c *ClientEndpoint) RuntimeWaitHandoff(ctx context.Context) error {
 func (c *ClientEndpoint) Connected() bool { return c.client.Ready() }
 
 func (c *ClientEndpoint) RuntimeRestorePhysical(ctx context.Context) error {
-	err := c.RuntimeClient.RuntimeRestorePhysical(ctx)
-	if err == nil {
-		c.notifyStatusUpdated()
-	}
-	return err
+	defer c.notifyStatusUpdated()
+	return c.RuntimeClient.RuntimeRestorePhysical(ctx)
 }
 
 // The socket must be tuned before its carrier fence hides the descriptor.
