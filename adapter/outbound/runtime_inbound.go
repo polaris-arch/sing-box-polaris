@@ -1,11 +1,10 @@
-package masque
+package outbound
 
 import (
 	"context"
 	"net"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -13,7 +12,7 @@ import (
 type runtimeInboundHandshake struct {
 	physical       any
 	ctx            context.Context
-	fence          *outbound.RuntimeIOFence
+	fence          *RuntimeIOFence
 	readHandshake  bool
 	writeHandshake bool
 }
@@ -51,7 +50,7 @@ func (h *runtimeInboundHandshake) HandshakeFailure(err error) error {
 }
 func (h *runtimeInboundHandshake) NeedHandshakeForRead() bool  { return h.readHandshake }
 func (h *runtimeInboundHandshake) NeedHandshakeForWrite() bool { return h.writeHandshake }
-func runtimeHandshake(physical any, ctx context.Context, fence *outbound.RuntimeIOFence) *runtimeInboundHandshake {
+func runtimeHandshake(physical any, ctx context.Context, fence *RuntimeIOFence) *runtimeInboundHandshake {
 	h := &runtimeInboundHandshake{physical: physical, ctx: ctx, fence: fence}
 	if value, ok := physical.(interface{ NeedHandshakeForRead() bool }); ok {
 		h.readHandshake = value.NeedHandshakeForRead()
@@ -73,13 +72,15 @@ type (
 	}
 )
 
-func (r *runtimeClientState) wrapInboundConn(ctx context.Context, conn net.Conn, onClose N.CloseHandlerFunc) (context.Context, net.Conn, N.CloseHandlerFunc, error) {
-	owned, release, err := adapter.AcquireRuntimeOperation(ctx, r.source)
+// WrapRuntimeInboundConn retains source for the lifetime of a flow that an
+// endpoint accepted from its tunnel, beyond the callback that delivered it.
+func WrapRuntimeInboundConn(ctx context.Context, source adapter.RuntimeResourceSource, conn net.Conn, onClose N.CloseHandlerFunc) (context.Context, net.Conn, N.CloseHandlerFunc, error) {
+	owned, release, err := adapter.AcquireRuntimeOperation(ctx, source)
 	if err != nil {
 		return ctx, conn, onClose, err
 	}
-	physical, fence := outbound.WrapRuntimeOwnedConn(conn)
-	wrapped := &runtimeInboundConn{Conn: outbound.WrapRuntimeConn(owned, release, physical), runtimeInboundHandshake: runtimeHandshake(conn, owned, fence)}
+	physical, fence := WrapRuntimeOwnedConn(conn)
+	wrapped := &runtimeInboundConn{Conn: WrapRuntimeConn(owned, release, physical), runtimeInboundHandshake: runtimeHandshake(conn, owned, fence)}
 	return owned, wrapped, N.OnceClose(func(err error) {
 		_ = wrapped.Close()
 		if onClose != nil {
@@ -88,13 +89,13 @@ func (r *runtimeClientState) wrapInboundConn(ctx context.Context, conn net.Conn,
 	}), nil
 }
 
-func (r *runtimeClientState) wrapInboundPacket(ctx context.Context, conn N.PacketConn, onClose N.CloseHandlerFunc) (context.Context, N.PacketConn, N.CloseHandlerFunc, error) {
-	owned, release, err := adapter.AcquireRuntimeOperation(ctx, r.source)
+func WrapRuntimeInboundPacketConn(ctx context.Context, source adapter.RuntimeResourceSource, conn N.PacketConn, onClose N.CloseHandlerFunc) (context.Context, N.PacketConn, N.CloseHandlerFunc, error) {
+	owned, release, err := adapter.AcquireRuntimeOperation(ctx, source)
 	if err != nil {
 		return ctx, conn, onClose, err
 	}
-	physical, fence := outbound.WrapRuntimeOwnedPacketConn(bufio.NewNetPacketConn(conn))
-	wrapped := &runtimeInboundPacket{PacketConn: bufio.NewPacketConn(outbound.WrapRuntimePacketConn(owned, release, physical)), runtimeInboundHandshake: runtimeHandshake(conn, owned, fence)}
+	physical, fence := WrapRuntimeOwnedPacketConn(bufio.NewNetPacketConn(conn))
+	wrapped := &runtimeInboundPacket{PacketConn: bufio.NewPacketConn(WrapRuntimePacketConn(owned, release, physical)), runtimeInboundHandshake: runtimeHandshake(conn, owned, fence)}
 	return owned, wrapped, N.OnceClose(func(err error) {
 		_ = wrapped.Close()
 		if onClose != nil {

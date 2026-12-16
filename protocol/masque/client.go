@@ -530,7 +530,7 @@ func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 	}
 	if c.runtime != nil {
 		var err error
-		ctx, conn, onClose, err = c.runtime.wrapInboundConn(ctx, conn, onClose)
+		ctx, conn, onClose, err = outbound.WrapRuntimeInboundConn(ctx, c.runtime.source, conn, onClose)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
@@ -554,7 +554,7 @@ func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.Packe
 	}
 	if c.runtime != nil {
 		var err error
-		ctx, conn, onClose, err = c.runtime.wrapInboundPacket(ctx, conn, onClose)
+		ctx, conn, onClose, err = outbound.WrapRuntimeInboundPacketConn(ctx, c.runtime.source, conn, onClose)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return

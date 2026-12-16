@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -318,28 +317,12 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	ctx, releaseCall, err := t.dnsLifecycle.Operation(ctx, t.resource)
+	ctx, callback, release, err := t.dnsLifecycle.BeginExchange(ctx, t.resource, callback)
 	if err != nil {
 		callback(nil, err)
 		return
 	}
-	defer releaseCall()
-	ctx, releaseCallback, err := t.dnsLifecycle.Operation(ctx, t.resource)
-	if err != nil {
-		callback(nil, err)
-		return
-	}
-	ctx, unlink := lifecycle.LinkCancellation(ctx, t.dnsLifecycle.OperationContext())
-	original := callback
-	var called atomic.Bool
-	callback = func(response *mDNS.Msg, err error) {
-		if !called.CompareAndSwap(false, true) {
-			return
-		}
-		defer releaseCallback()
-		defer unlink()
-		original(response, err)
-	}
+	defer release()
 
 	var searchDomains []string
 	if t.acceptSearchDomain {

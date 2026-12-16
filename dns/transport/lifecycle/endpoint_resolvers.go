@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
+
+	mDNS "github.com/miekg/dns"
 )
 
 // EndpointResolvers owns work, child scopes and cancellation for pushed DNS.
@@ -67,6 +70,30 @@ func (r *EndpointResolvers) LinkProducer(ctx context.Context) {
 
 func (r *EndpointResolvers) Operation(ctx context.Context, source adapter.RuntimeResourceSource) (context.Context, func(), error) {
 	return r.work.Operation(ctx, source)
+}
+
+// BeginExchange admits one asynchronous query. The caller releases the dispatch
+// when it returns; the returned callback releases the query when it completes.
+func (r *EndpointResolvers) BeginExchange(ctx context.Context, source adapter.RuntimeResourceSource, callback func(*mDNS.Msg, error)) (context.Context, func(*mDNS.Msg, error), func(), error) {
+	ctx, releaseCall, err := r.Operation(ctx, source)
+	if err != nil {
+		return nil, callback, nil, err
+	}
+	ctx, releaseCallback, err := r.Operation(ctx, source)
+	if err != nil {
+		releaseCall()
+		return nil, callback, nil, err
+	}
+	ctx, unlink := LinkCancellation(ctx, r.operationCtx)
+	var called atomic.Bool
+	return ctx, func(response *mDNS.Msg, err error) {
+		if !called.CompareAndSwap(false, true) {
+			return
+		}
+		defer releaseCallback()
+		defer unlink()
+		callback(response, err)
+	}, releaseCall, nil
 }
 
 func (r *EndpointResolvers) OperationContext() context.Context { return r.operationCtx }

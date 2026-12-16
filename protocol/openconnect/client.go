@@ -831,7 +831,7 @@ func (e *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.
 	}
 	if e.runtime != nil {
 		var err error
-		ctx, conn, onClose, err = e.runtime.wrapInboundConn(ctx, conn, onClose)
+		ctx, conn, onClose, err = outbound.WrapRuntimeInboundConn(ctx, e.runtime.source, conn, onClose)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
@@ -855,7 +855,7 @@ func (e *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	}
 	if e.runtime != nil {
 		var err error
-		ctx, conn, onClose, err = e.runtime.wrapInboundPacket(ctx, conn, onClose)
+		ctx, conn, onClose, err = outbound.WrapRuntimeInboundPacketConn(ctx, e.runtime.source, conn, onClose)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
