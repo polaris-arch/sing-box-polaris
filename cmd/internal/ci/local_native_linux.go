@@ -404,9 +404,13 @@ func collectLocalNative(ctx context.Context, paths localNativePaths, coreOutput,
 		}
 	}()
 	built := filepath.Join(private, "sing-box")
+	linker, err := os.ReadFile(filepath.Join(paths.CoreSourceRoot, "release/LDFLAGS"))
+	if err != nil {
+		return err
+	}
 	command := []string{
 		"go", "build", "-mod=readonly", "-buildvcs=true", "-trimpath", "-p=1", "-tags=" + strings.Join(recipe.Tags, ","),
-		"-ldflags=-s -w -checklinkname=0 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsdemote256ecc=0 -X github.com/sagernet/sing-box/constant.Version=" +
+		"-ldflags=-s -w " + strings.TrimSpace(string(linker)) + " -X github.com/sagernet/sing-box/constant.Version=" +
 			recipe.Version + " -X github.com/sagernet/sing-box/constant.SourceRevision=" + recipe.CoreSource.Commit,
 		"-o", built, "./cmd/sing-box",
 	}
