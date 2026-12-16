@@ -12,7 +12,7 @@ jobs:
     name: Calculate version
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.reuse_source.outputs.version || steps.release_source.outputs.version }}
+      version: ${{ steps.reuse_source.outputs.version || steps.release_source.outputs.version || steps.branch_source.outputs.version }}
       tag_object: ${{ steps.reuse_source.outputs.tag_object || steps.release_source.outputs.tag_object }}
     steps:
     - name: Checkout
@@ -26,13 +26,21 @@ jobs:
         go-version-file: release/GO_VERSION
         cache: false
     - name: Bind release version and evidence to annotated dispatch source
-      if: inputs.build != 'Reuse'
+      if: inputs.build != 'Reuse' && github.ref_type == 'tag'
       id: release_source
       env:
         RELEASE_TAG: ${{ github.ref_name }}
         GH_TOKEN: ${{ github.token }}
         GOTOOLCHAIN: local
       run: go run -mod=readonly ./cmd/internal/ci release-identity --tag "$RELEASE_TAG" --github-output "$GITHUB_OUTPUT"
+    - name: Use the requested version for a branch build
+      if: inputs.build != 'Reuse' && github.ref_type != 'tag'
+      id: branch_source
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        [[ "$VERSION" == [0-9]*-polaris-* ]] || { echo '::error::A branch build needs the version input, for example 1.15.0-polaris-beta.1.dev.1'; exit 1; }
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
     - name: Bind reuse to the frozen annotated release
       if: inputs.build == 'Reuse'
       id: reuse_source
@@ -368,7 +376,7 @@ jobs:
     name: Assemble native index and source/legal sidecars
     if: >-
       ${{ always() && !cancelled() &&
-        (((inputs.build == 'All' || inputs.build == 'Binary') && !failure()) ||
+        ((github.ref_type == 'tag' && (inputs.build == 'All' || inputs.build == 'Binary') && !failure()) ||
          (inputs.build == 'Reuse' && needs.calculate_version.result == 'success' &&
           needs.build.result == 'skipped' && needs.build_darwin.result == 'skipped' &&
           needs.build_windows.result == 'skipped' && needs.native_smoke.result == 'skipped')) }}
@@ -494,7 +502,7 @@ jobs:
   workflow_dispatch:
     inputs:
       build:
-        description: Release artifact scope (All is unsigned and never publishes)
+        description: Release artifact scope (All is unsigned and never publishes; a branch run stops after the native smoke)
         required: true
         type: choice
         default: All
@@ -502,6 +510,9 @@ jobs:
         - All
         - Binary
         - Reuse
+      version:
+        description: 'Branch runs only, required there: version compiled into the binaries and archive names, for example 1.15.0-polaris-beta.1.dev.1. Branch builds have no tag, index or receipt and cannot be published; tag runs take the version from the tag'
+        type: string
       source_sha:
         description: 'Reuse only: exact frozen release source commit'
         type: string

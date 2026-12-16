@@ -120,6 +120,14 @@ available for older importers.
 Mobile receipts additionally record all JNI or framework slice binaries and
 final native link evidence. Obtain digests from built artifacts.
 
+To try a full build before tagging, dispatch the Build workflow from a branch and set
+`version`, for example `1.15.0-polaris-beta.1.dev.1`. It builds the five archives and runs
+their native smoke tests, but produces no index or run receipt, so the publisher cannot
+release it.
+
+If some jobs of a build fail, use GitHub's "Re-run failed jobs". The later steps take the
+newest artifact of each name in that run. Use Reuse to combine archives from separate runs.
+
 When the five archives already exist, dispatch the Build workflow with `build=Reuse`,
 the frozen `source_sha`, its annotated `release_tag`, and a `reuse_sources` JSON map.
 Use the platform keys `linux-amd64-purego`, `linux-arm64-purego`, `windows-amd64`,
