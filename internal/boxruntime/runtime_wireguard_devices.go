@@ -40,27 +40,22 @@ func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, opt
 	allowSystem := C.RuntimeClientHandoff(runtime.GOOS, C.TypeWireGuard, true) && policy == RuntimeClientImpactPolicyExplicit
 	old := runtimeWireGuardParticipants(current)
 	slices.SortFunc(old, func(a, b *protocolWG.Endpoint) int { return strings.Compare(a.Tag(), b.Tag()) })
-	priorByTag := make(map[string]*protocolWG.Endpoint)
 	var previous []runtimeWireGuardHandoff
 	released := make(map[*protocolWG.Endpoint]bool)
 	for _, prior := range old {
-		system, oldName, _ := prior.RuntimePhysicalIdentity()
+		system, _ := prior.RuntimePhysicalIdentity()
 		tag := prior.Tag()
 		next := byTag[tag]
-		priorByTag[tag] = prior
 		if next != nil && !replaced["endpoint:"+tag] {
 			continue
 		}
 		if !system && (next == nil || !next.System) {
 			if next != nil && prior.RuntimeSharesPeer(next) {
-				if oldName != next.Name {
-					return nil, runtimeEndpointRestart(tag, "WireGuard device identity changes require restart")
-				}
 				if policy != RuntimeClientImpactPolicyExplicit {
 					return nil, runtimeEndpointRestart(tag, "replacing a WireGuard peer requires reconnect")
 				}
-				// Preserve the userspace name and fixed-port boundaries. Only a
-				// system-device handoff releases its published port for reuse.
+				// Preserve the userspace fixed-port boundary. Only a system-device
+				// handoff releases its published port for reuse.
 				previous = append(previous, runtimeWireGuardHandoff{endpoint: prior, sharedPeer: true})
 			}
 			continue
@@ -73,7 +68,7 @@ func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, opt
 	}
 	ports := make(map[uint16]bool)
 	for _, owner := range runtimeWireGuardParticipants(retained) {
-		_, _, port := owner.RuntimePhysicalIdentity()
+		_, port := owner.RuntimePhysicalIdentity()
 		if port != 0 && !released[owner] {
 			ports[port] = true
 		}
@@ -85,12 +80,6 @@ func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, opt
 		next := byTag[tag]
 		if next.System && !initial && !allowSystem {
 			return nil, runtimeEndpointRestart(tag, "system WireGuard devices require restart")
-		}
-		if prior := priorByTag[tag]; prior != nil && !released[prior] {
-			_, oldName, _ := prior.RuntimePhysicalIdentity()
-			if oldName != next.Name {
-				return nil, runtimeEndpointRestart(tag, "WireGuard device identity changes require restart")
-			}
 		}
 		if port := next.ListenPort; port != 0 {
 			if ports[port] {

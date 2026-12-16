@@ -292,6 +292,12 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		if endpoint.Tag == "" {
 			endpoint.Tag = fmt.Sprint(i)
 		}
+		if value, ok := endpoint.Options.(*option.WireGuardEndpointOptions); ok && !value.System && value.Name != "" {
+			// Only a system device has a name. Renaming keeps a userspace one.
+			unnamed := *value
+			unnamed.Name = ""
+			endpoint.Options = &unnamed
+		}
 		name := "endpoint:" + endpoint.Tag
 		node, err := makeNode(name, &endpoint, endpointDNS.EndpointDependencies(endpoint), true)
 		if err != nil {

@@ -525,12 +525,12 @@ func cloneRuntimeOptions(value option.WireGuardEndpointOptions) option.WireGuard
 var _ endpoint.RuntimePreparedEndpoint = (*Endpoint)(nil)
 
 // RuntimePhysicalIdentity is immutable constructor metadata for collision checks.
-func (w *Endpoint) RuntimePhysicalIdentity() (system bool, name string, port uint16) {
+func (w *Endpoint) RuntimePhysicalIdentity() (system bool, port uint16) {
 	if w.runtime == nil {
-		return true, "", 0
+		return true, 0
 	}
 	o := w.runtime.options
-	return o.System, o.Name, o.ListenPort
+	return o.System, o.ListenPort
 }
 
 // RuntimeSharesPeer identifies a replacement that would use the same remote
