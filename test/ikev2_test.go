@@ -447,9 +447,7 @@ func setIKEv2Transport(t *testing.T, serverOptions *option.IKEv2ServerEndpointOp
 
 func requireIKEv2Endpoint(t *testing.T, instance *box.Box, tag string) adapter.IKEv2Endpoint {
 	t.Helper()
-	endpoint, loaded := instance.Endpoint().Get(tag)
-	require.True(t, loaded)
-	ikev2Endpoint, supported := endpoint.(adapter.IKEv2Endpoint)
+	ikev2Endpoint, supported := requireEndpoint(t, instance, tag).(adapter.IKEv2Endpoint)
 	require.True(t, supported)
 	return ikev2Endpoint
 }
