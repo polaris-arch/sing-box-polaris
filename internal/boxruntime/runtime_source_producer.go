@@ -234,9 +234,10 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	due := make(map[string]bool)
 	now := time.Now()
 	for identity, interval := range p.remoteIntervals {
-		if !now.Before(p.remoteNext[identity]) {
+		if next := p.remoteNext[identity]; !now.Before(next) {
 			due[identity] = true
-			p.remoteNext[identity] = now.Add(interval)
+			// Counting from now would put the deadline just after the next tick.
+			p.remoteNext[identity] = now.Add(interval - now.Sub(next)%interval)
 		}
 	}
 	if len(due) == 0 && rootsCurrent && runtimeCheckSources(p.ctx, previous) == nil {
