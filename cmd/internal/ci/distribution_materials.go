@@ -160,10 +160,6 @@ func distributionProducerInputs(root string, trusted bool) ([]string, error) {
 }
 
 func distributionInputHashes(root, iosPatch string, trusted bool) (map[string]any, error) {
-	overlay, err := validateCronetOverlay(root)
-	if err != nil {
-		return nil, err
-	}
 	paths := []string{
 		"go.mod", "go.sum", ".gitmodules", ".github/go-toolchains.json",
 		".github/CRONET_GO_VERSION", nativeCronetInputs,
@@ -186,13 +182,7 @@ func distributionInputHashes(root, iosPatch string, trusted bool) (map[string]an
 		return nil, err
 	}
 	inputs := make(map[string]any)
-	for path, hash := range overlay {
-		inputs[path] = hash
-	}
 	for _, path := range append(paths, producerPaths...) {
-		if _, exists := inputs[path]; exists {
-			continue
-		}
 		data, err := readNativeSource(root, path)
 		if err != nil {
 			return nil, err

@@ -46,9 +46,6 @@ func smokeNativeIndex(ctx context.Context, root string, args []string) (err erro
 	if len(args) != 1 {
 		return fmt.Errorf("expected one directory for smoke-native-index")
 	}
-	if _, err := validateCronetOverlay(root); err != nil {
-		return err
-	}
 	directory := args[0]
 	entries, err := os.ReadDir(directory)
 	if err != nil {

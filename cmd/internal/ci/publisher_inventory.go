@@ -631,7 +631,7 @@ func verifyPublisherNativeRow(artifacts map[string]*publisherArtifact, platforms
 }
 
 func (p *publisher) reviewedInventory() (*publisherInventory, error) {
-	if !publisherPositiveID.MatchString(p.inventoryRun) || !cronetSHA256.MatchString(p.inventorySHA) {
+	if !publisherPositiveID.MatchString(p.inventoryRun) || !publisherSHA256.MatchString(p.inventorySHA) {
 		return nil, fmt.Errorf("inventory run ID and explicit reviewed inventory SHA-256 required")
 	}
 	endpoint := publisherRepositoryPath + "/actions/runs/" + p.inventoryRun

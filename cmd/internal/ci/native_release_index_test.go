@@ -446,7 +446,7 @@ func TestNativeIndexRetainsProducerBindings(t *testing.T) {
 		{"name", "other.tar.gz", []string{"sourceArchive"}},
 		{"sourceTree", strings.Repeat("d", 40), []string{"distributionMaterials"}},
 		{"sha256", strings.Repeat("d", 64), []string{"distributionMaterials", "noticeSelection"}},
-		{"cmd/internal/ci/cronet_overlay.go", hash, []string{"distributionMaterials", "inputs"}},
+		{"cmd/internal/ci/main.go", hash, []string{"distributionMaterials", "inputs"}},
 	} {
 		t.Run(control.field, func(t *testing.T) {
 			var candidate map[string]any
@@ -602,15 +602,10 @@ func TestNativeCollectorBindsExactSourceBeforeProductWork(t *testing.T) {
 	t.Setenv("GITHUB_SHA", source)
 	t.Setenv("GITHUB_REPOSITORY_ID", repositoryID)
 	t.Setenv("GITHUB_REPOSITORY", "other/repository")
-	args := []string{"cronet-overlay", "--source-root", root, "--native-source-identity"}
-	if err := run(args); err == nil || !strings.Contains(err.Error(), "wrong producer repository") {
-		t.Fatalf("collector did not reject the repository before validating the overlay: %v", err)
+	if _, err := nativeCollectorSource(root); err == nil || !strings.Contains(err.Error(), "wrong producer repository") {
+		t.Fatalf("collector did not reject the repository: %v", err)
 	}
 	t.Setenv("GITHUB_REPOSITORY", repository)
-	if err := run(args); err == nil || !strings.Contains(err.Error(), "Cronet Windows overlay") {
-		t.Fatalf("collector did not reject the overlay before product work: %v", err)
-	}
-	fixtureCronetOverlay(t, root)
 	got, err := nativeCollectorSource(root)
 	if err != nil {
 		t.Fatal(err)
@@ -745,32 +740,6 @@ func TestNativeAssemblyBindsArchivedModuleBytesAndPreservesPreviousOutput(t *tes
 	retained, err := os.ReadFile(filepath.Join(destination, filename))
 	if err != nil || !bytes.Equal(file, retained) {
 		t.Fatalf("index install failure failed to restore the previous archive: %v", err)
-	}
-}
-
-func TestNativeAssemblyChecksOverlayBeforeReadingReleaseEvidence(t *testing.T) {
-	root := t.TempDir()
-	fixtureFile(t, root, "README", "checked out")
-	fixtureSourceGit(t, root, "init", "-q")
-	fixtureSourceGit(t, root, "add", ".")
-	fixtureSourceGit(t, root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
-	t.Setenv("GITHUB_REPOSITORY", repository)
-	t.Setenv("GITHUB_REPOSITORY_ID", repositoryID)
-	t.Setenv("GITHUB_SHA", fixtureSourceGit(t, root, "rev-parse", "HEAD"))
-	err := assembleNativeIndex(t.Context(), root, filepath.Join(root, "absent"), nativeIndexSchema, func(path string, _ any) error {
-		t.Fatalf("invalid checkout reached GitHub: %s", path)
-		return nil
-	})
-	if err == nil || !strings.Contains(err.Error(), "Cronet Windows overlay") {
-		t.Fatalf("assembly did not reject the overlay before release/artifact work: %v", err)
-	}
-}
-
-func TestNativeSmokeChecksOverlayBeforeReadingReleaseEvidence(t *testing.T) {
-	root := t.TempDir()
-	err := smokeNativeIndex(t.Context(), root, []string{filepath.Join(root, "absent")})
-	if err == nil || !strings.Contains(err.Error(), "Cronet Windows overlay") {
-		t.Fatalf("smoke did not reject the overlay before artifact work: %v", err)
 	}
 }
 

@@ -413,7 +413,6 @@ func TestGitHubReadOwnsStreamsErrorsAndRetryBudget(t *testing.T) {
 func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 	root := t.TempDir()
 	fixtureSourceGit(t, root, "init", "-q")
-	fixtureCronetOverlay(t, root)
 	const goMod = "module example.org/kernel\n\ngo 1.27.4\n" +
 		"replace example.org/a => ./third_party/a\nreplace example.org/b => ./third_party/b\n"
 	const goSum = "example.org/dependency v1.0.0 h1:baseline\n"

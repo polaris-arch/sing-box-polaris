@@ -155,9 +155,6 @@ func verifyPeerSourceIdentity(root, source, goVersion string, identity map[strin
 			return fmt.Errorf("producer source module bytes differ: %s", field)
 		}
 	}
-	if _, err := validateCronetOverlay(root); err != nil {
-		return err
-	}
 	declared, err := nativeLocalReplacements(root, source, goMod, readGit)
 	if err != nil {
 		return err

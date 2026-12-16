@@ -51,9 +51,6 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 		return err
 	}
 	tree := strings.TrimSpace(string(treeBytes))
-	if _, err := validateCronetOverlay(root); err != nil {
-		return err
-	}
 	env, err := nativeEnvironment("VERSION", "EXPECTED_RELEASE_TAG_OBJECT", "GITHUB_RUN_ID",
 		"GITHUB_RUN_ATTEMPT", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA")
 	if err != nil {

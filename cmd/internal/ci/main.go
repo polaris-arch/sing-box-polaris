@@ -49,8 +49,6 @@ func run(args []string) error {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		return peerRun(ctx, args[1:])
-	case "cronet-overlay":
-		return cronetOverlayCommand(args[1:])
 	case "local-native":
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()

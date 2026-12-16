@@ -78,9 +78,6 @@ func nativeCollectorSource(root string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := validateCronetOverlay(root); err != nil {
-		return nil, err
-	}
 	goMod, hashes, err := nativeSourceModuleBytes(root, source)
 	if err != nil {
 		return nil, err
