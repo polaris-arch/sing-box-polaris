@@ -274,11 +274,8 @@ func newTunHandoverStack(t *testing.T, owner *os.File) *Go {
 		t.Fatal(err)
 	}
 	options := Options{MTU: 1500, FileDescriptor: fd, EXP_ExternalConfiguration: true}
-	device, err := New(options)
-	if err != nil {
-		unix.Close(fd)
-		t.Fatal(err)
-	}
+	// New queries TUN flags, which the socket pair standing in for a TUN lacks.
+	device := &NativeTun{tunFd: fd, tunFile: os.NewFile(uintptr(fd), "tun"), options: options}
 	t.Cleanup(func() { device.Close() })
 	stack, err := NewGo(StackOptions{Context: context.Background(), Tun: device, TunOptions: options, Logger: logger.NOP()})
 	if err != nil {
