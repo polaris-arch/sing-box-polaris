@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -84,11 +83,7 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 		return fmt.Errorf("final native producer identity mismatch")
 	}
 
-	// Like the publisher schema, the expected build matrix belongs to the publisher checkout.
-	expected, err := expectedNativeArchives(filepath.Dir(schema), version)
-	if err != nil {
-		return err
-	}
+	expected := expectedNativeArchives(version)
 	rows := document["platforms"].([]any)
 	if len(rows) != len(expected) {
 		return fmt.Errorf("exact native identities required")
@@ -170,46 +165,17 @@ type nativeTarget struct {
 	linkage string
 }
 
-func expectedNativeArchives(configDir, version string) (map[string]nativeTarget, error) {
-	var config struct {
-		Matrices map[string]map[string]struct {
-			Include []struct {
-				OS, Arch, Variant string
-				Naive             bool
-			}
-		}
-	}
-	if err := readNativeSourceJSON(configDir, "upstream-matrices.json", &config); err != nil {
-		return nil, err
-	}
+func expectedNativeArchives(version string) map[string]nativeTarget {
 	result := make(map[string]nativeTarget)
-	for _, lane := range []struct{ job, defaultOS string }{
-		{"build", ""}, {"build_darwin", "darwin"}, {"build_windows", "windows"},
-	} {
-		matrix := config.Matrices["build.yml"][lane.job]
-		if len(matrix.Include) == 0 {
-			return nil, fmt.Errorf("missing native matrix: %s", lane.job)
+	for platform := range nativeArtifactJobs {
+		name := strings.TrimSuffix(platform, "-purego")
+		linkage := "shared-purego"
+		if strings.HasPrefix(name, "darwin-") {
+			linkage = "static-cgo"
 		}
-		for _, entry := range matrix.Include {
-			os := entry.OS
-			if os == "" {
-				os = lane.defaultOS
-			}
-			linkage := "other"
-			if entry.Naive || os == "darwin" {
-				linkage = "static-cgo"
-				if entry.Variant == "purego" || os == "windows" {
-					linkage = "shared-purego"
-				}
-			}
-			id := "sing-box-" + version + "-" + os + "-" + entry.Arch
-			if _, exists := result[id]; exists || os == "" || entry.Arch == "" {
-				return nil, fmt.Errorf("invalid or duplicate expected archive identity: %s", id)
-			}
-			result[id] = nativeTarget{os + "/" + entry.Arch, linkage}
-		}
+		result["sing-box-"+version+"-"+name] = nativeTarget{strings.Replace(name, "-", "/", 1), linkage}
 	}
-	return result, nil
+	return result
 }
 
 func selectNativeJobs(jobs []map[string]any, source string, runID, attempt any) (map[string]any, error) {

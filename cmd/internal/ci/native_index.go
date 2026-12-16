@@ -188,10 +188,7 @@ func collectNativeIndex(args []string) error {
 		return fmt.Errorf("invalid native archive version")
 	}
 	target := env["NATIVE_OS"] + "/" + env["NATIVE_ARCH"]
-	expected, err := expectedNativeArchives("release/ci", version)
-	if err != nil {
-		return err
-	}
+	expected := expectedNativeArchives(version)
 	entries, err := os.ReadDir(args[0])
 	if err != nil {
 		return err

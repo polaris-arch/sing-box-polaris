@@ -80,10 +80,7 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 	if err := readNativeSourceJSON(policyDir, filepath.Base(schemaPath), &schema); err != nil {
 		return err
 	}
-	expected, err := expectedNativeArchives(policyDir, version)
-	if err != nil {
-		return err
-	}
+	expected := expectedNativeArchives(version)
 	platformSchema, err := compileSchema(schema, "#/properties/platforms/items")
 	if err != nil {
 		return err

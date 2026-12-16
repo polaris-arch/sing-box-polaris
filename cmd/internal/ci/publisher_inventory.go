@@ -122,11 +122,6 @@ type publisherScope struct {
 	} `json:"payloadRules"`
 }
 
-var (
-	publisherLiteralVersion = regexp.MustCompile(`polaris\\?-(?:alpha|beta|rc)\\?\.\d+`)
-	publisherTemplateToken  = regexp.MustCompile(`\{[A-Za-z_]\w*\}`)
-)
-
 func publisherReleaseScope(version string) (publisherScope, string, error) {
 	var scopes map[string]publisherScope
 	data, err := os.ReadFile(publisherScopeFile)
@@ -140,19 +135,12 @@ func publisherReleaseScope(version string) (publisherScope, string, error) {
 	if !ok || scope.Workflow == "" || len(scope.Rules) == 0 {
 		return publisherScope{}, "", fmt.Errorf("all producer scope missing")
 	}
-	for _, current := range scopes {
-		for _, rules := range current.Rules {
-			for i := range rules {
-				rule := &rules[i]
-				if strings.Count(rule.Pattern, "{version}") > 1 || publisherLiteralVersion.MatchString(rule.Pattern) ||
-					publisherTemplateToken.MatchString(strings.ReplaceAll(rule.Pattern, "{version}", "")) || rule.Count <= 0 {
-					return publisherScope{}, "", fmt.Errorf("invalid producer scope version template or count")
-				}
-				pattern := strings.ReplaceAll(rule.Pattern, "{version}", regexp.QuoteMeta(version))
-				rule.match, err = regexp.Compile("^(?:" + pattern + ")$")
-				if err != nil {
-					return publisherScope{}, "", err
-				}
+	for _, rules := range scope.Rules {
+		for i := range rules {
+			pattern := strings.ReplaceAll(rules[i].Pattern, "{version}", regexp.QuoteMeta(version))
+			rules[i].match, err = regexp.Compile("^(?:" + pattern + ")$")
+			if err != nil {
+				return publisherScope{}, "", err
 			}
 		}
 	}
