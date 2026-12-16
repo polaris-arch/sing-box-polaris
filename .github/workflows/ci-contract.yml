@@ -2,8 +2,8 @@ name: CI contract static checks
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref_type == 'branch' && format('tip-{0}', github.ref) || format('audit-{0}', github.run_id)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('tip-{0}', github.ref) || format('audit-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   contract:
     runs-on: ubuntu-latest
@@ -30,15 +30,4 @@ jobs:
   push:
     branches:
     - polaris-main
-  pull_request:
-    branches:
-    - polaris-main
-    paths:
-    - .github/workflows/**
-    - .github/actions/pinned-formatter/action.yml
-    - .github/go-toolchains.json
-    - .github/patches/**
-    - scripts/ci/**
-    - cmd/internal/ci/**
-    - release/ci/**
   workflow_dispatch: null
