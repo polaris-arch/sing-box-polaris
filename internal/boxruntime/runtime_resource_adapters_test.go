@@ -109,11 +109,7 @@ func TestRuntimeHTTPNamedSameTagReplacementRetainsOldStreamingBodyAndPersistence
 	f.start(t)
 	oldLease, oldView := f.acquire(t)
 	oldManager := oldView.httpClients
-	transport, err := oldManager.RuntimePreparedTransport("fetch")
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := runtimeResourceRequest(t, oldLease, transport)
+	response := runtimeResourceRequest(t, oldLease, oldManager.DefaultTransport())
 	oldResource := runtimeTestResource(t, f, oldView.componentIDs["http-manager"])
 	options.HTTPClients[0].Detour = "b"
 	_, apply := f.plan(t, runtimeResourceEncode(t, f, options.Options))
@@ -138,11 +134,7 @@ func TestRuntimeHTTPNamedSameTagReplacementRetainsOldStreamingBodyAndPersistence
 	if err := response.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	current, err := newView.httpClients.RuntimePreparedTransport("fetch")
-	if err != nil {
-		t.Fatal(err)
-	}
-	newResponse := runtimeResourceRequest(t, newLease, current)
+	newResponse := runtimeResourceRequest(t, newLease, newView.httpClients.DefaultTransport())
 	body, err = io.ReadAll(newResponse.Body)
 	if err != nil || string(body) != "b" {
 		t.Fatalf("new epoch body: %q, %v", body, err)

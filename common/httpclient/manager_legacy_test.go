@@ -184,13 +184,7 @@ func TestRuntimeHTTPPreparationRemainsEagerAndFrozen(t *testing.T) {
 	if calls.Load() != 1 || !manager.prepared || manager.frozen {
 		t.Fatal("candidate preparation was made lazy with legacy startup")
 	}
-	if _, err := manager.RuntimePreparedTransport(""); err == nil {
-		t.Fatal("unfrozen inventory was exposed")
-	}
 	if err := manager.FreezeRuntime(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := manager.RuntimePreparedTransport(""); err != nil {
 		t.Fatal(err)
 	}
 	if err := manager.RuntimeCloseAndWait(); err != nil {

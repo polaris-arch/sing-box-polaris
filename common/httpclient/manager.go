@@ -479,23 +479,14 @@ func (m *Manager) StopRuntimeOperations() {
 	m.stopOnce.Do(func() { go func() { _ = m.fence.Close() }() })
 }
 
-// RuntimePreparedTransport borrows an already constructed transport only. A
-// retained graph caller may use it for immutable source preparation without
-// appending transports or resolving a new dependency into the live manager.
-func (m *Manager) RuntimePreparedTransport(tag string) (adapter.HTTPTransport, error) {
-	m.access.Lock()
-	defer m.access.Unlock()
-	if !m.frozen || m.closed {
-		return nil, errors.New("HTTP transport inventory is not active and frozen")
-	}
-	var shared *sharedManagedTransport
-	if tag == "" {
-		shared = m.defaultTransport
-	} else {
-		shared = m.sharedTransports[tag]
-	}
-	if shared == nil {
-		return nil, errors.New("requested HTTP transport was not prepared in the retained graph")
-	}
-	return shared.managed, nil
+// RuntimeSourceTransport creates the transport of one rule-set download. It
+// dials through the current view, which this manager may be older than. The
+// caller holds that view's lease until it has closed the transport.
+func (m *Manager) RuntimeSourceTransport(view adapter.RuntimeView, options option.HTTPClientOptions) (*ManagedTransport, error) {
+	ctx := service.ExtendContext(m.ctx)
+	service.MustRegister(ctx, view.OutboundManager())
+	service.MustRegister(ctx, view.DNSTransportManager())
+	service.MustRegister(ctx, view.DNSRouter())
+	service.MustRegister(ctx, view.NetworkManager())
+	return newManagedTransport(ctx, m.logger, "", options, m.admitOwned)
 }

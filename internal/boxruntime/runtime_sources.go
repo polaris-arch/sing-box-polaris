@@ -12,13 +12,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/task"
 	"github.com/sagernet/sing/service/filemanager"
 )
 
@@ -293,6 +296,9 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 		return result, nil
 	}
 	total := 0
+	var access sync.Mutex
+	var downloads task.Group
+	downloading := false
 	for i, source := range options.Route.RuleSet {
 		if source.Type != C.RuleSetTypeRemote {
 			continue
@@ -335,26 +341,45 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			if transport == nil {
 				return nil, errors.New("candidate source transport missing")
 			}
-			// Timeout requests cancellation; synchronous return/body close and the
-			// session join, not the timeout, establish actual worker completion.
-			fetchContext, fetchCancel := context.WithTimeout(ctx, C.RuleSetDownloadTimeout)
-			content, err := runtimeDownloadSource(fetchContext, address, transport, inputLimit)
-			fetchCancel()
-			if err != nil {
-				if inputLimit < runtimeSourceByteLimit && errors.Is(err, srs.ErrResourceLimit) && !errors.Is(err, errRuntimeCleanupIncomplete) {
-					return nil, runtimeRemoteSourceInputLimitError(i)
-				}
-				return nil, err
-			}
-			total += len(content)
-			if total > 64<<20 {
-				return nil, errors.New("remote source bytes exceed budget")
-			}
 			interval := time.Duration(source.RemoteOptions.UpdateInterval)
 			if interval <= 0 {
 				interval = 24 * time.Hour
 			}
-			result[identity] = runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(content), content: append([]byte(nil), content...), remoteURL: address, candidateDigest: candidateDigest, downloadDependencyDigest: session.dependencyDigest, updateInterval: interval, updated: time.Now()}
+			result[identity] = runtimeSourceSnapshot{}
+			downloading = true
+			downloads.Append0(func(ctx context.Context) error {
+				// Timeout requests cancellation; synchronous return/body close and the
+				// session join, not the timeout, establish actual worker completion.
+				fetchContext, fetchCancel := context.WithTimeout(ctx, C.RuleSetDownloadTimeout)
+				defer fetchCancel()
+				content, err := runtimeDownloadSource(fetchContext, address, transport, inputLimit)
+				if err != nil {
+					if inputLimit < runtimeSourceByteLimit && errors.Is(err, srs.ErrResourceLimit) && !errors.Is(err, errRuntimeCleanupIncomplete) {
+						return runtimeRemoteSourceInputLimitError(i)
+					}
+					return E.Cause(err, "rule-set[", tag, "]")
+				}
+				access.Lock()
+				defer access.Unlock()
+				total += len(content)
+				if total > 64<<20 {
+					return errors.New("remote source bytes exceed budget")
+				}
+				result[identity] = runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(content), content: content, remoteURL: address, candidateDigest: candidateDigest, downloadDependencyDigest: session.dependencyDigest, updateInterval: interval, updated: time.Now()}
+				return nil
+			})
+		}
+	}
+	// As in route.Router.
+	if C.IsIos {
+		downloads.Concurrency(1)
+	} else {
+		downloads.Concurrency(5)
+	}
+	downloads.FastFail()
+	if downloading {
+		if err := downloads.Run(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if err := request.Err(); err != nil {
@@ -375,7 +400,12 @@ func runtimeDownloadSource(ctx context.Context, address string, transport http.R
 		if response != nil && response.Body != nil {
 			cleanup = runtimeCleanupResult(response.Body.Close())
 		}
-		return nil, errors.Join(errors.New("remote source request failed"), cleanup)
+		// The URL can contain a token.
+		var urlError *url.Error
+		if errors.As(err, &urlError) {
+			err = urlError.Err
+		}
+		return nil, errors.Join(E.Cause(err, "remote source request failed"), cleanup)
 	}
 	if response == nil || response.Body == nil {
 		return nil, errors.New("remote source response missing")

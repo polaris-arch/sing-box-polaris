@@ -314,12 +314,12 @@ func TestRuntimeRemoteSourceUsesEachSelectedTransport(t *testing.T) {
 	second.RemoteOptions.HTTPClient = &option.HTTPClientOptions{Tag: "b"}
 	options.Route.RuleSet = []option.RuleSet{first, second}
 	digest := runtimeRemoteTestDigest(t, options)
-	selected := make(map[string]int)
+	selected := map[string]*atomic.Int32{"a": new(atomic.Int32), "b": new(atomic.Int32)}
 	session := &runtimeSourceDownloadSession{ctx: context.Background(), candidateDigest: digest, dependencyDigest: "original-manager", closeAndWait: func() error { return nil }}
 	session.resolve = func(_ context.Context, source option.RuleSet) (http.RoundTripper, error) {
 		tag := source.RemoteOptions.HTTPClient.Tag
 		return runtimeSourceTestTransport(func(*http.Request) (*http.Response, error) {
-			selected[tag]++
+			selected[tag].Add(1)
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(runtimeTestSourceBytes(tag + ".example")))}, nil
 		}), nil
 	}
@@ -327,7 +327,7 @@ func TestRuntimeRemoteSourceUsesEachSelectedTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selected["a"] != 1 || selected["b"] != 1 || len(batch) != 2 {
+	if selected["a"].Load() != 1 || selected["b"].Load() != 1 || len(batch) != 2 {
 		t.Fatal("per-rule selected egress was conflated")
 	}
 }
@@ -346,6 +346,8 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 	set := func(tag, client string) string {
 		return fmt.Sprintf(`{"type":"remote","tag":%q,"format":"source","url":%q,"http_client":%q}`, tag, server.URL, client)
 	}
+	inlineClient := strings.Replace(set("added", "direct"), `"http_client":"direct"`, `"http_client":{"version":1}`, 1)
+	detour := strings.Replace(set("added", "direct"), `"http_client":"direct"`, `"download_detour":"a"`, 1)
 	config := func(port int, dns string, added ...string) []byte {
 		inline := `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.org"]}]}`
 		sites := strings.Replace(set("sites", "direct"), "{", fmt.Sprintf(`{"initial_path":%q,`, initial), 1)
@@ -365,6 +367,8 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 		{name: "node", content: config(1081, "192.0.2.53")},
 		{name: "DNS", content: config(1080, "192.0.2.54")},
 		{name: "node and source through another client", content: config(1081, "192.0.2.53", set("added", "direct")), downloads: 1},
+		{name: "node and source with an inline client", content: config(1081, "192.0.2.53", inlineClient), downloads: 1},
+		{name: "node and source that detours through it", content: config(1081, "192.0.2.53", detour), restart: true},
 		{name: "node and source through it", content: config(1081, "192.0.2.53", set("added", "proxied")), restart: true},
 		{name: "DNS and source that resolves with it", content: config(1080, "192.0.2.54", set("added", "direct")), restart: true},
 	} {

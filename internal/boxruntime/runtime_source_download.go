@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/httpclient"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
@@ -33,7 +33,7 @@ func runtimeHasRemoteSources(options option.Options) bool {
 // Remote bytes are explicitly fetched through the retained CURRENT revision,
 // then bound immutably to the candidate. This avoids a fictitious candidate
 // graph with placeholder rules or a process-default network fallback. Retained
-// sources are not fetched, so only a fetch needs its HTTP client unchanged.
+// sources are not fetched, so only a fetch needs its network path unchanged.
 func (s *Box) prepareRuntimeSourceDownload(expected RuntimeIdentity, candidate []byte, options option.Options) (*runtimeSourceDownloadSession, *RuntimePlanError) {
 	c := s.runtime
 	reject := func(code, message string) (*runtimeSourceDownloadSession, *RuntimePlanError) {
@@ -60,87 +60,93 @@ func (s *Box) prepareRuntimeSourceDownload(expected RuntimeIdentity, candidate [
 		lease.Release()
 		return reject("STALE_REVISION", "source download graph changed")
 	}
-	id := view.componentIDs["http-manager"]
-	c.access.Lock()
-	resource := c.catalog[id]
-	c.access.Unlock()
-	if resource == nil || view.httpClients == nil {
-		lease.Release()
-		return reject("SOURCE_PREPARATION_UNAVAILABLE", "retained source HTTP owner is unavailable")
-	}
-	hash := sha256.New()
-	runtimegraph.HashField(hash, "active-source-download-v1")
-	runtimegraph.HashField(hash, fmt.Sprint(id.Incarnation, ":", id.Sequence))
-	runtimegraph.HashField(hash, resource.fingerprint)
-	if options.Route != nil {
-		for _, source := range options.Route.RuleSet {
-			if source.Type != C.RuleSetTypeRemote {
-				continue
-			}
-			encoded, encodeErr := json.Marshal(source.RemoteOptions.HTTPClient)
-			if encodeErr != nil {
-				lease.Release()
-				return reject("INVALID_SOURCE", "source HTTP selection is invalid")
-			}
-			runtimegraph.HashField(hash, string(encoded))
-		}
-	}
-	var once sync.Once
-	session := &runtimeSourceDownloadSession{ctx: adapter.ContextWithRuntimeLease(c.ctx, lease), candidateDigest: runtimeDigest(candidate), dependencyDigest: hex.EncodeToString(hash.Sum(nil)), previous: previous}
+	session := &runtimeSourceDownloadSession{ctx: adapter.ContextWithRuntimeLease(c.ctx, lease), candidateDigest: runtimeDigest(candidate), dependencyDigest: runtimeDigest([]byte(fmt.Sprint("active-source-download:", view.identity))), previous: previous}
+	var transports []*httpclient.ManagedTransport
 	session.resolve = func(_ context.Context, source option.RuleSet) (http.RoundTripper, error) {
-		restart := func(message string) (http.RoundTripper, error) {
-			return nil, &runtimeEndpointRestartRequiredError{RuntimePlanError{Code: "RESTART_REQUIRED", Path: "route.rule_set", Message: message}}
-		}
-		tag := ""
-		value := source.RemoteOptions.HTTPClient
-		if source.RemoteOptions.HasLegacyDownloadDetour() || (value != nil && !value.IsEmpty() && value.Tag == "") {
-			return restart("inline source download transports are outside this runtime capability")
-		}
-		if value != nil {
-			tag = value.Tag
+		client, err := runtimeSourceClient(options, source.RemoteOptions)
+		if err != nil {
+			return nil, err
 		}
 		if !bytes.Equal(before, candidate) {
 			var current option.Options
 			if err := json.UnmarshalContext(c.ctx, before, &current); err != nil {
 				return nil, errors.New("active source download configuration unavailable")
 			}
-			old, oldErr := runtimeDownloadClientDigest(c.ctx, current, tag)
-			next, nextErr := runtimeDownloadClientDigest(c.ctx, options, tag)
+			old, oldErr := runtimeDownloadClientDigest(c.ctx, current, client)
+			next, nextErr := runtimeDownloadClientDigest(c.ctx, options, client)
 			if oldErr != nil || nextErr != nil || old != next {
-				return restart("downloading a new source through a changed HTTP client requires an explicit restart")
+				return nil, &runtimeEndpointRestartRequiredError{RuntimePlanError{Code: "RESTART_REQUIRED", Path: "route.rule_set", Message: "downloading a new source through a changed outbound or resolver requires an explicit restart"}}
 			}
 		}
-		return view.httpClients.RuntimePreparedTransport(tag)
+		transport, err := view.httpClients.RuntimeSourceTransport(view, client)
+		if err != nil {
+			return nil, err
+		}
+		transports = append(transports, transport)
+		return transport, nil
 	}
 	// Every fetch is synchronous through response-body close. The managed
 	// transport separately retains uncertain body/native ownership on failure;
 	// releasing this batch lease cannot certify those retained tails as closed.
-	session.closeAndWait = func() error { once.Do(lease.Release); return nil }
+	session.closeAndWait = func() error {
+		var err error
+		for _, transport := range transports {
+			err = errors.Join(err, transport.RuntimeCloseAndWait())
+		}
+		lease.Release()
+		return err
+	}
 	return session, nil
 }
 
-// runtimeDownloadClientDigest covers one HTTP client with its detour and resolver
-// closure. Consumers that a download never enters do not count as its changes.
-func runtimeDownloadClientDigest(ctx context.Context, options option.Options, tag string) (string, error) {
-	routeOptions := common.PtrValueOrDefault(options.Route)
+// runtimeSourceClient selects the same HTTP client as RemoteRuleSet.
+func runtimeSourceClient(options option.Options, source option.RemoteRuleSet) (option.HTTPClientOptions, error) {
+	client := common.PtrValueOrDefault(source.HTTPClient)
+	if !client.IsEmpty() {
+		if source.HasLegacyDownloadDetour() {
+			return client, errors.New("http_client is conflict with deprecated download_detour field")
+		}
+		if client.Tag == "" {
+			return client, nil
+		}
+	} else if source.HasLegacyDownloadDetour() {
+		client.Detour = source.DownloadDetour //nolint:staticcheck
+		client.DisableEmptyDirectCheck = true
+		return client, nil
+	}
+	tag := client.Tag
 	if tag == "" {
-		tag = routeOptions.DefaultHTTPClient
+		tag = common.PtrValueOrDefault(options.Route).DefaultHTTPClient
 	}
-	if tag == "" && len(options.HTTPClients) > 0 {
-		tag = options.HTTPClients[0].Tag
+	if tag == "" && len(options.HTTPClients) == 0 {
+		client.DefaultOutbound = true
+		return client, nil
 	}
-	routeOptions.DefaultHTTPClient = tag
+	for _, definition := range options.HTTPClients {
+		if tag == "" || definition.Tag == tag {
+			return definition.Options(), nil
+		}
+	}
+	return client, errors.New("http_client not found: " + tag)
+}
+
+// runtimeDownloadClientDigest covers everything that a download by client
+// passes through: its detour, its resolver and the network defaults.
+func runtimeDownloadClientDigest(ctx context.Context, options option.Options, client option.HTTPClientOptions) (string, error) {
+	routeOptions := common.PtrValueOrDefault(options.Route)
+	// The graph requires the named clients of Realm outbounds to be defined.
+	realm := make(map[string]bool)
+	for _, outbound := range options.Outbounds {
+		if hysteria, ok := outbound.Options.(*option.Hysteria2OutboundOptions); ok && hysteria.Realm != nil && hysteria.Realm.HTTPClient != nil {
+			realm[hysteria.Realm.HTTPClient.Tag] = true
+		}
+	}
+	client.Tag = "rule-set"
+	options.HTTPClients = append(common.Filter(options.HTTPClients, func(it option.HTTPClient) bool { return realm[it.Tag] }), option.HTTPClient(client))
+	routeOptions.DefaultHTTPClient = client.Tag
 	routeOptions.Rules, routeOptions.RuleSet = nil, nil
 	options.Route = &routeOptions
 	options.Inbounds, options.Services, options.CertificateProviders = nil, nil, nil
-	// The graph requires the named clients of Realm outbounds to be defined.
-	used := map[string]bool{tag: true}
-	for _, outbound := range options.Outbounds {
-		if hysteria, ok := outbound.Options.(*option.Hysteria2OutboundOptions); ok && hysteria.Realm != nil && hysteria.Realm.HTTPClient != nil {
-			used[hysteria.Realm.HTTPClient.Tag] = true
-		}
-	}
-	options.HTTPClients = common.Filter(options.HTTPClients, func(it option.HTTPClient) bool { return used[it.Tag] })
 	cohorts, _, err := runtimeDependencyCohorts(ctx, options)
 	if err != nil {
 		return "", err
