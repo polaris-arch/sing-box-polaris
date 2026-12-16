@@ -153,24 +153,18 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 		if err := platformSchema.Validate(row); err != nil {
 			return fmt.Errorf("native producer row %s: %w", id, err)
 		}
-		rowProducer := producer
-		if origins != nil {
-			pair, err := origins.forRow(target.target)
-			if err != nil {
+		if row["finalPackageCronetSmoke"] != nil {
+			if err := validateNativeSmoke(row); err != nil {
 				return err
 			}
-			rowProducer = pair.Smoke.producer()
+		}
+		if origins != nil {
 			fromSmoke := strings.HasPrefix(filepath.ToSlash(relative), "smoke-")
 			if fromSmoke != (row["finalPackageCronetSmoke"] != nil) {
 				return fmt.Errorf("native row has incorrect archive/smoke role: %s", id)
 			}
-			if fromSmoke {
-				if err = validateSelectedSmoke(row, target); err != nil {
-					return err
-				}
-			}
 		}
-		if err := validateNativePlatform(row, target, root, source, tree, version, tag, rowProducer); err != nil {
+		if err := validateNativePlatform(row, target, source, tree, version, tag); err != nil {
 			return err
 		}
 		if previous := rows[id]; previous != nil {
@@ -179,10 +173,8 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 			}
 			old := maps.Clone(previous)
 			current := maps.Clone(row)
-			for _, field := range []string{"trustedExecution", "finalPackageCronetSmoke"} {
-				delete(old, field)
-				delete(current, field)
-			}
+			delete(old, "finalPackageCronetSmoke")
+			delete(current, "finalPackageCronetSmoke")
 			if !reflect.DeepEqual(old, current) {
 				return fmt.Errorf("conflicting native receipt: %s", id)
 			}

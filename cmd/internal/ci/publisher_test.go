@@ -805,8 +805,7 @@ func TestSelectedPublisherNativeRowBindsOriginalSmoke(t *testing.T) {
 	}
 	smoke := maps.Clone(build)
 	smoke["archive"] = maps.Clone(build["archive"].(map[string]any))
-	smoke["trustedExecution"] = map[string]any{"runId": "42", "runAttempt": 1}
-	smoke["finalPackageCronetSmoke"] = map[string]any{"gvisorCompiled": true}
+	smoke["finalPackageCronetSmoke"] = map[string]any{"status": "passed"}
 	index := maps.Clone(smoke)
 	indexArchive := maps.Clone(smoke["archive"].(map[string]any))
 	indexArchive["releaseName"] = "sing-box-polaris-1.15.0-polaris-alpha.16.5-linux-amd64.tar.gz"
@@ -828,10 +827,10 @@ func TestSelectedPublisherNativeRowBindsOriginalSmoke(t *testing.T) {
 	if err := verifyPublisherNativeRow(artifacts, platforms, archiveName, index); err != nil {
 		t.Fatalf("unchanged smoke row with its canonical release name rejected: %v", err)
 	}
-	index["finalPackageCronetSmoke"] = map[string]any{"gvisorCompiled": false}
+	index["finalPackageCronetSmoke"] = map[string]any{"status": "failed"}
 	if err := verifyPublisherNativeRow(artifacts, platforms, archiveName, index); err == nil ||
 		!strings.Contains(err.Error(), "differs from the selected producer or smoke row") {
-		t.Fatalf("altered gVisor smoke outcome admitted: %v", err)
+		t.Fatalf("altered smoke outcome admitted: %v", err)
 	}
 }
 

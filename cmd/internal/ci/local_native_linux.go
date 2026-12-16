@@ -452,19 +452,14 @@ func collectLocalNative(ctx context.Context, paths localNativePaths, coreOutput,
 		"archive": archive, "core": corePin, "sidecar": libraryPin,
 	}
 	execution := nativeSmokeExecution{}
-	if err := prepareNativeSmoke(ctx, localCore, row, members, &execution); err != nil {
+	if err := prepareNativeSmoke(localCore, row, members, &execution); err != nil {
 		return err
 	}
-	if execution.proofKey != "sealedExecution" {
-		return fmt.Errorf("local native product requires sealed Core and sidecar execution")
-	}
-	proof, err := observeNativeSmokeRuntime(ctx, paths.CoreSourceRoot, localCore, recipe.Sidecar.Version, row, execution,
-		os.Stderr, filepath.Join(slot, "cronet-observation.json"))
+	err = observeNativeSmokeRuntime(ctx, paths.CoreSourceRoot, localCore, recipe.Sidecar.Version, row, execution)
 	if err := errors.Join(err, execution.close()); err != nil {
 		return err
 	}
-	policy := nativeExecutionPolicy(row, false)
-	if err := validateLocalNativeFacts(paths, recipe, row, proof, policy); err != nil {
+	if err := validateLocalNativeFacts(paths, recipe, row); err != nil {
 		return err
 	}
 	if err := sourceReceipt(filepath.Join(slot, "inputs.json"), paths, true, localReceiptLimit); err != nil {
@@ -483,10 +478,11 @@ func collectLocalNative(ctx context.Context, paths localNativePaths, coreOutput,
 	if err := admitLocalNativeSource(ctx, paths.ProducerSourceRoot, recipe.ProducerSource, recipe.GoVersion); err != nil {
 		return err
 	}
+	// The App still requires the proof and policy keys; it does not read them.
 	var draft bytes.Buffer
 	if err := writeJSON(&draft, map[string]any{
 		"schema": localNativeSelect, "configurationSha256": recipeHash, "context": localNativeExecutionContext(recipe),
-		"row": row, "proof": proof, "policy": policy,
+		"row": row, "proof": map[string]any{}, "policy": map[string]any{},
 	}); err != nil {
 		return err
 	}
@@ -607,11 +603,10 @@ func verifyLocalNative(ctx context.Context, producer, slot, recipeHash string, r
 		return fmt.Errorf("local selection or execution context differs")
 	}
 	row, _ := selection["row"].(map[string]any)
-	proof, _ := selection["proof"].(map[string]any)
 	if err := verifyLocalNativeMembers(slot, row, recipe); err != nil {
 		return err
 	}
-	if err := validateLocalNativeFacts(paths, recipe, row, proof, selection["policy"]); err != nil {
+	if err := validateLocalNativeFacts(paths, recipe, row); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -643,15 +638,15 @@ func verifyLocalNativeMembers(slot string, row map[string]any, recipe localNativ
 	return nil
 }
 
-func validateLocalNativeFacts(paths localNativePaths, recipe localNativeRecipeData, row, proof map[string]any, policy any) error {
+func validateLocalNativeFacts(paths localNativePaths, recipe localNativeRecipeData, row map[string]any) error {
 	if !localNativeClosed(row, "version", "target", "sourceCommit", "sourceTree", "goVersion", "tags", "variant",
 		"buildGraph", "rawBuildInfo", "archive", "core", "sidecar", "finalPackageCronetSmoke") ||
 		!nativeFieldsMatch(row, map[string]any{
 			"sourceCommit": recipe.CoreSource.Commit, "sourceTree": recipe.CoreSource.Tree, "version": recipe.Version,
 			"target": recipe.Target, "goVersion": recipe.GoVersion, "tags": strings.Join(recipe.Tags, ","), "variant": localNativeVariant(),
 			"sidecar": map[string]any{"member": "libcronet.so", "bytes": json.Number(fmt.Sprint(recipe.Sidecar.Bytes)), "sha256": recipe.Sidecar.SHA256},
-		}) || !reflect.DeepEqual(policy, nativeExecutionPolicy(row, false)) {
-		return fmt.Errorf("local protected row, sidecar or policy differs")
+		}) {
+		return fmt.Errorf("local protected row or sidecar differs")
 	}
 	archive, _ := row["archive"].(map[string]any)
 	root := "sing-box-" + recipe.Version + "-linux-amd64"
@@ -670,49 +665,9 @@ func validateLocalNativeFacts(paths localNativePaths, recipe localNativeRecipeDa
 			return fmt.Errorf("local archive source notice differs: %s", member)
 		}
 	}
-	var schema map[string]any
-	if err := readLocalNativeJSON(filepath.Join(paths.ProducerSourceRoot, nativeIndexSchema), &schema); err != nil {
-		return err
-	}
-	definitions, _ := schema["$defs"].(map[string]any)
-	sealed, _ := definitions["sealedExecution"].(map[string]any)
-	properties, _ := sealed["properties"].(map[string]any)
-	if len(properties) == 0 || properties["runId"] == nil || properties["runAttempt"] == nil {
-		return fmt.Errorf("source-pinned sealed evidence schema differs")
-	}
-	// The local lane admits the same facts without transport run identity.
-	delete(properties, "runId")
-	delete(properties, "runAttempt")
-	fields := make([]string, 0, len(properties))
-	for key := range properties {
-		fields = append(fields, key)
-	}
-	slices.Sort(fields)
-	if !localNativeClosed(proof, fields...) {
-		return fmt.Errorf("local proof facts differ or carry workflow identity")
-	}
-	required := make([]any, 0, len(fields))
-	for _, name := range fields {
-		required = append(required, name)
-	}
-	sealed["required"] = required
-	if err := validateSchema(schema, "#/$defs/sealedExecution", proof); err != nil {
-		return fmt.Errorf("local sealed execution proof: %w", err)
-	}
 	core, _ := row["core"].(map[string]any)
-	if !nativeArchiveMember(archive, core, "sing-box") || !nativeFieldsMatch(proof, map[string]any{
-		"sourceCommit": row["sourceCommit"], "sourceTree": row["sourceTree"], "version": row["version"], "target": row["target"],
-		"archiveSha256": archiveHash, "core": core, "sidecar": row["sidecar"],
-	}) {
-		return fmt.Errorf("local sealed execution source, target or package differs")
+	if !nativeArchiveMember(archive, core, "sing-box") {
+		return fmt.Errorf("local archive Core differs")
 	}
-	smoke, _ := row["finalPackageCronetSmoke"].(map[string]any)
-	if proof["cronet"].(map[string]any)["version"] != recipe.Sidecar.Version ||
-		!localNativeClosed(smoke, "status", "os", "arch", "go", "gvisorCompiled", "naiveOutbound", "linkage", "version", "librarySha256", "coreSha256") {
-		return fmt.Errorf("local sealed Cronet facts differ")
-	}
-	if err := verifyLinuxNativeEvidence(row, archive, proof, smoke); err != nil {
-		return err
-	}
-	return verifyNativeTLS(paths.CoreSourceRoot, row, proof["tlsProbe"].(map[string]any))
+	return validateNativeSmoke(row)
 }

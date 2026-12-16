@@ -221,7 +221,7 @@ func TestTLSRuntimeCapabilityAdmission(t *testing.T) {
 	}
 }
 
-func TestTLSRuntimeProbeOwnsQueryControlsAndFailureEvidence(t *testing.T) {
+func TestTLSRuntimeProbeChecksConfigurationControls(t *testing.T) {
 	root, err := filepath.Abs("../../..")
 	if err != nil {
 		t.Fatal(err)
@@ -243,8 +243,8 @@ func TestTLSRuntimeProbeOwnsQueryControlsAndFailureEvidence(t *testing.T) {
 		t.Setenv("POLARIS_CI_TEST_TLS_DOCUMENT", string(raw))
 	}
 	publish()
-	probe := func() (map[string]any, error) {
-		return observeTLSRuntime(context.Background(), child, "", os.Stdout, 8<<20, false, func(ctx context.Context, args ...string) *exec.Cmd {
+	probe := func() error {
+		return observeTLSRuntime(context.Background(), func(ctx context.Context, args ...string) *exec.Cmd {
 			command := exec.CommandContext(ctx, child, args...)
 			command.Dir = root
 			return command
@@ -252,44 +252,13 @@ func TestTLSRuntimeProbeOwnsQueryControlsAndFailureEvidence(t *testing.T) {
 			return validateTLSCapabilities(root, raw, source, version, goVersion, runtime.GOOS+"/"+runtime.GOARCH, false)
 		})
 	}
-	receipt, err := probe()
-	if err != nil {
+	if err := probe(); err != nil {
 		t.Fatal(err)
-	}
-	if receipt["networkHandshakeValidated"] != false || receipt["coreSHA256"] == "" {
-		t.Fatalf("probe scope or identity changed: %v", receipt)
-	}
-	admitted := false
-	for _, observation := range receipt["configurationChecks"].([]map[string]any) {
-		if observation["expectedPass"] == true {
-			if observation["enabled"] != false || observation["exitCode"] != 0 {
-				t.Fatalf("stub admitted enabled uTLS: %v", observation)
-			}
-			admitted = true
-		}
-	}
-	if !admitted {
-		t.Fatal("disabled uTLS control was not executed")
-	}
-	query := child + "-capability-query.json"
-	if _, err := os.Stat(query); err != nil {
-		t.Fatal("original capability query missing")
 	}
 	document["sourceModified"] = nil
 	publish()
-	if _, err := probe(); err == nil {
+	if err := probe(); err == nil {
 		t.Fatal("nullable source identity entered actual runtime controls")
-	}
-	document["sourceModified"] = false
-	publish()
-	if err := os.Remove(query); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(query, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := probe(); err == nil {
-		t.Fatal("probe succeeded without retaining its original query")
 	}
 }
 

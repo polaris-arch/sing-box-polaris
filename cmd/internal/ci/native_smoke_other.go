@@ -1,9 +1,7 @@
-//go:build !linux && !darwin
+//go:build !linux
 
 package main
 
-import "context"
-
-func prepareNativeSmoke(context.Context, string, map[string]any, map[string][]byte, *nativeSmokeExecution) error {
+func prepareNativeSmoke(string, map[string]any, map[string][]byte, *nativeSmokeExecution) error {
 	return nil
 }

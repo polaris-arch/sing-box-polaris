@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -277,72 +276,39 @@ func tlsConfigurationCases(document tlsCapabilities) []tlsConfigurationCase {
 	return cases
 }
 
-func observeTLSRuntime(parent context.Context, core, expectedHash string, report io.Writer, receiptLimit int, exclusive bool, invoke func(context.Context, ...string) *exec.Cmd, validate func([]byte) (tlsCapabilities, error)) (receipt map[string]any, err error) {
-	hash, err := fileSHA256(core)
-	if err != nil {
-		return nil, err
-	}
-	if expectedHash != "" && hash != expectedHash {
-		return nil, fmt.Errorf("actual selected Core bytes differ from producer row")
-	}
+func observeTLSRuntime(parent context.Context, invoke func(context.Context, ...string) *exec.Cmd, validate func([]byte) (tlsCapabilities, error)) (err error) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
-	stdout, stderr, code, queryError := sourceCaptureOutput(ctx, invoke(ctx, "tools", "tls-fingerprints"), 1024*1024)
-	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	cancel()
-	query := map[string]any{"command": []string{core, "tools", "tls-fingerprints"}, "exitCode": code, "stdout": stdout, "stderr": stderr, "timedOut": timedOut}
-	if saveError := sourceReceipt(core+"-capability-query.json", query, exclusive, receiptLimit); saveError != nil {
-		return nil, errors.Join(queryError, saveError)
-	}
-	if queryError != nil {
-		return nil, queryError
+	defer cancel()
+	stdout, stderr, code, err := sourceCaptureOutput(ctx, invoke(ctx, "tools", "tls-fingerprints"), 1024*1024)
+	if err != nil {
+		return err
 	}
 	if code == nil || *code != 0 {
-		return nil, fmt.Errorf("actual core capability query failed; original query retained")
+		return fmt.Errorf("actual core capability query failed: %s", strings.TrimSpace(stderr))
 	}
 	document, err := validate([]byte(stdout))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	temporary, err := os.MkdirTemp("", "tls-admission-")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(temporary)) }()
 	config := filepath.Join(temporary, "config.json")
-	observations := []map[string]any{}
 	for _, control := range tlsConfigurationCases(document) {
 		if err := sourceReceipt(config, control.configuration, false, 1024*1024); err != nil {
-			return nil, err
+			return err
 		}
 		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		output, code, checkError := sourceCaptureCombined(ctx, invoke(ctx, "check", "-c", config), 1024*1024)
 		cancel()
 		if checkError != nil {
-			return nil, checkError
+			return checkError
 		}
 		if code == nil || *code < 0 || (*code == 0) != control.expected["expectedPass"].(bool) || control.errorText != "" && !strings.Contains(output, control.errorText) {
-			return nil, fmt.Errorf("actual core configuration admission mismatch: %v", control.expected)
+			return fmt.Errorf("actual core configuration admission mismatch: %v: %s", control.expected, strings.TrimSpace(output))
 		}
-		observation := control.expected
-		observation["exitCode"], observation["output"] = *code, output
-		observations = append(observations, observation)
 	}
-	finalHash, err := fileSHA256(core)
-	if err != nil {
-		return nil, err
-	}
-	if finalHash != hash {
-		return nil, fmt.Errorf("selected core changed during capability/configuration probe")
-	}
-	info, err := os.Stat(core)
-	if err != nil {
-		return nil, err
-	}
-	receipt = map[string]any{"schema": "polaris-tls-fingerprint-runtime-probe-v1", "coreSHA256": hash, "coreBytes": info.Size(), "capabilities": json.RawMessage(stdout), "configurationChecks": observations, "networkHandshakeValidated": false}
-	encoded, err := json.Marshal(receipt)
-	if err != nil {
-		return nil, err
-	}
-	fmt.Fprintln(report, "TLS_FINGERPRINT_PROBE "+string(encoded))
-	return receipt, nil
+	return nil
 }

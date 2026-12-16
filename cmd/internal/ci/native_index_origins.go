@@ -300,18 +300,6 @@ func (r *nativeArtifactReader) all() (nativePlatformOrigins, error) {
 	return out, nil
 }
 
-func (origins nativePlatformOrigins) forRow(target string) (nativePlatformArtifacts, error) {
-	platform := strings.Replace(target, "/", "-", 1)
-	if strings.HasPrefix(platform, "linux-") {
-		platform += "-purego"
-	}
-	selection, ok := origins[nativeArtifactJobs[platform].archive]
-	if !ok {
-		return selection, fmt.Errorf("missing trusted artifact origins for %s", target)
-	}
-	return selection, nil
-}
-
 func (origins nativePlatformOrigins) artifactMetadata() map[string]publisherArtifactMetadata {
 	out := make(map[string]publisherArtifactMetadata, 2*len(origins)+1)
 	for _, pair := range origins {
@@ -332,10 +320,6 @@ func (origins nativePlatformOrigins) jobs() map[string]any {
 		}
 	}
 	return jobs
-}
-
-func (o nativeArtifactOrigin) producer() map[string]any {
-	return map[string]any{"runId": json.Number(strconv.FormatInt(o.RunID, 10)), "runAttempt": json.Number(strconv.Itoa(o.RunAttempt))}
 }
 
 // Stage only the selected original ZIP members in a private directory. The

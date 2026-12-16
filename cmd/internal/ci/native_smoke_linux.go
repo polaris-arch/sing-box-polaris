@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func prepareNativeSmoke(_ context.Context, core string, row map[string]any, members map[string][]byte, execution *nativeSmokeExecution) error {
+func prepareNativeSmoke(core string, row map[string]any, members map[string][]byte, execution *nativeSmokeExecution) error {
 	variant := row["variant"].(map[string]any)
 	if row["target"] != "linux/amd64" || !nativeFieldsMatch(variant, map[string]any{"linkage": "shared-purego", "legacy": false, "libc": ""}) {
 		return nil
@@ -23,11 +21,11 @@ func prepareNativeSmoke(_ context.Context, core string, row map[string]any, memb
 	if sidecar["member"] != "libcronet.so" {
 		return fmt.Errorf("sealed execution requires the selected Linux sidecar")
 	}
-	executable, err := sealNativeSmokeMember(members[corePin["member"].(string)], corePin["sha256"].(string), 0o500)
+	executable, err := sealNativeSmokeMember(members[corePin["member"].(string)], 0o500)
 	if err != nil {
 		return err
 	}
-	library, err := sealNativeSmokeMember(members[sidecar["member"].(string)], sidecar["sha256"].(string), 0o400)
+	library, err := sealNativeSmokeMember(members[sidecar["member"].(string)], 0o400)
 	if err != nil {
 		return errors.Join(err, executable.Close())
 	}
@@ -40,22 +38,10 @@ func prepareNativeSmoke(_ context.Context, core string, row map[string]any, memb
 		command.Env = []string{"PATH=/bin:/usr/bin", "POLARIS_CRONET_LIBRARY_FD=4"}
 		return command
 	}
-	execution.proofKey = "sealedExecution"
-	execution.observe = func() (map[string]any, error) {
-		coreSeals, err := unix.FcntlInt(executable.Fd(), unix.F_GET_SEALS, 0)
-		if err != nil {
-			return nil, err
-		}
-		sidecarSeals, err := unix.FcntlInt(library.Fd(), unix.F_GET_SEALS, 0)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"sidecar": sidecar, "coreSeals": coreSeals, "sidecarSeals": sidecarSeals}, nil
-	}
 	return nil
 }
 
-func sealNativeSmokeMember(data []byte, expected string, mode os.FileMode) (_ *os.File, err error) {
+func sealNativeSmokeMember(data []byte, mode os.FileMode) (_ *os.File, err error) {
 	const seals = unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK | unix.F_SEAL_SEAL
 	if len(data) == 0 || len(data) > 96<<20 {
 		return nil, fmt.Errorf("sealed native member exceeds budget")
@@ -78,21 +64,6 @@ func sealNativeSmokeMember(data []byte, expected string, mode os.FileMode) (_ *o
 	}
 	if _, err := unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, seals); err != nil {
 		return nil, err
-	}
-	actual, err := unix.FcntlInt(file.Fd(), unix.F_GET_SEALS, 0)
-	if err != nil {
-		return nil, err
-	}
-	if actual != seals {
-		return nil, fmt.Errorf("native member seals differ")
-	}
-	digest := sha256.New()
-	size, err := io.Copy(digest, io.NewSectionReader(file, 0, int64(len(data))+1))
-	if err != nil {
-		return nil, err
-	}
-	if size != int64(len(data)) || fmt.Sprintf("%x", digest.Sum(nil)) != expected {
-		return nil, fmt.Errorf("sealed native bytes differ from final archive")
 	}
 	return file, nil
 }

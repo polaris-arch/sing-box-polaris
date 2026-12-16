@@ -110,7 +110,7 @@ func (notice distributionNotices) slice(record noticeRecord) []byte {
 	return notice.data[*record.ByteOffset : *record.ByteOffset+*record.Bytes]
 }
 
-func distributionProducerInputs(root string, trusted bool) ([]string, error) {
+func distributionProducerInputs(root string) ([]string, error) {
 	const (
 		historicalOverlay   = "scripts/ci/cronet_windows_overlay.py"
 		historicalPublisher = "scripts/ci/github_release.py"
@@ -150,16 +150,13 @@ func distributionProducerInputs(root string, trusted bool) ([]string, error) {
 	if tracked[historicalPublisher] {
 		paths = append(paths, historicalPublisher)
 	}
-	if trusted {
-		if legacy {
-			paths = append(paths, historicalTLS)
-		}
-		paths = append(paths, nativeIndexSchema)
+	if legacy {
+		paths = append(paths, historicalTLS)
 	}
-	return paths, nil
+	return append(paths, nativeIndexSchema), nil
 }
 
-func distributionInputHashes(root, iosPatch string, trusted bool) (map[string]any, error) {
+func distributionInputHashes(root, iosPatch string) (map[string]any, error) {
 	paths := []string{
 		"go.mod", "go.sum", ".gitmodules", ".github/go-toolchains.json",
 		".github/CRONET_GO_VERSION", nativeCronetInputs,
@@ -177,7 +174,7 @@ func distributionInputHashes(root, iosPatch string, trusted bool) (map[string]an
 		"release/GO_VERSION", "common/badversion/version.go", "common/badversion/version_json.go",
 		".github/workflows/build.yml", iosPatch,
 	}
-	producerPaths, err := distributionProducerInputs(root, trusted)
+	producerPaths, err := distributionProducerInputs(root)
 	if err != nil {
 		return nil, err
 	}
@@ -257,11 +254,7 @@ func distributionMaterials(index map[string]any, root string, download ownedModu
 	iosPatch, _ := ios["patch"].(string)
 	version, _ := toolchain["version"].(string)
 	rows := slices.Clone(index["platforms"].([]any))
-	trusted := slices.ContainsFunc(rows, func(row any) bool {
-		_, present := row.(map[string]any)["trustedExecution"]
-		return present
-	})
-	inputs, err := distributionInputHashes(root, iosPatch, trusted)
+	inputs, err := distributionInputHashes(root, iosPatch)
 	if err != nil {
 		return nil, err
 	}
@@ -375,25 +368,6 @@ func (materials distributionModuleRecords) nativeArchive(row map[string]any) (ma
 	if row["target"] == "windows/amd64" && !nativeTagSet(row["tags"].(string))["with_external_windivert"] {
 		record["windivertSourceEvidence"] = "release/dependency-sources/windivert/"
 		record["repositoryNoticePaths"] = append(record["repositoryNoticePaths"].([]any), "licenses/repository-components/WINDIVERT-LICENSE.txt")
-	}
-	if policy, trusted := row["trustedExecution"]; trusted {
-		smoke := row["finalPackageCronetSmoke"].(map[string]any)
-		sealed, hasSealed := smoke["sealedExecution"]
-		mac, hasMac := smoke["macosExecution"]
-		if hasSealed == hasMac {
-			return nil, fmt.Errorf("distribution native execution proof is ambiguous")
-		}
-		proofKey, proof := "sealedExecution", sealed
-		if hasMac {
-			proofKey, proof = "macosExecution", mac
-		}
-		for key, value := range map[string]any{"trustedExecution": policy, proofKey: proof} {
-			data, err := nativeCanonicalJSON(value)
-			if err != nil {
-				return nil, err
-			}
-			record[key+"SHA256"] = sha256Hex(data)
-		}
 	}
 	return record, nil
 }

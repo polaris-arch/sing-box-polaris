@@ -313,7 +313,7 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, produc
 }
 
 // Assembly adds the public archive basename and enriches a producer row with
-// its native smoke proof. Compare everything else to the selected member.
+// its native smoke result. Compare everything else to the selected member.
 func publisherNativeRowHash(row map[string]any, smoke bool) (string, error) {
 	archive, ok := row["archive"].(map[string]any)
 	if !ok {
@@ -327,7 +327,6 @@ func publisherNativeRowHash(row map[string]any, smoke bool) (string, error) {
 	archive["releaseName"] = publicName
 	if !smoke {
 		row = maps.Clone(row)
-		delete(row, "trustedExecution")
 		delete(row, "finalPackageCronetSmoke")
 	}
 	data, err := nativeCanonicalJSON(row)

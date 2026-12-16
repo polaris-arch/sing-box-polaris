@@ -290,9 +290,9 @@ func TestDistributionProducerInputsUseCommittedRoster(t *testing.T) {
 		fixtureSourceGit(t, root, "add", "-A")
 		fixtureSourceGit(t, root, "-c", "commit.gpgsign=false", "commit", "-qm", "producer roster")
 	}
-	check := func(trusted bool, expected ...string) {
+	check := func(expected ...string) {
 		t.Helper()
-		actual, err := distributionProducerInputs(root, trusted)
+		actual, err := distributionProducerInputs(root)
 		if err != nil || !reflect.DeepEqual(actual, expected) {
 			t.Fatalf("producer roster = %q, %v; want %q", actual, err, expected)
 		}
@@ -307,16 +307,15 @@ func TestDistributionProducerInputsUseCommittedRoster(t *testing.T) {
 		fixtureFile(t, root, name, "committed producer fixture\n")
 	}
 	commit()
-	check(true, producer, index, overlay, publisher, tls, nativeIndexSchema)
-	check(false, producer, index, overlay, publisher)
+	check(producer, index, overlay, publisher, tls, nativeIndexSchema)
 
 	fixtureSourceGit(t, root, "rm", "--", overlay, publisher)
 	commit()
-	check(true, producer, index, identity, tls, nativeIndexSchema)
+	check(producer, index, identity, tls, nativeIndexSchema)
 
 	fixtureSourceGit(t, root, "rm", "--", identity)
 	commit()
-	if _, err := distributionProducerInputs(root, true); err == nil {
+	if _, err := distributionProducerInputs(root); err == nil {
 		t.Fatal("accepted a partial historical Python roster")
 	}
 
@@ -325,8 +324,7 @@ func TestDistributionProducerInputsUseCommittedRoster(t *testing.T) {
 	for _, name := range []string{overlay, publisher, index, identity, tls, "cmd/internal/ci/untracked.go"} {
 		fixtureFile(t, root, name, "untracked producer fixture\n")
 	}
-	check(true, producer, nativeIndexSchema)
-	check(false, producer)
+	check(producer, nativeIndexSchema)
 }
 
 func TestNativeIndexRetainsProducerBindings(t *testing.T) {
@@ -425,16 +423,9 @@ func TestNativeIndexRetainsProducerBindings(t *testing.T) {
 	if err := check(later, root, parseJobs); err == nil || !strings.Contains(err.Error(), "producer identity mismatch") {
 		t.Fatalf("accepted an index from a later attempt: %v", err)
 	}
-	for _, proof := range []struct{ run, attempt, message string }{
-		{"42", "1", "source/target binding differs"}, {"42", "3", "run/attempt differs"}, {"43", "1", "run/attempt differs"},
-	} {
-		row := map[string]any{"trustedExecution": map[string]any{}, "finalPackageCronetSmoke": map[string]any{"sealedExecution": map[string]any{
-			"runId": json.Number(proof.run), "runAttempt": json.Number(proof.attempt),
-		}}}
-		producer := map[string]any{"runId": json.Number("42"), "runAttempt": json.Number("2")}
-		if err := validateTrustedNativeExecution(row, producer, root); err == nil || !strings.Contains(err.Error(), proof.message) {
-			t.Fatalf("execution proof %s/%s: %v", proof.run, proof.attempt, err)
-		}
+	smoked := bytes.Replace(valid, []byte(`"finalPackageCronetSmoke":null`), []byte(`"finalPackageCronetSmoke":{"status":"passed","coreSha256":"`+strings.Repeat("2", 64)+`"}`), 1)
+	if err := check(smoked, root, parseJobs); err == nil || !strings.Contains(err.Error(), "native smoke differs") {
+		t.Fatalf("accepted a smoke result for another Core: %v", err)
 	}
 
 	for _, control := range []struct {

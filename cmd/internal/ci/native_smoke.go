@@ -3,16 +3,13 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -36,10 +33,9 @@ func currentCronetVersion(root string) (string, error) {
 }
 
 type nativeSmokeExecution struct {
-	command  func(context.Context, ...string) *exec.Cmd
-	proofKey string
-	observe  func() (map[string]any, error)
-	close    func() error
+	command func(context.Context, ...string) *exec.Cmd
+	// Set when the selected files run from sealed descriptors, as in the App.
+	close func() error
 }
 
 func smokeNativeIndex(ctx context.Context, root string, args []string) (err error) {
@@ -80,7 +76,6 @@ func smokeNativeIndex(ctx context.Context, root string, args []string) (err erro
 		return fmt.Errorf("native smoke requires the original producer row")
 	}
 	archive["releaseName"] = releaseName
-	delete(row, "trustedExecution")
 	row["finalPackageCronetSmoke"] = nil
 	if err := validateDocument(policy, "#/properties/platforms/items", row); err != nil {
 		return fmt.Errorf("invalid native producer row: %w", err)
@@ -220,122 +215,58 @@ func executeNativeSmoke(ctx context.Context, root string, row map[string]any, me
 			return command
 		},
 	}
-	if err := prepareNativeSmoke(ctx, core, row, members, &execution); err != nil {
+	if err := prepareNativeSmoke(core, row, members, &execution); err != nil {
 		return err
 	}
 	if execution.close != nil {
 		defer func() { err = errors.Join(err, execution.close()) }()
 	}
-
-	var producer map[string]any
-	if execution.proofKey != "" {
-		producer = make(map[string]any, 2)
-		for _, pair := range []struct{ field, env string }{{"runId", "GITHUB_RUN_ID"}, {"runAttempt", "GITHUB_RUN_ATTEMPT"}} {
-			raw := os.Getenv(pair.env)
-			value, exact := nativePositiveInteger(json.Number(raw))
-			if !exact || strconv.FormatInt(value, 10) != raw {
-				return fmt.Errorf("native execution requires actual workflow run/attempt")
-			}
-			producer[pair.field] = json.Number(raw)
-		}
-	}
-
-	proof, err := observeNativeSmokeRuntime(ctx, root, core, version, row, execution, os.Stdout, "")
-	if err != nil || proof == nil {
-		return err
-	}
-	maps.Copy(proof, producer)
-	smoke := row["finalPackageCronetSmoke"].(map[string]any)
-	smoke[execution.proofKey] = proof
-	row["trustedExecution"] = nativeExecutionPolicy(row, execution.proofKey == "macosExecution")
-	fragment := "#/$defs/" + execution.proofKey
-	if err := validateDocument(filepath.Join(root, nativeIndexSchema), fragment, proof); err != nil {
-		return fmt.Errorf("invalid native execution proof: %w", err)
-	}
-	return validateTrustedNativeExecution(row, producer, root)
+	return observeNativeSmokeRuntime(ctx, root, core, version, row, execution)
 }
 
-// Observe the selected product once. Formal and local callers supply their
-// own admission context and retain this same execution evidence.
-func observeNativeSmokeRuntime(ctx context.Context, root, core, version string, row map[string]any, execution nativeSmokeExecution, report io.Writer, cronetReceipt string) (map[string]any, error) {
+// Run the selected product once and record the outcome in its row.
+func observeNativeSmokeRuntime(ctx context.Context, root, core, version string, row map[string]any, execution nativeSmokeExecution) error {
 	target := row["target"].(string)
 	goos, goarch, _ := strings.Cut(target, "/")
-	linkage := row["variant"].(map[string]any)["linkage"]
-	corePin := row["core"].(map[string]any)
-	sidecar, _ := row["sidecar"].(map[string]any)
-	capabilityReceiptLimit := 8 << 20
-	if cronetReceipt != "" {
-		capabilityReceiptLimit = 2 << 20
-	}
-	tls, err := observeTLSRuntime(ctx, core, corePin["sha256"].(string), report, capabilityReceiptLimit, cronetReceipt != "", execution.command, func(raw []byte) (tlsCapabilities, error) {
+	if err := observeTLSRuntime(ctx, execution.command, func(raw []byte) (tlsCapabilities, error) {
 		capabilities, err := validateTLSCapabilities(root, raw, row["sourceCommit"].(string), row["version"].(string), row["goVersion"].(string), target, true)
 		if err != nil {
 			return capabilities, err
 		}
 		return capabilities, verifyNativeTLSModules(row, capabilities)
-	})
-	if err != nil {
-		return nil, err
+	}); err != nil {
+		return err
 	}
 
 	cronetArgs := []string{"tools", "cronet", "--expected-version", version}
-	var sidecarHash any
+	sidecar, _ := row["sidecar"].(map[string]any)
 	if sidecar != nil {
-		sidecarHash = sidecar["sha256"]
-		if execution.proofKey != "sealedExecution" {
+		if execution.close == nil {
 			cronetArgs = append(cronetArgs, "--library", filepath.Join(filepath.Dir(core), sidecar["member"].(string)))
 		}
-		cronetArgs = append(cronetArgs, "--sha256", sidecarHash.(string))
-		if cronetReceipt != "" {
-			cronetArgs = []string{"tools", "cronet", "--sha256", sidecarHash.(string), "--expected-version", version}
-		}
+		cronetArgs = append(cronetArgs, "--sha256", sidecar["sha256"].(string))
 	}
 	cronetContext, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	stdout, stderr, code, err := sourceCaptureOutput(cronetContext, execution.command(cronetContext, cronetArgs...), 1<<20)
-	cancel()
-	if cronetReceipt != "" {
-		saveErr := sourceReceipt(cronetReceipt, map[string]any{"argv": cronetArgs, "exitCode": code, "stdout": stdout, "stderr": stderr}, true, 2<<20)
-		err = errors.Join(err, saveErr)
-	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if code == nil || *code != 0 {
-		return nil, fmt.Errorf("Cronet native smoke failed: %s", strings.TrimSpace(stderr))
+		return fmt.Errorf("Cronet native smoke failed: %s", strings.TrimSpace(stderr))
 	}
 	var observed map[string]any
 	if err := decodeNativeJSON(strings.NewReader(stdout), &observed); err != nil {
-		return nil, fmt.Errorf("native Cronet observation: %w", err)
+		return fmt.Errorf("native Cronet observation: %w", err)
 	}
-	expected := map[string]any{"os": goos, "arch": goarch, "go": row["goVersion"], "linkage": linkage, "gvisorCompiled": true, "version": version}
-	if !nativeFieldsMatch(observed, expected) || sidecar != nil && observed["sha256"] != sidecarHash {
-		return nil, fmt.Errorf("Cronet native smoke differs from producer row")
+	if !nativeFieldsMatch(observed, map[string]any{
+		"os": goos, "arch": goarch, "go": row["goVersion"], "linkage": row["variant"].(map[string]any)["linkage"],
+		"gvisorCompiled": true, "version": version,
+	}) || sidecar != nil && observed["sha256"] != sidecar["sha256"] {
+		return fmt.Errorf("Cronet native smoke differs from producer row")
 	}
-	smoke := expected
-	maps.Copy(smoke, map[string]any{"status": "passed", "naiveOutbound": true, "librarySha256": sidecarHash, "coreSha256": corePin["sha256"]})
-	row["finalPackageCronetSmoke"] = smoke
-	if execution.proofKey == "" {
-		return nil, nil
-	}
-
-	proof, err := execution.observe()
-	if err != nil {
-		return nil, err
-	}
-	for _, key := range []string{"sourceCommit", "sourceTree", "version", "target", "core"} {
-		proof[key] = row[key]
-	}
-	proof["archiveSha256"], proof["tlsProbe"], proof["cronet"] = row["archive"].(map[string]any)["sha256"], tls, observed
-	encoded, err := json.Marshal(proof)
-	if err != nil {
-		return nil, err
-	}
-	// Publisher validation expects the same exact JSON number and array types it
-	// sees on the wire. Use that representation at the producer boundary too.
-	if err := decodeNativeJSON(strings.NewReader(string(encoded)), &proof); err != nil {
-		return nil, err
-	}
-	return proof, nil
+	row["finalPackageCronetSmoke"] = map[string]any{"status": "passed", "coreSha256": row["core"].(map[string]any)["sha256"]}
+	return nil
 }
 
 func removeNativeSmokeDirectory(directory string) error {

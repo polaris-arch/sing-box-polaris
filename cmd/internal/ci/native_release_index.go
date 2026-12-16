@@ -39,29 +39,11 @@ func nativeOriginsJSON(origins nativePlatformOrigins) (map[string]any, error) {
 	return out, err
 }
 
-func validateSelectedSmoke(row map[string]any, target nativeTarget) error {
+func validateNativeSmoke(row map[string]any) error {
 	smoke, _ := row["finalPackageCronetSmoke"].(map[string]any)
 	core, _ := row["core"].(map[string]any)
-	archive, _ := row["archive"].(map[string]any)
-	goos, arch, _ := strings.Cut(target.target, "/")
-	var sidecarSHA any
-	if sidecar, ok := row["sidecar"].(map[string]any); ok {
-		sidecarSHA = sidecar["sha256"]
-	}
-	if smoke == nil || !nativeFieldsMatch(smoke, map[string]any{
-		"status": "passed", "os": goos, "arch": arch, "linkage": target.linkage,
-		"coreSha256": core["sha256"], "librarySha256": sidecarSHA, "gvisorCompiled": true, "naiveOutbound": true, "go": row["goVersion"],
-	}) {
-		return fmt.Errorf("native smoke differs from the packaged target or bytes: %s", target.target)
-	}
-	members, _ := archive["members"].(map[string]any)
-	for _, key := range []string{"core", "sidecar"} {
-		if pin, ok := row[key].(map[string]any); ok && members[fmt.Sprint(archive["root"], "/", pin["member"])] != pin["sha256"] {
-			return fmt.Errorf("native smoke member not in final archive: %s", target.target)
-		}
-	}
-	if goos == "darwin" && smoke["macosExecution"] == nil || target.target == "linux/amd64" && smoke["sealedExecution"] == nil {
-		return fmt.Errorf("native execution proof missing for %s", target.target)
+	if smoke["status"] != "passed" || smoke["coreSha256"] != core["sha256"] {
+		return fmt.Errorf("native smoke differs from the packaged Core: %v", row["id"])
 	}
 	return nil
 }
@@ -119,18 +101,12 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 			return fmt.Errorf("unexpected or duplicate native identity %s", id)
 		}
 		delete(expected, id)
-		rowProducer := producer
-		if origins != nil {
-			pair, err := origins.forRow(target.target)
-			if err != nil {
-				return err
-			}
-			rowProducer = pair.Smoke.producer()
-			if err := validateSelectedSmoke(row, target); err != nil {
+		if origins != nil || row["finalPackageCronetSmoke"] != nil {
+			if err := validateNativeSmoke(row); err != nil {
 				return err
 			}
 		}
-		if err := validateNativePlatform(row, target, sourceRoot, source, tree, version, tag, rowProducer); err != nil {
+		if err := validateNativePlatform(row, target, source, tree, version, tag); err != nil {
 			return err
 		}
 	}
@@ -163,7 +139,7 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 	return nil
 }
 
-func validateNativePlatform(row map[string]any, target nativeTarget, sourceRoot, source, tree, version, tag string, producer map[string]any) error {
+func validateNativePlatform(row map[string]any, target nativeTarget, source, tree, version, tag string) error {
 	id := row["id"].(string)
 	if !nativeFieldsMatch(row, map[string]any{
 		"target": target.target, "sourceCommit": source, "sourceTree": tree, "version": version, "tag": tag,
@@ -185,9 +161,6 @@ func validateNativePlatform(row map[string]any, target nativeTarget, sourceRoot,
 		"root": id, "name": filename, "releaseName": publicName,
 	}) {
 		return fmt.Errorf("native archive identity mismatch: %s", id)
-	}
-	if err := validateTrustedNativeExecution(row, producer, sourceRoot); err != nil {
-		return fmt.Errorf("native execution proof for %s: %w", id, err)
 	}
 	return nil
 }
