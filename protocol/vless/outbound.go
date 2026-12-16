@@ -182,6 +182,11 @@ func (h *Outbound) listenPacket(ctx context.Context, destination M.Socksaddr) (n
 	}
 }
 
+// PacketConnBoundToDestination reports that plain UDP requests carry one target.
+func (h *Outbound) PacketConnBoundToDestination() bool {
+	return h.multiplexDialer == nil && !h.packetAddr && !h.xudp
+}
+
 func (h *Outbound) MultiplexEnabled() bool {
 	if h.multiplexDialer != nil {
 		return true

@@ -37,7 +37,8 @@ type natConn struct {
 	key             M.Socksaddr
 	cancel          context.CancelFunc
 	socketOwner     atomic.Pointer[func() bool]
-	relayWrite      *sync.Mutex
+	shared          atomic.Pointer[natConn]
+	sharedKey       any // guarded by service.sharedAccess
 	handlerAccess   sync.RWMutex
 	handler         N.UDPHandlerEx
 	readWaitOptions N.ReadWaitOptions
@@ -55,6 +56,62 @@ type natConn struct {
 // Routing runs concurrently with the association's packet reader.
 func (c *natConn) SetSocketOwnerCheck(valid func() bool) {
 	c.socketOwner.Store(&valid)
+}
+
+// carrier is the session that relays this target's packets.
+func (c *natConn) carrier() *natConn {
+	if session := c.shared.Load(); session != nil {
+		return session
+	}
+	return c
+}
+
+// JoinSession moves this target and its packets to the association's live
+// session for key. If there is none, it reports false and later targets join c.
+func (c *natConn) JoinSession(key any, packets []*N.PacketBuffer) bool {
+	s := c.service
+	if s.relayAddr == nil {
+		return false
+	}
+	s.sharedAccess.Lock()
+	session := s.shared[key]
+	s.sharedAccess.Unlock()
+	if session != nil {
+		// Keep this outside the locks: Close can run under the cache lock.
+		valid := session.socketOwner.Load()
+		if valid != nil && !(*valid)() || !s.cache.UpdateLifetime(session.key, session, s.relayTimeout) {
+			session.Close()
+		}
+	}
+	s.sharedAccess.Lock()
+	defer s.sharedAccess.Unlock()
+	c.queueAccess.Lock()
+	defer c.queueAccess.Unlock()
+	if c.queueClosed {
+		return false
+	}
+	if session = s.shared[key]; session != nil {
+		session.queueAccess.Lock()
+		defer session.queueAccess.Unlock()
+		if !session.queueClosed {
+			for _, packet := range packets {
+				// A few full-size sniff buffers would exhaust the queue limit.
+				buffer := buf.NewSize(packet.Buffer.Len())
+				buffer.Write(packet.Buffer.Bytes())
+				session.enqueueLocked(buffer, packet.Destination)
+			}
+			N.ReleaseMultiPacketBuffer(packets)
+			for c.queueHead < len(c.queue) {
+				packet := c.dequeueLocked()
+				session.enqueueLocked(packet.Buffer, packet.Destination)
+			}
+			c.shared.Store(session)
+			return true
+		}
+	}
+	s.shared[key] = c
+	c.sharedKey = key
+	return false
 }
 
 func (c *natConn) newPacket(bufferSlices [][]byte, destination M.Socksaddr) {
@@ -79,10 +136,19 @@ func (c *natConn) newPacket(bufferSlices [][]byte, destination M.Socksaddr) {
 }
 
 func (c *natConn) enqueue(buffer *buf.Buffer, destination M.Socksaddr) {
-	size := buffer.Cap() + queuedPacketOverhead
 	c.queueAccess.Lock()
-	if c.queueClosed || c.queueBytes > 0 && c.queueBytes+size > sessionQueueBytes || !c.service.reserveQueue(size) {
+	if session := c.carrier(); session != c {
 		c.queueAccess.Unlock()
+		session.enqueue(buffer, destination)
+		return
+	}
+	defer c.queueAccess.Unlock()
+	c.enqueueLocked(buffer, destination)
+}
+
+func (c *natConn) enqueueLocked(buffer *buf.Buffer, destination M.Socksaddr) {
+	size := buffer.Cap() + queuedPacketOverhead
+	if c.queueClosed || c.queueBytes > 0 && c.queueBytes+size > sessionQueueBytes || !c.service.reserveQueue(size) {
 		buffer.Release()
 		return
 	}
@@ -94,7 +160,6 @@ func (c *natConn) enqueue(buffer *buf.Buffer, destination M.Socksaddr) {
 	}
 	c.queue = append(c.queue, N.PacketBuffer{Buffer: buffer, Destination: destination})
 	c.queueBytes += size
-	c.queueAccess.Unlock()
 	select {
 	case c.queueSignal <- struct{}{}:
 	default:
@@ -152,8 +217,10 @@ func (c *natConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error
 	if c.service.relayAddr != nil {
 		// A late reply must not use the relay or refresh a replacement flow.
 		c.service.cache.PurgeExpired()
-		c.relayWrite.Lock()
-		defer c.relayWrite.Unlock()
+		// Order a new session's replies after the old one's last in-flight
+		// write. The relay socket serializes writes anyway.
+		c.service.relayWrite.Lock()
+		defer c.service.relayWrite.Unlock()
 		select {
 		case <-c.doneChan:
 			buffer.Release()
@@ -287,10 +354,18 @@ func (c *natConn) Close() error {
 		if c.cancel != nil {
 			c.cancel()
 		}
-		close(c.doneChan)
-		c.readDeadline.Set(time.Time{})
+		// Refuse packets and JoinSession before reporting the close.
 		for _, packet := range c.drainQueue(true) {
 			packet.Buffer.Release()
+		}
+		close(c.doneChan)
+		c.readDeadline.Set(time.Time{})
+		if s := c.service; s.relayAddr != nil {
+			s.sharedAccess.Lock()
+			if s.shared[c.sharedKey] == c {
+				delete(s.shared, c.sharedKey)
+			}
+			s.sharedAccess.Unlock()
 		}
 		common.Close(c.handler)
 	})

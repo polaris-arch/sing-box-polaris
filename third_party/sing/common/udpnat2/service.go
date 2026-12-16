@@ -26,6 +26,9 @@ type Service struct {
 	handler      N.UDPConnectionHandlerEx
 	prepare      PrepareFunc
 	queueBytes   atomic.Int64
+	relayWrite   sync.Mutex
+	sharedAccess sync.Mutex
+	shared       map[any]*natConn
 }
 
 type PrepareFunc func(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc)
@@ -42,7 +45,7 @@ func newService(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout t
 	cache.SetLifetime(timeout)
 	cache.SetHealthCheck(func(_ M.Socksaddr, conn *natConn) bool {
 		select {
-		case <-conn.doneChan:
+		case <-conn.carrier().doneChan:
 			return false
 		default:
 			return true
@@ -60,12 +63,14 @@ func newService(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout t
 
 // NewAssociation serves one client of a UDP relay. Its destinations (including
 // domain names) need separate routes, but share the same local relay address.
+// Targets that resolve to one route can then share a session, see JoinSession.
 func NewAssociation(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout time.Duration, relayAddr net.Addr) *Service {
 	// SOCKS disables idle expiry for non-positive timeouts. The LRU uses zero.
 	timeout = max(timeout, 0)
 	s := newService(handler, prepare, timeout, false)
 	s.relayAddr = relayAddr
 	s.relayTimeout = timeout
+	s.shared = make(map[any]*natConn)
 	return s
 }
 
@@ -85,7 +90,6 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		// goes idle the SOCKS carrier already closes all its destinations.
 		s.cache.PurgeExpired()
 	}
-	var relayWrite *sync.Mutex
 	create := func() (*natConn, bool) {
 		// The constructor runs under the cache lock. A slow dial can still
 		// be unwinding after eviction, so bound outstanding starts too.
@@ -107,10 +111,6 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		if s.relayAddr == nil {
 			go s.handler.NewPacketConnectionEx(ctx, newConn, source, destination, onClose)
 		} else {
-			if relayWrite == nil {
-				relayWrite = new(sync.Mutex)
-			}
-			newConn.relayWrite = relayWrite
 			ctx, newConn.cancel = context.WithCancel(ctx)
 			s.starting.Add(1)
 			go func() {
@@ -125,15 +125,18 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		// The destination cache also serves replies. Keep process lookups
 		// outside its lock and let the normal closed-entry check replace us.
 		if valid := conn.socketOwner.Load(); valid != nil && !(*valid)() {
+			// Once closed, the target can no longer join another session.
 			conn.Close()
-			// Order replies with the old target's last in-flight write
-			// without blocking the relay reader or other destinations.
-			relayWrite = conn.relayWrite
+			conn.carrier().Close()
 			conn, _, ok = s.cache.GetAndRefreshOrAdd(key, create)
 		}
 	}
 	if !ok {
 		return
+	}
+	if carrier := conn.carrier(); carrier != conn {
+		// Any target keeps the shared session alive, not only its first.
+		s.cache.UpdateLifetime(carrier.key, carrier, s.relayTimeout)
 	}
 	conn.newPacket(bufferSlices, destination)
 }

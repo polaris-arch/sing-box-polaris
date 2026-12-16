@@ -471,6 +471,14 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
 	}
+	if joinRelaySession(conn, &metadata, chain, packetBuffers) {
+		r.logger.DebugContext(ctx, "joined the association's session on outbound/", selectedOutbound.Type(), "[", selectedOutbound.Tag(), "]")
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(nil)
+		}
+		return nil
+	}
 	for _, buffer := range slices.Backward(packetBuffers) {
 		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
 		N.PutPacketBuffer(buffer)
@@ -498,6 +506,34 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		r.connection.NewPacketConnection(ctx, outbound, conn, metadata, onClose)
 	}
 	return nil
+}
+
+type relaySessionKey struct {
+	outbound, selected adapter.Outbound
+	isIPv6             bool
+	timeout            time.Duration
+}
+
+// joinRelaySession lets the targets of a SOCKS association on one outbound share
+// its socket, unless they need their own address mapping or dial options.
+func joinRelaySession(conn N.PacketConn, metadata *adapter.InboundContext, chain []adapter.Outbound, packets []*N.PacketBuffer) bool {
+	session, ok := relaySession(conn).(interface {
+		JoinSession(key any, packets []*N.PacketBuffer) bool
+	})
+	if !ok || !metadata.Destination.IsIP() || metadata.FakeIP || metadata.RouteOriginalDestination.IsValid() ||
+		len(metadata.DestinationAddresses) > 0 || metadata.UDPConnect || metadata.NetworkStrategy != nil {
+		return false
+	}
+	selected := chain[len(chain)-1]
+	bound, ok := selected.(interface{ PacketConnBoundToDestination() bool })
+	return (!ok || !bound.PacketConnBoundToDestination()) && session.JoinSession(relaySessionKey{chain[0], selected, metadata.Destination.IsIPv6(), packetTimeout(metadata)}, packets)
+}
+
+func relaySession(conn N.PacketConn) N.PacketConn {
+	if owned, ok := conn.(*runtimePacketConn); ok {
+		return owned.PacketConn
+	}
+	return conn
 }
 
 func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
@@ -841,11 +877,7 @@ func (r *Router) matchRule(
 	if (metadata.InboundType == C.TypeSOCKS || metadata.InboundType == C.TypeMixed) &&
 		(r.hasProcessRoute || r.ruleSetProcessRoute.Load()) &&
 		metadata.ProcessInfo != nil && metadata.ProcessInfo.RelayOwnerValid != nil {
-		relay := inputPacketConn
-		if owned, ok := relay.(*runtimePacketConn); ok {
-			relay = owned.PacketConn
-		}
-		if target, ok := relay.(interface{ SetSocketOwnerCheck(func() bool) }); ok {
+		if target, ok := relaySession(inputPacketConn).(interface{ SetSocketOwnerCheck(func() bool) }); ok {
 			target.SetSocketOwnerCheck(metadata.ProcessInfo.RelayOwnerValid)
 		}
 	}

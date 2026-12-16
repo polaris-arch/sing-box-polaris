@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -255,5 +257,64 @@ func TestRuntimePacketSocksCopyPreservesHeadroom(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type relaySessionFixture struct {
+	N.PacketConn
+	keys map[any]bool
+}
+
+func (c *relaySessionFixture) JoinSession(key any, _ []*N.PacketBuffer) bool {
+	joined := c.keys[key]
+	c.keys[key] = true
+	return joined
+}
+
+type destinationBoundOutbound struct{ referenceTestOutbound }
+
+func (*destinationBoundOutbound) PacketConnBoundToDestination() bool { return true }
+
+func TestJoinRelaySessionRequiresOneRoute(t *testing.T) {
+	group, node := new(referenceTestOutbound), new(referenceTestOutbound)
+	address := func(value string) M.Socksaddr { return M.ParseSocksaddr(value) }
+	for _, test := range []struct {
+		name   string
+		chain  []adapter.Outbound
+		change func(*adapter.InboundContext)
+		want   [2]bool // a later target, and one more like it
+	}{
+		{"same route", nil, func(*adapter.InboundContext) {}, [2]bool{true, true}},
+		{"other outbound", []adapter.Outbound{node}, func(*adapter.InboundContext) {}, [2]bool{false, true}},
+		{"other selected node", []adapter.Outbound{group, new(referenceTestOutbound)}, func(*adapter.InboundContext) {}, [2]bool{false, true}},
+		{"one target per request", []adapter.Outbound{new(destinationBoundOutbound)}, func(*adapter.InboundContext) {}, [2]bool{}},
+		{"other family", nil, func(m *adapter.InboundContext) { m.Destination = address("[2001:db8::1]:9") }, [2]bool{false, true}},
+		{"other timeout", nil, func(m *adapter.InboundContext) { m.UDPTimeout = time.Second }, [2]bool{false, true}},
+		{"domain", nil, func(m *adapter.InboundContext) { m.Destination = address("target.test:9") }, [2]bool{}},
+		{"FakeIP", nil, func(m *adapter.InboundContext) { m.FakeIP = true }, [2]bool{}},
+		{"overridden", nil, func(m *adapter.InboundContext) { m.RouteOriginalDestination = address("192.0.2.9:9") }, [2]bool{}},
+		{"resolved", nil, func(m *adapter.InboundContext) {
+			m.DestinationAddresses = []netip.Addr{netip.MustParseAddr("192.0.2.9")}
+		}, [2]bool{}},
+		{"connected", nil, func(m *adapter.InboundContext) { m.UDPConnect = true }, [2]bool{}},
+		{"network strategy", nil, func(m *adapter.InboundContext) { m.NetworkStrategy = new(C.NetworkStrategy) }, [2]bool{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conn := &runtimePacketConn{PacketConn: &relaySessionFixture{keys: make(map[any]bool)}}
+			chain := []adapter.Outbound{group, node}
+			if joinRelaySession(conn, &adapter.InboundContext{Destination: address("192.0.2.1:7")}, chain, nil) {
+				t.Fatal("first target joined")
+			}
+			if test.chain != nil {
+				chain = test.chain
+			}
+			metadata := &adapter.InboundContext{Destination: address("192.0.2.2:8")}
+			test.change(metadata)
+			for _, want := range test.want {
+				if joinRelaySession(conn, metadata, chain, nil) != want {
+					t.Fatalf("joined = %v", !want)
+				}
+			}
+		})
 	}
 }

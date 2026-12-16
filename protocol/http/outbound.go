@@ -62,6 +62,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
+// PacketConnBoundToDestination reports that a connect-udp tunnel carries one target.
+func (h *Outbound) PacketConnBoundToDestination() bool { return true }
+
 func (h *Outbound) MultiplexEnabled() bool {
 	return h.client.MultiplexEnabled()
 }

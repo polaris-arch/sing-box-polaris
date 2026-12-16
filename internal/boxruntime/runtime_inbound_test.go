@@ -2,6 +2,7 @@ package boxruntime
 
 import (
 	"context"
+	"encoding/binary"
 	stdjson "encoding/json"
 	"fmt"
 	"net"
@@ -23,6 +24,9 @@ import (
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/wireguard"
 	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/sing/protocol/socks/socks5"
 	"github.com/sagernet/sing/service"
 
 	mdns "github.com/miekg/dns"
@@ -717,5 +721,143 @@ func TestRuntimeClientTunRejectsUnimplementedFieldsDespiteStableTag(t *testing.T
 		if runtimeClientTunShape(item, "linux") {
 			t.Fatal("unsupported field acquired physical migration via tag", field)
 		}
+	}
+}
+
+func TestRuntimeSOCKSTargetsShareOutboundSocket(t *testing.T) {
+	for _, address := range []string{"127.0.0.1", "::1"} {
+		t.Run(address, func(t *testing.T) {
+			ip := netip.MustParseAddr(address)
+			listen := func() (*net.UDPConn, uint16) {
+				conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { conn.Close() })
+				return conn, conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+			}
+			// Each target answers with the source port it observed.
+			targets := make([]uint16, 8)
+			for index := range targets {
+				conn, port := listen()
+				targets[index] = port
+				go func() {
+					for {
+						_, source, err := conn.ReadFromUDPAddrPort(make([]byte, 64))
+						if err != nil {
+							return
+						}
+						_, _ = conn.WriteToUDPAddrPort(binary.BigEndian.AppendUint16(nil, source.Port()), source)
+					}
+				}()
+			}
+			inboundPort := runtimeClientFreePort(t)
+			config := func(other ...uint16) []byte {
+				ports, _ := stdjson.Marshal(other)
+				return fmt.Appendf(nil, `{
+					"log": {"disabled": true},
+					"inbounds": [{"type": "mixed", "tag": "in", "listen": %q, "listen_port": %d}],
+					"outbounds": [
+						{"type": "direct", "tag": "a"}, {"type": "direct", "tag": "b"}, {"type": "direct", "tag": "other"},
+						{"type": "selector", "tag": "pick", "outbounds": ["a", "b"], "interrupt_exist_connections": true}
+					],
+					"route": {"final": "pick", "rules": [{"action": "sniff"}, {"port": %s, "outbound": "other"}]}
+				}`, address, inboundPort, ports)
+			}
+			f, options := newRuntimeTestConstruction(t, []byte("{}"), nil)
+			mixed.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
+			if err := json.UnmarshalContext(f.ctx, config(targets[4], targets[5]), &options.Options); err != nil {
+				t.Fatal(err)
+			}
+			instance, err := New(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.box = instance
+			defer instance.CloseWithResult()
+			f.start(t)
+
+			control, err := net.Dial("tcp", netip.AddrPortFrom(ip, uint16(inboundPort)).String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer control.Close()
+			response, err := socks.ClientHandshake5(control, socks5.CommandUDPAssociate, M.SocksaddrFrom(ip, 0), "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, _ := listen()
+			receive := func() (netip.AddrPort, uint16) {
+				t.Helper()
+				_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+				packet := make([]byte, 64)
+				n, _, err := client.ReadFromUDPAddrPort(packet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				source, _ := netip.AddrFromSlice(packet[4 : n-4])
+				return netip.AddrPortFrom(source, binary.BigEndian.Uint16(packet[n-4:])), binary.BigEndian.Uint16(packet[n-2:])
+			}
+			// Send to all targets before reading, so that new ones arrive together.
+			ports := func(indexes ...int) []uint16 {
+				t.Helper()
+				for _, index := range indexes {
+					header := append([]byte{0, 0, 0, map[bool]byte{true: 1, false: 4}[ip.Is4()]}, ip.AsSlice()...)
+					packet := append(binary.BigEndian.AppendUint16(header, targets[index]), "query"...)
+					if _, err := client.WriteToUDPAddrPort(packet, response.Bind.AddrPort()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				result := make([]uint16, len(indexes))
+				for range indexes {
+					source, port := receive()
+					position := slices.IndexFunc(indexes, func(index int) bool { return source == netip.AddrPortFrom(ip, targets[index]) })
+					if position < 0 || result[position] != 0 {
+						t.Fatalf("unexpected or repeated reply from %v", source)
+					}
+					result[position] = port
+				}
+				return result
+			}
+			same := func(ports []uint16) uint16 {
+				t.Helper()
+				if len(slices.Compact(slices.Clone(ports))) != 1 {
+					t.Fatalf("targets on one route observed source ports %v", ports)
+				}
+				return ports[0]
+			}
+			observed := ports(0, 1, 2, 3, 4, 5)
+			picked, other := same(observed[:4]), same(observed[4:])
+			if picked == other {
+				t.Fatal("targets on different routes share a source port")
+			}
+			stranger, strangerPort := listen()
+			if _, err := stranger.WriteToUDPAddrPort([]byte{0, 7}, netip.AddrPortFrom(ip, picked)); err != nil {
+				t.Fatal(err)
+			}
+			if source, payload := receive(); source != netip.AddrPortFrom(ip, strangerPort) || payload != 7 {
+				t.Fatalf("third party reply: %v %d", source, payload)
+			}
+
+			// Existing targets stay, new ones follow the applied rules.
+			_, request := f.plan(t, config(targets[4], targets[6]))
+			if _, err := instance.ApplyRuntimeConfig(t.Context(), "actor-a", request); err != nil {
+				t.Fatal(err)
+			}
+			if observed = ports(0, 5, 6, 7); observed[0] != picked || observed[1] != other || observed[2] != other || observed[3] != picked {
+				t.Fatalf("after apply: %v, want %d and %d", observed, picked, other)
+			}
+
+			// A node change closes the shared session. Its targets meet again in
+			// one new session, while the other route keeps its socket.
+			selector, _ := instance.Outbound().Outbound("pick")
+			if !selector.(interface{ SelectOutbound(string) bool }).SelectOutbound("b") {
+				t.Fatal("selection rejected")
+			}
+			observed = ports(0, 1, 2, 3, 7, 5)
+			if switched := same(observed[:5]); switched == picked || observed[5] != other {
+				t.Fatalf("after selection: %v, before %d and %d", observed, picked, other)
+			}
+		})
 	}
 }
