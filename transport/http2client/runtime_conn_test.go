@@ -136,3 +136,25 @@ func TestClientCloseJoinsLateDialAndRejectsPublication(t *testing.T) {
 		t.Fatalf("acquire after close: %v", err)
 	}
 }
+
+func TestCanceledDialDoesNotFailClientClose(t *testing.T) {
+	left, right := net.Pipe()
+	t.Cleanup(func() { _ = right.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	client, err := NewTunnelClient(nil, func(context.Context) (net.Conn, bool, error) {
+		cancel()
+		return left, false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = client.Acquire(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled dial error: %v", err)
+	}
+	if err = client.RuntimeCloseAndWait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = left.Write([]byte{0}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("canceled carrier stayed open: %v", err)
+	}
+}

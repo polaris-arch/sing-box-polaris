@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -267,7 +268,9 @@ func (c *Client) closeResource(close func() error) {
 			c.boundary.RecordClose(fmt.Errorf("HTTP/2 resource close panic: %v", value))
 		}
 	}()
-	if err := close(); err != nil && err != net.ErrClosed {
+	// A guarded carrier only requests its close here. The boundary joins it and
+	// reports the actual result.
+	if err := close(); err != nil && err != net.ErrClosed && err != outbound.ErrRuntimeClosePending {
 		c.boundary.RecordClose(err)
 	}
 }
