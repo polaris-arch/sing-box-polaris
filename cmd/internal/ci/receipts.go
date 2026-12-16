@@ -101,13 +101,7 @@ func recordCandidate(args []string) error {
 	return writeJSONFile(filepath.Join(root, "polaris-candidate-manifest-"+job+"-"+suffix+".json"), record)
 }
 
-func validateNeeds(generate, source string, selected map[string]string) error {
-	if generate != "true" && generate != "false" {
-		return fmt.Errorf("invalid native receipt selection: RECEIPT_SOURCE_GENERATE_ONLY")
-	}
-	if generate == "true" {
-		return fmt.Errorf("source generation is not a complete producer role")
-	}
+func validateNeeds(source string, selected map[string]string) error {
 	var value any
 	if err := uniqueJSON(strings.NewReader(source), &value); err != nil {
 		return err
@@ -143,7 +137,7 @@ func publisherReceipt(args []string) error {
 		return fmt.Errorf("publisher-receipt takes native workflow environment only")
 	}
 	env, err := nativeEnvironment("PUBLISHER_ROLE", "GITHUB_EVENT_NAME", "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID", "RELEASE_BUILD",
-		"RELEASE_VERSION", "GITHUB_REF", "RECEIPT_SOURCE_GENERATE_ONLY", "NEEDS_JSON", "GITHUB_SHA", "GITHUB_RUN_ATTEMPT", "GITHUB_RUN_ID")
+		"RELEASE_VERSION", "GITHUB_REF", "NEEDS_JSON", "GITHUB_SHA", "GITHUB_RUN_ATTEMPT", "GITHUB_RUN_ID")
 	if err != nil {
 		return err
 	}
@@ -194,7 +188,7 @@ func publisherReceipt(args []string) error {
 	} else if env["GITHUB_REF"] != "refs/tags/v"+version {
 		return fmt.Errorf("producer ref must be the release version tag")
 	}
-	if err := validateNeeds(env["RECEIPT_SOURCE_GENERATE_ONLY"], env["NEEDS_JSON"], selected); err != nil {
+	if err := validateNeeds(env["NEEDS_JSON"], selected); err != nil {
 		return err
 	}
 	source, err := nativeProductCheckout(".")

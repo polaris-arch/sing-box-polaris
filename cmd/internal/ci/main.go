@@ -35,14 +35,8 @@ func run(args []string) error {
 		return patchPackages(args[1:])
 	case "patch-ios-go":
 		return patchIOSGo(args[1:])
-	case "g4-candidate":
-		return g4Candidate(args[1:])
-	case "check-sdk-selection":
-		return checkSDKSelection(args[1:])
 	case "check-format":
 		return checkFormat(args[1:])
-	case "runtime-proto":
-		return runtimeProto(args[1:])
 	case "record-candidate":
 		return recordCandidate(args[1:])
 	case "publish-github":
@@ -71,10 +65,6 @@ func run(args []string) error {
 		return assembleNativeIndexCommand(args[1:])
 	case "release-identity":
 		return releaseIdentity(args[1:])
-	case "tls-gate":
-		return tlsGate(args[1:])
-	case "tls-cost":
-		return tlsCost(args[1:])
 	default:
 		return fmt.Errorf("unknown CI command: %s", args[0])
 	}

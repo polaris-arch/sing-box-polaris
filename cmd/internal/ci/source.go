@@ -75,26 +75,6 @@ func fileSHA256(filename string) (string, error) {
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
-func pinnedGoVersion(root string, env []string) (string, error) {
-	return sourceGoVersion(context.Background(), root, env)
-}
-
-func sourceGoVersion(parent context.Context, root string, env []string) (string, error) {
-	version, err := os.ReadFile(filepath.Join(root, "release/GO_VERSION"))
-	if err != nil {
-		return "", err
-	}
-	actual, err := sourceGoEnvironment(parent, root, env, "GOVERSION")
-	if err != nil {
-		return "", err
-	}
-	required := "go" + strings.TrimSpace(string(version))
-	if actual[0] != required {
-		return "", fmt.Errorf("source gates require pinned %s", required)
-	}
-	return required, nil
-}
-
 func sourceGoEnvironment(parent context.Context, root string, env []string, keys ...string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()

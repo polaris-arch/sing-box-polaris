@@ -156,7 +156,7 @@ func fixtureTLSCapabilities(version, source, goVersion string) map[string]any {
 	}
 }
 
-func TestSourceCommandBoundsRetirementAndRealTestExecution(t *testing.T) {
+func TestSourceCommandBoundsAndRetirement(t *testing.T) {
 	child := fixtureSourceCLI(t)
 	args := []string{child, "api", "--include", "--method", "GET", "repos/polaris-arch/sing-box-polaris"}
 	t.Setenv("POLARIS_CI_TEST_GH_MODE", "success")
@@ -181,165 +181,6 @@ func TestSourceCommandBoundsRetirementAndRealTestExecution(t *testing.T) {
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) || code != nil || command.ProcessState == nil {
 		t.Fatalf("idle child was not retired: %v, %v", code, err)
-	}
-	logfile := filepath.Join(t.TempDir(), "tests.jsonl")
-	for _, record := range []struct {
-		data  string
-		valid bool
-	}{
-		{"unframed diagnostic\n{\"Action\":\"pass\",\"Test\":\"TestOwned\"}\n", true},
-		{"", false},
-		{"{\"Action\":\"pass\",\"Test\":\"AnotherTest\"}\n", false},
-		{"{\"Action\":\"pass\",\"Test\":\"TestOwned\"}\n{\"Action\":\"skip\",\"Test\":\"TestOwned\"}\n", false},
-	} {
-		if err := os.WriteFile(logfile, []byte(record.data), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := requireSourceTests(logfile, []string{"TestOwned"}); (err == nil) != record.valid {
-			t.Fatalf("terminal test execution differs: %v", err)
-		}
-	}
-}
-
-func TestSourceInputReceiptsAndIncompleteCostCannotClaimMeasurements(t *testing.T) {
-	root := moduleFixture(t)
-	fixtureSourceGit(t, root, "init", "-q")
-	fixtureSourceGit(t, root, "add", ".")
-	fixtureSourceGit(t, root, "commit", "-qm", "source input fixture")
-	source := fixtureSourceGit(t, root, "rev-parse", "HEAD")
-	for key, value := range map[string]string{
-		"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": repository, "GITHUB_REPOSITORY_ID": repositoryID,
-		"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_JOB": "utls_gate", "GITHUB_SHA": source,
-		"GITHUB_RUN_ID": "99999999999999999999", "GITHUB_RUN_ATTEMPT": "1",
-		"SOURCE_BUILD": "Source", "SOURCE_GENERATE_ONLY": "false", "SOURCE_RUNNER": "fixture",
-		"RUNNER_TEMP": t.TempDir(), "RUNNER_OS": "Linux",
-	} {
-		t.Setenv(key, value)
-	}
-	t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
-	for _, changed := range []struct{ key, value string }{
-		{"GITHUB_RUN_ID", "0"}, {"SOURCE_BUILD", "Binary"}, {"SOURCE_GENERATE_ONLY", "true"}, {"GITHUB_JOB", "other"}, {"GITHUB_REPOSITORY_ID", "1"},
-	} {
-		t.Run(changed.key, func(t *testing.T) {
-			t.Setenv(changed.key, changed.value)
-			if _, err := sourceGateContext(); err == nil {
-				t.Fatal("unowned Source observation admitted")
-			}
-		})
-	}
-	if _, err := sourceGateContext(); err != nil {
-		t.Fatal(err)
-	}
-	read := func(filename string) map[string]any {
-		t.Helper()
-		file, err := os.Open(filename)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer file.Close()
-		var value map[string]any
-		if err := uniqueJSON(file, &value); err != nil {
-			t.Fatal(err)
-		}
-		return value
-	}
-	output := t.TempDir()
-	if err := retainSourceInput(root, output); err != nil {
-		t.Fatal(err)
-	}
-	filename := filepath.Join(output, "source-ci-input.json")
-	actual := read(filename)
-	if actual["runId"] != json.Number("99999999999999999999") || actual["checkoutIdentityVerified"] != true || actual["testOrNativePASS"] != false || actual["measurementsComplete"] != false {
-		t.Fatalf("input receipt changed authority or number identity: %v", actual)
-	}
-	before, err := os.ReadFile(filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := retainSourceInput(root, output); err == nil {
-		t.Fatal("exclusive input receipt overwritten")
-	}
-	after, err := os.ReadFile(filename)
-	if err != nil || !bytes.Equal(before, after) {
-		t.Fatalf("retained source receipt changed: %v", err)
-	}
-	fixtureFile(t, root, "untracked-input", "dirty")
-	failed := t.TempDir()
-	if err := retainSourceInput(root, failed); err == nil {
-		t.Fatal("dirty Source checkout admitted")
-	}
-	actual = read(filepath.Join(failed, "source-ci-input.json"))
-	if actual["checkoutIdentityVerified"] != false || actual["error"] == nil {
-		t.Fatalf("failed source identity not retained: %v", actual)
-	}
-	if runtime.GOOS == "linux" {
-		cost := t.TempDir()
-		if err := measureTLSCost(root, cost); err == nil {
-			t.Fatal("dirty source reached cost measurement")
-		}
-		actual = read(filepath.Join(cost, "cost.json"))
-		if actual["measurementsComplete"] != false || actual["status"] != "incomplete" || actual["delta"] != nil || actual["baselineWorktreeRetired"] != false {
-			t.Fatalf("incomplete observation claimed a measurement: %v", actual)
-		}
-	} else if err := measureTLSCost(root, t.TempDir()); err == nil || !strings.Contains(err.Error(), "restricted to the existing owned Linux CI job") {
-		t.Fatalf("non-Linux cost observation admitted: %v", err)
-	}
-}
-
-func TestSourceCostRetiresOnlyItsOwnedWorkspaceAndReportsDebt(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("cost workspaces are only created by the Linux Source observation")
-	}
-	for _, kind := range []string{"clean", "dirty", "partial", "foreign-file"} {
-		t.Run(kind, func(t *testing.T) {
-			root := moduleFixture(t)
-			fixtureSourceGit(t, root, "init", "-q")
-			fixtureSourceGit(t, root, "add", ".")
-			fixtureSourceGit(t, root, "commit", "-qm", "baseline fixture")
-			owner, err := os.MkdirTemp(t.TempDir(), "cost-owner-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			slot := filepath.Join(owner, "baseline")
-			if kind == "partial" {
-				if err := os.Mkdir(slot, 0o700); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				fixtureSourceGit(t, root, "worktree", "add", "--detach", slot, "HEAD")
-			}
-			if kind == "dirty" {
-				fixtureFile(t, slot, "untracked", "preserve")
-			}
-			if kind == "foreign-file" {
-				fixtureFile(t, owner, "foreign", "preserve")
-			}
-			err = retireTLSWorkspace(root, owner, slot, nil)
-			if (err == nil) != (kind == "clean") {
-				t.Fatalf("%s retirement result differs: %v", kind, err)
-			}
-			if kind == "clean" {
-				if _, err := os.Stat(owner); !os.IsNotExist(err) {
-					t.Fatalf("owned workspace retained after success: %v", err)
-				}
-			} else {
-				if _, err := os.Stat(owner); err != nil {
-					t.Fatalf("cleanup debt path lost: %v", err)
-				}
-				if kind == "dirty" {
-					data, err := os.ReadFile(filepath.Join(slot, "untracked"))
-					if err != nil || string(data) != "preserve" {
-						t.Fatalf("unowned bytes removed: %v", err)
-					}
-				}
-				if kind == "foreign-file" {
-					data, err := os.ReadFile(filepath.Join(owner, "foreign"))
-					if err != nil || string(data) != "preserve" {
-						t.Fatalf("unknown owner bytes removed: %v", err)
-					}
-				}
-			}
-		})
 	}
 }
 
@@ -389,7 +230,7 @@ func TestTLSRuntimeProbeOwnsQueryControlsAndFailureEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, source, goVersion := tlsGateVersion, strings.Repeat("a", 40), "go"+strings.TrimSpace(string(pin))
+	version, source, goVersion := "1.15.0-polaris-alpha.12", strings.Repeat("a", 40), "go"+strings.TrimSpace(string(pin))
 	document := fixtureTLSCapabilities(version, source, goVersion)
 	child := fixtureSourceCLI(t)
 	t.Setenv("POLARIS_CI_TEST_GH_MODE", "tls")
@@ -403,7 +244,13 @@ func TestTLSRuntimeProbeOwnsQueryControlsAndFailureEvidence(t *testing.T) {
 	}
 	publish()
 	probe := func() (map[string]any, error) {
-		return probeTLSRuntime(context.Background(), root, child, nil, source, version, goVersion, runtime.GOOS+"/"+runtime.GOARCH, false)
+		return observeTLSRuntime(context.Background(), child, "", os.Stdout, 8<<20, false, func(ctx context.Context, args ...string) *exec.Cmd {
+			command := exec.CommandContext(ctx, child, args...)
+			command.Dir = root
+			return command
+		}, func(raw []byte) (tlsCapabilities, error) {
+			return validateTLSCapabilities(root, raw, source, version, goVersion, runtime.GOOS+"/"+runtime.GOARCH, false)
+		})
 	}
 	receipt, err := probe()
 	if err != nil {
@@ -453,207 +300,6 @@ func fixtureSourceGit(t *testing.T, root string, args ...string) string {
 		t.Fatal(err)
 	}
 	return strings.TrimSpace(string(output))
-}
-
-func fixtureVisionSource(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	original, err := filepath.Abs("../../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"go.mod", ".gitattributes", visionBinding, "release/dependency-sources/sing-vmess-vision.patch", "release/licenses/CURRENT44-NOTICE-CANDIDATE.txt"} {
-		data, err := os.ReadFile(filepath.Join(original, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		fixtureFile(t, root, name, string(data))
-	}
-	nested := filepath.Join(root, "third_party/sing-vmess")
-	if err := os.MkdirAll(filepath.Dir(nested), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.CopyFS(nested, os.DirFS(filepath.Join(original, "third_party/sing-vmess"))); err != nil {
-		t.Fatal(err)
-	}
-	fixtureSourceGit(t, root, "init", "-q")
-	fixtureSourceGit(t, root, "config", "core.autocrlf", "false")
-	fixtureSourceGit(t, root, "add", "--all")
-	fixtureSourceGit(t, root, "update-index", "--chmod=+x", "third_party/sing-vmess/.github/update_dependencies.sh")
-	fixtureSourceGit(t, root, "commit", "-qm", "exact source fixture")
-	return root
-}
-
-func TestVisionSourceByteModeAndCheckoutBoundaries(t *testing.T) {
-	const expectedTree = "ccc710a1b4a226ed46c435c35ebf4bc56b55f2b1"
-	for _, kind := range []string{"valid", "bytes", "mode", "extra", "missing", "link", "root-replace", "provider-version", "patch", "notice", "tree", "crlf", "old-attributes"} {
-		t.Run(kind, func(t *testing.T) {
-			root := fixtureVisionSource(t)
-			target := filepath.Join(root, "third_party/sing-vmess/vless/vision.go")
-			replace := func(name, old, new string) {
-				t.Helper()
-				data, err := os.ReadFile(filepath.Join(root, name))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(string(data), old) {
-					t.Fatalf("fixture input missing: %s", old)
-				}
-				fixtureFile(t, root, name, strings.ReplaceAll(string(data), old, new))
-			}
-			switch kind {
-			case "bytes":
-				data, err := os.ReadFile(target)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(target, append(data, '\n'), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			case "mode":
-				if runtime.GOOS == "windows" {
-					fixtureSourceGit(t, root, "update-index", "--chmod=+x", "third_party/sing-vmess/vless/vision.go")
-				} else if err := os.Chmod(target, 0o755); err != nil {
-					t.Fatal(err)
-				}
-			case "extra":
-				fixtureFile(t, root, "third_party/sing-vmess/foreign.go", "package vmess\n")
-			case "missing":
-				if err := os.Remove(target); err != nil {
-					t.Fatal(err)
-				}
-			case "link":
-				if runtime.GOOS == "windows" {
-					// A private junction exercises real reparse metadata without symlink privileges.
-					directory := filepath.Dir(target)
-					foreign := filepath.Join(t.TempDir(), "provider-files")
-					if err := os.Rename(directory, foreign); err != nil {
-						t.Fatal(err)
-					}
-					if output, err := exec.Command("cmd", "/c", "mklink", "/J", directory, foreign).CombinedOutput(); err != nil {
-						t.Fatalf("private junction: %s: %v", output, err)
-					}
-				} else {
-					if err := os.Remove(target); err != nil {
-						t.Fatal(err)
-					}
-					foreign := filepath.Join(t.TempDir(), "vision.go")
-					fixtureFile(t, filepath.Dir(foreign), filepath.Base(foreign), "package vless\n")
-					if err := os.Symlink(foreign, target); err != nil {
-						t.Fatal(err)
-					}
-				}
-			case "root-replace":
-				replace("go.mod", "=> ./third_party/sing-vmess", "=> ../foreign")
-			case "provider-version":
-				replace("go.mod", refractionVersion, "v0.0.1")
-			case "patch":
-				fixtureFile(t, root, "release/dependency-sources/sing-vmess-vision.patch", "different patch")
-			case "notice":
-				fixtureFile(t, root, "release/licenses/CURRENT44-NOTICE-CANDIDATE.txt", "different notice")
-			case "tree":
-				replace(visionBinding, `"replacementTree": "`+expectedTree+`"`, `"replacementTree": "0000000000000000000000000000000000000000"`)
-			}
-			if kind == "crlf" || kind == "old-attributes" {
-				if kind == "old-attributes" {
-					attributes, err := os.ReadFile(filepath.Join(root, ".gitattributes"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					marker := bytes.Index(attributes, []byte("# Source-owned Vision closure"))
-					if marker < 0 {
-						t.Fatal("Vision attribute section missing")
-					}
-					fixtureFile(t, root, ".gitattributes", string(attributes[:marker]))
-					fixtureSourceGit(t, root, "add", ".gitattributes")
-					fixtureSourceGit(t, root, "commit", "-qm", "old checkout attributes")
-				}
-				fixtureSourceGit(t, root, "config", "core.autocrlf", "true")
-				paths := []string{"third_party/sing-vmess", visionBinding, "release/dependency-sources/sing-vmess-vision.patch", "release/licenses/CURRENT44-NOTICE-CANDIDATE.txt"}
-				for _, name := range paths {
-					if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				fixtureSourceGit(t, root, append([]string{"checkout", "HEAD", "--"}, paths...)...)
-				if kind == "old-attributes" {
-					data, err := os.ReadFile(target)
-					if err != nil || !bytes.Contains(data, []byte("\r\n")) {
-						t.Fatalf("old attribute fixture did not produce CRLF: %v", err)
-					}
-				}
-			}
-			diagnostics := map[string]any{}
-			actual, err := validateVisionSource(root, diagnostics)
-			if good := kind == "valid" || kind == "crlf"; (err == nil) != good {
-				t.Fatalf("Vision %s boundary differs: %v", kind, err)
-			}
-			if err == nil && actual["replacementTree"] != expectedTree {
-				t.Fatalf("raw checkout tree changed: %v", actual)
-			}
-		})
-	}
-}
-
-func TestVisionGitInventoryAndTrustedExecutableMetadata(t *testing.T) {
-	for _, kind := range []string{"valid", "index-mode", "index-blob", "unmerged", "head-index-tamper", "missing-git"} {
-		t.Run(kind, func(t *testing.T) {
-			root := fixtureVisionSource(t)
-			path := "third_party/sing-vmess/vless/vision.go"
-			switch kind {
-			case "index-mode":
-				fixtureSourceGit(t, root, "update-index", "--chmod=-x", "third_party/sing-vmess/.github/update_dependencies.sh")
-			case "index-blob", "head-index-tamper":
-				data, err := os.ReadFile(filepath.Join(root, path))
-				if err != nil {
-					t.Fatal(err)
-				}
-				fixtureFile(t, root, path, string(data)+"\n")
-				fixtureSourceGit(t, root, "add", path)
-				if kind == "head-index-tamper" {
-					fixtureSourceGit(t, root, "commit", "-qm", "changed source")
-				}
-			case "unmerged":
-				blob := fixtureSourceGit(t, root, "rev-parse", "HEAD:"+path)
-				fixtureSourceGit(t, root, "update-index", "--force-remove", path)
-				command := exec.Command("git", "update-index", "--index-info")
-				command.Dir = root
-				command.Stdin = strings.NewReader("100644 " + blob + " 1\t" + path + "\n")
-				if output, err := command.CombinedOutput(); err != nil {
-					t.Fatalf("index stage fixture: %v: %s", err, output)
-				}
-			case "missing-git":
-				if err := os.Rename(filepath.Join(root, ".git"), filepath.Join(root, "disabled-git-metadata")); err != nil {
-					t.Fatal(err)
-				}
-			}
-			diagnostics := map[string]any{}
-			_, err := visionGitInventory(root, diagnostics)
-			good := kind == "valid" || kind == "head-index-tamper"
-			if (err == nil) != good {
-				t.Fatalf("Git inventory %s boundary differs: %v", kind, err)
-			}
-			if runtime.GOOS == "windows" {
-				if kind == "valid" {
-					executable := filepath.Join(root, "third_party/sing-vmess/.github/update_dependencies.sh")
-					if err := os.Chmod(executable, 0o644); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := validateVisionSource(root, map[string]any{}); err != nil {
-						t.Fatalf("trusted executable Git mode rejected: %v", err)
-					}
-				} else {
-					full := map[string]any{}
-					if _, err := validateVisionSource(root, full); err == nil {
-						t.Fatal("invalid Windows source metadata admitted")
-					}
-					if kind == "unmerged" && (full["actualTree"] != nil || full["treeUnavailableReason"] == nil || full["invalidGitEntry"] == nil) {
-						t.Fatalf("invalid executable metadata claimed a tree: %v", full)
-					}
-				}
-			}
-		})
-	}
 }
 
 func TestGitHubReadOwnsStreamsErrorsAndRetryBudget(t *testing.T) {
@@ -1113,174 +759,6 @@ func TestPatchGitHistoryRequiresMergedBaseline(t *testing.T) {
 	}
 }
 
-func TestScopedProtoArchiveAdmission(t *testing.T) {
-	original := runtimeProtoc
-	t.Cleanup(func() { runtimeProtoc = original })
-	for _, fault := range []string{"", "digest", "size", "missing", "duplicate", "symlink"} {
-		t.Run(fault, func(t *testing.T) {
-			var buffer bytes.Buffer
-			archive := zip.NewWriter(&buffer)
-			members := append([]string{}, protocMembers...)
-			if fault == "missing" {
-				members = members[:1]
-			} else if fault == "duplicate" {
-				members = append(members, protocMembers[0])
-			}
-			members = append(members, "../unrequested")
-			for _, name := range members {
-				header := &zip.FileHeader{Name: name}
-				header.SetMode(0o644)
-				if fault == "symlink" && name == protocMembers[0] {
-					header.SetMode(os.ModeSymlink | 0o777)
-				}
-				writer, err := archive.CreateHeader(header)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := writer.Write([]byte("fixture")); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := archive.Close(); err != nil {
-				t.Fatal(err)
-			}
-			data := buffer.Bytes()
-			runtimeProtoc.Bytes, runtimeProtoc.SHA256 = int64(len(data)), sha256Hex(data)
-			if fault == "digest" {
-				data = bytes.Clone(data)
-				data[0] ^= 1
-			} else if fault == "size" {
-				data = append(data, 'x')
-			}
-			directory := t.TempDir()
-			tools := filepath.Join(directory, "tools")
-			err := extractProtoc(data, tools)
-			if fault != "" {
-				if err == nil {
-					t.Fatal("invalid archive admitted")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, name := range protocMembers {
-				data, err := os.ReadFile(filepath.Join(tools, filepath.FromSlash(name)))
-				if err != nil || string(data) != "fixture" {
-					t.Fatalf("fixed member differs: %s: %v", name, err)
-				}
-			}
-			if _, err := os.Lstat(filepath.Join(directory, "unrequested")); !os.IsNotExist(err) {
-				t.Fatal("unrequested ZIP path extracted")
-			}
-		})
-	}
-}
-
-func TestScopedProtoOutputAndSourceAdmission(t *testing.T) {
-	t.Setenv("GITHUB_ACTIONS", "false")
-	t.Setenv("PATH", t.TempDir())
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runtimeProtoIdentity(root); err == nil || !strings.Contains(err.Error(), "GitHub-hosted") {
-		t.Fatal("non-CI invocation reached subprocess execution")
-	}
-	for _, name := range []string{root, filepath.Join(root, "daemon/generated"), "relative", root + "/../aliased"} {
-		if _, err := outsideSource(root, name); err == nil {
-			t.Fatalf("unsafe output admitted: %s", name)
-		}
-	}
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(parent, "fresh/output")
-	if actual, err := outsideSource(root, outside); err != nil || actual != outside {
-		t.Fatalf("fresh external output rejected: %v", err)
-	}
-	for _, fault := range []string{"", "different", "missing", "extra", "header", "symlink"} {
-		t.Run(fault, func(t *testing.T) {
-			generated, checked := t.TempDir(), t.TempDir()
-			for _, name := range runtimeProtoOutputs {
-				fixtureFile(t, generated, name, "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage daemon\n")
-				fixtureFile(t, checked, name, "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage daemon\n")
-			}
-			name := runtimeProtoOutputs[0]
-			switch fault {
-			case "different":
-				fixtureFile(t, checked, name, "different")
-			case "missing":
-				if err := os.Remove(filepath.Join(generated, filepath.FromSlash(name))); err != nil {
-					t.Fatal(err)
-				}
-			case "extra":
-				fixtureFile(t, generated, "unrelated.pb.go", "unrelated")
-			case "header":
-				fixtureFile(t, generated, name, "package daemon\n")
-			case "symlink":
-				if err := os.Symlink(checked, filepath.Join(generated, "alias")); err != nil {
-					t.Fatal(err)
-				}
-			}
-			inventory, err := runtimeGenerated(generated, checked)
-			if fault != "" {
-				if err == nil {
-					t.Fatal("invalid generated source admitted")
-				}
-			} else if err != nil || len(inventory) != len(runtimeProtoOutputs) {
-				t.Fatalf("valid output rejected: %v", err)
-			}
-		})
-	}
-}
-
-func TestSDKSelectionRequiresBoundedLocalCarrier(t *testing.T) {
-	root := moduleFixture(t)
-	t.Chdir(root)
-	for _, fault := range []string{"", "packages", "full-validation", "missing-validation", "directory", "remote"} {
-		t.Run(fault, func(t *testing.T) {
-			name := fixtureFile(t, root, "third_party/tailscale/fixture.go", "package fixture\n")
-			plan, err := selectPatchPackages(root, []string{name})
-			if err != nil {
-				t.Fatal(err)
-			}
-			directory := filepath.Join(t.TempDir(), "plan")
-			if err := writePatchPlan(directory, plan); err != nil {
-				t.Fatal(err)
-			}
-			module := goModule{Path: tailscaleModule, Replace: &goModule{Path: localSDK, Dir: filepath.Join(root, "third_party/tailscale")}}
-			switch fault {
-			case "packages":
-				fixtureFile(t, directory, "tailscale-packages.txt", tailscaleModule+"/unbounded\n")
-			case "full-validation":
-				plan.Modules["third_party/tailscale"].FullValidation = true
-				if err := writeJSONFile(filepath.Join(directory, "selection.json"), plan); err != nil {
-					t.Fatal(err)
-				}
-			case "missing-validation":
-				if err := writeJSONFile(filepath.Join(directory, "selection.json"), map[string]any{
-					"modules": map[string]any{"third_party/tailscale": map[string]any{"module": tailscaleModule, "packages": sdkTestPackages()}},
-				}); err != nil {
-					t.Fatal(err)
-				}
-			case "directory":
-				module.Replace.Dir = root
-			case "remote":
-				module.Replace = &goModule{Path: ownedSDK, Version: "v1.0.0", Sum: "h1:fixture"}
-			}
-			if err := writeJSONFile(filepath.Join(directory, "tailscale-module.json"), module); err != nil {
-				t.Fatal(err)
-			}
-			err = checkSDKSelection([]string{directory})
-			if fault != "" && err == nil || fault == "" && err != nil {
-				t.Fatalf("SDK selection %q: %v", fault, err)
-			}
-		})
-	}
-}
-
 func TestFormatScopeUsesTrackedModulesAndGoGeneratedMarker(t *testing.T) {
 	root := t.TempDir()
 	fixtureFile(t, root, "go.mod", "module fixture\n\ngo 1.27.0\n")
@@ -1615,7 +1093,7 @@ func TestWorkflowReceiptsBindFilesSourceAndCompleteNativeScope(t *testing.T) {
 		"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": source,
 		"PUBLISHER_ROLE": "all", "GITHUB_EVENT_NAME": "workflow_dispatch", "RELEASE_BUILD": "All",
 		"RELEASE_VERSION": version, "GITHUB_REF": "refs/tags/v" + version,
-		"RECEIPT_SOURCE_GENERATE_ONLY": "false", "NEEDS_JSON": `{"build":{"result":"success","outputs":{}}}`,
+		"NEEDS_JSON":           `{"build":{"result":"success","outputs":{}}}`,
 		"CANDIDATE_MATRIX_KEY": "linux-amd64",
 	} {
 		t.Setenv(name, value)
@@ -1701,8 +1179,6 @@ func TestWorkflowReceiptsBindFilesSourceAndCompleteNativeScope(t *testing.T) {
 		{"RELEASE_BUILD", "Binary"},
 		{"GITHUB_REPOSITORY", "other/repository"},
 		{"GITHUB_REPOSITORY_ID", "1"},
-		{"RECEIPT_SOURCE_GENERATE_ONLY", "true"},
-		{"RECEIPT_SOURCE_GENERATE_ONLY", "False"},
 		{"NEEDS_JSON", `{}`},
 		{"NEEDS_JSON", `[]`},
 		{"NEEDS_JSON", `{"build":{"result":"success","outputs":[]}}`},
@@ -1718,7 +1194,7 @@ func TestWorkflowReceiptsBindFilesSourceAndCompleteNativeScope(t *testing.T) {
 		})
 	}
 	for _, status := range []string{"failure", "cancelled", "skipped", ""} {
-		if err := validateNeeds("false", fmt.Sprintf(`{"build":{"result":%q,"outputs":{}}}`, status), nil); err == nil {
+		if err := validateNeeds(fmt.Sprintf(`{"build":{"result":%q,"outputs":{}}}`, status), nil); err == nil {
 			t.Fatalf("nonterminal producer result admitted: %s", status)
 		}
 	}

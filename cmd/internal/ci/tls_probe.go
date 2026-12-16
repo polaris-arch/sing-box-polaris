@@ -99,7 +99,19 @@ func linkedTLSModules(root string) (map[string]tlsModule, error) {
 	if err != nil {
 		return nil, err
 	}
-	var manifest replacementManifest
+	var manifest struct {
+		Schema          string `json:"schema"`
+		Module          string `json:"module"`
+		UpstreamVersion string `json:"upstreamVersion"`
+		UpstreamH1      string `json:"upstreamH1"`
+		ReplacementPath string `json:"replacementPath"`
+		Files           map[string]struct {
+			SHA256 string `json:"afterSHA256"`
+			Bytes  int64  `json:"bytes"`
+		} `json:"files"`
+		Patch       string `json:"patch"`
+		PatchSHA256 string `json:"patchSHA256"`
+	}
 	if err := uniqueJSON(bytes.NewReader(data), &manifest); err != nil {
 		return nil, err
 	}
@@ -316,20 +328,6 @@ func tlsConfigurationCases(document tlsCapabilities) []tlsConfigurationCase {
 		}
 	}
 	return cases
-}
-
-func probeTLSRuntime(parent context.Context, root, core string, environment []string, source, version, goVersion, target string, enabled bool) (map[string]any, error) {
-	core, err := filepath.Abs(core)
-	if err != nil {
-		return nil, err
-	}
-	return observeTLSRuntime(parent, core, "", os.Stdout, 8<<20, false, func(ctx context.Context, args ...string) *exec.Cmd {
-		command := exec.CommandContext(ctx, core, args...)
-		command.Dir, command.Env = root, environment
-		return command
-	}, func(raw []byte) (tlsCapabilities, error) {
-		return validateTLSCapabilities(root, raw, source, version, goVersion, target, enabled)
-	})
 }
 
 func observeTLSRuntime(parent context.Context, core, expectedHash string, report io.Writer, receiptLimit int, exclusive bool, invoke func(context.Context, ...string) *exec.Cmd, validate func([]byte) (tlsCapabilities, error)) (receipt map[string]any, err error) {

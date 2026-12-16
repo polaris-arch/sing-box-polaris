@@ -28,6 +28,14 @@ var sdkPackages = []string{
 	"net/netmon", "wgengine/magicsock", "wgengine",
 }
 
+func sdkTestPackages() []string {
+	packages := make([]string, 0, len(sdkPackages))
+	for _, name := range sdkPackages {
+		packages = append(packages, tailscaleModule+"/"+name)
+	}
+	return packages
+}
+
 // Identity and marker share one registry; unknown module boundaries stay errors.
 var moduleRunners = map[string]moduleRunner{
 	".":                           {module: "github.com/sagernet/sing-box"},

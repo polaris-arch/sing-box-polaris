@@ -557,10 +557,8 @@ jobs:
             (cd third_party/sing-quic && go test -race -count=1 ./...)
           fi
           if [ -f "$selection_dir/tailscale-selected" ]; then
-            # Resolve from the product root: the SDK must use the exact verified
-            # local carrier and the product's selected dependency replacements.
-            go list -mod=readonly -m -json github.com/sagernet/tailscale > "$selection_dir/tailscale-module.json"
-            "$RUNNER_TEMP/polaris-ci-tooling/polaris-ci" check-sdk-selection "$selection_dir"
+            # Run from the product root so the SDK uses the local carrier and the
+            # product's selected dependency replacements.
             mapfile -t tailscale_packages < "$selection_dir/tailscale-packages.txt"
             test "${#tailscale_packages[@]}" -gt 0
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"

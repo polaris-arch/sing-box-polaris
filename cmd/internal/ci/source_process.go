@@ -95,18 +95,6 @@ func sourceCaptureCombined(ctx context.Context, command *exec.Cmd, limit int) (s
 	return output.data.String(), code, err
 }
 
-func sourceLogged(ctx context.Context, directory string, environment []string, logfile string, args ...string) (code *int, err error) {
-	stream, err := os.OpenFile(logfile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, stream.Close()) }()
-	command := exec.CommandContext(ctx, args[0], args[1:]...)
-	command.Dir, command.Env = directory, environment
-	command.Stdout, command.Stderr = stream, stream
-	return runSourceProcess(ctx, command)
-}
-
 func sourceReceipt(filename string, document any, exclusive bool, limit int) error {
 	var raw bytes.Buffer
 	if err := writeJSON(&raw, document); err != nil {
