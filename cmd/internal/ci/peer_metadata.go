@@ -218,7 +218,7 @@ func peerTimestamp(value any) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("metadata timestamp invalid")
 }
 
-func peerRunBinding(run, context map[string]any, now time.Time) (map[string]any, time.Time, error) {
+func peerRunBinding(run, context map[string]any, now time.Time) (map[string]any, error) {
 	branch := strings.SplitN(context["ref"].(string), "/", 3)[2]
 	binding := map[string]any{
 		"id": context["runId"], "run_attempt": context["runAttempt"], "head_sha": context["sourceCommit"],
@@ -226,22 +226,22 @@ func peerRunBinding(run, context map[string]any, now time.Time) (map[string]any,
 	}
 	for key, value := range binding {
 		if !reflect.DeepEqual(run[key], value) {
-			return nil, time.Time{}, fmt.Errorf("metadata producer run differs")
+			return nil, fmt.Errorf("metadata producer run differs")
 		}
 	}
 	for _, key := range []string{"repository", "head_repository"} {
 		observed, _ := run[key].(map[string]any)
 		if observed["id"] != json.Number(repositoryID) || observed["full_name"] != repository {
-			return nil, time.Time{}, fmt.Errorf("metadata producer repository differs")
+			return nil, fmt.Errorf("metadata producer repository differs")
 		}
 		binding[key] = map[string]any{"id": json.Number(repositoryID), "full_name": repository}
 	}
 	start, err := peerTimestamp(run["run_started_at"])
 	if err != nil || start.After(now) {
-		return nil, time.Time{}, fmt.Errorf("metadata producer attempt start differs")
+		return nil, fmt.Errorf("metadata producer attempt start differs")
 	}
 	binding["run_started_at"] = run["run_started_at"]
-	return binding, start, nil
+	return binding, nil
 }
 
 func peerInteger(value any) (int64, bool) {
@@ -253,7 +253,7 @@ func peerInteger(value any) (int64, bool) {
 	return integer, err == nil
 }
 
-func peerArtifactBinding(item, context map[string]any, start, now time.Time) (map[string]any, error) {
+func peerArtifactBinding(item, context map[string]any, now time.Time) (map[string]any, error) {
 	id, validID := peerInteger(item["id"])
 	size, validSize := peerInteger(item["size_in_bytes"])
 	digest, _ := item["digest"].(string)
@@ -263,7 +263,7 @@ func peerArtifactBinding(item, context map[string]any, start, now time.Time) (ma
 	}
 	created, createdErr := peerTimestamp(item["created_at"])
 	expires, expiresErr := peerTimestamp(item["expires_at"])
-	if createdErr != nil || expiresErr != nil || created.Before(start) || created.After(now) || !now.Before(expires) {
+	if createdErr != nil || expiresErr != nil || created.After(now) || !now.Before(expires) {
 		return nil, fmt.Errorf("metadata artifact creation or expiry differs")
 	}
 	binding := map[string]any{
@@ -285,12 +285,13 @@ func readPeerAdmission(context map[string]any, get func(string, string) (map[str
 	if err != nil {
 		return nil, err
 	}
-	binding, start, err := peerRunBinding(run, context, now())
+	binding, err := peerRunBinding(run, context, now())
 	if err != nil {
 		return nil, err
 	}
 	seen := map[int64]bool{}
 	var selected map[string]any
+	var newest string
 	var total int64
 	for page := 1; page <= 4; page++ {
 		result, err := get(fmt.Sprintf("/artifacts?per_page=100&page=%d", page), "artifact_inventory")
@@ -310,11 +311,9 @@ func readPeerAdmission(context map[string]any, get func(string, string) (map[str
 				return nil, fmt.Errorf("metadata artifact inventory duplicate or invalid")
 			}
 			seen[id] = true
-			if item["name"] == peerArtifactName {
-				if selected != nil {
-					return nil, fmt.Errorf("same-run Linux artifact is not unique")
-				}
-				selected = item
+			// The run-level listing also includes artifacts from earlier attempts.
+			if created, _ := item["created_at"].(string); item["name"] == peerArtifactName && item["expired"] != true && created > newest {
+				selected, newest = item, created
 			}
 		}
 		if len(artifacts) < 100 {
@@ -324,7 +323,7 @@ func readPeerAdmission(context map[string]any, get func(string, string) (map[str
 	if int64(len(seen)) != total || selected == nil {
 		return nil, fmt.Errorf("metadata artifact inventory incomplete or Linux artifact unavailable")
 	}
-	artifact, err := peerArtifactBinding(selected, context, start, now())
+	artifact, err := peerArtifactBinding(selected, context, now())
 	if err != nil {
 		return nil, err
 	}
@@ -344,11 +343,11 @@ func verifyPeerAdmission(path string, context map[string]any) (map[string]any, e
 	run, _ := document["producerRun"].(map[string]any)
 	item, _ := document["artifact"].(map[string]any)
 	now := time.Now()
-	binding, start, err := peerRunBinding(run, context, now)
+	binding, err := peerRunBinding(run, context, now)
 	if err != nil || !reflect.DeepEqual(run, binding) || len(item) != 8 {
 		return nil, fmt.Errorf("metadata admission producer run or artifact shape differs")
 	}
-	artifact, err := peerArtifactBinding(item, context, start, now)
+	artifact, err := peerArtifactBinding(item, context, now)
 	if err != nil {
 		return nil, err
 	}

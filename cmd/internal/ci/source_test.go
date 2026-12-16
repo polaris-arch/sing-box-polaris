@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -829,9 +830,10 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 		"event": "workflow_dispatch", "path": ".github/workflows/build.yml", "repository": repo, "head_repository": repo,
 		"run_started_at": now.Add(-time.Minute).Format(time.RFC3339),
 	}
+	// An earlier attempt built the artifact; only the failed jobs run again.
 	item := map[string]any{
 		"id": 31, "name": peerArtifactName, "digest": "sha256:" + strings.Repeat("0", 64), "size_in_bytes": 5,
-		"created_at": now.Add(-time.Second).Format(time.RFC3339), "expires_at": now.Add(time.Hour).Format(time.RFC3339), "expired": false,
+		"created_at": now.Add(-time.Hour).Format(time.RFC3339), "expires_at": now.Add(time.Hour).Format(time.RFC3339), "expired": false,
 		"workflow_run": map[string]any{
 			"id": 123, "repository_id": json.Number(repositoryID),
 			"head_repository_id": json.Number(repositoryID), "head_sha": source, "head_branch": reference,
@@ -846,7 +848,10 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 		t.Setenv(key, string(raw))
 	}
 	fixtureReply("POLARIS_CI_TEST_PEER_RUN", runRow)
-	fixtureReply("POLARIS_CI_TEST_PEER_ARTIFACTS", map[string]any{"total_count": 1, "artifacts": []any{item}})
+	older, expired := maps.Clone(item), maps.Clone(item)
+	older["id"], older["created_at"] = 30, now.Add(-2*time.Hour).Format(time.RFC3339)
+	expired["id"], expired["created_at"], expired["expired"] = 32, now.Add(-time.Second).Format(time.RFC3339), true
+	fixtureReply("POLARIS_CI_TEST_PEER_ARTIFACTS", map[string]any{"total_count": 3, "artifacts": []any{expired, item, older}})
 	out := t.TempDir()
 	admission := filepath.Join(out, "admission.json")
 	failure := filepath.Join(out, "failure.json")
@@ -892,10 +897,18 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 	}
 	fixtureFile(t, native, rowFile, row)
 	t.Setenv("GH_TOKEN", "inert-fixture-token")
+	foreign := func(field string, value any) map[string]any {
+		artifact, producer := maps.Clone(item), maps.Clone(item["workflow_run"].(map[string]any))
+		producer[field] = value
+		artifact["workflow_run"] = producer
+		return map[string]any{"total_count": 1, "artifacts": []any{artifact}}
+	}
 	for _, item := range []struct {
 		name     string
 		response map[string]any
 	}{
+		{"other-run", foreign("id", 124)},
+		{"other-commit", foreign("head_sha", strings.Repeat("f", 40))},
 		{"duplicate", map[string]any{"total_count": 2, "artifacts": []any{item, item}}},
 		{"incomplete", map[string]any{"total_count": 2, "artifacts": []any{item}}},
 	} {

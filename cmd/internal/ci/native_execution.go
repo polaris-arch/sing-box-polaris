@@ -21,7 +21,7 @@ func nativePositiveInteger(value any) (int64, bool) {
 }
 
 // The enclosing native index schema has checked the shape of each proof.
-// Only a proof for the actual producing attempt can support an execution policy.
+// Only a proof from the producing run can support an execution policy.
 func validateTrustedNativeExecution(row, producer map[string]any, root string) error {
 	smoke, _ := row["finalPackageCronetSmoke"].(map[string]any)
 	sealed, hasSealed := smoke["sealedExecution"]
@@ -38,10 +38,12 @@ func validateTrustedNativeExecution(row, producer map[string]any, root string) e
 		proof = mac
 	}
 	evidence := proof.(map[string]any)
-	for _, field := range []string{"runId", "runAttempt"} {
-		if _, exact := nativePositiveInteger(evidence[field]); !exact || evidence[field] != producer[field] {
-			return fmt.Errorf("sealed execution workflow run/attempt differs")
-		}
+	_, exactRun := nativePositiveInteger(evidence["runId"])
+	proofAttempt, exactAttempt := nativePositiveInteger(evidence["runAttempt"])
+	producerAttempt, _ := nativePositiveInteger(producer["runAttempt"])
+	// Rerunning failed jobs keeps the proofs from earlier attempts of the run.
+	if !exactRun || !exactAttempt || evidence["runId"] != producer["runId"] || proofAttempt > producerAttempt {
+		return fmt.Errorf("sealed execution workflow run/attempt differs")
 	}
 	if !nativeFieldsMatch(evidence, map[string]any{
 		"sourceCommit": row["sourceCommit"], "sourceTree": row["sourceTree"], "version": row["version"], "target": row["target"],

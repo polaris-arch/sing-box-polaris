@@ -335,7 +335,7 @@ func TestNativeIndexRetainsProducerBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(root)
-	const version, runID, attempt, workflow = "1.15.0-polaris-alpha.12.32", 42, 1, ".github/workflows/build.yml"
+	const version, runID, attempt, workflow = "1.15.0-polaris-alpha.12.32", 42, 2, ".github/workflows/build.yml"
 	source, tree, object := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 	hash := strings.Repeat("1", 64)
 	jobs := []map[string]any{}
@@ -401,19 +401,40 @@ func TestNativeIndexRetainsProducerBindings(t *testing.T) {
 	}
 	document["distributionMaterials"] = material
 	valid := encode(document)
-	parseJobs := func() ([]map[string]any, error) { return jobs, nil }
-	check := func(input []byte, sourceRoot string, fetch func() ([]map[string]any, error)) error {
+	// The index comes from attempt 1; attempt 2 only reran the receipt job.
+	parseJobs := func(attempt int64) ([]map[string]any, error) {
+		if attempt != 1 {
+			return nil, fmt.Errorf("jobs requested from attempt %d", attempt)
+		}
+		return jobs, nil
+	}
+	check := func(input []byte, sourceRoot string, fetch func(int64) ([]map[string]any, error)) error {
 		return validateFinalNativeIndex(bytes.NewReader(input), sourceRoot, source, tree, "v"+version, object, runID, attempt, workflow, fetch)
 	}
 	if err := check(valid, root, parseJobs); err != nil {
 		t.Fatal(err)
 	}
 	duplicatedJobs := append(append([]map[string]any{}, jobs...), jobs[0])
-	if err := check(valid, root, func() ([]map[string]any, error) { return duplicatedJobs, nil }); err == nil {
+	if err := check(valid, root, func(int64) ([]map[string]any, error) { return duplicatedJobs, nil }); err == nil {
 		t.Fatal("accepted duplicate native job evidence")
 	}
 	if err := check(valid, t.TempDir(), parseJobs); err == nil {
 		t.Fatal("accepted unavailable original source")
+	}
+	later := bytes.Replace(valid, []byte(`"runAttempt":1`), []byte(`"runAttempt":3`), 1)
+	if err := check(later, root, parseJobs); err == nil || !strings.Contains(err.Error(), "producer identity mismatch") {
+		t.Fatalf("accepted an index from a later attempt: %v", err)
+	}
+	for _, proof := range []struct{ run, attempt, message string }{
+		{"42", "1", "source/target binding differs"}, {"42", "3", "run/attempt differs"}, {"43", "1", "run/attempt differs"},
+	} {
+		row := map[string]any{"trustedExecution": map[string]any{}, "finalPackageCronetSmoke": map[string]any{"sealedExecution": map[string]any{
+			"runId": json.Number(proof.run), "runAttempt": json.Number(proof.attempt),
+		}}}
+		producer := map[string]any{"runId": json.Number("42"), "runAttempt": json.Number("2")}
+		if err := validateTrustedNativeExecution(row, producer, root); err == nil || !strings.Contains(err.Error(), proof.message) {
+			t.Fatalf("execution proof %s/%s: %v", proof.run, proof.attempt, err)
+		}
 	}
 
 	for _, control := range []struct {

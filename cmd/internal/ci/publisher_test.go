@@ -230,7 +230,7 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 		"GET " + api + "/actions/runs/" + runID: encode(map[string]any{
 			"repository": repo, "head_repository": repo,
 			"head_branch": tag, "head_sha": source, "path": ".github/workflows/build.yml", "status": "completed", "conclusion": "success",
-			"event": "workflow_dispatch", "run_attempt": 1, "run_started_at": "2026-11-18T00:00:00Z",
+			"event": "workflow_dispatch", "run_attempt": 2, "run_started_at": "2026-11-18T01:00:00Z",
 		}),
 		"GET " + api + "/actions/runs/" + reviewedRun: encode(map[string]any{
 			"repository": repo, "head_repository": repo,
@@ -312,25 +312,30 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	routes["GET "+releases+"/9/assets?per_page=100&page=1"] = encode(uploadedAssets)
 	producerReceipt := encode(map[string]any{
 		"repository": repository, "repositoryId": 1421657509, "sourceCommit": source,
-		"runId": runID, "attempt": 1, "version": version, "build": "All", "role": "all",
+		"runId": runID, "attempt": 2, "version": version, "build": "All", "role": "all",
 	})
-	routes["GET "+api+"/actions/runs/42/artifacts?per_page=100&page=1"] = encode(map[string]any{"artifacts": []publisherArtifactMetadata{
-		artifact(31, artifactName, [][2]string{{publicPayload, "fixture public bytes"}}),
+	candidate := encode(map[string]any{"sourceCommit": source, "workflowRunId": runID, "workflowAttempt": "1"})
+	replaced := artifact(30, artifactName, [][2]string{{publicPayload, "replaced public bytes"}})
+	replaced.CreatedAt = "2026-11-18T00:00:30Z"
+	artifactRoute := "GET " + api + "/actions/runs/42/artifacts?per_page=100&page=1"
+	routes[artifactRoute] = encode(map[string]any{"artifacts": []publisherArtifactMetadata{
+		artifact(31, artifactName, [][2]string{{publicPayload, "fixture public bytes"}, {"polaris-candidate-manifest-build-0.json", candidate}}),
+		replaced,
 		artifact(32, publisherIndexArtifact, [][2]string{{publisherIndexFile, index}, {sourceFile, "archive"}}),
 		artifact(33, "publisher-run-receipt", [][2]string{{"publisher-run-receipt.json", producerReceipt}}),
 	}})
 	writeRoutes := func() { fixtureFile(t, root, "routes.json", encode(routes)) }
 	writeRoutes()
-	checkNative := func(input io.Reader, sourceRoot, boundSource, boundTree, boundTag, boundObject string, run int64, attempt int, workflow string, jobs func() ([]map[string]any, error)) error {
+	checkNative := func(input io.Reader, sourceRoot, boundSource, boundTree, boundTag, boundObject string, run int64, attempt int, workflow string, jobs func(int64) ([]map[string]any, error)) error {
 		raw, err := io.ReadAll(input)
 		if err != nil {
 			return err
 		}
 		if string(raw) != index || sourceRoot != producer || boundSource != source || boundTree != tree ||
-			boundTag != tag || boundObject != tagObject || run != 42 || attempt != 1 || workflow != ".github/workflows/build.yml" {
+			boundTag != tag || boundObject != tagObject || run != 42 || attempt != 2 || workflow != ".github/workflows/build.yml" {
 			return fmt.Errorf("unexpected native validator inputs")
 		}
-		result, err := jobs()
+		result, err := jobs(1)
 		if err == nil && !reflect.DeepEqual(result, []map[string]any{{"id": json.Number("39")}}) {
 			return fmt.Errorf("native jobs differ: %v", result)
 		}
@@ -372,6 +377,25 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	}
 	if bytes.Contains(proposal, []byte(`"origin":`)) {
 		t.Fatal("a legacy All proposal must omit artifact origins")
+	}
+	for name, identity := range map[string]struct {
+		run    int64
+		source string
+	}{"other-run": {43, source}, "other-commit": {42, strings.Repeat("7", 40)}} {
+		t.Run(name, func(t *testing.T) {
+			original := routes[artifactRoute]
+			foreign := replaced
+			foreign.WorkflowRun.ID, foreign.WorkflowRun.HeadSHA = identity.run, identity.source
+			routes[artifactRoute] = encode(map[string]any{"artifacts": []publisherArtifactMetadata{foreign}})
+			writeRoutes()
+			t.Cleanup(func() {
+				routes[artifactRoute] = original
+				writeRoutes()
+			})
+			if err := run("inventory", name, ""); err == nil || !strings.Contains(err.Error(), "foreign artifact") {
+				t.Fatalf("foreign artifact admitted: %v", err)
+			}
+		})
 	}
 	t.Run("controller-receipt", func(t *testing.T) {
 		originalRoutes := maps.Clone(routes)

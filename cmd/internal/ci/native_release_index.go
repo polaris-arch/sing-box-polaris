@@ -16,9 +16,9 @@ import (
 const nativeIndexSchema = "release/ci/native-release-index.schema.json"
 
 // validateFinalNativeIndex verifies the index against the selected immutable
-// source and the publisher's fresh view of the Actions attempt. The publisher
+// source and the publisher's fresh view of the Actions run. The publisher
 // separately checks the indexed archive hashes and sizes against artifact bytes.
-func validateFinalNativeIndex(index io.Reader, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func() ([]map[string]any, error)) error {
+func validateFinalNativeIndex(index io.Reader, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func(int64) ([]map[string]any, error)) error {
 	return validateNativeIndex(index, nativeIndexSchema, sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, fetchJobs, downloadOwnedReplacement, source, nil)
 }
 
@@ -66,7 +66,7 @@ func validateSelectedSmoke(row map[string]any, target nativeTarget) error {
 	return nil
 }
 
-func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func() ([]map[string]any, error), download ownedModuleDownload, controller string, origins nativePlatformOrigins) error {
+func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func(int64) ([]map[string]any, error), download ownedModuleDownload, controller string, origins nativePlatformOrigins) error {
 	var document map[string]any
 	if err := decodeNativeJSON(index, &document); err != nil {
 		return fmt.Errorf("final native index JSON: %w", err)
@@ -93,9 +93,11 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 	} else if _, present := producer["platformArtifacts"]; present {
 		return fmt.Errorf("mixed native index requires selected artifact verification")
 	}
-	if runID <= 0 || attempt <= 0 || !nativeFieldsMatch(producer, map[string]any{
+	// Rerunning only the receipt job keeps the index from an earlier attempt.
+	indexAttempt, exact := nativePositiveInteger(producer["runAttempt"])
+	if runID <= 0 || !exact || indexAttempt > int64(attempt) || !nativeFieldsMatch(producer, map[string]any{
 		"repository": repository, "repositoryId": json.Number(repositoryID), "workflow": workflow,
-		"workflowCommit": controller, "runId": json.Number(strconv.FormatInt(runID, 10)), "runAttempt": json.Number(strconv.Itoa(attempt)),
+		"workflowCommit": controller, "runId": json.Number(strconv.FormatInt(runID, 10)),
 	}) {
 		return fmt.Errorf("final native producer identity mismatch")
 	}
@@ -136,7 +138,7 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 	if origins != nil {
 		selected = origins.jobs()
 	} else {
-		jobs, err := fetchJobs()
+		jobs, err := fetchJobs(indexAttempt)
 		if err != nil {
 			return fmt.Errorf("native producer API job evidence: %w", err)
 		}

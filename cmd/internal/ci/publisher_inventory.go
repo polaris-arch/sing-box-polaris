@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/sagernet/sing-box/common/badversion"
 )
@@ -226,7 +225,7 @@ func (scope publisherScope) verifyFiles(artifact string, files map[string]*publi
 	return nil
 }
 
-func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, attempt int, producerReceipt *map[string]any, origin *nativeArtifactOrigin) (*publisherArtifact, error) {
+func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, producerReceipt *map[string]any, origin *nativeArtifactOrigin) (*publisherArtifact, error) {
 	record := &publisherArtifact{
 		Origin: origin, ID: metadata.ID, ArchiveBytes: metadata.Size, ArchiveSHA256: metadata.Digest,
 		Files: make(map[string]*publisherFile),
@@ -271,8 +270,7 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, attemp
 			} else if err := measure(nil); err != nil {
 				return err
 			}
-			if candidate && origin == nil && (provenance["sourceCommit"] != p.source || fmt.Sprint(provenance["workflowRunId"]) != strconv.FormatInt(metadata.WorkflowRun.ID, 10) ||
-				fmt.Sprint(provenance["workflowAttempt"]) != strconv.Itoa(attempt)) {
+			if candidate && origin == nil && (provenance["sourceCommit"] != p.source || fmt.Sprint(provenance["workflowRunId"]) != strconv.FormatInt(metadata.WorkflowRun.ID, 10)) {
 				return fmt.Errorf("candidate manifest source/run mismatch")
 			}
 			if candidate && origin != nil {
@@ -367,26 +365,19 @@ func (p *publisher) prepareProducer() (*publisherProducer, error) {
 	if err != nil {
 		return nil, err
 	}
-	start, err := time.Parse(time.RFC3339Nano, run.RunStartedAt)
-	if err != nil {
-		return nil, err
-	}
 	artifacts, err := githubPages[publisherArtifactMetadata](p.get, runPath+"/artifacts", "artifacts", 1000)
 	if err != nil {
 		return nil, err
 	}
 	input := &publisherProducer{run: run, id: id, artifacts: make(map[string]publisherArtifactMetadata)}
 	for _, art := range artifacts {
-		created, err := time.Parse(time.RFC3339Nano, art.CreatedAt)
-		if err == nil && created.Before(start) {
-			continue // GitHub's run-level listing also includes prior attempts.
+		if art.Expired == nil || art.ID <= 0 || art.WorkflowRun.ID != id || art.WorkflowRun.HeadSHA != run.HeadSHA {
+			return nil, fmt.Errorf("invalid or foreign artifact: %s", art.Name)
 		}
-		if art.Expired == nil || *art.Expired || err != nil || created.Before(start) ||
-			art.ID <= 0 || input.artifacts[art.Name].ID != 0 ||
-			art.WorkflowRun.ID != id || art.WorkflowRun.HeadSHA != run.HeadSHA {
-			return nil, fmt.Errorf("expired, duplicate, stale or foreign artifact: %s", art.Name)
+		// The run-level listing also includes artifacts from earlier attempts.
+		if !*art.Expired && art.CreatedAt > input.artifacts[art.Name].CreatedAt {
+			input.artifacts[art.Name] = art
 		}
-		input.artifacts[art.Name] = art
 	}
 	const name = "publisher-run-receipt"
 	meta, ok := input.artifacts[name]
@@ -394,7 +385,7 @@ func (p *publisher) prepareProducer() (*publisherProducer, error) {
 		return nil, fmt.Errorf("producer input receipt missing")
 	}
 	var receipt map[string]any
-	input.receipt, err = p.artifactInventory(meta, run.Attempt, &receipt, nil)
+	input.receipt, err = p.artifactInventory(meta, &receipt, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -475,12 +466,11 @@ func (p *publisher) inventory(input *publisherProducer) (*publisherInventory, er
 		}
 		record := input.receipt
 		if name != "publisher-run-receipt" {
-			attempt := run.Attempt
 			var origin *nativeArtifactOrigin
 			if selected, found := origins[name]; found {
-				attempt, origin = selected.RunAttempt, &selected
+				origin = &selected
 			}
-			record, err = p.artifactInventory(input.artifacts[name], attempt, nil, origin)
+			record, err = p.artifactInventory(input.artifacts[name], nil, origin)
 			if err != nil {
 				return nil, err
 			}
@@ -496,8 +486,8 @@ func (p *publisher) inventory(input *publisherProducer) (*publisherInventory, er
 		Repository: repository, RepositoryID: repoID, Version: p.version, SourceCommit: p.source,
 		ScopeSHA256: scopeSHA, Runs: map[string]*publisherRun{"all": entry}, SourceTree: p.sourceTree, Tag: p.tag, TagObject: p.tagObject,
 	}
-	jobs := func() ([]map[string]any, error) {
-		return githubPages[map[string]any](p.get, fmt.Sprintf("%s/actions/runs/%s/attempts/%d/jobs", publisherRepositoryPath, p.allRun, run.Attempt), "jobs", 1000)
+	jobs := func(attempt int64) ([]map[string]any, error) {
+		return githubPages[map[string]any](p.get, fmt.Sprintf("%s/actions/runs/%s/attempts/%d/jobs", publisherRepositoryPath, p.allRun, attempt), "jobs", 1000)
 	}
 	if err := p.bindNativeIndex(result, input.id, jobs, selection, run.HeadSHA); err != nil {
 		return nil, err
@@ -524,7 +514,7 @@ func (p *publisher) copyNativeAudit() error {
 	return nil
 }
 
-func (p *publisher) bindNativeIndex(result *publisherInventory, runID int64, jobs func() ([]map[string]any, error), origins nativePlatformOrigins, controller string) error {
+func (p *publisher) bindNativeIndex(result *publisherInventory, runID int64, jobs func(int64) ([]map[string]any, error), origins nativePlatformOrigins, controller string) error {
 	filename := p.retainedNative(publisherIndexFile)
 	input, err := os.Open(filename)
 	if err != nil {

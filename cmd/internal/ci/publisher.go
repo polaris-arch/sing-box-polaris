@@ -31,7 +31,7 @@ const (
 
 var publisherPositiveID = regexp.MustCompile(`^[1-9][0-9]*$`)
 
-type publisherIndexValidator func(io.Reader, string, string, string, string, string, int64, int, string, func() ([]map[string]any, error)) error
+type publisherIndexValidator func(io.Reader, string, string, string, string, string, int64, int, string, func(int64) ([]map[string]any, error)) error
 
 type publisher struct {
 	ctx                                                                         context.Context
