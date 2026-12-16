@@ -66,6 +66,7 @@ type ClientEndpoint struct {
 	statusAccess        sync.Mutex
 	statusUpdated       chan struct{}
 	logical             *ClientEndpoint
+	localAddress        atomic.Pointer[netip.AddrPort]
 }
 
 type clientState struct {
@@ -149,7 +150,10 @@ func newPhysicalClient(ctx context.Context, router adapter.Router, logger log.Co
 		clientEndpoint.queryOptions = resolveDialer.QueryOptions()
 	}
 	if clientEndpoint.RuntimeClient != nil {
-		outboundDialer = batchDialer{clientEndpoint.WrapDialer(outboundDialer)}
+		outboundDialer = clientEndpoint.WrapDialer(outboundDialer)
+		if options.Detour == "" {
+			outboundDialer = directDialer{outboundDialer, &clientEndpoint.localAddress}
+		}
 	}
 	clientOptions, err := clientEndpoint.buildClientOptions(options, outboundDialer)
 	if err != nil {

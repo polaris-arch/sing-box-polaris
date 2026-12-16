@@ -3,11 +3,12 @@ package ikev2
 import (
 	"context"
 	"net"
+	"net/netip"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-tun"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -44,11 +45,13 @@ type directDialer struct {
 	localAddress *atomic.Pointer[netip.AddrPort]
 }
 
-func (d batchDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (d directDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	conn, err := d.Dialer.DialContext(ctx, network, destination)
 	if err != nil {
 		return nil, err
 	}
+	localAddress := M.SocksaddrFromNet(conn.LocalAddr()).Unwrap().AddrPort()
+	d.localAddress.Store(&localAddress)
 	return &batchConn{conn}, nil
 }
 
@@ -57,14 +60,3 @@ type batchConn struct{ net.Conn }
 func (c *batchConn) SyscallConn() (syscall.RawConn, error) {
 	return outbound.RuntimeSyscallConn(c.Conn)
 }
-
-// WaitDetached requires prior lifecycle Close. It observes the actual stack
-// completion, not native protocol replacement eligibility.
-func (c *ClientEndpoint) WaitDetached(ctx context.Context) error {
-	if c.device == nil {
-		return nil
-	}
-	return c.device.WaitDetached(ctx)
-}
-
-var _ tun.StackWithDetachWaiter = (*ClientEndpoint)(nil)

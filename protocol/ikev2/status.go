@@ -46,6 +46,9 @@ func (c *ClientEndpoint) IKEv2Status() adapter.IKEv2Status {
 			MTU:            clientStatus.Configuration.MTU,
 			ConnectedSince: clientStatus.EstablishedAt,
 		}
+		if localAddress := c.localAddress.Load(); localAddress != nil {
+			status.TunnelInfo.LocalAddress = *localAddress
+		}
 	default:
 		status.State = adapter.IKEv2StateConnecting
 	}
