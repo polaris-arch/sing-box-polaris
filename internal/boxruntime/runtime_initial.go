@@ -99,15 +99,6 @@ func runtimeInitialEligibilityErrors(ctx context.Context, options Options) []Run
 			}
 		}
 	}
-	// Network bootstrap without an existing graph is a separate remaining
-	// adapter; do not select a runtime startup that can only fail afterward.
-	if options.Route != nil {
-		for index, source := range options.Route.RuleSet {
-			if source.Type == "remote" && source.RemoteOptions.InitialPath == "" {
-				pending(fmt.Sprintf("route.rule_set[%d].initial_path", index), "initial remote rule-set bootstrap requires a local snapshot for runtime updates")
-			}
-		}
-	}
 	return problems
 }
 
@@ -284,11 +275,19 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	if err != nil {
 		return nil, err
 	}
-	initialRemote, remoteErr := runtimeInitialRemoteSources(ctx, options.Options, runtimeDigest(canonical))
+	startup, incomplete := runtimeStartupOptions(options.Options)
+	startupCanonical := canonical
+	if incomplete {
+		coordinator.startupOptions = &options.Options
+		if startupCanonical, err = json.MarshalContext(ctx, startup); err != nil {
+			return nil, err
+		}
+	}
+	initialRemote, remoteErr := runtimeInitialRemoteSources(ctx, startup, runtimeDigest(startupCanonical))
 	if remoteErr != nil {
 		return nil, remoteErr
 	}
-	frozen, sources, _, sourceErrors := runtimeSnapshotSources(ctx, ctx, options.Options, initialRemote)
+	frozen, sources, _, sourceErrors := runtimeSnapshotSources(ctx, ctx, startup, initialRemote)
 	if len(sourceErrors) != 0 {
 		if len(sourceErrors) == 1 && options.Route != nil {
 			failure := sourceErrors[0]
@@ -312,6 +311,10 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	identity := coordinator.active
 	identity.Revision = 1
 	identity.EffectiveDigest = runtimeDigest(canonical)
+	coordinator.currentSources = append([]runtimeSourceSnapshot(nil), sources...)
+	if incomplete {
+		sources = nil // the complete graph watches them
+	}
 	prepared, err := instance.constructRuntimeGraph(ctx, identity, frozen, sources...)
 	if prepared != nil {
 		coordinator.initialPrepared = prepared
@@ -319,9 +322,11 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	if err != nil {
 		return nil, err
 	}
+	if incomplete {
+		prepared.dropInbounds()
+	}
 	coordinator.initialRouter = prepared.view.router.(*route.Router)
 	coordinator.initialSources = sources
-	coordinator.currentSources = append([]runtimeSourceSnapshot(nil), sources...)
 	gateway.BindInitialStructure(route.RuntimeRouterStructure{FindProcess: coordinator.initialRouter.NeedFindProcess(), FindNeighbor: coordinator.initialRouter.NeedFindNeighbor(), NeighborView: coordinator.initialRouter.NeighborResolver, AppendTracker: coordinator.trackers.Append, ResetNetwork: func() { instance.network.ResetNetwork(ctx) }})
 	if platform := service.FromContext[adapter.PlatformInterface](ctx); platform != nil {
 		if err := platform.Initialize(instance.network); err != nil {

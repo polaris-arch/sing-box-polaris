@@ -150,8 +150,8 @@ func (p *runtimeSourcePlan) replacementProblems(ctx context.Context, options opt
 
 // Never supersede an unresolved original durability owner from an unattended
 // update, including a failed non-retry-safe callback that cannot be pinned.
-// Revision one is the accepted startup configuration; controls do not change
-// its configuration persistence identity.
+// Revision one, or two if rule sets were loaded at startup, is the accepted
+// startup configuration; controls do not change its persistence identity.
 func (c *runtimeCoordinator) runtimeSourcePersistencePendingLocked() bool {
 	if c.pendingPersistence != nil || c.configurationOwner != nil && c.configurationOwner.operation != nil && !c.configurationOwner.operation.Durable {
 		return true
@@ -164,7 +164,7 @@ func (c *runtimeCoordinator) runtimeSourcePersistencePendingLocked() bool {
 	if c.persistenceMode == "app_authoritative_regeneration" {
 		return !c.cleanSourceConfigurationLocked()
 	}
-	return c.persist != nil && c.active.Revision > 1 && (c.durableIdentity.Incarnation != c.active.Incarnation || c.durableIdentity.Revision != c.active.Revision || c.durableIdentity.EffectiveDigest != c.active.EffectiveDigest)
+	return c.persist != nil && c.active.Revision > max(1, c.startupRevision) && (c.durableIdentity.Incarnation != c.active.Incarnation || c.durableIdentity.Revision != c.active.Revision || c.durableIdentity.EffectiveDigest != c.active.EffectiveDigest)
 }
 
 type runtimeSourceApplyProofKey struct{}

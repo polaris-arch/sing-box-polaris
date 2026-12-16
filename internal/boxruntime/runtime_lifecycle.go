@@ -94,10 +94,38 @@ func (s *Box) startRuntime() error {
 	}
 	c := s.runtime
 	c.access.Lock()
-	if c.initialPhase == 2 {
-		c.access.Unlock()
+	started := c.initialPhase == 2
+	c.access.Unlock()
+	if started {
 		return nil
 	}
+	if err := s.startInitialRuntimeGraph(); err != nil {
+		return err
+	}
+	if c.startupOptions != nil {
+		if err := s.loadStartupRuleSets(); err != nil {
+			return err
+		}
+	}
+	// Stable API ingress starts only after graph admission. Its subscriptions
+	// are canceled during ingress cleanup before waiting for graph leases.
+	for _, stage := range adapter.ListStartStages {
+		if err := c.ingressScope.Start("service", s.service, stage); err != nil {
+			return err
+		}
+	}
+	// Graph admission is ready before listeners can accept their first flow.
+	for _, stage := range adapter.ListStartStages {
+		if err := c.ingressScope.Start("inbound", s.inbound, stage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Box) startInitialRuntimeGraph() error {
+	c := s.runtime
+	c.access.Lock()
 	if c.stopped || c.preparing {
 		c.access.Unlock()
 		return errors.New("runtime startup unavailable")
@@ -221,19 +249,6 @@ func (s *Box) startRuntime() error {
 			return err
 		}
 	}
-	// Stable API ingress starts only after graph admission. Its subscriptions
-	// are canceled during ingress cleanup before waiting for graph leases.
-	for _, stage := range adapter.ListStartStages {
-		if err := c.ingressScope.Start("service", s.service, stage); err != nil {
-			return err
-		}
-	}
-	// Graph admission is ready before listeners can accept their first flow.
-	for _, stage := range adapter.ListStartStages {
-		if err := c.ingressScope.Start("inbound", s.inbound, stage); err != nil {
-			return err
-		}
-	}
 	c.access.Lock()
 	provisioned := c.initialRouter.RuntimeProvisionedRequirements(c.platformRequirements)
 	// The cold-start platform only borrows stable providers. A requested monitor
@@ -252,7 +267,9 @@ func (s *Box) startRuntime() error {
 	if c.pendingPrepared == prepared {
 		c.pendingPrepared = nil
 	}
-	c.initialPhase = 2
+	if c.startupOptions == nil {
+		c.initialPhase = 2
+	}
 	c.access.Unlock()
 	return nil
 }

@@ -71,7 +71,8 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		coordinator.access.Unlock()
 		return operation, nil
 	}
-	if coordinator.initialPhase != 2 || coordinator.stopped || record.plan.Expected != request.Expected || coordinator.now().UnixMilli() >= record.plan.ExpiresAtUnixMilli || request.CandidateDigest != record.plan.CandidateDigest || request.AcceptedImpactDigest != record.plan.ImpactDigest {
+	startup := coordinator.startupOptions != nil
+	if coordinator.initialPhase != 2 && !startup || coordinator.stopped || record.plan.Expected != request.Expected || coordinator.now().UnixMilli() >= record.plan.ExpiresAtUnixMilli || request.CandidateDigest != record.plan.CandidateDigest || request.AcceptedImpactDigest != record.plan.ImpactDigest {
 		coordinator.access.Unlock()
 		return RuntimeConfigOperation{}, errors.New("runtime plan precondition changed")
 	}
@@ -180,6 +181,8 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		coordinator.access.Unlock()
 	}()
 	published := false
+	var replacedSources []runtimeSourceSnapshot
+	sources := record.sources
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			coordinator.access.Lock()
@@ -328,17 +331,23 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 				coordinator.rootDigest = prepared.rootDigest
 				coordinator.tunDependencies = prepared.tunDependencies
 				coordinator.options = record.options
+				replacedSources = coordinator.currentSources
 				coordinator.currentSources = append([]runtimeSourceSnapshot(nil), record.sources...)
 				coordinator.canonical = append([]byte(nil), record.canonical...)
 				coordinator.active = next
 				coordinator.pendingPersistence = nil
 				if !runtimeSourceOnlyRecord(record) {
 					coordinator.sourceLineage = nil
-					if coordinator.persist != nil {
+					if coordinator.persist != nil && !startup {
 						coordinator.configurationOwner = record
 					} else {
 						coordinator.configurationOwner = nil
 					}
+				}
+				if startup {
+					coordinator.startupOptions = nil
+					coordinator.startupRevision = next.Revision
+					coordinator.initialPhase = 2
 				}
 				record.sourceDriverEpoch = coordinator.sourceIntentEpoch
 				record.operation.apiHandoffs = prepared.apiHandoffs
@@ -412,6 +421,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	if prepared.fakeIPMigration != nil {
 		prepared.fakeIPMigration.ActivatePersistence()
 	}
+	s.cacheRuntimeSources(replacedSources, sources)
 	service.PtrFromContext[urltest.HistoryStorage](coordinator.ctx).SetRuntimeActiveHistories(prepared.view.runtimeActiveHistories())
 	prepared.releaseConstruction()
 	for _, activate := range prepared.activate {
@@ -458,7 +468,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	coordinator.access.Lock()
 	persist := coordinator.persist
 	coordinator.access.Unlock()
-	if !runtimeSourceOnlyRecord(record) && persist != nil {
+	if !runtimeSourceOnlyRecord(record) && persist != nil && !startup {
 		// All fallible durability work stays outside the publication guard.
 		coordinator.access.Lock()
 		record.persistenceCallback = persist

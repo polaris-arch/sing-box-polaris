@@ -279,6 +279,7 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	}
 	c.access.Unlock()
 	if unchanged {
+		p.box.cacheRuntimeSources(previous, record.sources)
 		return nil, false
 	}
 	operation, err := p.box.applyRuntimeConfig(p.ctx, runtimeSourceProducerActor, RuntimeConfigApply{

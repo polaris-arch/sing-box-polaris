@@ -341,10 +341,6 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			if transport == nil {
 				return nil, errors.New("candidate source transport missing")
 			}
-			interval := time.Duration(source.RemoteOptions.UpdateInterval)
-			if interval <= 0 {
-				interval = 24 * time.Hour
-			}
 			result[identity] = runtimeSourceSnapshot{}
 			downloading = true
 			downloads.Append0(func(ctx context.Context) error {
@@ -365,7 +361,7 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 				if total > 64<<20 {
 					return errors.New("remote source bytes exceed budget")
 				}
-				result[identity] = runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(content), content: content, remoteURL: address, candidateDigest: candidateDigest, downloadDependencyDigest: session.dependencyDigest, updateInterval: interval, updated: time.Now()}
+				result[identity] = runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(content), content: content, remoteURL: address, candidateDigest: candidateDigest, downloadDependencyDigest: session.dependencyDigest, updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: time.Now()}
 				return nil
 			})
 		}
@@ -448,8 +444,8 @@ func runtimeEqualSourceSnapshots(first, second []runtimeSourceSnapshot) bool {
 	return true
 }
 
-// Startup has no current graph to borrow. A configured InitialPath can seed
-// immutable bytes; absent one, report the network bootstrap gap explicitly.
+// Startup has no current graph to borrow. A configured InitialPath seeds
+// immutable bytes; loadStartupRuleSets loads the other rule sets later.
 // The path is retained so Apply's ordinary source recheck detects replacement.
 func runtimeInitialRemoteSources(ctx context.Context, options option.Options, candidateDigest string) (map[string]runtimeSourceSnapshot, error) {
 	result := make(map[string]runtimeSourceSnapshot)
@@ -460,9 +456,6 @@ func runtimeInitialRemoteSources(ctx context.Context, options option.Options, ca
 	for _, source := range options.Route.RuleSet {
 		if source.Type != C.RuleSetTypeRemote {
 			continue
-		}
-		if source.RemoteOptions.InitialPath == "" {
-			return nil, errors.New("remote source needs an initial_path before current-graph downloads are available")
 		}
 		encoded, err := json.Marshal(source)
 		if err != nil {
@@ -493,11 +486,7 @@ func runtimeInitialRemoteSources(ctx context.Context, options option.Options, ca
 			if total > 64<<20 {
 				return nil, errors.New("remote source bytes exceed budget")
 			}
-			interval := time.Duration(source.RemoteOptions.UpdateInterval)
-			if interval <= 0 {
-				interval = 24 * time.Hour
-			}
-			result[identity] = runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), candidateDigest: candidateDigest, downloadDependencyDigest: "initial-file:" + runtimeDigest([]byte(path)), updateInterval: interval, updated: time.Now()}
+			result[identity] = runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), candidateDigest: candidateDigest, downloadDependencyDigest: "initial-file:" + runtimeDigest([]byte(path)), updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: time.Now()}
 		}
 	}
 	return result, nil

@@ -130,7 +130,6 @@ func TestRuntimeInitialEligibilityReasonsPreserveInventory(t *testing.T) {
 				Type: "remote", Tag: []string{runtimeEligibilitySecret}, Format: "source",
 				RemoteOptions: option.RemoteRuleSet{URL: "https://example.test/" + runtimeEligibilitySecret},
 			}}}},
-			paths: []string{"route.rule_set[0].initial_path"},
 		},
 		{
 			name: "remote source with bootstrap",

@@ -97,6 +97,8 @@ type runtimeCoordinator struct {
 	trackers                route.RuntimeTrackers
 	clashMode               *clashmode.Manager
 	initialSources          []runtimeSourceSnapshot
+	startupOptions          *option.Options // set while the graph lacks remote rule sets
+	startupRevision         uint64
 	currentSources          []runtimeSourceSnapshot
 	rootDigest              [32]byte
 	initialPhase            int

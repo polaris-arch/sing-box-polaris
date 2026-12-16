@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,12 +17,15 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/mixed"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
+	"github.com/sagernet/sing/service"
 )
 
 type runtimeSourceTestTransport func(*http.Request) (*http.Response, error)
@@ -403,5 +407,140 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 		if !added[identity].Equal(deadline) {
 			t.Fatal("edit changed the update schedule of a retained source")
 		}
+	}
+}
+
+func TestRuntimeStartupLoadsRemoteSourcesBeforeTraffic(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inboundAddress := listener.Addr().(*net.TCPAddr)
+	listener.Close()
+	accepts := func() bool {
+		conn, err := net.Dial("tcp", inboundAddress.String())
+		if err == nil {
+			conn.Close()
+		}
+		return err == nil
+	}
+	var requests atomic.Int32
+	var early, failing atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		if accepts() {
+			early.Store(true)
+		}
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(runtimeTestSourceBytes("example.net"))
+	}))
+	t.Cleanup(server.Close)
+	cachePath := filepath.Join(t.TempDir(), "cache.db")
+	config := func(port int, inbounds string) []byte {
+		remote := fmt.Sprintf(`{"type":"remote","tag":"sites","format":"source","url":%q}`, server.URL)
+		content := strings.Replace(string(runtimeTestConfig(port, "example.org")), `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.org"]}]}`, remote, 1)
+		return []byte(strings.Replace(content, `"outbounds":`, fmt.Sprintf(`"http_clients":[{"tag":"direct"}],"experimental":{"cache_file":{"enabled":true,"path":%q}},%s"outbounds":`, cachePath, inbounds), 1))
+	}
+	inbounds := fmt.Sprintf(`"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":%d}],`, inboundAddress.Port)
+	create := func(t *testing.T) *runtimeTestFixture {
+		f, options := newRuntimeTestConstruction(t, config(1080, ""), nil)
+		mixed.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
+		if err := json.UnmarshalContext(f.ctx, config(1080, inbounds), &options.Options); err != nil {
+			t.Fatal(err)
+		}
+		runtimeResourceNew(t, f, options)
+		return f
+	}
+	for _, test := range []struct {
+		name                      string
+		failing, corrupted, fails bool
+		downloads                 int32
+	}{
+		{name: "failed download", failing: true, fails: true, downloads: 1},
+		{name: "download", downloads: 1},
+		{name: "cache", failing: true},
+		{name: "unreadable cache", corrupted: true, downloads: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requests.Store(0)
+			failing.Store(test.failing)
+			if test.corrupted {
+				t.Run("corrupt", func(t *testing.T) {
+					if err := runtimeFakeIPCleanupReopen(t, cachePath).SaveRuleSet("sites", &adapter.SavedBinary{Content: []byte("{"), LastUpdated: time.Now()}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			f := create(t)
+			persisted := false
+			if err := f.box.BindRuntimePersistenceOptions(func(RuntimeIdentity, []byte) error { persisted = true; return nil }, "exact_configuration_file", true); err != nil {
+				t.Fatal(err)
+			}
+			err := f.box.Start()
+			if (err != nil) != test.fails {
+				t.Fatalf("start: %v", err)
+			}
+			if early.Load() || accepts() == test.fails {
+				t.Fatal("the inbound did not wait for the rule set")
+			}
+			if requests.Load() != test.downloads {
+				t.Fatalf("made %d downloads, want %d", requests.Load(), test.downloads)
+			}
+			if test.fails {
+				return
+			}
+			_, view := f.acquire(t)
+			set, _ := view.Router().RuleSet("sites")
+			if !strings.Contains(set.String(), "example.net") {
+				t.Fatalf("unexpected rule set: %s", set)
+			}
+			if persisted {
+				t.Fatal("start wrote the configuration back")
+			}
+			f.box.runtime.access.Lock()
+			pending := f.box.runtime.runtimeSourcePersistencePendingLocked()
+			f.box.runtime.access.Unlock()
+			if pending {
+				t.Fatal("start blocked periodic updates")
+			}
+			_, apply := f.plan(t, config(1081, inbounds))
+			if operation, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", apply); err != nil || operation.Active == operation.Before || !persisted {
+				t.Fatalf("edit after start: %+v / %v", operation, err)
+			}
+			if requests.Load() != test.downloads {
+				t.Fatal("the edit downloaded the rule set again")
+			}
+		})
+	}
+}
+
+func TestRuntimeCloseInterruptsStartupDownload(t *testing.T) {
+	entered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		close(entered)
+		<-request.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	remote := fmt.Sprintf(`{"type":"remote","tag":"sites","format":"source","url":%q,"http_client":{"version":1}}`, server.URL)
+	f := newRuntimeTestFixture(t, []byte(strings.Replace(string(runtimeTestConfig(1080, "example.org")), `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.org"]}]}`, remote, 1)), nil)
+	started := make(chan error, 1)
+	go func() { started <- f.box.Start() }()
+	select {
+	case <-entered:
+	case err := <-started:
+		t.Fatalf("start: %v", err)
+	}
+	begin := time.Now()
+	if err := f.box.CloseWithResult(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-started; err == nil {
+		t.Fatal("start succeeded after close")
+	}
+	if elapsed := time.Since(begin); elapsed > 2*time.Second {
+		t.Fatalf("close waited %s for the download", elapsed)
 	}
 }
