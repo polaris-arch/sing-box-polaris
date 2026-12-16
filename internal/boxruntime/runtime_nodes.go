@@ -27,6 +27,7 @@ import (
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/domain"
 	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
 
@@ -287,6 +288,36 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		configs[name] = runtimeNodeOptions{node: node, inbound: &input, index: i}
 		inbounds = append(inbounds, name)
 	}
+	declared := make(map[string]bool)
+	for _, rule := range dnsOptions.Rules {
+		if (rule.Type == "" || rule.Type == C.RuleTypeDefault) && rule.DefaultOptions.ResolverPolicy != nil {
+			declared[*rule.DefaultOptions.ResolverPolicy] = true
+		}
+	}
+	// As in dialer.NewDNSQueryOptions, a dialer captures one transport
+	// object (explicit server, default server or the single implicit
+	// transport) and keeps an edge to it, or names a resolver policy
+	// that is checked here, so a removed policy still fails closed.
+	captureResolver := func(name string, options any, deps []string) ([]string, error) {
+		var resolver *option.DomainResolveOptions
+		if wrapper, ok := options.(option.DialerOptionsWrapper); ok {
+			resolver = wrapper.TakeDialerOptions().DomainResolver
+		}
+		if resolver == nil || (resolver.Server == "" && resolver.Mode != option.DomainResolverModeRules) {
+			resolver = routeOptions.DefaultDomainResolver
+		}
+		switch {
+		case resolver != nil && resolver.Mode == option.DomainResolverModeRules:
+			if policy := common.PtrValueOrDefault(resolver.Policy); policy != "" && !declared[policy] {
+				return nil, fmt.Errorf("unknown DNS resolver policy: %s: %s", policy, name)
+			}
+		case resolver != nil && resolver.Server != "":
+			deps = append(deps, "dns-transport:"+resolver.Server)
+		case len(transports) == 1:
+			deps = append(deps, transports[0])
+		}
+		return deps, nil
+	}
 	for i := range options.Endpoints {
 		endpoint := options.Endpoints[i]
 		if endpoint.Tag == "" {
@@ -299,7 +330,16 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			endpoint.Options = &unnamed
 		}
 		name := "endpoint:" + endpoint.Tag
-		node, err := makeNode(name, &endpoint, endpointDNS.EndpointDependencies(endpoint), true)
+		deps := endpointDNS.EndpointDependencies(endpoint)
+		// WireGuard resolves no peer that is an address.
+		wireGuard, ok := endpoint.Options.(*option.WireGuardEndpointOptions)
+		if !ok || slices.ContainsFunc(wireGuard.Peers, func(it option.WireGuardPeer) bool { return !M.ParseAddr(it.Address).IsValid() }) {
+			var err error
+			if deps, err = captureResolver(name, endpoint.Options, deps); err != nil {
+				return nil, nil, err
+			}
+		}
+		node, err := makeNode(name, &endpoint, deps, true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -308,12 +348,6 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		}
 		configs[name] = runtimeNodeOptions{node: node, endpoint: &endpoint, index: i}
 		outbounds = append(outbounds, name)
-	}
-	declared := make(map[string]bool)
-	for _, rule := range dnsOptions.Rules {
-		if (rule.Type == "" || rule.Type == C.RuleTypeDefault) && rule.DefaultOptions.ResolverPolicy != nil {
-			declared[*rule.DefaultOptions.ResolverPolicy] = true
-		}
 	}
 	for i := range options.Outbounds {
 		outbound := options.Outbounds[i]
@@ -333,6 +367,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			}
 		default:
 			captures := false
+			var err error
 			if wrapper, ok := outbound.Options.(option.DialerOptionsWrapper); ok {
 				dialOptions := wrapper.TakeDialerOptions()
 				if dialOptions.Detour != "" {
@@ -430,28 +465,10 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 				}
 				realmNodes = append(realmNodes, name)
 			}
-			// As in dialer.NewDNSQueryOptions, a dialer captures one transport
-			// object (explicit server, default server or the single implicit
-			// transport) and keeps an edge to it, or names a resolver policy
-			// that is checked here, so a removed policy still fails closed.
 			// The Realm walk below must see this edge.
 			if captures && !slices.Contains(realmNodes, name) {
-				var resolver *option.DomainResolveOptions
-				if wrapper, ok := outbound.Options.(option.DialerOptionsWrapper); ok {
-					resolver = wrapper.TakeDialerOptions().DomainResolver
-				}
-				if resolver == nil || (resolver.Server == "" && resolver.Mode != option.DomainResolverModeRules) {
-					resolver = routeOptions.DefaultDomainResolver
-				}
-				switch {
-				case resolver != nil && resolver.Mode == option.DomainResolverModeRules:
-					if policy := common.PtrValueOrDefault(resolver.Policy); policy != "" && !declared[policy] {
-						return nil, nil, fmt.Errorf("unknown DNS resolver policy: %s: %s", policy, name)
-					}
-				case resolver != nil && resolver.Server != "":
-					deps = append(deps, "dns-transport:"+resolver.Server)
-				case len(transports) == 1:
-					deps = append(deps, transports[0])
+				if deps, err = captureResolver(name, outbound.Options, deps); err != nil {
+					return nil, nil, err
 				}
 			}
 		}
@@ -784,13 +801,13 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			}
 		}
 	}
-	// Outbound dialers capture route.RuntimeDialDNSRouter instead of this router,
-	// so DNS rule and platform changes do not rebuild them. Their captured
+	// Outbounds and endpoints capture route.RuntimeDialDNSRouter instead of this
+	// router, so DNS rule and platform changes do not rebuild them. Their captured
 	// transport edges were added with their other dependencies. Realm keeps its
 	// exact router edge, which its bootstrap walk above follows.
 	for i := range nodes {
 		config := configs[nodes[i].Name]
-		if config.outbound == nil || slices.Contains(realmNodes, nodes[i].Name) || !slices.Contains(nodes[i].Dependencies, "dns-router") {
+		if config.outbound == nil && config.endpoint == nil || slices.Contains(realmNodes, nodes[i].Name) || !slices.Contains(nodes[i].Dependencies, "dns-router") {
 			continue
 		}
 		dependencies := slices.DeleteFunc(slices.Clone(nodes[i].Dependencies), func(name string) bool { return name == "dns-router" })

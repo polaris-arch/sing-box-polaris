@@ -268,6 +268,7 @@ func TestRuntimeWireGuardSharedPeerReplacementRequiresConfirmation(t *testing.T)
 		{name: "same remote key at a different configured target", content: strings.Replace(changed, "127.0.0.1", "peer-alias.test", 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
 		{name: "new userspace name", content: strings.Replace(original, `"tag":"wg"`, `"tag":"wg","name":"wg-new"`, 1), policy: RuntimeClientImpactPolicyExplicit},
 		{name: "new userspace name and tunnel address", content: strings.Replace(changed, `"tag":"wg"`, `"tag":"wg","name":"wg-new"`, 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "other DNS server", content: strings.Replace(original, "192.0.2.53", "192.0.2.54", 1), policy: RuntimeClientImpactPolicyExplicit},
 		{name: "unchanged endpoint", content: strings.Replace(original, "example.org", "unrelated.invalid", 1), policy: RuntimeClientImpactPolicyExplicit},
 	} {
 		t.Run(test.name, func(t *testing.T) {

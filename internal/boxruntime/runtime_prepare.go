@@ -420,7 +420,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			service.MustRegister[adapter.DNSRouter](ctx, dnsLeaf)
 			service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsLeaf)
 			// Dialers without an exact router edge resolve through the stable gateway.
-			if (config.outbound != nil || config.naiveOptions != nil) && !slices.Contains(config.node.Dependencies, "dns-router") {
+			if (config.outbound != nil || config.endpoint != nil || config.naiveOptions != nil) && !slices.Contains(config.node.Dependencies, "dns-router") {
 				service.MustRegister[adapter.DNSRouter](ctx, prepared.dialDNS)
 			}
 		}
