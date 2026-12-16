@@ -9,7 +9,7 @@ import (
 func LinkerFlags(version string, debug bool) string {
 	flags := []string{
 		"-X github.com/sagernet/sing-box/constant.Version=" + version,
-		"-X runtime.godebugDefault=multipathtcp=0,tlssha1=1",
+		"-X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsdemote256ecc=0",
 		"-checklinkname=0",
 	}
 	if revision := cleanSourceRevision(); revision != "" {
