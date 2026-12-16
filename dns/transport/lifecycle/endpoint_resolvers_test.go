@@ -3,13 +3,17 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func fixtureEndpointDNS(t *testing.T) *EndpointResolvers {
@@ -319,5 +323,52 @@ func TestEndpointDNSProducerCancellationLinksExactOwner(t *testing.T) {
 	case <-dns.producerCtx.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("retiring endpoint failed to interrupt configuration producer")
+	}
+}
+
+type countedResource struct{ leases atomic.Int32 }
+
+func (r *countedResource) ID() adapter.RuntimeResourceID {
+	return adapter.RuntimeResourceID{Incarnation: "endpoint", Sequence: 1}
+}
+
+func (r *countedResource) Acquire() (adapter.RuntimeResourceLease, error) {
+	r.leases.Add(1)
+	return &countedLease{countedResource: r}, nil
+}
+
+type countedLease struct{ *countedResource }
+
+func (l *countedLease) Fork() (adapter.RuntimeResourceLease, error) { return l.Acquire() }
+func (l *countedLease) Retiring() <-chan struct{}                   { return nil }
+func (l *countedLease) Release()                                    { l.leases.Add(-1) }
+
+type endpointDialer struct {
+	N.Dialer
+	source adapter.RuntimeResourceSource
+	peer   net.Conn
+}
+
+func (d *endpointDialer) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	return outbound.DialRuntimeConn(ctx, d.source, func(context.Context) (net.Conn, error) {
+		conn, peer := net.Pipe()
+		d.peer = peer
+		return conn, nil
+	})
+}
+
+func TestPooledResolverConnectionReleasesEndpoint(t *testing.T) {
+	dns := fixtureEndpointDNS(t)
+	defer dns.Close()
+	source := new(countedResource)
+	endpoint := &endpointDialer{source: source}
+	conn, err := dns.SessionDialer(endpoint, source).DialContext(context.Background(), N.NetworkUDP, M.Socksaddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	defer endpoint.peer.Close()
+	if leases := source.leases.Load(); leases != 0 {
+		t.Fatalf("an idle resolver connection holds %d leases of its own endpoint", leases)
 	}
 }

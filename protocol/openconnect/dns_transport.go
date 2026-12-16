@@ -112,7 +112,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 		openConnectEndpoint.dnsTransportAccess.Unlock()
 		return nil
 	})
-	t.dialer = openConnectEndpoint
+	t.dialer = t.dnsLifecycle.SessionDialer(openConnectEndpoint, t.resource)
 	state := openConnectEndpoint.state.Load()
 	if state.started && state.tunnelConfigured && openConnectEndpoint.client.Ready() {
 		t.updateConfiguration(state.configuration)

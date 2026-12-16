@@ -98,7 +98,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if endpoint.RuntimeClient != nil {
 		t.dnsLifecycle.LinkProducer(endpoint.LifetimeContext())
 	}
-	t.dialer = endpoint
+	t.dialer = t.dnsLifecycle.SessionDialer(endpoint, t.resource)
 
 	if err := endpoint.installDNSTransport(t); err != nil {
 		return err

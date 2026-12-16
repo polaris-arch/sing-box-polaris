@@ -3,11 +3,15 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -107,6 +111,34 @@ func (r *EndpointResolvers) Retire(scope *adapter.Scope) { r.scopes.Retire(scope
 
 func (r *EndpointResolvers) StartResolver(resolver adapter.DNSTransport, scope *adapter.Scope) error {
 	return r.work.Start(resolver, scope, r.logger)
+}
+
+// SessionDialer dials the pooled connections of pushed resolvers. The endpoint
+// and its DNS transport share source, so a pooled connection that leased it
+// would keep a replaced endpoint from ever closing.
+func (r *EndpointResolvers) SessionDialer(base N.Dialer, source adapter.RuntimeResourceSource) N.Dialer {
+	if source == nil {
+		return base
+	}
+	return &sessionDialer{base, source}
+}
+
+type sessionDialer struct {
+	N.Dialer
+	source adapter.RuntimeResourceSource
+}
+
+func (d *sessionDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	ctx, release, err := adapter.AcquireRuntimeOperation(ctx, d.source)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx, err = outbound.ContextForRuntimeOwnedSession(ctx, d.source)
+	if err != nil {
+		return nil, err
+	}
+	return d.Dialer.DialContext(ctx, network, destination)
 }
 
 func (r *EndpointResolvers) SetKeepIdleConnections(keep bool) { r.work.SetKeepIdleConnections(keep) }
