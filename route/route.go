@@ -540,7 +540,11 @@ func (r *Router) joinRelaySession(conn N.PacketConn, metadata *adapter.InboundCo
 		}
 		path = [2]any{pending[0], path}
 		if group, isGroup := pending[0].(adapter.OutboundGroup); isGroup {
-			pending = append(pending, group.Selected(N.NetworkTCP), group.Selected(N.NetworkUDP))
+			tcp, udp := group.Selected(N.NetworkTCP), group.Selected(N.NetworkUDP)
+			pending = append(pending, udp)
+			if tcp != udp {
+				pending = append(pending, tcp)
+			}
 			continue
 		}
 		for _, tag := range pending[0].Dependencies() {

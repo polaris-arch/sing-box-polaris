@@ -656,7 +656,8 @@ func (c *sharedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksad
 		c.failingSince = time.Time{}
 		return nil
 	}
-	if !E.IsMulti(err, syscall.EMSGSIZE, syscall.Errno(10040)) {
+	// An oversized packet or a full send queue says nothing about the socket.
+	if !E.IsMulti(err, syscall.EMSGSIZE, syscall.ENOBUFS, syscall.Errno(10040), syscall.Errno(10055)) {
 		if c.failingSince.IsZero() {
 			c.failingSince = time.Now()
 		}

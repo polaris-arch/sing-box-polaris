@@ -402,6 +402,7 @@ func TestSharedPacketConnDropsOnlyTargetErrors(t *testing.T) {
 		{err: syscall.ECONNREFUSED, direct: true},
 		{err: syscall.Errno(10065), direct: true},
 		{err: syscall.EMSGSIZE, direct: true, proxied: true, stuck: true},
+		{err: syscall.ENOBUFS, direct: true, proxied: true, stuck: true},
 		{err: syscall.EBADF},
 		{err: syscall.ENODEV},
 		{err: net.ErrClosed},
