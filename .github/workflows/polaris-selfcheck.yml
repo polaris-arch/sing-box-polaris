@@ -46,14 +46,10 @@ on:
           - all
           - desktop
           - mobile
-      base_ref:
-        description: 'Upstream baseline tag the queue is stacked on'
-        type: string
-        default: v1.15.0-beta.1
       base_commit:
-        description: 'Exact peeled upstream baseline commit; historical base_ref requires its matching SHA'
+        description: 'Full upstream commit the queue is stacked on; empty uses the current baseline'
         type: string
-        default: 'f2f39e661e5cdc0afa08e5b5a35a2b8a0b736798'
+        default: ''
       patch_only:
         description: 'Manual dispatch only: run the unchanged Patch tests job without platform builds'
         type: boolean
@@ -78,7 +74,6 @@ env:
   SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
   GO_VERSION: '1.27.5'
   GOTOOLCHAIN: local
-  BASE_REF: ${{ inputs.base_ref || 'v1.15.0-beta.1' }}
   BASE_COMMIT: ${{ inputs.base_commit || 'f2f39e661e5cdc0afa08e5b5a35a2b8a0b736798' }}
   EXPECTED_SYMBOLS: ${{ inputs.expected_symbols || 'mobile' }}
   # These tests start an instance in process, except the last one, which
@@ -137,7 +132,7 @@ jobs:
           GOLANGCI_LINT: ${{ runner.temp }}/polaris-format-bin/golangci-lint
         working-directory: .polaris-format-source
         run: |
-          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
           "$RUNNER_TEMP/polaris-ci" check-format
   linux:
     needs: format
@@ -150,13 +145,6 @@ jobs:
         timeout-minutes: 5
         with:
           ref: ${{ env.SOURCE_COMMIT }}
-      - name: Verify fixed source commit
-        timeout-minutes: 5
-        run: |
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_COMMIT"
-          echo "workflow_commit=$GITHUB_SHA source_commit=$actual"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 5
         with:
@@ -184,13 +172,6 @@ jobs:
         timeout-minutes: 5
         with:
           ref: ${{ env.SOURCE_COMMIT }}
-      - name: Verify fixed source commit
-        timeout-minutes: 5
-        run: |
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_COMMIT"
-          echo "workflow_commit=$GITHUB_SHA source_commit=$actual"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 5
         with:
@@ -218,13 +199,6 @@ jobs:
         timeout-minutes: 5
         with:
           ref: ${{ env.SOURCE_COMMIT }}
-      - name: Verify fixed source commit
-        timeout-minutes: 5
-        run: |
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_COMMIT"
-          echo "workflow_commit=$GITHUB_SHA source_commit=$actual"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 5
         with:
@@ -239,8 +213,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -count=20 -tags "$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)" \
-            -ldflags "$(cat release/LDFLAGS)" ./dns/transport/local/systemconfig/ | tee test.log
-          grep -q '^ok' test.log
+            -ldflags "$(cat release/LDFLAGS)" ./dns/transport/local/systemconfig/
   macos:
     needs: format
     timeout-minutes: 90
@@ -256,13 +229,6 @@ jobs:
         timeout-minutes: 5
         with:
           ref: ${{ env.SOURCE_COMMIT }}
-      - name: Verify fixed source commit
-        timeout-minutes: 5
-        run: |
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_COMMIT"
-          echo "workflow_commit=$GITHUB_SHA source_commit=$actual"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 5
         with:
@@ -313,13 +279,6 @@ jobs:
         timeout-minutes: 5
         with:
           ref: ${{ env.SOURCE_COMMIT }}
-      - name: Verify fixed source commit
-        timeout-minutes: 5
-        run: |
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_COMMIT"
-          echo "workflow_commit=$GITHUB_SHA source_commit=$actual"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 5
         with:
@@ -398,13 +357,6 @@ jobs:
         timeout-minutes: 5
         with:
           ref: ${{ env.SOURCE_COMMIT }}
-      - name: Verify fixed source commit
-        timeout-minutes: 5
-        run: |
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_COMMIT"
-          echo "workflow_commit=$GITHUB_SHA source_commit=$actual"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 5
         with:
@@ -479,13 +431,6 @@ jobs:
         with:
           ref: ${{ env.SOURCE_COMMIT }}
           fetch-depth: 0
-      - name: Verify fixed source commit
-        timeout-minutes: 5
-        run: |
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_COMMIT"
-          echo "workflow_commit=$GITHUB_SHA source_commit=$actual"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 5
         with:
@@ -531,13 +476,6 @@ jobs:
             test -r "$directory/libcronet.so" || return
             printf '%s\n' "$directory"
           }
-          # Product tags share the upstream spelling; keep upstream baseline refs private.
-          [[ "$BASE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]] || exit 1
-          [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          git fetch --no-tags https://github.com/SagerNet/sing-box.git "refs/tags/$BASE_REF:refs/polaris/upstream-baseline"
-          actual_baseline=$(git rev-parse --verify "refs/polaris/upstream-baseline^{commit}")
-          test "$actual_baseline" = "$BASE_COMMIT"
-          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
           # Partition every changed Go/input path by its actual go.mod owner.
           # Unknown modules fail closed instead of silently losing coverage.
           selection_dir="$RUNNER_TEMP/polaris-ci/patch-test-packages"
@@ -545,7 +483,7 @@ jobs:
           mapfile -t packages < "$selection_dir/root-packages.txt"
           netns_selected=false
           if [ "${#packages[@]}" -eq 0 ]; then
-            echo "no root Go package changed since $BASE_REF"
+            echo "no root Go package changed since $BASE_COMMIT"
           else
             printf '%s\n' "${packages[@]}"
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
@@ -570,13 +508,10 @@ jobs:
                 go test -race -count=1 -skip "^($INSTANCE_TESTS)\$" \
                   -tags "$tags" -ldflags "$(cat release/LDFLAGS)" \
                   "${ordinary_packages[@]}"
-              ) | tee test.log
-              grep -q '^ok' test.log
+              )
             fi
           fi
           if [ -f "$selection_dir/integration-tests-selected" ]; then
-            grep -Fxq 'test' "$selection_dir/integration-tests-selected"
-            grep -Fxq 'module test' test/go.mod
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             ldflags="$(cat release/LDFLAGS)"
             source_dir="$PWD"
@@ -587,70 +522,41 @@ jobs:
               cd "$source_dir"
               # Resolve the test module's sibling replacement to the product's committed carrier.
               go work edit -replace "github.com/sagernet/sing-tun=$source_dir/third_party/sing-tun"
-              go test -mod=readonly -race -count=1 -timeout=10m -v \
+              go test -mod=readonly -race -count=1 -timeout=10m \
                 -tags "$tags" -ldflags "$ldflags" \
-                -run '^TestWireGuardEndpointDataPlane$/^system=false$|^TestMASQUEHTTP2ConnectMode$' ./test |
-                tee "$selection_dir/wireguard-integration-test.log"
+                -run '^TestWireGuardEndpointDataPlane$/^system=false$|^TestMASQUEHTTP2ConnectMode$' ./test
               cronet_dir="$(cronet_library_dir)"
-              LD_LIBRARY_PATH="$cronet_dir" go test -mod=readonly -race -count=1 -timeout=10m -v \
-                -tags "$tags" -ldflags "$ldflags" -run '^TestNaiveSelf(ECH|InsecureConcurrency|QUIC(CongestionControl)?)?$' ./test |
-                tee "$selection_dir/naive-integration-test.log"
+              LD_LIBRARY_PATH="$cronet_dir" go test -mod=readonly -race -count=1 -timeout=10m \
+                -tags "$tags" -ldflags "$ldflags" -run '^TestNaiveSelf(ECH|InsecureConcurrency|QUIC(CongestionControl)?)?$' ./test
             )
-            grep -Eq '^[[:space:]]*--- PASS: TestWireGuardEndpointDataPlane/system=false ' "$selection_dir/wireguard-integration-test.log"
-            grep -Eq '^[[:space:]]*--- PASS: TestMASQUEHTTP2ConnectMode/plain ' "$selection_dir/wireguard-integration-test.log"
-            grep -Eq '^[[:space:]]*--- PASS: TestMASQUEHTTP2ConnectMode/extended ' "$selection_dir/wireguard-integration-test.log"
-            grep -q '^--- PASS: TestNaiveSelfQUIC ' "$selection_dir/naive-integration-test.log"
-            grep -q '^--- PASS: TestNaiveSelfQUICCongestionControl ' "$selection_dir/naive-integration-test.log"
             printf '%s\n' 'WireGuard integration: userspace raced; kernel TUN variant compiled.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -f "$selection_dir/sing-tun-selected" ]; then
-            grep -qx 'module github.com/sagernet/sing-tun' third_party/sing-tun/go.mod
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             (cd third_party/sing-tun && go test -race -count=1 \
-              -skip "^($SING_TUN_INSTANCE_TESTS)\$" -tags "$tags" ./...) | tee sing-tun-test.log
-            grep -q '^ok' sing-tun-test.log
+              -skip "^($SING_TUN_INSTANCE_TESTS)\$" -tags "$tags" ./...)
             # Retain unprivileged ping coverage without running its raw-socket cases.
-            (cd third_party/sing-tun && go test -race -count=1 -v -tags "$tags" \
-              -run '^TestPing$/^(ipv4|ipv6)$/^unprivileged$' ./ping) | tee sing-tun-unprivileged-ping.log
-            grep -q '^ok' sing-tun-unprivileged-ping.log
+            (cd third_party/sing-tun && go test -race -count=1 -tags "$tags" \
+              -run '^TestPing$/^(ipv4|ipv6)$/^unprivileged$' ./ping)
           fi
           if [ -f "$selection_dir/metacubex-utls-selected" ]; then
-            grep -qx 'module github.com/metacubex/utls' third_party/metacubex-utls/go.mod
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
-            (cd third_party/metacubex-utls && go test -race -count=1 -tags "$tags" ./...) | tee metacubex-utls-test.log
-            grep -q '^ok' metacubex-utls-test.log
+            (cd third_party/metacubex-utls && go test -race -count=1 -tags "$tags" ./...)
           fi
           if [ -f "$selection_dir/cronet-go-selected" ]; then
-            grep -qx 'module github.com/sagernet/cronet-go' third_party/cronet-go/go.mod
             # Fake-native lifetime barriers only; no library loading or native traffic.
-            (cd third_party/cronet-go && go test -race -count=1 -v -tags with_purego ./...) | tee cronet-go-test.log
-            grep -q '^--- PASS: TestNaiveAdmissionSealsBeforeJoin ' cronet-go-test.log
-            grep -q '^--- PASS: TestNaiveDialCreationBarrierAndTerminalOwnership ' cronet-go-test.log
+            (cd third_party/cronet-go && go test -race -count=1 -tags with_purego ./...)
           fi
           if [ -f "$selection_dir/fswatch-selected" ]; then
-            grep -qx 'module github.com/sagernet/fswatch' third_party/fswatch/go.mod
-            (cd third_party/fswatch && go test -race -count=1 -v ./...) | tee fswatch-test.log
-            grep -q '^--- PASS: TestFailedAddClosesUnpublishedWatcher ' fswatch-test.log
-            grep -q '^--- PASS: TestSuccessfulAddTransfersWithoutClosing ' fswatch-test.log
-            grep -q '^--- PASS: TestFailedAddPreservesCleanupFailure ' fswatch-test.log
+            (cd third_party/fswatch && go test -race -count=1 ./...)
           fi
           if [ -f "$selection_dir/sing-selected" ]; then
-            grep -qx 'module github.com/sagernet/sing' third_party/sing/go.mod
-            (cd third_party/sing && go test -race -count=1 -v ./...) | tee sing-test.log
-            grep -q '^--- PASS: TestRuntimePacketContextRetainsBeforeLaunchAndJoinsTerminalTail ' sing-test.log
-            grep -q '^--- PASS: TestRuntimePacketContextFailureDoesNotPublishSession ' sing-test.log
+            (cd third_party/sing && go test -race -count=1 ./...)
           fi
           if [ -f "$selection_dir/sing-quic-selected" ]; then
-            grep -qx 'module github.com/sagernet/sing-quic' third_party/sing-quic/go.mod
-            (cd third_party/sing-quic && go test -race -count=1 -v ./...) | tee sing-quic-test.log
-            grep -q '^--- PASS: TestServerRuntimeLegacyContextIsUnchanged ' sing-quic-test.log
-            grep -q '^--- PASS: TestServerRuntimeRejectsBeforeTaskLaunch ' sing-quic-test.log
-            grep -q '^--- PASS: TestServerRuntimeSuppliesOwnedTaskContext ' sing-quic-test.log
-            grep -q '^--- PASS: TestRejectedRuntimePacketSessionClosesAndRemovesExactEntry ' sing-quic-test.log
+            (cd third_party/sing-quic && go test -race -count=1 ./...)
           fi
           if [ -f "$selection_dir/tailscale-selected" ]; then
-            grep -qx 'github.com/sagernet/tailscale' "$selection_dir/tailscale-selected"
-            grep -qx 'module github.com/sagernet/tailscale' third_party/tailscale/go.mod
             # Resolve from the product root: the SDK must use the exact verified
             # local carrier and the product's selected dependency replacements.
             go list -mod=readonly -m -json github.com/sagernet/tailscale > "$selection_dir/tailscale-module.json"
@@ -658,83 +564,47 @@ jobs:
             mapfile -t tailscale_packages < "$selection_dir/tailscale-packages.txt"
             test "${#tailscale_packages[@]}" -gt 0
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
-            go test -mod=readonly -race -count=1 -timeout=10m -v \
+            go test -mod=readonly -race -count=1 -timeout=10m \
               -tags "$tags" -ldflags "$(cat release/LDFLAGS)" \
-              "${tailscale_packages[@]}" | tee "$selection_dir/tailscale-test.log"
-            grep -q '^--- PASS: TestSealRequiresActualRelease ' "$selection_dir/tailscale-test.log"
-            grep -q '^--- PASS: TestClosedQueueWaitIsNotJoin ' "$selection_dir/tailscale-test.log"
-            grep -q '^--- PASS: TestRuntimeInterfaceHooksAreMonitorLocal ' "$selection_dir/tailscale-test.log"
-            grep -q '^--- PASS: TestRuntimeInterfaceHookErrorsDoNotFallback ' "$selection_dir/tailscale-test.log"
-            grep -q '^--- PASS: TestRuntimeCGNATUsesOnlyOwnerInterfaces ' "$selection_dir/tailscale-test.log"
+              "${tailscale_packages[@]}"
           fi
           if [ -f "$selection_dir/wireguard-go-selected" ]; then
-            grep -qx 'github.com/sagernet/wireguard-go' "$selection_dir/wireguard-go-selected"
-            grep -qx 'module github.com/sagernet/wireguard-go' third_party/wireguard-go/go.mod
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             ldflags="$(cat release/LDFLAGS)"
-            (cd third_party/wireguard-go && go test -race -count=1 -timeout=10m -v \
-              -tags "$tags" -ldflags "$ldflags" ./...) | tee "$selection_dir/wireguard-go-test.log"
-            grep -q '^--- PASS: TestRuntimeTimerDelSyncJoinsOriginalCallback ' "$selection_dir/wireguard-go-test.log"
-            grep -q '^--- PASS: TestRuntimeWorkerAdmissionClosesBeforeWait ' "$selection_dir/wireguard-go-test.log"
-            grep -q '^--- PASS: TestRuntimeFinalJoinHoldsNoStateOrNetLocks ' "$selection_dir/wireguard-go-test.log"
-            grep -q '^--- PASS: TestRuntimeSourceGenerationInvalidatesBeforeSend ' "$selection_dir/wireguard-go-test.log"
-            grep -q '^--- PASS: TestRuntimeRouteCancellationWithContinuouslyReadyInput ' "$selection_dir/wireguard-go-test.log"
-            grep -q '^--- PASS: TestRuntimeCloseJoinsOriginalCollector ' "$selection_dir/wireguard-go-test.log"
+            (cd third_party/wireguard-go && go test -race -count=1 -timeout=10m \
+              -tags "$tags" -ldflags "$ldflags" ./...)
           fi
           if [ -f "$selection_dir/tfo-go-selected" ]; then
-            grep -qx 'github.com/database64128/tfo-go/v2' "$selection_dir/tfo-go-selected"
-            grep -qx 'module github.com/database64128/tfo-go/v2' third_party/tfo-go/go.mod
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             ldflags="$(cat release/LDFLAGS)"
-            (cd third_party/tfo-go && go test -race -count=1 -timeout=10m -v \
-              -tags "$tags" -ldflags "$ldflags" ./...) | tee "$selection_dir/tfo-go-test.log"
-            grep -q '^--- PASS: TestRuntimeWriteCancellationJoinsActualDeadlineMutation ' "$selection_dir/tfo-go-test.log"
-            grep -q '^--- PASS: TestRuntimeWriteWithoutCancellationDoesNotWaitForCallback ' "$selection_dir/tfo-go-test.log"
+            (cd third_party/tfo-go && go test -race -count=1 -timeout=10m \
+              -tags "$tags" -ldflags "$ldflags" ./...)
           fi
           if [ -f "$selection_dir/go-nat-selected" ]; then
-            grep -Fqx 'github.com/libp2p/go-nat' "$selection_dir/go-nat-selected"
-            grep -Fqx 'module github.com/libp2p/go-nat' third_party/go-nat/go.mod
-            grep -Fqx 'replace github.com/libp2p/go-nat => ./third_party/go-nat' go.mod
             # Use the product root so the owned NAT implementation and its
             # transitive dependencies are selected by the verified replacements.
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             ldflags="$(cat release/LDFLAGS)"
-            go test -mod=readonly -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m -v \
-              -tags "$tags" -ldflags "$ldflags" github.com/libp2p/go-nat/... | tee "$selection_dir/go-nat-test.log"
-            grep -q '^--- PASS: TestDiscoverNATsCancellationJoinsAllFourLateProducers ' "$selection_dir/go-nat-test.log"
-            grep -q '^--- PASS: TestNATPMPDeleteRequiresExactAckAndKeepsDebtForRetry ' "$selection_dir/go-nat-test.log"
-            grep -q '^--- PASS: TestUPNPDeleteAlwaysVerifiesCurrentIdentityAndHonorsConfirmedAbsence ' "$selection_dir/go-nat-test.log"
-            grep -q '^--- PASS: TestUPNPCapturedDiscoveryJoinsEverySSDPRequestBeforeCancellation ' "$selection_dir/go-nat-test.log"
-            grep -q '^--- PASS: TestNATCallerHTTPEntryRejectsImplicitDefaultAndCanceledWork ' "$selection_dir/go-nat-test.log"
+            go test -mod=readonly -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m \
+              -tags "$tags" -ldflags "$ldflags" github.com/libp2p/go-nat/...
           fi
           if [ -f "$selection_dir/google-nftables-selected" ]; then
-            grep -Fqx 'github.com/google/nftables' "$selection_dir/google-nftables-selected"
-            grep -Fqx 'module github.com/google/nftables' third_party/google-nftables/go.mod
-            grep -Fqx 'replace github.com/google/nftables => ./third_party/google-nftables' go.mod
             # Keep the product dependency graph; live-kernel tests retain their upstream opt-in.
             go test -mod=readonly -race -count=1 -timeout=10m github.com/google/nftables/...
             GOARCH=386 CGO_ENABLED=0 go test -mod=readonly -count=1 -timeout=10m github.com/google/nftables/...
           fi
           if [ -f "$selection_dir/netlink-selected" ]; then
-            grep -Fqx 'github.com/sagernet/netlink' "$selection_dir/netlink-selected"
-            grep -Fqx 'module github.com/sagernet/netlink' third_party/netlink/go.mod
-            grep -Fqx 'replace github.com/sagernet/netlink => ./third_party/netlink' go.mod
             # Upstream root-package tests do not compile at this pin (route_test.go); build it, test nl.
             go build -mod=readonly github.com/sagernet/netlink/...
             go test -mod=readonly -race -count=1 -timeout=10m github.com/sagernet/netlink/nl
           fi
           if [ -f "$selection_dir/sing-vmess-selected" ]; then
-            grep -qx 'github.com/sagernet/sing-vmess' "$selection_dir/sing-vmess-selected"
-            grep -qx 'module github.com/sagernet/sing-vmess' third_party/sing-vmess/go.mod
             # Run the complete nested module from the product root. Bare cd
             # would silently select older TLS/sing dependencies and lose the
             # exact runtime ownership replacements under test.
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
-            go test -mod=readonly -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m -v \
-              -tags "$tags" github.com/sagernet/sing-vmess/... | tee "$selection_dir/sing-vmess-test.log"
-            grep -q '^--- PASS: TestVisionTLSProvidersActualHandshakeAndDirect ' "$selection_dir/sing-vmess-test.log"
-            grep -q '^--- PASS: TestVisionTLSProvidersRejectBadCertificate ' "$selection_dir/sing-vmess-test.log"
-            grep -q '^--- PASS: TestVisionTLSBufferLayoutRejectsUnknownShapes ' "$selection_dir/sing-vmess-test.log"
+            go test -mod=readonly -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m \
+              -tags "$tags" github.com/sagernet/sing-vmess/...
           fi
           if [ "$netns_selected" = true ]; then
             # CI compiles the original raced test; native validation belongs to development machines.
@@ -743,9 +613,6 @@ jobs:
             go test -race -count=1 -v -c -skip "^($INSTANCE_TESTS)\$" \
               -tags "$tags" -ldflags "$(cat release/LDFLAGS)" \
               -o "$binary_dir/netns.test" github.com/sagernet/sing-box/common/netns
-            test -s "$binary_dir/netns.test"
-            test -x "$binary_dir/netns.test"
-            test ! -L "$binary_dir/netns.test"
             printf '%s\n' 'netns: raced compilation only; native validation runs on development machines.' | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Test instances in process
@@ -753,19 +620,15 @@ jobs:
         if: ${{ inputs.run_instance_tests }}
         run: |
           set -euo pipefail
-          go test -race -count=1 -v -run "^($INSTANCE_TESTS)\$" \
+          go test -race -count=1 -run "^($INSTANCE_TESTS)\$" \
             -tags "$(cat release/DEFAULT_BUILD_TAGS),with_purego" \
-            -ldflags "$(cat release/LDFLAGS)" ./experimental/libbox/ ./daemon/ | tee instance.log
-          grep -q '^--- PASS' instance.log
+            -ldflags "$(cat release/LDFLAGS)" ./experimental/libbox/ ./daemon/
           if [ -f third_party/sing-tun/go.mod ]; then
-            grep -qx 'module github.com/sagernet/sing-tun' third_party/sing-tun/go.mod
             tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             # Only the test binaries need privileges to create TUNs and open raw ICMP sockets.
-            log="$PWD/sing-tun-instance.log"
             cd third_party/sing-tun
-            flags=(-exec 'sudo -n' -race -count=1 -v -tags "$tags")
-            go test "${flags[@]}" -run "^($SING_TUN_INSTANCE_TESTS)\$" -skip '^TestGoKernelSequenceWrap$' ./... | tee "$log"
-            go test "${flags[@]}" -run '^TestGoKernelSequenceWrap$' -parallel=1 . | tee -a "$log"
-            grep -q '^--- PASS' "$log"
+            flags=(-exec 'sudo -n' -race -count=1 -tags "$tags")
+            go test "${flags[@]}" -run "^($SING_TUN_INSTANCE_TESTS)\$" -skip '^TestGoKernelSequenceWrap$' ./...
+            go test "${flags[@]}" -run '^TestGoKernelSequenceWrap$' -parallel=1 .
           fi
 

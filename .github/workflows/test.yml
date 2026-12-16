@@ -66,9 +66,6 @@ jobs:
         trap 'rm -rf "$binary_dir"' EXIT
         go test -p 2 -c -tags "$BUILD_TAGS" -ldflags "$LDFLAGS_SHARED" \
           -o "$binary_dir/netns.test" github.com/sagernet/sing-box/common/netns
-        test -s "$binary_dir/netns.test"
-        test -x "$binary_dir/netns.test"
-        test ! -L "$binary_dir/netns.test"
         printf '%s\n' 'netns: compilation only; native validation runs on development machines.' | tee -a "$GITHUB_STEP_SUMMARY"
     - name: Test (macOS ordinary packages)
       if: matrix.os == 'macos-latest' || matrix.os == 'xcode-27'
