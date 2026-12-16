@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,29 +19,9 @@ import (
 )
 
 // Reuse the repository's fake gh test binary. Test requests have no network path.
-func publisherFixtureGitHub() int {
+// Reads arrive over HTTP and writes through the gh fixture; both share one log.
+func publisherFixtureGitHub(method, endpoint string, args []string, input io.Reader, output io.Writer) int {
 	root := os.Getenv("POLARIS_PUBLISHER_FIXTURE")
-	args := os.Args[1:]
-	if len(args) < 4 || args[0] != "api" {
-		return 3
-	}
-	included := args[1] == "--include"
-	var method, endpoint string
-	if included {
-		if len(args) < 5 || args[2] != "--method" {
-			return 4
-		}
-		method, endpoint = args[3], args[4]
-		if method == "POST" && endpoint == "graphql" {
-			if len(args) != 7 || args[5] != "--input" || args[6] != "-" {
-				return 4
-			}
-		} else if method != "GET" || len(args) != 5 {
-			return 4
-		}
-	} else {
-		method, endpoint = args[2], args[3]
-	}
 	get := method == "GET"
 	log, err := os.OpenFile(filepath.Join(root, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -55,7 +36,7 @@ func publisherFixtureGitHub() int {
 	draft := filepath.Join(root, "draft")
 	_, draftErr := os.Stat(draft)
 	switch {
-	case included && method == "POST" && endpoint == "graphql":
+	case method == "POST" && endpoint == "graphql":
 		var request struct {
 			Query     string
 			Variables struct {
@@ -65,7 +46,7 @@ func publisherFixtureGitHub() int {
 			}
 		}
 		owner, name, _ := strings.Cut(repository, "/")
-		if err := uniqueJSON(os.Stdin, &request); err != nil || request.Query != publisherReleaseQuery ||
+		if err := uniqueJSON(input, &request); err != nil || request.Query != publisherReleaseQuery ||
 			request.Variables.Owner != owner || request.Variables.Name != name {
 			return 4
 		}
@@ -98,21 +79,20 @@ func publisherFixtureGitHub() int {
 		} else if reply := routes["draft-get"]; reply != "" {
 			payload = []byte(reply)
 		}
-		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\n\r\n")
-		fmt.Fprint(os.Stdout, string(payload))
+		fmt.Fprint(output, string(payload))
 		return 0
 	case get && draftErr == nil && endpoint == publisherRepositoryPath+"/actions/artifacts/31/zip" && routes["GET second-zip"] != "":
 		endpoint = "second-zip"
 	case !get && method == "POST" && endpoint == publisherRepositoryPath+"/releases":
 		var request map[string]any
-		if err := uniqueJSON(os.Stdin, &request); err != nil || request["draft"] != true || request["prerelease"] != true {
+		if err := uniqueJSON(input, &request); err != nil || request["draft"] != true || request["prerelease"] != true {
 			return 8
 		}
 		if _, hasTarget := request["target_commitish"]; hasTarget {
 			return 8
 		}
 		if rejected := routes["rejected-create"]; rejected != "" {
-			fmt.Fprint(os.Stdout, rejected)
+			fmt.Fprint(output, rejected)
 			fmt.Fprintln(os.Stderr, "gh: Resource not accessible by integration (HTTP 403)")
 			return 1
 		}
@@ -121,7 +101,7 @@ func publisherFixtureGitHub() int {
 		}
 	case !get && method == "PATCH" && endpoint == publisherRepositoryPath+"/releases/9":
 		var request map[string]any
-		if err := uniqueJSON(os.Stdin, &request); err != nil || request["draft"] != false || request["prerelease"] != true || request["make_latest"] != "false" {
+		if err := uniqueJSON(input, &request); err != nil || request["draft"] != false || request["prerelease"] != true || request["make_latest"] != "false" {
 			return 10
 		}
 		if err := os.WriteFile(draft, []byte(routes["finalized"]), 0o600); err != nil {
@@ -158,17 +138,14 @@ func publisherFixtureGitHub() int {
 	if !found {
 		return 17
 	}
-	if included {
-		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\nx-github-request-id: fixture\r\n\r\n")
-	}
 	if strings.HasPrefix(reply, "@") {
 		raw, err := os.ReadFile(filepath.Join(root, reply[1:]))
 		if err != nil {
 			return 18
 		}
-		os.Stdout.Write(raw)
+		output.Write(raw)
 	} else {
-		fmt.Fprint(os.Stdout, reply)
+		fmt.Fprint(output, reply)
 	}
 	return 0
 }
@@ -181,6 +158,13 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	scriptRoot := t.TempDir()
 	t.Setenv("POLARIS_CI_TEST_GH_MODE", "publisher")
 	t.Setenv("POLARIS_PUBLISHER_FIXTURE", root)
+	fixtureGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		var reply bytes.Buffer
+		if publisherFixtureGitHub(r.Method, strings.TrimPrefix(r.URL.String(), "/"), nil, r.Body, &reply) != 0 {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+		w.Write(reply.Bytes())
+	})
 	t.Setenv("RUNNER_TEMP", runner)
 	t.Setenv("GITHUB_REPOSITORY", repository)
 	t.Setenv("GITHUB_REPOSITORY_ID", repositoryID)

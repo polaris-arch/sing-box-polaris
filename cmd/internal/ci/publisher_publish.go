@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -162,16 +161,6 @@ func (p *publisher) checkReleaseListing(expectedDraftID int64) error {
 		if err != nil {
 			return err
 		}
-		var body bytes.Buffer
-		reset := func() error { body.Reset(); return nil }
-		_, err = retryGitHubRead(p.ctx, reset, publisherJSONLimit, &p.reads, defaultReadLimits, nil, func(timeout time.Duration) (readResult, error) {
-			command := exec.Command("gh", "api", "--include", "--method", "POST", "graphql", "--input", "-")
-			command.Stdin = bytes.NewReader(payload)
-			return githubReadAttempt(p.ctx, command, &body, publisherJSONLimit, timeout)
-		})
-		if err != nil {
-			return fmt.Errorf("list GitHub releases via GraphQL: %w", err)
-		}
 		var reply struct {
 			Errors []json.RawMessage
 			Data   struct {
@@ -191,8 +180,8 @@ func (p *publisher) checkReleaseListing(expectedDraftID int64) error {
 				}
 			}
 		}
-		if err := uniqueJSON(&body, &reply); err != nil {
-			return fmt.Errorf("decode GitHub release listing: %w", err)
+		if err := readGitHubJSON(p.ctx, "POST", "graphql", payload, &reply, &p.reads); err != nil {
+			return fmt.Errorf("list GitHub releases via GraphQL: %w", err)
 		}
 		repo := reply.Data.Repository
 		releases := repo.Releases
@@ -469,7 +458,7 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(p.ctx), 15*time.Second)
 		defer cancel()
 		var observed publisherRelease
-		if readErr := publisherRemoteJSON(ctx, releasePath, &observed, &p.reads); readErr == nil &&
+		if readErr := readGitHubJSON(ctx, "GET", releasePath, nil, &observed, &p.reads); readErr == nil &&
 			observed.hasIdentity(release.ID, p.tag) && observed.Draft != nil {
 			p.storage.record(map[string]any{"remoteWriteState": "finalization-readback", "observedDraft": observed.Draft, "observedTag": observed.Tag})
 		}

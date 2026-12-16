@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -18,19 +19,7 @@ type gitObject struct {
 type githubReader func(string, any) error
 
 func githubJSON(endpoint string, target any) error {
-	file, err := os.CreateTemp("", "polaris-github-metadata-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	if _, err := readGitHub(endpoint, file, 32<<20, nil, defaultReadLimits, nil); err != nil {
-		return err
-	}
-	if _, err := file.Seek(0, 0); err != nil {
-		return err
-	}
-	return uniqueJSON(file, target)
+	return readGitHubJSON(context.Background(), "GET", endpoint, nil, target, &processReadBudget)
 }
 
 func remoteTagIdentity(tag, source, expectedObject string, read githubReader) (string, error) {

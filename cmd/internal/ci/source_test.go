@@ -10,12 +10,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +28,10 @@ func TestMain(tests *testing.M) {
 		os.Exit(tests.Run())
 	}
 	if mode == "publisher" {
-		os.Exit(publisherFixtureGitHub())
+		if len(os.Args) < 5 || os.Args[1] != "api" || os.Args[2] != "--method" {
+			os.Exit(3)
+		}
+		os.Exit(publisherFixtureGitHub(os.Args[3], os.Args[4], os.Args[1:], os.Stdin, os.Stdout))
 	}
 	// Exercise the actual subprocess/pipes without network access or a Python fixture.
 	if mode == "tls" {
@@ -57,51 +61,10 @@ func TestMain(tests *testing.M) {
 	if len(os.Args) != 6 || !slices.Equal(os.Args[1:5], []string{"api", "--include", "--method", "GET"}) {
 		os.Exit(2)
 	}
-	if mode == "peer" {
-		key := "POLARIS_CI_TEST_PEER_RUN"
-		if strings.HasSuffix(os.Args[5], "/artifacts?per_page=100&page=1") {
-			key = "POLARIS_CI_TEST_PEER_ARTIFACTS"
-		} else if !strings.HasSuffix(os.Args[5], "/actions/runs/123") {
-			os.Exit(4)
-		}
-		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\nX-GitHub-Request-Id: fixture\r\n\r\n", os.Getenv(key))
-		os.Exit(0)
-	}
-	if mode == "release-tag" {
-		key := "POLARIS_CI_TEST_TAG_OBJECT"
-		if strings.Contains(os.Args[5], "/git/ref/tags/") {
-			key = "POLARIS_CI_TEST_TAG_REF"
-		}
-		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\n\r\n", os.Getenv(key))
-		os.Exit(0)
-	}
 	if mode == "idle" {
 		os.Stdout.Close()
 		os.Stderr.Close()
 		time.Sleep(10 * time.Second)
-		os.Exit(0)
-	}
-	if mode == "retry" {
-		counter := os.Getenv("POLARIS_CI_TEST_GH_COUNTER")
-		if _, err := os.Stat(counter); os.IsNotExist(err) {
-			if err := os.WriteFile(counter, []byte("first"), 0o600); err != nil {
-				os.Exit(3)
-			}
-			delay := os.Getenv("POLARIS_CI_TEST_GH_RETRY_AFTER")
-			if delay == "" {
-				delay = "0"
-			}
-			fmt.Fprintf(os.Stdout, "HTTP/2 503 unavailable\r\nRetry-After: %s\r\n\r\nsecret", delay)
-			os.Exit(1)
-		}
-		mode = "success"
-	}
-	if strings.HasPrefix(mode, "status-") {
-		fmt.Fprintf(os.Stdout, "HTTP/2 %s error\r\nRetry-After: 0\r\n\r\nsecret", strings.TrimPrefix(mode, "status-"))
-		os.Exit(1)
-	}
-	if mode == "malformed" {
-		fmt.Fprint(os.Stdout, "HTTP/2 200 OK\r\nRetry-After: 1\r\nRetry-After: 2\r\n\r\nbody")
 		os.Exit(0)
 	}
 	if mode == "stderr-flood" {
@@ -271,109 +234,106 @@ func fixtureSourceGit(t *testing.T, root string, args ...string) string {
 	return strings.TrimSpace(string(output))
 }
 
-func TestGitHubReadOwnsStreamsErrorsAndRetryBudget(t *testing.T) {
-	child := fixtureSourceCLI(t)
-	directory := filepath.Dir(child)
-	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
-	path := "repos/polaris-arch/sing-box-polaris/actions/artifacts/31/zip"
-	for _, mode := range []string{"success", "stderr-flood", "malformed", "idle", "status-400", "status-403", "status-404", "status-429", "status-500", "status-503"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv("POLARIS_CI_TEST_GH_MODE", mode)
-			sink, err := os.CreateTemp(t.TempDir(), "body")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer sink.Close()
-			result, err := githubAttempt(context.Background(), path, sink, 10, 2*time.Second)
-			good := mode == "success" || mode == "stderr-flood"
-			if (err == nil) != good {
-				t.Fatalf("%s: %v", mode, err)
-			}
-			if good {
-				encoded, err := json.Marshal(result)
-				if err != nil || strings.Contains(string(encoded), "secret") {
-					t.Fatalf("private response headers retained: %s, %v", encoded, err)
-				}
-				if result.Bytes != 5 || result.SHA256 != sha256Hex([]byte("hello")) || result.Headers["x-github-request-id"] != "safe" {
-					t.Fatalf("stream identity differs: %+v", result)
-				}
-			} else {
-				var failure *readFailure
-				if !errors.As(err, &failure) || failure.Cleanup || strings.Contains(err.Error(), "secret") {
-					t.Fatalf("unsafe or unreaped failure: %v", err)
-				}
-				if strings.HasPrefix(mode, "status-") {
-					status, _ := strconv.Atoi(strings.TrimPrefix(mode, "status-"))
-					if failure.Retryable != retryStatus(status) || result.Bytes != 0 {
-						t.Fatalf("HTTP failure retained bytes or changed retry class: %+v", result)
-					}
-				}
-			}
-		})
-	}
-	t.Run("cancellation", func(t *testing.T) {
-		t.Setenv("POLARIS_CI_TEST_GH_MODE", "idle")
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer cancel()
-		if _, err := githubAttempt(ctx, path, io.Discard, 10, 6*time.Second); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("cancelled transport failure differs: %v", err)
-		}
+func fixtureGitHubAPI(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	original := githubAPI
+	githubAPI = server.URL + "/"
+	t.Cleanup(func() {
+		githubAPI = original
+		server.Close()
 	})
-	if _, err := retryDelay(map[string]string{"retry-after": "Mon, 01 Jan 2001 00:00:00 -0000"}, 1, time.Now()); err == nil {
-		t.Fatal("Retry-After with unspecified time zone admitted")
+}
+
+func TestGitHubReadErrorsAndRetryBudget(t *testing.T) {
+	const path = "repos/polaris-arch/sing-box-polaris/actions/artifacts/31/zip"
+	t.Setenv("GH_TOKEN", "fixture-token")
+	open := func() *os.File {
+		t.Helper()
+		sink, err := os.CreateTemp(t.TempDir(), "body")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { sink.Close() })
+		return sink
+	}
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("token sent to the storage host")
+		}
+		io.WriteString(w, "hello")
+	}))
+	defer storage.Close()
+	fixtureGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture-token" {
+			t.Error("token missing from the API request")
+		}
+		// Another host name, as for artifact storage.
+		http.Redirect(w, r, strings.Replace(storage.URL, "127.0.0.1", "localhost", 1)+"/?sig=secret", http.StatusFound)
+	})
+	result, err := githubAttempt(t.Context(), "GET", path, nil, open(), 10, 2*time.Second)
+	if err != nil || result.Bytes != 5 || result.SHA256 != sha256Hex([]byte("hello")) {
+		t.Fatalf("redirected body differs: %+v, %v", result, err)
+	}
+	if _, err := githubAttempt(t.Context(), "GET", path, nil, open(), 4, 2*time.Second); err == nil || !strings.Contains(err.Error(), "size limit") {
+		t.Fatalf("oversized response admitted: %v", err)
+	}
+	storage.Close()
+	var failure *readFailure
+	if _, err := githubAttempt(t.Context(), "GET", path, nil, open(), 10, 2*time.Second); !errors.As(err, &failure) ||
+		!failure.Retryable || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("connection failure differs: %v", err)
+	}
+	for _, status := range []int{400, 403, 404, 429, 500, 503} {
+		fixtureGitHubAPI(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		if _, err := githubAttempt(t.Context(), "GET", path, nil, open(), 10, 2*time.Second); !errors.As(err, &failure) ||
+			failure.Status != status || failure.Retryable != (status >= 500) {
+			t.Fatalf("HTTP %d failure differs: %v", status, err)
+		}
+	}
+	fixtureGitHubAPI(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	if _, err := githubAttempt(t.Context(), "GET", path, nil, open(), 10, 50*time.Millisecond); !errors.As(err, &failure) || !failure.Retryable {
+		t.Fatalf("attempt deadline is not retryable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := githubAttempt(ctx, "GET", path, nil, open(), 10, 6*time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled transport failure differs: %v", err)
 	}
 
-	t.Setenv("POLARIS_CI_TEST_GH_MODE", "success")
-	sink, err := os.CreateTemp(t.TempDir(), "closed")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sink.Close()
-	if _, err := githubAttempt(context.Background(), path, sink, 10, 2*time.Second); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("primary sink error lost: %v", err)
-	}
-	t.Setenv("POLARIS_CI_TEST_GH_MODE", "retry")
-	t.Setenv("POLARIS_CI_TEST_GH_COUNTER", filepath.Join(directory, "attempt"))
-	sink, err = os.CreateTemp(t.TempDir(), "retry")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sink.Close()
-	if _, err := sink.WriteString("old"); err != nil {
-		t.Fatal(err)
-	}
-	budget := retryBudget{}
-	result, err := readGitHub(path, sink, 10, &budget, readLimits{2 * time.Second, 6 * time.Second, time.Second}, nil)
-	if err != nil || budget.ExtraGETs != 1 || result.SHA256 != sha256Hex([]byte("hello")) {
-		t.Fatalf("retry body/hash/budget differs: %+v, %v", result, err)
-	}
-	if _, err := sink.Seek(0, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	body, err := io.ReadAll(sink)
-	if err != nil || string(body) != "hello" {
-		t.Fatalf("partial body survived retry: %q, %v", body, err)
-	}
-	budget = retryBudget{}
+	requests, retryAfter := 0, "0"
+	fixtureGitHubAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests%2 == 0 {
+			io.WriteString(w, "hello")
+			return
+		}
+		if requests == 1 {
+			// The first attempt loses its connection within the body.
+			w.Header().Set("Content-Length", "10")
+			io.WriteString(w, "partial")
+			return
+		}
+		w.Header().Set("Retry-After", retryAfter)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	limits := readLimits{2 * time.Second, 6 * time.Second, 2 * time.Second}
+	sink, budget := open(), retryBudget{}
 	for round := 1; round <= 9; round++ {
-		t.Setenv("POLARIS_CI_TEST_GH_COUNTER", filepath.Join(directory, fmt.Sprintf("budget-%d", round)))
-		_, err := readGitHub(path, sink, 10, &budget, readLimits{2 * time.Second, 6 * time.Second, time.Second}, nil)
+		_, err := readGitHub(path, sink, 10, &budget, limits, nil)
 		if round <= 8 && err != nil || round == 9 && (err == nil || !strings.Contains(err.Error(), "HTTP 503")) {
 			t.Fatalf("request %d shared budget: %v", round, err)
+		}
+		if body, err := os.ReadFile(sink.Name()); round == 1 && (err != nil || string(body) != "hello") {
+			t.Fatalf("partial body survived retry: %q, %v", body, err)
 		}
 	}
 	if budget.ExtraGETs != 8 {
 		t.Fatalf("shared GET budget changed: %v", budget)
 	}
-	t.Setenv("POLARIS_CI_TEST_GH_COUNTER", filepath.Join(directory, "budget-tag"))
-	publisher := publisher{ctx: t.Context(), tag: "v1.15.0-polaris-alpha.12.22", source: strings.Repeat("a", 40), reads: budget}
-	if _, err := publisher.currentTag(); err == nil || !strings.Contains(err.Error(), "HTTP 503") || publisher.reads.ExtraGETs != 8 {
-		t.Fatalf("tag read escaped the shared GET budget: %v", err)
-	}
-	t.Setenv("POLARIS_CI_TEST_GH_COUNTER", filepath.Join(directory, "budget-wait"))
-	t.Setenv("POLARIS_CI_TEST_GH_RETRY_AFTER", "1")
-	budget = retryBudget{Wait: time.Second}
-	if _, err := readGitHub(path, sink, 10, &budget, readLimits{2 * time.Second, 6 * time.Second, time.Second}, nil); err == nil ||
+	requests, retryAfter = 2, "1"
+	budget = retryBudget{Wait: 2 * time.Second}
+	if _, err := readGitHub(path, sink, 10, &budget, limits, nil); err == nil ||
 		!strings.Contains(err.Error(), "retry budget exhausted") || budget.ExtraGETs != 0 {
 		t.Fatalf("retry escaped accumulated wait budget: %v (%+v)", err, budget)
 	}
@@ -405,9 +365,16 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 	} {
 		t.Setenv(key, value)
 	}
-	child := fixtureSourceCLI(t)
-	t.Setenv("PATH", filepath.Dir(child)+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("POLARIS_CI_TEST_GH_MODE", "peer")
+	var runReply, artifactsReply string
+	fixtureGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.String(), "/artifacts?per_page=100&page=1") {
+			io.WriteString(w, artifactsReply)
+		} else if strings.HasSuffix(r.URL.String(), "/actions/runs/123") {
+			io.WriteString(w, runReply)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
 	native := t.TempDir()
 	rowFile := "native-row-fixture.json"
 	const version = "1.15.0-polaris-alpha.12.31"
@@ -453,19 +420,19 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 			"head_repository_id": json.Number(repositoryID), "head_sha": source, "head_branch": reference,
 		},
 	}
-	fixtureReply := func(key string, payload any) {
+	fixtureReply := func(reply *string, payload any) {
 		t.Helper()
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv(key, string(raw))
+		*reply = string(raw)
 	}
-	fixtureReply("POLARIS_CI_TEST_PEER_RUN", runRow)
+	fixtureReply(&runReply, runRow)
 	older, expired := maps.Clone(item), maps.Clone(item)
 	older["id"], older["created_at"] = 30, now.Add(-2*time.Hour).Format(time.RFC3339)
 	expired["id"], expired["created_at"], expired["expired"] = 32, now.Add(-time.Second).Format(time.RFC3339), true
-	fixtureReply("POLARIS_CI_TEST_PEER_ARTIFACTS", map[string]any{"total_count": 5, "artifacts": []any{expired, item, older}})
+	fixtureReply(&artifactsReply, map[string]any{"total_count": 5, "artifacts": []any{expired, item, older}})
 	out := t.TempDir()
 	admission := filepath.Join(out, "admission.json")
 	failure := filepath.Join(out, "failure.json")
@@ -526,7 +493,7 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 		{"unavailable", map[string]any{"total_count": 1, "artifacts": []any{expired}}},
 	} {
 		t.Run(item.name, func(t *testing.T) {
-			fixtureReply("POLARIS_CI_TEST_PEER_ARTIFACTS", item.response)
+			fixtureReply(&artifactsReply, item.response)
 			if _, err := acquirePeerAdmission(context, func(map[string]any) {}); err == nil {
 				t.Fatal("unsafe inventory admitted")
 			}
@@ -587,11 +554,15 @@ func TestReleaseDispatchBindsExactVersionAndAnnotatedSource(t *testing.T) {
 	t.Setenv("GITHUB_SHA", source)
 	t.Setenv("GITHUB_REF_TYPE", "tag")
 	t.Setenv("GITHUB_REF_NAME", tag)
-	child := fixtureSourceCLI(t)
-	t.Setenv("PATH", filepath.Dir(child)+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("POLARIS_CI_TEST_GH_MODE", "release-tag")
-	t.Setenv("POLARIS_CI_TEST_TAG_REF", fmt.Sprintf(`{"object":{"type":"tag","sha":"%s"}}`, object))
-	t.Setenv("POLARIS_CI_TEST_TAG_OBJECT", fmt.Sprintf(`{"sha":"%s","tag":"%s","object":{"type":"commit","sha":"%s"}}`, object, tag, source))
+	tagRef := fmt.Sprintf(`{"object":{"type":"tag","sha":"%s"}}`, object)
+	tagReply := fmt.Sprintf(`{"sha":"%s","tag":"%s","object":{"type":"commit","sha":"%s"}}`, object, tag, source)
+	fixtureGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/git/ref/tags/") {
+			io.WriteString(w, tagRef)
+		} else {
+			io.WriteString(w, tagReply)
+		}
+	})
 	output := filepath.Join(t.TempDir(), "github-output")
 	command := []string{"release-identity", "--tag", tag, "--github-output", output}
 	if err := run(command); err != nil {
@@ -615,6 +586,8 @@ func TestReleaseDispatchBindsExactVersionAndAnnotatedSource(t *testing.T) {
 	})
 	t.Run("publisher observes the exact remote object", func(t *testing.T) {
 		t.Chdir(t.TempDir())
+		annotated := tagReply
+		defer func() { tagReply = annotated }()
 		remote := []string{"release-identity", "--scope", "remote", "--source", source, "--tag", tag, "--expected-tag-object", object}
 		if err := run(remote); err != nil {
 			t.Fatal(err)
@@ -633,7 +606,7 @@ func TestReleaseDispatchBindsExactVersionAndAnnotatedSource(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("POLARIS_CI_TEST_TAG_OBJECT", string(reply))
+			tagReply = string(reply)
 			if err := run(remote); err == nil {
 				t.Fatal("tag name or target mismatch admitted", response)
 			}
@@ -668,7 +641,7 @@ func TestReleaseDispatchBindsExactVersionAndAnnotatedSource(t *testing.T) {
 			t.Fatal("assembler wrote dispatch outputs")
 		}
 	})
-	t.Setenv("POLARIS_CI_TEST_TAG_REF", fmt.Sprintf(`{"object":{"type":"commit","sha":"%s"}}`, source))
+	tagRef = fmt.Sprintf(`{"object":{"type":"commit","sha":"%s"}}`, source)
 	if err := run(command); err == nil {
 		t.Fatal("lightweight tag admitted")
 	}

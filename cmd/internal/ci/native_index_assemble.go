@@ -37,7 +37,7 @@ func assembleNativeIndexCommand(args []string) error {
 	defer stop()
 	var reads retryBudget
 	return assembleNativeIndex(ctx, ".", args[0], nativeControllerSchema(), func(endpoint string, target any) error {
-		return publisherRemoteJSON(ctx, endpoint, target, &reads)
+		return readGitHubJSON(ctx, "GET", endpoint, nil, target, &reads)
 	})
 }
 

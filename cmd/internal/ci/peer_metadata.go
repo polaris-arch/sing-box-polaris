@@ -432,15 +432,7 @@ func peerMetadata(args []string) error {
 		var failed *readFailure
 		if errors.As(err, &failed) {
 			facts["errorType"] = "ReadFailure"
-			var status any
-			if failed.Status != 0 {
-				status = failed.Status
-			}
-			headers := failed.Headers
-			if headers == nil {
-				headers = map[string]string{}
-			}
-			facts["transportFailure"] = map[string]any{"kind": failed.Kind, "status": status, "headers": headers}
+			facts["transportFailure"] = map[string]any{"kind": failed.Kind, "status": failed.Status}
 		} else {
 			var fileErr *os.PathError
 			if errors.As(err, &fileErr) {

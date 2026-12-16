@@ -89,17 +89,11 @@ func (p *publisher) withArchive(metadata publisherArtifactMetadata, use func(*ar
 		return fmt.Errorf("Actions artifact digest missing")
 	}
 	p.storage.state["artifactId"], p.storage.state["artifact"] = metadata.ID, metadata.Name
-	for _, key := range []string{"member", "readAttempt", "readStatus", "readHeaders", "readBytes", "readError"} {
-		delete(p.storage.state, key)
-	}
+	delete(p.storage.state, "member")
 	id := strconv.FormatInt(metadata.ID, 10)
 	return p.storage.temporary(func(file *os.File) error {
 		measured, err := readGitHubFile(p.ctx, publisherRepositoryPath+"/actions/artifacts/"+id+"/zip", file, metadata.Size,
-			&p.reads, defaultReadLimits, func(fields map[string]any) {
-				if fields["readError"] != "transport error" {
-					p.storage.record(fields)
-				}
-			})
+			&p.reads, defaultReadLimits, p.storage.record)
 		if err != nil {
 			return err
 		}

@@ -88,20 +88,8 @@ func publisherReadJSON(filename string, result any) error {
 	return uniqueJSON(input, result)
 }
 
-func publisherRemoteJSON(ctx context.Context, endpoint string, result any, budget *retryBudget) error {
-	var body bytes.Buffer
-	reset := func() error { body.Reset(); return nil }
-	if _, err := readGitHubSink(ctx, endpoint, &body, reset, publisherJSONLimit, budget, defaultReadLimits, nil); err != nil {
-		return err
-	}
-	if len(bytes.TrimSpace(body.Bytes())) == 0 {
-		return fmt.Errorf("GitHub GET returned no JSON: %s", endpoint)
-	}
-	return uniqueJSON(&body, result)
-}
-
 func (p *publisher) get(endpoint string, result any) error {
-	return publisherRemoteJSON(p.ctx, endpoint, result, &p.reads)
+	return readGitHubJSON(p.ctx, "GET", endpoint, nil, result, &p.reads)
 }
 
 func githubPages[T any](read githubReader, endpoint, key string, maximum int) ([]T, error) {
