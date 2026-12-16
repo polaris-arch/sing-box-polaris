@@ -10295,13 +10295,13 @@
       "applicability": "Windivert embed build constraints and package reachability need final binary evidence"
     },
     {
-      "component": "go1.27.4",
+      "component": "go1.27.5",
       "noticeRecordIndexes": [
         189
       ]
     },
     {
-      "component": "go1.27.4",
+      "component": "go1.27.5",
       "noticeRecordIndexes": [
         190
       ]
@@ -11172,7 +11172,7 @@
   "noticeBundle": {
     "path": "release/licenses/CURRENT44-NOTICE-CANDIDATE.txt",
     "bytes": 1059985,
-    "sha256": "c6765fa212d89944ac88debbb95932fc2d9622056ea6f262b90ff616d21592bd"
+    "sha256": "3c11d377bd80e18182d6580fe0755301e2a57b905f324c5a93d2059d98d1942e"
   },
   "noticeRecords": [
     {
@@ -21700,7 +21700,7 @@
       }
     },
     {
-      "component": "go1.27.4",
+      "component": "go1.27.5",
       "sourcePath": "LICENSE",
       "byteOffset": 662219,
       "bytes": 1453,
@@ -21753,13 +21753,13 @@
       ],
       "provenance": {
         "kind": "official-current-Go-commit",
-        "sourceCommit": "7b2881024c95a11ddb86663a616340aa3a88b67f",
+        "sourceCommit": "f5502b774a978526436e7e00b1ddcdd37467d183",
         "gitBlob": "2a7cf70da6e498df9c11ab6a5eaa2ddd7af34da4",
-        "url": "https://github.com/golang/go/blob/7b2881024c95a11ddb86663a616340aa3a88b67f/LICENSE"
+        "url": "https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/LICENSE"
       }
     },
     {
-      "component": "go1.27.4",
+      "component": "go1.27.5",
       "sourcePath": "PATENTS",
       "byteOffset": 663706,
       "bytes": 1303,
@@ -21812,9 +21812,9 @@
       ],
       "provenance": {
         "kind": "official-current-Go-commit",
-        "sourceCommit": "7b2881024c95a11ddb86663a616340aa3a88b67f",
+        "sourceCommit": "f5502b774a978526436e7e00b1ddcdd37467d183",
         "gitBlob": "733099041f84fa1e58611ab2e11af51c1f26d1d2",
-        "url": "https://github.com/golang/go/blob/7b2881024c95a11ddb86663a616340aa3a88b67f/PATENTS"
+        "url": "https://github.com/golang/go/blob/f5502b774a978526436e7e00b1ddcdd37467d183/PATENTS"
       }
     },
     {
@@ -24847,7 +24847,7 @@
     "sourceArchiveNoticeProof": "current44-notice-source-archive-proof.json",
     "windivertSource": "windivert/fixed-source-availability-proof.json",
     "windivertDrivers": "windivert/upstream-release-driver-proof.json",
-    "currentGoNotices": "../work/release/licenses/go-1.27.4/provenance.json"
+    "currentGoNotices": "../work/release/licenses/go-1.27.5/provenance.json"
   },
   "noticeAppendHistory": [
     {

@@ -1,22 +1,22 @@
 {
-  "version": "1.27.4",
-  "officialCommit": "7b2881024c95a11ddb86663a616340aa3a88b67f",
+  "version": "1.27.5",
+  "officialCommit": "f5502b774a978526436e7e00b1ddcdd37467d183",
   "sourceURL": "https://go.dev/dl/?mode=json",
   "archives": {
     "linux-amd64": {
-      "filename": "go1.27.4.linux-amd64.tar.gz",
-      "sha256": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840",
-      "bytes": 70680823
+      "filename": "go1.27.5.linux-amd64.tar.gz",
+      "sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+      "bytes": 70771336
     },
     "darwin-arm64": {
-      "filename": "go1.27.4.darwin-arm64.tar.gz",
-      "sha256": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4",
-      "bytes": 68231011
+      "filename": "go1.27.5.darwin-arm64.tar.gz",
+      "sha256": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
+      "bytes": 68324942
     },
     "darwin-amd64": {
-      "filename": "go1.27.4.darwin-amd64.tar.gz",
-      "sha256": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43",
-      "bytes": 71756705
+      "filename": "go1.27.5.darwin-amd64.tar.gz",
+      "sha256": "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597",
+      "bytes": 71849432
     }
   },
   "iosCPU": {
@@ -41,6 +41,6 @@
       "SHA512",
       "SHA3"
     ],
-    "sourceCommit": "7b2881024c95a11ddb86663a616340aa3a88b67f"
+    "sourceCommit": "f5502b774a978526436e7e00b1ddcdd37467d183"
   }
 }

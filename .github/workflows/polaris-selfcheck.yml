@@ -76,7 +76,7 @@ defaults:
 
 env:
   SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
-  GO_VERSION: '1.27.4'
+  GO_VERSION: '1.27.5'
   GOTOOLCHAIN: local
   BASE_REF: ${{ inputs.base_ref || 'v1.15.0-beta.1' }}
   BASE_COMMIT: ${{ inputs.base_commit || 'f2f39e661e5cdc0afa08e5b5a35a2b8a0b736798' }}

@@ -51,7 +51,7 @@ jobs:
         persist-credentials: false
     - uses: actions/setup-go@v5
       with:
-        go-version: '1.27.4'
+        go-version: '1.27.5'
         cache: false
     - name: Build the publisher
       run: go build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
@@ -106,7 +106,7 @@ jobs:
         persist-credentials: false
     - uses: actions/setup-go@v5
       with:
-        go-version: '1.27.4'
+        go-version: '1.27.5'
         cache: false
     - name: Build the publisher
       run: go build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
