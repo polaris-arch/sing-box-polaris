@@ -99,17 +99,16 @@ func (e *Endpoint) RuntimeRestorePhysical(ctx context.Context) error {
 	active.logical = e
 	h.scope = scope
 	h.active.Store(active)
-	if err = active.RuntimeStagePhysical(ctx); err == nil {
-		err = e.RuntimeWaitHandoff(ctx)
-	}
-	if err != nil {
+	if err = active.RuntimeStagePhysical(ctx); err != nil {
 		return errors.Join(err, scope.Close())
 	}
+	// The restored client keeps reconnecting to a server that is down.
+	waitErr := e.RuntimeWaitHandoff(ctx)
 	publish, err := active.RuntimePreparePublication()
 	if err != nil {
-		return errors.Join(err, scope.Close())
+		return errors.Join(waitErr, err, scope.Close())
 	}
 	publish()
 	e.notifyStatusUpdated()
-	return nil
+	return waitErr
 }
