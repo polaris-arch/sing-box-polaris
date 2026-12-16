@@ -223,6 +223,13 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return conn, nil
 }
 
+// PacketConnBoundToDestination reports that ListenPacket refuses this target, or
+// picks its interface as DefaultDialer does with auto_detect_interface.
+func (h *Outbound) PacketConnBoundToDestination(destination M.Socksaddr) bool {
+	_, err := h.network.InterfaceFinder().ByAddr(destination.Addr)
+	return h.isMyLoopbackAddress(destination.Addr) || h.network.AutoDetectInterface() && (err == nil || N.IsVirtual(destination.Addr))
+}
+
 func (h *Outbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	if h.isMyLoopbackAddress(destination.Addr) {
 		return nil, netip.Addr{}, E.New("loopback connection to TUN range")

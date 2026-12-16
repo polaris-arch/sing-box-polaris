@@ -5,20 +5,28 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
+	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/canceler"
+	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/sing/service"
 )
 
 type runtimeSinglePacketReader struct {
@@ -273,11 +281,49 @@ func (c *relaySessionFixture) JoinSession(key any, _ []*N.PacketBuffer) (bool, b
 
 type destinationBoundOutbound struct{ referenceTestOutbound }
 
-func (*destinationBoundOutbound) PacketConnBoundToDestination() bool { return true }
+func (*destinationBoundOutbound) PacketConnBoundToDestination(M.Socksaddr) bool { return true }
+
+type detourTestOutbound struct{ referenceTestOutbound }
+
+func (*detourTestOutbound) Dependencies() []string { return []string{"hop"} }
+
+type detourTestGroup struct {
+	adapter.OutboundGroup
+	selected adapter.Outbound
+}
+
+func (*detourTestGroup) Tag() string                        { return "hop" }
+func (g *detourTestGroup) Selected(string) adapter.Outbound { return g.selected }
+
+type bindingTestNetwork struct {
+	adapter.NetworkManager
+	finder *control.DefaultInterfaceFinder
+}
+
+func (bindingTestNetwork) DefaultOptions() adapter.NetworkOptions     { return adapter.NetworkOptions{} }
+func (bindingTestNetwork) AutoDetectInterface() bool                  { return true }
+func (bindingTestNetwork) AutoDetectInterfaceFunc() control.Func      { return nil }
+func (bindingTestNetwork) AutoRedirectOutputMarkFunc() control.Func   { return nil }
+func (n bindingTestNetwork) InterfaceFinder() control.InterfaceFinder { return n.finder }
 
 func TestJoinRelaySessionRequiresOneRoute(t *testing.T) {
 	group, node := new(referenceTestOutbound), new(referenceTestOutbound)
 	address := func(value string) M.Socksaddr { return M.ParseSocksaddr(value) }
+	network := bindingTestNetwork{finder: control.NewDefaultInterfaceFinder()}
+	ctx := service.ContextWith[adapter.NetworkManager](t.Context(), network)
+	ctx = service.ContextWith[adapter.DNSTransportManager](ctx, new(referenceTestTransports))
+	local, err := direct.NewOutbound(ctx, nil, log.NewNOPFactory().Logger(), "direct", option.DirectOutboundOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A subnet that appears while targets share a socket applies to new ones.
+	lan := func(m *adapter.InboundContext) {
+		m.Destination = address("198.51.100.7:443")
+		network.finder.UpdateInterfaces([]control.Interface{{Name: "lan", Flags: net.FlagRunning, Addresses: []netip.Prefix{netip.MustParsePrefix("198.51.100.1/24")}}})
+	}
+	hop := &detourTestGroup{selected: node}
+	router := &Router{outbound: &referenceTestOutbounds{values: []adapter.Outbound{hop}}}
+	via := []adapter.Outbound{new(detourTestOutbound)}
 	for _, test := range []struct {
 		name   string
 		chain  []adapter.Outbound
@@ -289,6 +335,12 @@ func TestJoinRelaySessionRequiresOneRoute(t *testing.T) {
 		{"other outbound", []adapter.Outbound{node}, func(*adapter.InboundContext) {}, [2]bool{false, true}},
 		{"other selected node", []adapter.Outbound{group, new(referenceTestOutbound)}, func(*adapter.InboundContext) {}, [2]bool{false, true}},
 		{"one target per request", []adapter.Outbound{new(destinationBoundOutbound)}, func(*adapter.InboundContext) {}, [2]bool{}},
+		{"direct", []adapter.Outbound{local}, func(*adapter.InboundContext) {}, [2]bool{false, true}},
+		{"direct to loopback", []adapter.Outbound{local}, func(m *adapter.InboundContext) { m.Destination = address("127.0.0.1:443") }, [2]bool{}},
+		{"direct to multicast", []adapter.Outbound{local}, func(m *adapter.InboundContext) { m.Destination = address("224.0.0.251:443") }, [2]bool{}},
+		{"direct to a local subnet", []adapter.Outbound{local}, lan, [2]bool{}},
+		{"same detour", via, func(*adapter.InboundContext) {}, [2]bool{false, true}},
+		{"detour switching nodes", via, func(*adapter.InboundContext) { hop.selected = new(referenceTestOutbound) }, [2]bool{false, false}},
 		{"other family", nil, func(m *adapter.InboundContext) { m.Destination = address("[2001:db8::1]:9") }, [2]bool{false, true}},
 		{"other timeout", nil, func(m *adapter.InboundContext) { m.UDPTimeout = time.Second }, [2]bool{false, true}},
 		{"domain", nil, func(m *adapter.InboundContext) { m.Destination = address("target.test:9") }, [2]bool{}},
@@ -303,7 +355,8 @@ func TestJoinRelaySessionRequiresOneRoute(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			conn := &runtimePacketConn{PacketConn: &relaySessionFixture{keys: make(map[any]bool)}}
 			chain := []adapter.Outbound{group, node}
-			if joinRelaySession(conn, &adapter.InboundContext{Destination: address("192.0.2.1:3478")}, chain, nil) {
+			hop.selected = node
+			if joined, _ := router.joinRelaySession(conn, &adapter.InboundContext{Destination: address("192.0.2.1:3478")}, chain, nil); joined {
 				t.Fatal("first target joined")
 			}
 			if test.chain != nil {
@@ -314,16 +367,61 @@ func TestJoinRelaySessionRequiresOneRoute(t *testing.T) {
 				test.change(metadata)
 				// Only a target with its own session keeps a guessed idle timeout.
 				timeout := packetTimeout(metadata)
-				if test.want[1] && metadata.UDPTimeout == 0 {
-					timeout = -1
+				explicit := metadata.UDPTimeout != 0
+				joined, shareable := router.joinRelaySession(conn, metadata, chain, nil)
+				if joined != want || shareable != (test.want[1] || hop.selected != node) {
+					t.Fatalf("joined = %v, shareable = %v", joined, shareable)
 				}
-				if joinRelaySession(conn, metadata, chain, nil) != want {
-					t.Fatalf("joined = %v", !want)
+				if shareable && !explicit {
+					timeout = -1
 				}
 				if got := packetTimeout(metadata); got != timeout {
 					t.Fatalf("idle timeout %v, want %v", got, timeout)
 				}
 			}
 		})
+	}
+}
+
+type failingPacketConn struct {
+	N.PacketConn
+	err error
+}
+
+func (c *failingPacketConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	buffer.Release()
+	return c.err
+}
+
+func TestSharedPacketConnDropsOnlyTargetErrors(t *testing.T) {
+	for _, test := range []struct {
+		err                    error
+		direct, proxied, stuck bool // dropped, instead of closing the session
+	}{
+		{err: syscall.ENETUNREACH, direct: true},
+		{err: syscall.ECONNREFUSED, direct: true},
+		{err: syscall.Errno(10065), direct: true},
+		{err: syscall.EMSGSIZE, direct: true, proxied: true, stuck: true},
+		{err: syscall.EBADF},
+		{err: syscall.ENODEV},
+		{err: net.ErrClosed},
+	} {
+		// The kernel reports these wrapped by the net package.
+		upstream := &failingPacketConn{err: &net.OpError{Op: "write", Err: os.NewSyscallError("sendto", test.err)}}
+		write := func(conn *sharedPacketConn) bool {
+			return conn.WritePacket(buf.As([]byte{1}).ToOwned(), M.Socksaddr{}) == nil
+		}
+		shared := func(unconnected bool, since time.Time) *sharedPacketConn {
+			return &sharedPacketConn{PacketConn: upstream, ctx: t.Context(), logger: log.NewNOPFactory().Logger(), unconnected: unconnected, failingSince: since}
+		}
+		stuck := shared(true, time.Now().Add(-time.Minute))
+		if write(shared(true, time.Time{})) != test.direct || write(shared(false, time.Time{})) != test.proxied || write(stuck) != test.stuck {
+			t.Fatalf("%v closed or kept the wrong session", test.err)
+		}
+		// One delivered packet proves the socket works and starts over.
+		upstream.err = nil
+		if !write(stuck) || !stuck.failingSince.IsZero() {
+			t.Fatal("a delivered packet did not clear the failures")
+		}
 	}
 }

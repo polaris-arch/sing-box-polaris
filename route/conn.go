@@ -424,7 +424,12 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	if udpTimeout > 0 {
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
 	}
-	destination := bufio.NewPacketConn(remotePacketConn)
+	var destination N.PacketConn = bufio.NewPacketConn(remotePacketConn)
+	if shared, _ := ctx.Value(sharedSessionContextKey{}).(bool); shared {
+		_, isDirect := this.(dialer.DirectDialer)
+		_, isEndpoint := this.(adapter.Endpoint)
+		destination = &sharedPacketConn{PacketConn: destination, ctx: ctx, logger: m.logger, unconnected: isDirect || isEndpoint}
+	}
 	localAdmitted := flow.wrap(0, conn)
 	remoteAdmitted = flow.wrap(1, destination)
 	if !localAdmitted || !remoteAdmitted {
@@ -625,6 +630,47 @@ func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.P
 	}
 	common.Close(m.closer(ctx, source), m.closer(ctx, destination))
 }
+
+// targetErrors concern one target of an unconnected socket. Windows reports
+// WSAEACCES, EINVAL, EAFNOSUPPORT, EADDRNOTAVAIL, ENETUNREACH, ECONNREFUSED,
+// EHOSTDOWN and EHOSTUNREACH by number, which no other system uses.
+var targetErrors = []error{
+	syscall.EACCES, syscall.EPERM, syscall.EINVAL, syscall.EAFNOSUPPORT, syscall.EADDRNOTAVAIL, syscall.ENETUNREACH, syscall.ECONNREFUSED, syscall.EHOSTDOWN, syscall.EHOSTUNREACH,
+	syscall.Errno(10013), syscall.Errno(10022), syscall.Errno(10047), syscall.Errno(10049), syscall.Errno(10051), syscall.Errno(10061), syscall.Errno(10064), syscall.Errno(10065),
+}
+
+// sharedPacketConn drops a packet that only its own target cannot receive, so
+// that the other targets keep the socket. A session that could not send anything for
+// 30 seconds closes. Only the upload copy writes to it.
+type sharedPacketConn struct {
+	N.PacketConn
+	ctx          context.Context
+	logger       logger.ContextLogger
+	unconnected  bool
+	failingSince time.Time
+}
+
+func (c *sharedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	err := c.PacketConn.WritePacket(buffer, destination)
+	if err == nil {
+		c.failingSince = time.Time{}
+		return nil
+	}
+	if !E.IsMulti(err, syscall.EMSGSIZE, syscall.Errno(10040)) {
+		if c.failingSince.IsZero() {
+			c.failingSince = time.Now()
+		}
+		if !c.unconnected || !E.IsMulti(err, targetErrors...) || time.Since(c.failingSince) > 30*time.Second {
+			return err
+		}
+	}
+	c.logger.DebugContext(c.ctx, "dropped packet to ", destination, ": ", err)
+	return nil
+}
+
+// Reads may bypass this wrapper, writes may not.
+func (c *sharedPacketConn) Upstream() any           { return c.PacketConn }
+func (c *sharedPacketConn) ReaderReplaceable() bool { return true }
 
 // All physical closes, including the original returned to a TUN splice, share
 // one result and join the same call. OnceValue also replays a panic: a failed

@@ -3,6 +3,7 @@ package direct
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/sagernet/sing-tun/ping"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
 
@@ -137,5 +139,14 @@ func TestDirectClosedScopeOnLiveContextCannotPublishSealedPort(t *testing.T) {
 	value, err := NewOutbound(pingConstructorContext(ctx), nil, log.NewNOPFactory().Logger(), "closed-scope", option.DirectOutboundOptions{})
 	if !errors.Is(err, os.ErrClosed) || value != nil {
 		t.Fatalf("published outbound after immediate cleanup: %v, %v", value, err)
+	}
+}
+
+func TestPacketConnBoundToTUNRange(t *testing.T) {
+	value := newPingTestOutbound(t, t.Context())
+	value.myAddresses.Store([]netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")})
+	// Sharing a socket must not bypass the range check of ListenPacket.
+	if !value.PacketConnBoundToDestination(M.ParseSocksaddr("172.19.0.2:443")) || value.PacketConnBoundToDestination(M.ParseSocksaddr("192.0.2.1:443")) {
+		t.Fatal("wrong targets kept their own socket")
 	}
 }

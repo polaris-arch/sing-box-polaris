@@ -799,8 +799,13 @@ func TestRuntimeSOCKSTargetsShareOutboundSocket(t *testing.T) {
 				return netip.AddrPortFrom(source, binary.BigEndian.Uint16(packet[n-4:])), binary.BigEndian.Uint16(packet[n-2:])
 			}
 			// Send to all targets before reading, so that new ones arrive together.
+			// No system sends to port 0, which must not cost the others their socket.
 			ports := func(indexes ...int) []uint16 {
 				t.Helper()
+				unreachable := append([]byte{0, 0, 0, map[bool]byte{true: 1, false: 4}[ip.Is4()]}, ip.AsSlice()...)
+				if _, err := client.WriteToUDPAddrPort(append(unreachable, 0, 0, 'x'), response.Bind.AddrPort()); err != nil {
+					t.Fatal(err)
+				}
 				for _, index := range indexes {
 					header := append([]byte{0, 0, 0, map[bool]byte{true: 1, false: 4}[ip.Is4()]}, ip.AsSlice()...)
 					packet := append(binary.BigEndian.AppendUint16(header, targets[index]), "query"...)

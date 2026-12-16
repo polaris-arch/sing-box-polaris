@@ -142,7 +142,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 }
 
 // PacketConnBoundToDestination reports that plain UDP requests carry one target.
-func (h *Outbound) PacketConnBoundToDestination() bool {
+func (h *Outbound) PacketConnBoundToDestination(M.Socksaddr) bool {
 	return h.multiplexDialer == nil && !h.packetAddr && !h.xudp
 }
 

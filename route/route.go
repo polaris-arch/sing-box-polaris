@@ -471,7 +471,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
 	}
-	if joinRelaySession(conn, &metadata, chain, packetBuffers) {
+	joined, shareable := r.joinRelaySession(conn, &metadata, chain, packetBuffers)
+	if joined {
 		r.logger.DebugContext(ctx, "joined the association's session on outbound/", selectedOutbound.Type(), "[", selectedOutbound.Tag(), "]")
 		_ = conn.Close()
 		if onClose != nil {
@@ -495,6 +496,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
+	ctx = context.WithValue(ctx, sharedSessionContextKey{}, shareable)
 	onClose, attached := registerInterrupt(chain, N.NetworkUDP, conn, onClose, net.ErrClosed)
 	if !attached {
 		return nil
@@ -508,32 +510,50 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	return nil
 }
 
+type sharedSessionContextKey struct{}
+
 type relaySessionKey struct {
-	outbound, selected adapter.Outbound
-	isIPv6             bool
-	timeout            time.Duration
+	outbound adapter.Outbound
+	path     any // links the selected node to those now selected for its detour
+	isIPv6   bool
+	timeout  time.Duration
 }
 
 // joinRelaySession lets the targets of a SOCKS association on one outbound share
 // its socket, unless they need their own address mapping or dial options.
-func joinRelaySession(conn N.PacketConn, metadata *adapter.InboundContext, chain []adapter.Outbound, packets []*N.PacketBuffer) bool {
+func (r *Router) joinRelaySession(conn N.PacketConn, metadata *adapter.InboundContext, chain []adapter.Outbound, packets []*N.PacketBuffer) (joined, shareable bool) {
 	session, ok := relaySession(conn).(interface {
 		JoinSession(key any, packets []*N.PacketBuffer) (joined, shareable bool)
 	})
 	if !ok || !metadata.Destination.IsIP() || metadata.FakeIP || metadata.RouteOriginalDestination.IsValid() ||
 		len(metadata.DestinationAddresses) > 0 || metadata.UDPConnect || metadata.NetworkStrategy != nil {
-		return false
+		return false, false
 	}
 	selected := chain[len(chain)-1]
-	if bound, ok := selected.(interface{ PacketConnBoundToDestination() bool }); ok && bound.PacketConnBoundToDestination() {
-		return false
+	if bound, ok := selected.(interface{ PacketConnBoundToDestination(M.Socksaddr) bool }); ok && bound.PacketConnBoundToDestination(metadata.Destination) {
+		return false, false
 	}
-	joined, shareable := session.JoinSession(relaySessionKey{chain[0], selected, metadata.Destination.IsIPv6(), metadata.UDPTimeout}, packets)
+	var path any
+	for pending := []adapter.Outbound{selected}; len(pending) > 0; pending = pending[1:] {
+		if pending[0] == nil {
+			continue
+		}
+		path = [2]any{pending[0], path}
+		if group, isGroup := pending[0].(adapter.OutboundGroup); isGroup {
+			pending = append(pending, group.Selected(N.NetworkTCP), group.Selected(N.NetworkUDP))
+			continue
+		}
+		for _, tag := range pending[0].Dependencies() {
+			detour, _ := r.outbound.Outbound(tag)
+			pending = append(pending, detour)
+		}
+	}
+	joined, shareable = session.JoinSession(relaySessionKey{chain[0], path, metadata.Destination.IsIPv6(), metadata.UDPTimeout}, packets)
 	if shareable && metadata.UDPTimeout == 0 {
 		// The association's idle timeout applies, not a guess from one target.
 		metadata.UDPTimeout = -1
 	}
-	return joined
+	return
 }
 
 func relaySession(conn N.PacketConn) N.PacketConn {
