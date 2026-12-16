@@ -199,9 +199,14 @@ func TestEnableGSOWithoutVNETHDR(t *testing.T) {
 		request.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
 		return unix.IoctlIfreq(descriptor, unix.TUNSETIFF, request)
 	})
-	defer unix.Close(descriptor)
-	err := (&NativeTun{tunFd: descriptor, options: Options{Name: "tun0", FileDescriptor: descriptor}}).enableGSO()
-	if err == nil || err.Error() != "enable offload: IFF_VNET_HDR not enabled" {
-		t.Fatalf("missing IFF_VNET_HDR not reported: %v", err)
+	tunInterface, err := New(Options{Name: "tun0", FileDescriptor: descriptor})
+	if err != nil {
+		unix.Close(descriptor)
+		t.Fatal(err)
+	}
+	nativeTun := tunInterface.(*NativeTun)
+	defer nativeTun.tunFile.Close()
+	if nativeTun.vnetHdr {
+		t.Fatal("GSO enabled on a descriptor without IFF_VNET_HDR")
 	}
 }
