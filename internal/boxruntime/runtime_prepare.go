@@ -97,10 +97,6 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	if err := s.validateRuntimeSourcePreparation(request, identity, options); err != nil {
 		return nil, err
 	}
-	canonical, marshalErr := json.MarshalContext(c.ctx, options)
-	if marshalErr != nil {
-		return nil, marshalErr
-	}
 	prepared = &preparedRuntimeGraph{platformRequest: request, options: options, initial: identity.Revision == 1, clientImpactPolicy: runtimeClientImpactPolicyFromContext(request)}
 	// Give panic recovery and constructor rollback custody before any preparation callback.
 	c.access.Lock()
@@ -118,10 +114,6 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		// level-only publication contract; policy capability is not authority.
 		prepared.logPublication, err = log.PrepareRuntimeLevel(s.logFactory, logLevel)
 	}
-	if err != nil {
-		return prepared, err
-	}
-	prepared.tunDependencies, err = runtimeTunDependencySignatures(c.ctx, options)
 	if err != nil {
 		return prepared, err
 	}
@@ -145,6 +137,11 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	if err != nil {
 		return prepared, err
 	}
+	unbound, err := runtimegraph.DependencyCohorts(nodes)
+	if err != nil {
+		return prepared, err
+	}
+	prepared.tunDependencies = runtimeTunSignaturesFromCohorts(unbound, configs)
 	runtimeBindRootFingerprints(nodes, configs, prepared.rootDigest)
 	runtimeBindSelectorIntentFingerprints(nodes, intents)
 	for _, intent := range intents {
@@ -334,6 +331,10 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		// Only Tailscale physical-child registration consumes the whole graph.
 		// Other components must not each retain a private full-config copy.
 		if config.endpoint != nil && config.endpoint.Type == C.TypeTailscale {
+			canonical, err := json.MarshalContext(c.ctx, options)
+			if err != nil {
+				return nil, err
+			}
 			ctx = adapter.ContextWithRuntimeTailscaleConfiguration(ctx, canonical)
 			if prepared.initial {
 				ctx = adapter.ContextWithRuntimeTailscaleStartupChild(ctx)
