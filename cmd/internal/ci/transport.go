@@ -81,8 +81,7 @@ func githubAttempt(parent context.Context, method, path string, payload []byte, 
 			return parent.Err()
 		}
 		// A redirect target carries a signed query; keep it out of public logs.
-		var target *url.Error
-		if errors.As(err, &target) {
+		if target, ok := errors.AsType[*url.Error](err); ok {
 			err = target.Err
 		}
 		return &readFailure{Kind: err.Error(), Status: result.Status, Retryable: true}

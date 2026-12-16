@@ -397,8 +397,7 @@ func runtimeDownloadSource(ctx context.Context, address string, transport http.R
 			cleanup = runtimeCleanupResult(response.Body.Close())
 		}
 		// The URL can contain a token.
-		var urlError *url.Error
-		if errors.As(err, &urlError) {
+		if urlError, ok := errors.AsType[*url.Error](err); ok {
 			err = urlError.Err
 		}
 		return nil, errors.Join(E.Cause(err, "remote source request failed"), cleanup)

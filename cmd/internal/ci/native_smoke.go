@@ -253,7 +253,7 @@ func observeNativeSmokeRuntime(ctx context.Context, root, core, version string, 
 		return err
 	}
 	if code == nil || *code != 0 {
-		return fmt.Errorf("Cronet native smoke failed: %s", strings.TrimSpace(stderr))
+		return fmt.Errorf("native Cronet smoke failed: %s", strings.TrimSpace(stderr))
 	}
 	var observed map[string]any
 	if err := decodeNativeJSON(strings.NewReader(stdout), &observed); err != nil {
@@ -263,7 +263,7 @@ func observeNativeSmokeRuntime(ctx context.Context, root, core, version string, 
 		"os": goos, "arch": goarch, "go": row["goVersion"], "linkage": row["variant"].(map[string]any)["linkage"],
 		"gvisorCompiled": true, "version": version,
 	}) || sidecar != nil && observed["sha256"] != sidecar["sha256"] {
-		return fmt.Errorf("Cronet native smoke differs from producer row")
+		return fmt.Errorf("native Cronet smoke differs from producer row")
 	}
 	row["finalPackageCronetSmoke"] = map[string]any{"status": "passed", "coreSha256": row["core"].(map[string]any)["sha256"]}
 	return nil
