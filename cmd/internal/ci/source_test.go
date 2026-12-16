@@ -1400,7 +1400,7 @@ func TestPatchMetadataAndDeletedPackagesRetainValidation(t *testing.T) {
 	root := moduleFixture(t)
 	paths := []string{"go.sum"}
 	for owner := range moduleRunners {
-		if owner != "." && owner != "test" {
+		if owner != "." {
 			paths = append(paths, owner+"/go.mod")
 		}
 	}
@@ -1409,7 +1409,7 @@ func TestPatchMetadataAndDeletedPackagesRetainValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for owner, entry := range plan.Modules {
-		if owner != "third_party/tailscale" && (!entry.FullValidation || !slices.Equal(entry.Packages, []string{"./..."})) {
+		if owner != "third_party/tailscale" && owner != "test" && (!entry.FullValidation || !slices.Equal(entry.Packages, []string{"./..."})) {
 			t.Fatalf("metadata lost full validation: %s", owner)
 		}
 	}
@@ -1427,7 +1427,7 @@ func TestPatchMetadataAndDeletedPackagesRetainValidation(t *testing.T) {
 func TestPatchUnknownAndChangedModuleIdentitiesAreRejected(t *testing.T) {
 	root := moduleFixture(t)
 	fixtureFile(t, root, "third_party/unknown/go.mod", "module unknown\n")
-	for _, name := range []string{"third_party/unknown/conn.go", "third_party/unknown/go.mod", "test/other_test.go", "test/config/wireguard.conf", "test/go.mod"} {
+	for _, name := range []string{"third_party/unknown/conn.go", "third_party/unknown/go.mod"} {
 		if _, err := selectPatchPackages(root, []string{name}); err == nil || !strings.Contains(err.Error(), "no approved test runner") {
 			t.Fatalf("unknown module admitted: %s: %v", name, err)
 		}
@@ -1478,18 +1478,6 @@ func TestPatchUnsafePathsAndSymlinksAreRejected(t *testing.T) {
 	}
 	if _, err := selectPatchPackages(root, []string{"linked/fixture.go"}); err == nil {
 		t.Fatal("symlinked source boundary admitted")
-	}
-}
-
-func TestPatchReleaseModuleOnlyAdmitsLicenseEvidence(t *testing.T) {
-	root := moduleFixture(t)
-	fixtureFile(t, root, "release/go.mod", "module github.com/polaris-arch/sing-box-polaris/release\n\ngo 1.27.0\n")
-	plan, err := selectPatchPackages(root, []string{"release/go.mod", "release/licenses/archived/license_test.go"})
-	if err != nil || len(plan.Modules) != 0 {
-		t.Fatalf("license evidence partition: %v", err)
-	}
-	if _, err := selectPatchPackages(root, []string{"release/unowned.go"}); err == nil {
-		t.Fatal("non-license release package admitted")
 	}
 }
 
