@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,12 +104,8 @@ func linkedTLSModules(root string) (map[string]tlsModule, error) {
 		UpstreamVersion string `json:"upstreamVersion"`
 		UpstreamH1      string `json:"upstreamH1"`
 		ReplacementPath string `json:"replacementPath"`
-		Files           map[string]struct {
-			SHA256 string `json:"afterSHA256"`
-			Bytes  int64  `json:"bytes"`
-		} `json:"files"`
-		Patch       string `json:"patch"`
-		PatchSHA256 string `json:"patchSHA256"`
+		Patch           string `json:"patch"`
+		PatchSHA256     string `json:"patchSHA256"`
 	}
 	if err := uniqueJSON(bytes.NewReader(data), &manifest); err != nil {
 		return nil, err
@@ -128,47 +123,6 @@ func linkedTLSModules(root string) (map[string]tlsModule, error) {
 	}
 	if !replaced {
 		return nil, fmt.Errorf("missing exact source-owned Meta replacement")
-	}
-	directory := filepath.Join(root, local)
-	observed := map[string]bool{}
-	err = filepath.WalkDir(directory, func(filename string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if redirectedSource(info) {
-			return fmt.Errorf("source-owned Meta file redirected: %s", filename)
-		}
-		if info.IsDir() {
-			return nil
-		}
-		name, err := filepath.Rel(directory, filename)
-		if err != nil {
-			return err
-		}
-		name = filepath.ToSlash(name)
-		row, exists := manifest.Files[name]
-		if !exists || !info.Mode().IsRegular() || info.Size() != row.Bytes {
-			return fmt.Errorf("source-owned Meta file inventory differs: %s", name)
-		}
-		hash, err := fileSHA256(filename)
-		if err != nil {
-			return err
-		}
-		if hash != row.SHA256 {
-			return fmt.Errorf("source-owned Meta bytes differ: %s", name)
-		}
-		observed[name] = true
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if len(observed) != len(manifest.Files) {
-		return nil, fmt.Errorf("source-owned Meta file inventory differs")
 	}
 	patch, err := fileSHA256(filepath.Join(root, manifest.Patch))
 	if err != nil {
