@@ -743,48 +743,6 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	assertReadback(t, "cancelled", string(read("calls")[start:]), "finalization-readback")
 }
 
-func TestPublisherScratchAdmissionPrecedesDownloadAndKeepsExistingEvidence(t *testing.T) {
-	root := t.TempDir()
-	storage := &publisherStorage{root: root, limit: 1, state: map[string]any{}}
-	if err := storage.temporary(2, "bounded ZIP", func(*os.File) error {
-		t.Fatal("opened a ZIP before reserving the complete compressed size")
-		return nil
-	}); err == nil {
-		t.Fatal("oversized allocation admitted")
-	}
-	filename := filepath.Join(root, fixtureFile(t, root, "audit", "existing"))
-	if err := storage.retained(filename, 1, "audit copy", func(io.Writer) error {
-		t.Fatal("overwrote existing evidence")
-		return nil
-	}); !os.IsExist(err) {
-		t.Fatalf("exclusive destination failure differs: %v", err)
-	}
-	data, err := os.ReadFile(filename)
-	if err != nil || string(data) != "existing" || storage.live != 0 {
-		t.Fatalf("existing evidence or accounting changed: %q (%d) %v", data, storage.live, err)
-	}
-	const note = "partial retained file cleanup also failed"
-	primary := errors.New("injected partial write")
-	partial := filepath.Join(root, "partial")
-	err = storage.retained(partial, 1, "failed audit copy", func(file io.Writer) error {
-		if _, err := io.WriteString(file, "x"); err != nil {
-			return err
-		}
-		return primary
-	})
-	if !errors.Is(err, primary) || storage.live != 0 {
-		t.Fatalf("partial write error or accounting changed: %v (%d)", err, storage.live)
-	}
-	if _, err := os.Stat(partial); !os.IsNotExist(err) {
-		t.Fatalf("partial destination survived cleanup: %v", err)
-	}
-	var annotated *publisherCleanupError
-	err = publisherCleanup(primary, os.ErrPermission, note)
-	if !errors.Is(err, primary) || !errors.As(err, &annotated) || !strings.HasPrefix(annotated.note, note) {
-		t.Fatalf("cleanup failure replaced the primary failure or lost its note: %v", err)
-	}
-}
-
 func TestReviewedPublisherFileRequiresExplicitSizeAndName(t *testing.T) {
 	for _, document := range []string{`{"bytes":0}`, `{"releaseName":null}`} {
 		var file publisherFile

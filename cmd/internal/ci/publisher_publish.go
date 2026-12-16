@@ -97,7 +97,7 @@ func (p *publisher) assemble(actual, review *publisherInventory) (*publisherRece
 				return nil, fmt.Errorf("publication disposition differs from source-owned mapping: %s", relative)
 			}
 			if artifactName == publisherIndexArtifact {
-				if err := p.storage.copy(p.retainedNative(relative), filepath.Join(p.audit, path.Base(relative))); err != nil {
+				if err := publisherCopy(p.retainedNative(relative), filepath.Join(p.audit, path.Base(relative))); err != nil {
 					return nil, err
 				}
 			}
@@ -119,7 +119,7 @@ func (p *publisher) assemble(actual, review *publisherInventory) (*publisherRece
 	if len(receipt.Assets) == 0 {
 		return nil, fmt.Errorf("empty release")
 	}
-	if err := p.storage.writeJSON(filepath.Join(p.audit, p.receiptFile), receipt); err != nil {
+	if err := publisherSaveJSON(filepath.Join(p.audit, p.receiptFile), receipt); err != nil {
 		return nil, err
 	}
 	return receipt, nil
@@ -341,7 +341,7 @@ func (p *publisher) uploadAssets(actual *publisherInventory, send func(string, s
 					}
 					continue
 				}
-				if err := p.storage.temporary(int64(member.UncompressedSize64), "upload "+*file.ReleaseName, func(staged *os.File) error {
+				if err := p.storage.temporary(func(staged *os.File) error {
 					if err := measure(staged); err != nil {
 						return err
 					}
@@ -375,28 +375,15 @@ func (p *publisher) publish(actual *publisherInventory, receipt *publisherReceip
 		return err
 	}
 	expected := make(map[string]publisherAsset, len(receipt.Assets))
-	var stagingPeak int64
 	for _, asset := range receipt.Assets {
 		if asset.ReleaseName == nil || expected[*asset.ReleaseName].ReleaseName != nil {
 			return fmt.Errorf("empty or duplicate public receipt")
 		}
 		expected[*asset.ReleaseName] = asset
-		if asset.Artifact == publisherIndexArtifact {
-			continue // Already retained and accounted for.
-		}
-		archiveSize := actual.Runs["all"].Artifacts[asset.Artifact].ArchiveBytes
-		if asset.Bytes > p.storage.limit-archiveSize {
-			return fmt.Errorf("scratch budget exceeded: maximum single ZIP plus public member before draft creation")
-		}
-		stagingPeak = max(stagingPeak, archiveSize+asset.Bytes)
 	}
 	if len(expected) == 0 {
 		return fmt.Errorf("empty public receipt")
 	}
-	if err := p.storage.admit(stagingPeak, "maximum single ZIP plus public member before draft creation"); err != nil {
-		return err
-	}
-	p.storage.live -= stagingPeak
 	notes := "GitHub-only unsigned native core prerelease from " + p.source + ".\n\n" +
 		"sing-box-polaris is a derivative of the fixed SagerNet upstream, not an official SagerNet release. Original authors and license texts are retained. The validated native asset index is attached to this release. The producer inventory, corresponding source bundle and publication mapping remain in the publisher Actions audit artifact.\n\n" +
 		"Audit: https://github.com/" + repository + "/actions/runs/" + os.Getenv("GITHUB_RUN_ID")

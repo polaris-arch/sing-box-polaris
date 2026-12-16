@@ -264,7 +264,7 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, produc
 				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 					return err
 				}
-				if err := p.storage.retained(target, int64(member.UncompressedSize64), "retained "+relative, measure); err != nil {
+				if err := publisherCreate(target, measure); err != nil {
 					return err
 				}
 			} else if err := measure(nil); err != nil {
@@ -505,7 +505,7 @@ func (p *publisher) copyNativeAudit() error {
 	}
 	for _, file := range files {
 		if !file.IsDir() {
-			if err := p.storage.copy(p.retainedNative(file.Name()), filepath.Join(p.audit, file.Name())); err != nil {
+			if err := publisherCopy(p.retainedNative(file.Name()), filepath.Join(p.audit, file.Name())); err != nil {
 				return err
 			}
 		}

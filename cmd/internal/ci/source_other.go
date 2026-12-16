@@ -28,11 +28,3 @@ func terminateSourceProcess(command *exec.Cmd, force bool) error {
 	}
 	return err
 }
-
-func sourceDiskFree(directory string) (uint64, error) {
-	var status syscall.Statfs_t
-	if err := syscall.Statfs(directory, &status); err != nil {
-		return 0, err
-	}
-	return uint64(status.Bavail) * uint64(status.Bsize), nil
-}

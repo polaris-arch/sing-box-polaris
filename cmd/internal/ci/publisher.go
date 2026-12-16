@@ -216,9 +216,6 @@ func (p *publisher) execute() error {
 	}
 	return withPublisherStorage(p.audit, func(storage *publisherStorage) error {
 		p.storage = storage
-		if err := storage.admit(16<<10, "bounded storage diagnostic"); err != nil {
-			return err
-		}
 		storage.record(map[string]any{"phase": "inventory"})
 		tree, err := git(p.sourceRoot, "rev-parse", "HEAD^{tree}")
 		if err != nil {
@@ -262,7 +259,7 @@ func (p *publisher) execute() error {
 			if err := p.copyNativeAudit(); err != nil {
 				return err
 			}
-			if err := storage.writeJSON(p.output, actual); err != nil {
+			if err := publisherSaveJSON(p.output, actual); err != nil {
 				return err
 			}
 			digest, err := fileSHA256(p.output)

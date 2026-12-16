@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 func redirectedSource(info os.FileInfo) bool {
@@ -27,14 +25,4 @@ func terminateSourceProcess(command *exec.Cmd, _ bool) error {
 	stop := exec.CommandContext(ctx, "taskkill", "/PID", strconv.Itoa(command.Process.Pid), "/T", "/F")
 	stop.Stdout, stop.Stderr = io.Discard, io.Discard
 	return stop.Run()
-}
-
-func sourceDiskFree(directory string) (uint64, error) {
-	path, err := windows.UTF16PtrFromString(directory)
-	if err != nil {
-		return 0, err
-	}
-	var available uint64
-	err = windows.GetDiskFreeSpaceEx(path, &available, nil, nil)
-	return available, err
 }
