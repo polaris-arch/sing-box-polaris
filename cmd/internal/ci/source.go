@@ -1,14 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha1"
 	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -18,19 +15,6 @@ import (
 )
 
 var sourceCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
-
-type indexEntry struct {
-	Mode string `json:"mode"`
-	Blob string `json:"gitBlob"`
-}
-
-func gitObjectHash(kind string, data []byte) string {
-	// Git blob/tree identities use this repository's SHA-1 object format.
-	hash := sha1.New()
-	fmt.Fprintf(hash, "%s %d\x00", kind, len(data))
-	hash.Write(data)
-	return fmt.Sprintf("%x", hash.Sum(nil))
-}
 
 func sha256Hex(data []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
@@ -70,60 +54,6 @@ func sourceGoEnvironment(parent context.Context, root string, env []string, keys
 func checkedRelative(name string) bool {
 	return name != "" && utf8.ValidString(name) && !path.IsAbs(name) && path.Clean(name) == name &&
 		name != ".." && !strings.HasPrefix(name, "../") && !strings.ContainsAny(name, "\\\x00\r\n")
-}
-
-func trackedIndex(root string) (map[string]indexEntry, error) {
-	read := func(args ...string) ([]byte, error) {
-		command := exec.Command("git", args...)
-		command.Dir = root
-		var output, diagnostics bytes.Buffer
-		command.Stdout, command.Stderr = &output, &diagnostics
-		if err := command.Run(); err != nil || diagnostics.Len() != 0 {
-			return nil, fmt.Errorf("cannot establish tracked source index: %v", err)
-		}
-		return output.Bytes(), nil
-	}
-	top, err := read("rev-parse", "--show-toplevel")
-	if err != nil {
-		return nil, err
-	}
-	actual, err := filepath.EvalSymlinks(strings.TrimSuffix(string(top), "\n"))
-	if err != nil {
-		return nil, err
-	}
-	expected, err := filepath.EvalSymlinks(root)
-	if err != nil || actual != expected {
-		return nil, fmt.Errorf("tracked source root differs")
-	}
-	data, err := read("ls-files", "--stage", "-z")
-	if err != nil || !bytes.HasSuffix(data, []byte{0}) {
-		return nil, fmt.Errorf("cannot establish tracked source index: %v", err)
-	}
-	entries := map[string]indexEntry{}
-	for _, record := range bytes.Split(data, []byte{0}) {
-		if len(record) == 0 {
-			continue
-		}
-		header, filename, found := bytes.Cut(record, []byte{'\t'})
-		fields := strings.Split(string(header), " ")
-		name := string(filename)
-		if !found || len(fields) != 3 || !checkedRelative(name) || fields[2] != "0" || !sourceCommit.MatchString(fields[1]) {
-			return nil, fmt.Errorf("invalid tracked index record")
-		}
-		switch fields[0] {
-		case "100644", "100755", "120000", "160000":
-		default:
-			return nil, fmt.Errorf("invalid tracked index mode: %s", name)
-		}
-		if _, found := entries[name]; found {
-			return nil, fmt.Errorf("conflicting tracked index path: %s", name)
-		}
-		entries[name] = indexEntry{fields[0], fields[1]}
-	}
-	if _, found := entries["go.mod"]; !found {
-		return nil, fmt.Errorf("missing tracked root module")
-	}
-	return entries, nil
 }
 
 func regularSource(root, name string) (string, error) {

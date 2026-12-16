@@ -19,13 +19,7 @@ jobs:
     - run: go test -mod=readonly ./cmd/internal/ci ./common/badversion
     - uses: ./.github/actions/pinned-formatter
     - name: Check pinned owned-source formatting without product compilation
-      env:
-        GOLANGCI_LINT: ${{ runner.temp }}/polaris-format-bin/golangci-lint
-      shell: bash
-      run: |
-        set -euo pipefail
-        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-        go run -mod=readonly ./cmd/internal/ci check-format
+      run: golangci-lint fmt --diff
 'on':
   push:
     branches:

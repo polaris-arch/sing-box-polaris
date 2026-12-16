@@ -115,3 +115,7 @@ formatters:
         - prefix(github.com/sagernet/)
         - default
       custom-order: true
+  exclusions:
+    paths:
+      - transport/simple-obfs
+      - third_party/

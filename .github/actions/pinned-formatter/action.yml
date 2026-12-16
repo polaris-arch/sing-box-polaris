@@ -19,3 +19,4 @@ runs:
         fi
         printf '%s  %s\n' 9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea "$archive" | sha256sum -c -
         tar -xzf "$archive" --strip-components=1 -C "$RUNNER_TEMP/polaris-format-bin" golangci-lint-2.15.0-linux-amd64/golangci-lint
+        echo "$RUNNER_TEMP/polaris-format-bin" >> "$GITHUB_PATH"

@@ -35,8 +35,6 @@ func run(args []string) error {
 		return patchPackages(args[1:])
 	case "patch-ios-go":
 		return patchIOSGo(args[1:])
-	case "check-format":
-		return checkFormat(args[1:])
 	case "record-candidate":
 		return recordCandidate(args[1:])
 	case "publish-github":

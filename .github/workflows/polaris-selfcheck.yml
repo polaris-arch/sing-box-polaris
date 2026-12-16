@@ -127,12 +127,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/pinned-formatter
       - name: Check owned remediation formatting before platform builds
-        env:
-          GOLANGCI_LINT: ${{ runner.temp }}/polaris-format-bin/golangci-lint
         working-directory: .polaris-format-source
         run: |
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
-          "$RUNNER_TEMP/polaris-ci" check-format
+          golangci-lint fmt --diff
   linux:
     needs: format
     timeout-minutes: 90
