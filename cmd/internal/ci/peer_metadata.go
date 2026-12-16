@@ -289,28 +289,20 @@ func readPeerAdmission(context map[string]any, get func(string, string) (map[str
 	if err != nil {
 		return nil, err
 	}
-	seen := map[int64]bool{}
 	var selected map[string]any
 	var newest string
-	var total int64
 	for page := 1; page <= 4; page++ {
 		result, err := get(fmt.Sprintf("/artifacts?per_page=100&page=%d", page), "artifact_inventory")
 		if err != nil {
 			return nil, err
 		}
-		count, valid := peerInteger(result["total_count"])
+		// Sibling jobs upload meanwhile, so total_count may not match the listing.
 		artifacts, list := result["artifacts"].([]any)
-		if !valid || count < 0 || count > 400 || !list || len(artifacts) > 100 || page > 1 && count != total {
-			return nil, fmt.Errorf("metadata artifact inventory shape or total differs")
+		if !list {
+			return nil, fmt.Errorf("metadata artifact inventory shape differs")
 		}
-		total = count
 		for _, entry := range artifacts {
 			item, _ := entry.(map[string]any)
-			id, valid := peerInteger(item["id"])
-			if !valid || seen[id] {
-				return nil, fmt.Errorf("metadata artifact inventory duplicate or invalid")
-			}
-			seen[id] = true
 			// The run-level listing also includes artifacts from earlier attempts.
 			if created, _ := item["created_at"].(string); item["name"] == peerArtifactName && item["expired"] != true && created > newest {
 				selected, newest = item, created
@@ -320,8 +312,8 @@ func readPeerAdmission(context map[string]any, get func(string, string) (map[str
 			break
 		}
 	}
-	if int64(len(seen)) != total || selected == nil {
-		return nil, fmt.Errorf("metadata artifact inventory incomplete or Linux artifact unavailable")
+	if selected == nil {
+		return nil, fmt.Errorf("no unexpired Linux artifact in this run")
 	}
 	artifact, err := peerArtifactBinding(selected, context, now())
 	if err != nil {

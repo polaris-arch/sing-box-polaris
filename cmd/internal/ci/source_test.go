@@ -497,7 +497,7 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 	older, expired := maps.Clone(item), maps.Clone(item)
 	older["id"], older["created_at"] = 30, now.Add(-2*time.Hour).Format(time.RFC3339)
 	expired["id"], expired["created_at"], expired["expired"] = 32, now.Add(-time.Second).Format(time.RFC3339), true
-	fixtureReply("POLARIS_CI_TEST_PEER_ARTIFACTS", map[string]any{"total_count": 3, "artifacts": []any{expired, item, older}})
+	fixtureReply("POLARIS_CI_TEST_PEER_ARTIFACTS", map[string]any{"total_count": 5, "artifacts": []any{expired, item, older}})
 	out := t.TempDir()
 	admission := filepath.Join(out, "admission.json")
 	failure := filepath.Join(out, "failure.json")
@@ -555,8 +555,7 @@ func TestPeerAdmissionBindsActualCheckoutAndArtifact(t *testing.T) {
 	}{
 		{"other-run", foreign("id", 124)},
 		{"other-commit", foreign("head_sha", strings.Repeat("f", 40))},
-		{"duplicate", map[string]any{"total_count": 2, "artifacts": []any{item, item}}},
-		{"incomplete", map[string]any{"total_count": 2, "artifacts": []any{item}}},
+		{"unavailable", map[string]any{"total_count": 1, "artifacts": []any{expired}}},
 	} {
 		t.Run(item.name, func(t *testing.T) {
 			fixtureReply("POLARIS_CI_TEST_PEER_ARTIFACTS", item.response)
