@@ -16,7 +16,7 @@ type Version struct {
 	Commit               string
 	PreReleaseIdentifier string
 	PreReleaseVersion    int
-	// Preserve canonical Polaris series and patch numbers without machine integer limits.
+	// Preserve the canonical Polaris number and suffix without machine integer limits.
 	preReleaseVersionString string
 }
 
@@ -129,7 +129,8 @@ func IsValid(versionName string) bool {
 }
 
 // IsCanonicalPolaris accepts the raw release identity used by producers and
-// consumers, including arbitrarily large series/patch numbers.
+// consumers: {alpha,beta,rc}.N for a release, with .dev.X for the development
+// and candidate builds that follow it. Earlier tags use .M instead of .dev.X.
 func IsCanonicalPolaris(versionName string) bool {
 	if !IsValid(versionName) {
 		return false
@@ -139,15 +140,20 @@ func IsCanonicalPolaris(versionName string) bool {
 		return false
 	}
 	parts := strings.Split(prerelease, ".")
-	if len(parts) < 2 || len(parts) > 3 || parts[0] != "alpha" && parts[0] != "beta" && parts[0] != "rc" {
-		return false
+	return (parts[0] == "alpha" || parts[0] == "beta" || parts[0] == "rc") && isCanonicalPolarisNumber(parts[1:])
+}
+
+// isCanonicalPolarisNumber accepts N, N.M and N.dev.X.
+func isCanonicalPolarisNumber(parts []string) bool {
+	switch len(parts) {
+	case 1:
+		return isCanonicalNumber(parts[0])
+	case 2:
+		return isCanonicalNumber(parts[0]) && isCanonicalNumber(parts[1])
+	case 3:
+		return isCanonicalNumber(parts[0]) && parts[1] == "dev" && isCanonicalNumber(parts[2])
 	}
-	for _, part := range parts[1:] {
-		if !isCanonicalNumber(part) {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 func Parse(versionName string) (version Version) {
@@ -166,9 +172,8 @@ func Parse(versionName string) (version Version) {
 			if len(identifierParts) >= 2 {
 				version.PreReleaseVersion, _ = strconv.Atoi(identifierParts[1])
 			}
-			if (len(identifierParts) == 2 || len(identifierParts) == 3) &&
-				(identifierParts[0] == "polaris-alpha" || identifierParts[0] == "polaris-beta" || identifierParts[0] == "polaris-rc") &&
-				isCanonicalNumber(identifierParts[1]) && (len(identifierParts) == 2 || isCanonicalNumber(identifierParts[2])) {
+			if (identifierParts[0] == "polaris-alpha" || identifierParts[0] == "polaris-beta" || identifierParts[0] == "polaris-rc") &&
+				isCanonicalPolarisNumber(identifierParts[1:]) {
 				version.preReleaseVersionString = strings.Join(identifierParts[1:], ".")
 			}
 		} else {

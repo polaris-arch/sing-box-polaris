@@ -25,7 +25,7 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for _, version := range []string{"1.15.0-polaris-alpha.12.1", "1.15.0-polaris-alpha.12.2", "1.15.0-polaris-alpha.13", "1.15.0-polaris-alpha.99999999999999999999", "1.15.0-alpha.12"} {
+	for _, version := range []string{"1.15.0-polaris-alpha.12.1", "1.15.0-polaris-alpha.12.2", "1.15.0-polaris-alpha.13", "1.15.0-polaris-beta.1.dev.1", "1.15.0-polaris-alpha.99999999999999999999", "1.15.0-alpha.12"} {
 		for _, exact := range []bool{true, false} {
 			t.Setenv("TEST_NEAREST_TAG", "v"+version)
 			current, want := "v"+version, version

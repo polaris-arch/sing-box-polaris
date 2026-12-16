@@ -196,11 +196,11 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 	source := fixtureSourceGit(t, producer, "rev-parse", "HEAD")
 	tree := fixtureSourceGit(t, producer, "rev-parse", "HEAD^{tree}")
 	tagObject := strings.Repeat("c", 40)
-	const version, runID, reviewedRun = "1.15.0-polaris-alpha.12.22", "42", "45"
+	const version, runID, reviewedRun = "1.15.0-polaris-beta.1.dev.1", "42", "45"
 	tag := "v" + version
 	const artifactName = "binary-linux_amd64-purego"
 	publicPayload := "sing-box-" + version + "-linux-amd64.tar.gz"
-	publicName := "sing-box-polaris-1.15.0-alpha.12.22-linux-amd64.tar.gz"
+	publicName := "sing-box-polaris-1.15.0-beta.1.dev.1-linux-amd64.tar.gz"
 	sourceFile := "sing-box-polaris-source-" + source + ".tar.gz"
 
 	encode := func(value any) string {

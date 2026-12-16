@@ -4,9 +4,9 @@ The source-owned production plan pins upstream `v1.15.0-beta.1` / `f2f39e661e5cd
 
 ## Core release versions
 
-Publish integration candidates from the work branch. Keep the Polaris product tag and append a dot and an iteration number to the upstream version suffix. For example, candidates for an upstream `v1.15.0-beta.1` would use `v1.15.0-polaris-beta.1.1`, `v1.15.0-polaris-beta.1.2`, and so on.
+A formal release keeps the upstream version suffix. Development and candidate builds append `.dev.X` to it, counting up from 1. For an upstream `v1.15.0-beta.1`, publish candidates from the work branch as `v1.15.0-polaris-beta.1.dev.1`, `v1.15.0-polaris-beta.1.dev.2`, and so on.
 
-After the candidate passes all acceptance for that release, merge the accepted revision into `polaris-main`. Publish the formal Core release from that revision on `polaris-main` with the upstream version suffix, `v1.15.0-polaris-beta.1` in this example. Keep existing tags and their artifacts at their original revisions.
+After the candidate passes all acceptance for that release, merge the accepted revision into `polaris-main`. Publish the formal Core release from that revision on `polaris-main` as `v1.15.0-polaris-beta.1`. Development after that release keeps using `.dev.X` and continues the numbering. Versions follow semver order, so every `beta.1.dev.X` sorts after `beta.1` and before `beta.2`. Keep existing tags and their artifacts at their original revisions, including the earlier `alpha.16.18` form.
 
 Reuse each verified platform archive for the frozen release, including archives from separate workflow runs or attempts. A failed sibling job leaves a successful platform's archive eligible. Record the original build and native test for each platform and verify that the test covered the exact archive being published. Build only missing or invalid archives and repeat only the checks whose evidence is missing or no longer applies.
 

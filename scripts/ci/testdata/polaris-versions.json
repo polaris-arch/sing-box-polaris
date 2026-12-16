@@ -9,6 +9,13 @@
     "1.15.0-polaris-alpha.13",
     "1.15.0-polaris-beta.1.2",
     "1.15.0-polaris-rc.1.2",
+    "1.15.0-polaris-alpha.16.18",
+    "1.15.0-polaris-alpha.16.dev.1",
+    "1.15.0-polaris-beta.1",
+    "1.15.0-polaris-beta.1.dev.1",
+    "1.15.0-polaris-beta.1.dev.10",
+    "1.15.0-polaris-rc.1.dev.1",
+    "1.15.0-polaris-beta.1.dev.99999999999999999999",
     "1.15.0-polaris-alpha.99999999999999999999",
     "1.15.0-polaris-alpha.99999999999999999999.99999999999999999999"
   ],
@@ -28,6 +35,15 @@
     "1.15.0-polaris-alpha.12.-1",
     "1.15.0-polaris-alpha.-12.1",
     "1.15.0-polaris-alpha.12.1.2",
+    "1.15.0-polaris-beta.1.1.dev.1",
+    "1.15.0-polaris-beta.1.dev",
+    "1.15.0-polaris-beta.1.dev.",
+    "1.15.0-polaris-beta.1.dev.01",
+    "1.15.0-polaris-beta.1.dev.1.1",
+    "1.15.0-polaris-beta.1.dev1",
+    "1.15.0-polaris-beta.1.rc.1",
+    "1.15.0-polaris-beta.dev.1",
+    "1.15.0-beta.1.dev.1",
     "1.15.0-polaris-alpha.12.1+meta",
     "1.15.0+meta-polaris-alpha.12.1",
     "1.15.0-other-polaris-alpha.12.1",
@@ -88,6 +104,30 @@
     [
       "1.15.0-polaris-alpha.12.10",
       "1.15.0-polaris-alpha.12.9"
+    ],
+    [
+      "1.15.0-polaris-beta.1",
+      "1.15.0-polaris-alpha.16.18"
+    ],
+    [
+      "1.15.0-polaris-beta.1.dev.1",
+      "1.15.0-polaris-beta.1"
+    ],
+    [
+      "1.15.0-polaris-beta.1.dev.2",
+      "1.15.0-polaris-beta.1.dev.1"
+    ],
+    [
+      "1.15.0-polaris-beta.1.dev.10",
+      "1.15.0-polaris-beta.1.dev.2"
+    ],
+    [
+      "1.15.0-polaris-beta.2",
+      "1.15.0-polaris-beta.1.dev.10"
+    ],
+    [
+      "1.15.0-polaris-rc.1",
+      "1.15.0-polaris-beta.2"
     ]
   ],
   "sameSeries": [
