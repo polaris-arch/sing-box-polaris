@@ -8,17 +8,20 @@ import (
 	"sync"
 	"sync/atomic"
 
-	mdns "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	mdns "github.com/miekg/dns"
 )
 
-type runtimeHTTPSDetourKey struct{}
-type runtimeHTTPSSelectionKey struct{}
+type (
+	runtimeHTTPSDetourKey    struct{}
+	runtimeHTTPSSelectionKey struct{}
+)
 
 // ContextWithRuntimeHTTPSDetour opts a router-owned HTTPS transport into an
 // admitted-view selector detour. Other transport consumers keep captured edges.

@@ -311,8 +311,10 @@ func runtimeTestHTTPSKeepsCarrier(t *testing.T, bootstrap, captured bool) {
 	outbounds := slices.Clone(options.Outbounds)
 	add := func(tag string) {
 		group.Outbounds = append(slices.Clone(members), tag)
-		options.Outbounds = append(slices.Clone(outbounds), option.Outbound{Tag: tag, Type: C.TypeSOCKS,
-			Options: &option.SOCKSOutboundOptions{Server: "192.0.2.4", ServerPort: 1080, Detour: "a"}})
+		options.Outbounds = append(slices.Clone(outbounds), option.Outbound{
+			Tag: tag, Type: C.TypeSOCKS,
+			Options: &option.SOCKSOutboundOptions{Server: "192.0.2.4", ServerPort: 1080, Detour: "a"},
+		})
 	}
 	remove := func() {
 		group.Outbounds = slices.Clone(members)
