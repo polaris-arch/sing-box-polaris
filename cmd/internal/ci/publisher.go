@@ -52,8 +52,8 @@ func publishGitHub(args []string) error {
 }
 
 func runPublisher(ctx context.Context, args []string, validateNative publisherIndexValidator) error {
-	if len(args) == 0 || args[0] != "inventory" && args[0] != "validate" && args[0] != "publish" {
-		return fmt.Errorf("expected publish-github inventory, validate or publish")
+	if len(args) == 0 || args[0] != "inventory" && args[0] != "publish" {
+		return fmt.Errorf("expected publish-github inventory or publish")
 	}
 	p := publisher{ctx: ctx, mode: args[0], validateNative: validateNative}
 	flags := flag.NewFlagSet("publish-github "+p.mode, flag.ContinueOnError)
@@ -266,14 +266,10 @@ func (p *publisher) execute() error {
 		if err := p.requireTag("tag changed while validating release contract"); err != nil {
 			return err
 		}
-		if p.mode == "publish" {
-			if os.Getenv("POLARIS_GITHUB_PUBLISH_ENABLED") != "true" {
-				return fmt.Errorf("GitHub publication disabled")
-			}
-			return p.publish(actual, receipt)
+		if os.Getenv("POLARIS_GITHUB_PUBLISH_ENABLED") != "true" {
+			return fmt.Errorf("GitHub publication disabled")
 		}
-		storage.record(map[string]any{"phase": "complete", "result": "validated-without-public-payload-copy"})
-		return nil
+		return p.publish(actual, receipt)
 	})
 }
 

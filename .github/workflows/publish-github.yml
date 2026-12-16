@@ -6,11 +6,10 @@ name: GitHub-only reviewed release
         type: choice
         options:
         - inventory
-        - validate
         - publish
         default: inventory
         required: true
-        description: Inventory and validate are read-only; publish requires the release environment and explicitly enabled publication variable
+        description: Inventory is read-only; publish requires the release environment and explicitly enabled publication variable
       source_sha:
         type: string
         required: true
@@ -22,7 +21,7 @@ name: GitHub-only reviewed release
       inventory_run:
         type: string
         required: false
-        description: 'Required for validate/publish: successful inventory run ID'
+        description: 'Required for publish: successful inventory run ID'
       inventory_sha256:
         type: string
         required: false
@@ -33,13 +32,13 @@ concurrency:
   group: polaris-github-release
   cancel-in-progress: false
 jobs:
-  validate:
+  inventory:
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
     if: >-
       github.repository == 'polaris-arch/sing-box-polaris' && github.repository_id == '1421657509' &&
-      (inputs.mode != 'publish' || vars.POLARIS_GITHUB_PUBLISH_ENABLED != 'true')
+      inputs.mode == 'inventory'
     permissions:
       contents: read
       actions: read
@@ -61,22 +60,14 @@ jobs:
         ref: ${{ inputs.source_sha }}
         path: reviewed-source
         persist-credentials: false
-    - name: Fetch exact runs and validate scope without remote writes
+    - name: Inventory the exact run without remote writes
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         SOURCE: ${{ inputs.source_sha }}
         ALL_RUN: ${{ inputs.all_run }}
-        MODE: ${{ inputs.mode }}
-        INVENTORY_RUN: ${{ inputs.inventory_run }}
-        INVENTORY_SHA256: ${{ inputs.inventory_sha256 }}
       run: |
-        args=(--source "$SOURCE" --all-run "$ALL_RUN")
-        if [[ "$MODE" == inventory ]]; then
-          "$RUNNER_TEMP/polaris-ci" publish-github inventory "${args[@]}" --output release-inventory-proposal.json
-        else
-          "$RUNNER_TEMP/polaris-ci" publish-github validate "${args[@]}" --inventory-run "$INVENTORY_RUN" --inventory-sha256 "$INVENTORY_SHA256"
-        fi
+        "$RUNNER_TEMP/polaris-ci" publish-github inventory --source "$SOURCE" --all-run "$ALL_RUN" --output release-inventory-proposal.json
     - name: Retain bounded validation evidence (not a full public payload copy)
       if: always()
       uses: actions/upload-artifact@v4

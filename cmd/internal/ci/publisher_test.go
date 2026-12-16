@@ -520,18 +520,16 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 		artifact(37, "github-release-validation", [][2]string{{"release-inventory-proposal.json", string(proposal)}, {"private-evidence", strings.Repeat("x", 1<<20)}}),
 	}})
 	writeRoutes()
-	if err := run("validate", "wrong-sha", strings.Repeat("0", 64)); err == nil || !strings.Contains(err.Error(), "reviewed hash") {
+	if err := run("publish", "wrong-sha", strings.Repeat("0", 64)); err == nil || !strings.Contains(err.Error(), "reviewed hash") {
 		t.Fatalf("wrong reviewed inventory SHA: %v", err)
 	}
-	if err := run("validate", "validate", sha256Hex(proposal)); err != nil {
-		t.Fatal(err)
+	t.Setenv("POLARIS_GITHUB_PUBLISH_ENABLED", "false")
+	if err := run("publish", "disabled", sha256Hex(proposal)); err == nil || !strings.Contains(err.Error(), "publication disabled") {
+		t.Fatalf("disabled publication: %v", err)
 	}
-	files, err := os.ReadDir(filepath.Join(root, "validate-output"))
-	if err != nil || len(files) != 0 {
-		t.Fatalf("validation created public payloads: %v %v", files, err)
-	}
+	t.Setenv("POLARIS_GITHUB_PUBLISH_ENABLED", "true")
 	if strings.Contains(string(read("calls")), "POST ") {
-		t.Fatal("read-only phase wrote remotely")
+		t.Fatal("rejected publication wrote remotely")
 	}
 	publicationStart := len(read("calls"))
 	if err := run("publish", "publish", sha256Hex(proposal)); err != nil {
@@ -718,7 +716,7 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 			}
 		}
 	}()
-	err = runContext(ctx, "publish", "cancelled", sha256Hex(proposal))
+	err := runContext(ctx, "publish", "cancelled", sha256Hex(proposal))
 	cancel()
 	<-done
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "PATCH failed") {
