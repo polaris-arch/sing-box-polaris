@@ -265,10 +265,10 @@ type relaySessionFixture struct {
 	keys map[any]bool
 }
 
-func (c *relaySessionFixture) JoinSession(key any, _ []*N.PacketBuffer) bool {
+func (c *relaySessionFixture) JoinSession(key any, _ []*N.PacketBuffer) (bool, bool) {
 	joined := c.keys[key]
 	c.keys[key] = true
-	return joined
+	return joined, true
 }
 
 type destinationBoundOutbound struct{ referenceTestOutbound }
@@ -285,6 +285,7 @@ func TestJoinRelaySessionRequiresOneRoute(t *testing.T) {
 		want   [2]bool // a later target, and one more like it
 	}{
 		{"same route", nil, func(*adapter.InboundContext) {}, [2]bool{true, true}},
+		{"same route, sniffed", nil, func(m *adapter.InboundContext) { m.Protocol = C.ProtocolDTLS }, [2]bool{true, true}},
 		{"other outbound", []adapter.Outbound{node}, func(*adapter.InboundContext) {}, [2]bool{false, true}},
 		{"other selected node", []adapter.Outbound{group, new(referenceTestOutbound)}, func(*adapter.InboundContext) {}, [2]bool{false, true}},
 		{"one target per request", []adapter.Outbound{new(destinationBoundOutbound)}, func(*adapter.InboundContext) {}, [2]bool{}},
@@ -302,17 +303,25 @@ func TestJoinRelaySessionRequiresOneRoute(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			conn := &runtimePacketConn{PacketConn: &relaySessionFixture{keys: make(map[any]bool)}}
 			chain := []adapter.Outbound{group, node}
-			if joinRelaySession(conn, &adapter.InboundContext{Destination: address("192.0.2.1:7")}, chain, nil) {
+			if joinRelaySession(conn, &adapter.InboundContext{Destination: address("192.0.2.1:3478")}, chain, nil) {
 				t.Fatal("first target joined")
 			}
 			if test.chain != nil {
 				chain = test.chain
 			}
-			metadata := &adapter.InboundContext{Destination: address("192.0.2.2:8")}
-			test.change(metadata)
 			for _, want := range test.want {
+				metadata := &adapter.InboundContext{Destination: address("192.0.2.2:443")}
+				test.change(metadata)
+				// Only a target with its own session keeps a guessed idle timeout.
+				timeout := packetTimeout(metadata)
+				if test.want[1] && metadata.UDPTimeout == 0 {
+					timeout = -1
+				}
 				if joinRelaySession(conn, metadata, chain, nil) != want {
 					t.Fatalf("joined = %v", !want)
+				}
+				if got := packetTimeout(metadata); got != timeout {
+					t.Fatalf("idle timeout %v, want %v", got, timeout)
 				}
 			}
 		})

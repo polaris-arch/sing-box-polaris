@@ -334,7 +334,7 @@ func (m *ConnectionManager) splicePacketConnection(ctx context.Context, conn N.P
 }
 
 func packetTimeout(metadata *adapter.InboundContext) time.Duration {
-	if metadata.UDPTimeout > 0 {
+	if metadata.UDPTimeout != 0 {
 		return metadata.UDPTimeout
 	}
 	protocol := metadata.Protocol

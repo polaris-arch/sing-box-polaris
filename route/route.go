@@ -518,15 +518,22 @@ type relaySessionKey struct {
 // its socket, unless they need their own address mapping or dial options.
 func joinRelaySession(conn N.PacketConn, metadata *adapter.InboundContext, chain []adapter.Outbound, packets []*N.PacketBuffer) bool {
 	session, ok := relaySession(conn).(interface {
-		JoinSession(key any, packets []*N.PacketBuffer) bool
+		JoinSession(key any, packets []*N.PacketBuffer) (joined, shareable bool)
 	})
 	if !ok || !metadata.Destination.IsIP() || metadata.FakeIP || metadata.RouteOriginalDestination.IsValid() ||
 		len(metadata.DestinationAddresses) > 0 || metadata.UDPConnect || metadata.NetworkStrategy != nil {
 		return false
 	}
 	selected := chain[len(chain)-1]
-	bound, ok := selected.(interface{ PacketConnBoundToDestination() bool })
-	return (!ok || !bound.PacketConnBoundToDestination()) && session.JoinSession(relaySessionKey{chain[0], selected, metadata.Destination.IsIPv6(), packetTimeout(metadata)}, packets)
+	if bound, ok := selected.(interface{ PacketConnBoundToDestination() bool }); ok && bound.PacketConnBoundToDestination() {
+		return false
+	}
+	joined, shareable := session.JoinSession(relaySessionKey{chain[0], selected, metadata.Destination.IsIPv6(), metadata.UDPTimeout}, packets)
+	if shareable && metadata.UDPTimeout == 0 {
+		// The association's idle timeout applies, not a guess from one target.
+		metadata.UDPTimeout = -1
+	}
+	return joined
 }
 
 func relaySession(conn N.PacketConn) N.PacketConn {

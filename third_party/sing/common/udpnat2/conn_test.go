@@ -129,8 +129,8 @@ func TestAssociationSharesSessionsByKey(t *testing.T) {
 	}
 	join := func(conn *natConn, key any, want bool, packets ...*N.PacketBuffer) {
 		t.Helper()
-		if conn.JoinSession(key, packets) != want {
-			t.Fatalf("joined = %v", !want)
+		if joined, _ := conn.JoinSession(key, packets); joined != want {
+			t.Fatalf("joined = %v", joined)
 		}
 		if want {
 			conn.Close()
@@ -235,7 +235,7 @@ func (h *joinHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn
 	}
 	packet := N.NewPacketBuffer()
 	*packet = N.PacketBuffer{Buffer: buffer, Destination: destination}
-	if conn.(*natConn).JoinSession(destination.Port%2, []*N.PacketBuffer{packet}) {
+	if joined, _ := conn.(*natConn).JoinSession(destination.Port%2, []*N.PacketBuffer{packet}); joined {
 		return
 	}
 	for err := error(nil); err == nil; _, err = conn.ReadPacket(buffer) {
@@ -297,6 +297,9 @@ func TestNatConnPacketBatchReadWaiter(t *testing.T) {
 	service.NewPacket([][]byte{[]byte("bb")}, source, M.ParseSocksaddr("2.2.2.2:53"), nil)
 	service.NewPacket([][]byte{[]byte("ccc")}, source, M.ParseSocksaddr("3.3.3.3:53"), nil)
 	conn := <-handler
+	if joined, shareable := conn.(*natConn).JoinSession("x", nil); joined || shareable {
+		t.Fatal("a session outside an association was shared")
+	}
 
 	readWaiter, created := bufio.CreatePacketBatchReadWaiter(conn)
 	if !created {

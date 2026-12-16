@@ -804,6 +804,9 @@ func TestRuntimeSOCKSTargetsShareOutboundSocket(t *testing.T) {
 				for _, index := range indexes {
 					header := append([]byte{0, 0, 0, map[bool]byte{true: 1, false: 4}[ip.Is4()]}, ip.AsSlice()...)
 					packet := append(binary.BigEndian.AppendUint16(header, targets[index]), "query"...)
+					if index == 3 { // STUN server, which must see the port that peers do
+						packet = append(packet[:len(header)+2], append([]byte{0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42}, make([]byte, 12)...)...)
+					}
 					if _, err := client.WriteToUDPAddrPort(packet, response.Bind.AddrPort()); err != nil {
 						t.Fatal(err)
 					}

@@ -67,11 +67,11 @@ func (c *natConn) carrier() *natConn {
 }
 
 // JoinSession moves this target and its packets to the association's live
-// session for key. If there is none, it reports false and later targets join c.
-func (c *natConn) JoinSession(key any, packets []*N.PacketBuffer) bool {
+// session for key. If there is none, c is shareable and later targets join it.
+func (c *natConn) JoinSession(key any, packets []*N.PacketBuffer) (joined, shareable bool) {
 	s := c.service
 	if s.relayAddr == nil {
-		return false
+		return false, false
 	}
 	s.sharedAccess.Lock()
 	session := s.shared[key]
@@ -88,7 +88,7 @@ func (c *natConn) JoinSession(key any, packets []*N.PacketBuffer) bool {
 	c.queueAccess.Lock()
 	defer c.queueAccess.Unlock()
 	if c.queueClosed {
-		return false
+		return false, false
 	}
 	if session = s.shared[key]; session != nil {
 		session.queueAccess.Lock()
@@ -106,12 +106,12 @@ func (c *natConn) JoinSession(key any, packets []*N.PacketBuffer) bool {
 				session.enqueueLocked(packet.Buffer, packet.Destination)
 			}
 			c.shared.Store(session)
-			return true
+			return true, true
 		}
 	}
 	s.shared[key] = c
 	c.sharedKey = key
-	return false
+	return false, true
 }
 
 func (c *natConn) newPacket(bufferSlices [][]byte, destination M.Socksaddr) {
