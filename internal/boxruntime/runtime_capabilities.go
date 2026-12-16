@@ -100,7 +100,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 	variant("outbounds", C.TypeNaive, "with_naive_outbound", "selected-cronet-backend-required")
 	variant("outbounds", C.TypeTailcat, "with_tailscale", "shared-identity-resource-preflight")
 	for _, item := range []struct{ name, tag string }{
-		{C.TypeWireGuard, "with_wireguard"}, {C.TypeOpenConnect, "with_openconnect"}, {C.TypeOpenVPNClient, "with_openvpn"}, {C.TypeTailscale, "with_tailscale"}, {C.TypeMASQUEClient, ""},
+		{C.TypeWireGuard, "with_wireguard"}, {C.TypeIKEv2Client, "with_ikev2"}, {C.TypeOpenConnect, "with_openconnect"}, {C.TypeOpenVPNClient, "with_openvpn"}, {C.TypeTailscale, "with_tailscale"}, {C.TypeMASQUEClient, ""},
 	} {
 		if item.name == C.TypeTailscale && runtime.GOOS == "android" {
 			add("endpoints", item.name, "RUNTIME_UPDATE_UNSPECIFIED", "required-build-tag="+item.tag, "build-tag-state="+features[item.tag],
@@ -117,7 +117,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 		variant("dns.servers", name, "", "platform-transport-available", "FakeIP-range-capacity-reference-constraints")
 	}
 	for _, item := range []struct{ name, tag string }{
-		{C.DNSTypeQUIC, "with_quic"}, {C.DNSTypeHTTP3, "with_quic"}, {C.DNSTypeDHCP, "with_dhcp"}, {C.DNSTypeOpenConnect, "with_openconnect"}, {C.DNSTypeOpenVPN, "with_openvpn"}, {C.DNSTypeTailscale, "with_tailscale"},
+		{C.DNSTypeQUIC, "with_quic"}, {C.DNSTypeHTTP3, "with_quic"}, {C.DNSTypeDHCP, "with_dhcp"}, {C.DNSTypeIKEv2, "with_ikev2"}, {C.DNSTypeOpenConnect, "with_openconnect"}, {C.DNSTypeOpenVPN, "with_openvpn"}, {C.DNSTypeTailscale, "with_tailscale"},
 	} {
 		variant("dns.servers", item.name, item.tag, "platform-transport-available", "exact-endpoint-dependency-if-required")
 	}
@@ -170,7 +170,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 // explicitly unknown; registry stubs are never evidence of feature inclusion.
 func runtimeCapabilityBuildFeatures(tags string, known, quic, cgo bool) map[string]string {
 	states := make(map[string]string)
-	for _, tag := range []string{"with_quic", "with_acme", "with_wireguard", "with_tailscale", "with_openconnect", "with_openvpn", "with_naive_outbound", "with_dhcp", "with_utls", "with_purego"} {
+	for _, tag := range []string{"with_quic", "with_acme", "with_wireguard", "with_tailscale", "with_ikev2", "with_openconnect", "with_openvpn", "with_naive_outbound", "with_dhcp", "with_utls", "with_purego"} {
 		states[tag] = "unknown"
 		if known {
 			states[tag] = "disabled"

@@ -71,13 +71,13 @@ func TestDailyHysteria2RealmRequiresConcreteSupportedVariant(t *testing.T) {
 }
 
 func TestDailyUserspaceEndpointAndPushedDNSInventory(t *testing.T) {
-	for _, kind := range []string{C.TypeWireGuard, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeMASQUEClient} {
+	for _, kind := range []string{C.TypeWireGuard, C.TypeIKEv2Client, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeMASQUEClient} {
 		options := option.Options{Endpoints: []option.Endpoint{{Type: kind, Tag: "node"}}}
 		if _, problems := runtimeConfigCompatibility(context.Background(), []byte(`{}`), []byte(`{}`), options); len(problems) != 0 {
 			t.Fatal(kind, problems)
 		}
 	}
-	for _, kind := range []string{C.DNSTypeOpenConnect, C.DNSTypeOpenVPN} {
+	for _, kind := range []string{C.DNSTypeIKEv2, C.DNSTypeOpenConnect, C.DNSTypeOpenVPN} {
 		options := option.Options{DNS: &option.DNSOptions{Servers: []option.DNSServerOptions{{Type: kind, Tag: "pushed"}}}}
 		if _, problems := runtimeConfigCompatibility(context.Background(), []byte(`{}`), []byte(`{}`), options); len(problems) != 0 {
 			t.Fatal(kind, problems)

@@ -9,7 +9,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
-// OpenVPN, OpenConnect and MASQUE endpoints that can stop their physical
+// IKEv2, OpenVPN, OpenConnect and MASQUE endpoints that can stop their physical
 // client and rebuild it under the same runtime resource.
 type runtimeSystemHandoffEndpoint interface {
 	Tag() string
@@ -80,13 +80,15 @@ type runtimeSystemHandoffOption struct {
 	system       bool
 }
 
-// Maps OpenVPN client, OpenConnect and MASQUE client endpoint tags to their
-// type and system option.
+// Maps IKEv2 client, OpenVPN client, OpenConnect and MASQUE client endpoint
+// tags to their type and system option.
 func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]runtimeSystemHandoffOption {
 	result := make(map[string]runtimeSystemHandoffOption)
 	for i, endpoint := range endpoints {
 		var system bool
 		switch options := endpoint.Options.(type) {
+		case *option.IKEv2ClientEndpointOptions:
+			system = options.System
 		case *option.OpenVPNClientEndpointOptions:
 			system = options.System
 		case *option.OpenConnectEndpointOptions:

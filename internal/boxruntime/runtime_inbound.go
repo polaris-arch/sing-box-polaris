@@ -566,7 +566,7 @@ func runtimeClientCanaryClosedDNS(root map[string]stdjson.RawMessage, retiring b
 		userspace := make(map[string]bool)
 		for _, endpoint := range endpoints {
 			switch runtimeResourceString(endpoint["type"]) {
-			case C.TypeWireGuard, C.TypeTailscale, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeMASQUEClient:
+			case C.TypeWireGuard, C.TypeTailscale, C.TypeIKEv2Client, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeMASQUEClient:
 				if string(endpoint["system"]) != "true" && string(endpoint["system_interface"]) != "true" {
 					userspace[runtimeResourceString(endpoint["tag"])] = true
 				}

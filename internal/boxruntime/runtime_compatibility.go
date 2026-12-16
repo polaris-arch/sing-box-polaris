@@ -66,7 +66,7 @@ func runtimeConfigCompatibilityWithClientImpactPolicy(ctx context.Context, previ
 	// dependency adapters, even when their source text is unchanged.
 	for index, endpoint := range options.Endpoints {
 		switch endpoint.Type {
-		case C.TypeWireGuard, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeMASQUEClient, C.TypeTailscale:
+		case C.TypeWireGuard, C.TypeIKEv2Client, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeMASQUEClient, C.TypeTailscale:
 		default:
 			pending(fmt.Sprintf("endpoints[%d]", index))
 		}
@@ -177,7 +177,7 @@ func runtimeConfigCompatibilityWithClientImpactPolicy(ctx context.Context, previ
 		for i, server := range options.DNS.Servers {
 			path := fmt.Sprintf("dns.servers[%d]", i)
 			switch server.Type {
-			case C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeQUIC, C.DNSTypeHTTP3, C.DNSTypeHosts, C.DNSTypeFakeIP, C.DNSTypeLocal, C.DNSTypeMDNS, C.DNSTypeDHCP, C.DNSTypeOpenConnect, C.DNSTypeOpenVPN, C.DNSTypeTailscale:
+			case C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeQUIC, C.DNSTypeHTTP3, C.DNSTypeHosts, C.DNSTypeFakeIP, C.DNSTypeLocal, C.DNSTypeMDNS, C.DNSTypeDHCP, C.DNSTypeIKEv2, C.DNSTypeOpenConnect, C.DNSTypeOpenVPN, C.DNSTypeTailscale:
 			default:
 				pending(path)
 			}

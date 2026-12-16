@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
 	C "github.com/sagernet/sing-box/constant"
@@ -39,10 +41,13 @@ var (
 	_ adapter.OnDemandEndpoint            = (*ClientEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ClientEndpoint)(nil)
 	_ tun.Port                            = (*ClientEndpoint)(nil)
+	_ tun.DNSPacketHandlerEx              = (*ClientEndpoint)(nil)
+	_ endpoint.RuntimePreparedEndpoint    = (*ClientEndpoint)(nil)
 )
 
 type ClientEndpoint struct {
 	endpointBase
+	*device.RuntimeClient
 	ctx                 context.Context
 	loopContext         context.Context
 	cancelLoop          context.CancelFunc
@@ -58,6 +63,9 @@ type ClientEndpoint struct {
 	dnsTransport        *DNSTransport
 	deviceStarted       bool
 	deviceConfiguration device.Configuration
+	statusAccess        sync.Mutex
+	statusUpdated       chan struct{}
+	logical             *ClientEndpoint
 }
 
 type clientState struct {
@@ -69,6 +77,27 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.IKEv2ClientEndpointOptions) (adapter.Endpoint, error) {
+	client, err := newPhysicalClient(ctx, router, logger, tag, options)
+	if err != nil {
+		return nil, err
+	}
+	if C.RuntimeClientHandoff(runtime.GOOS, C.TypeIKEv2Client, options.System) && client.RuntimeClient != nil {
+		err = client.EnableHandoff(func(ctx context.Context) (*device.RuntimeClient, error) {
+			restored, err := newPhysicalClient(ctx, router, logger, tag, options)
+			if err != nil {
+				return nil, err
+			}
+			restored.logical = client
+			return restored.RuntimeClient, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return client, nil
+}
+
+func newPhysicalClient(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.IKEv2ClientEndpointOptions) (*ClientEndpoint, error) {
 	loopContext, cancelLoop := context.WithCancel(ctx)
 	clientEndpoint := &ClientEndpoint{
 		endpointBase: endpointBase{
@@ -78,14 +107,26 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			system:  options.System,
 			network: service.FromContext[adapter.NetworkManager](ctx),
 		},
-		ctx:         ctx,
-		loopContext: loopContext,
-		cancelLoop:  cancelLoop,
-		dnsRouter:   service.FromContext[adapter.DNSRouter](ctx),
-		server:      options.Server,
-		onDemand:    options.OnDemand,
+		ctx:           ctx,
+		loopContext:   loopContext,
+		cancelLoop:    cancelLoop,
+		dnsRouter:     service.FromContext[adapter.DNSRouter](ctx),
+		server:        options.Server,
+		onDemand:      options.OnDemand,
+		statusUpdated: make(chan struct{}),
 	}
 	clientEndpoint.state.Store(new(clientState))
+	var err error
+	clientEndpoint.RuntimeClient, err = device.NewRuntimeClient(ctx, logger, clientEndpoint)
+	if err != nil {
+		cancelLoop()
+		return nil, err
+	}
+	if clientEndpoint.RuntimeClient != nil {
+		logger = clientEndpoint.Logger
+		clientEndpoint.logger = logger
+		clientEndpoint.Scope.Add(func() error { cancelLoop(); return nil })
+	}
 	success := false
 	defer func() {
 		if success {
@@ -107,6 +148,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if isResolveDialer {
 		clientEndpoint.queryOptions = resolveDialer.QueryOptions()
 	}
+	if clientEndpoint.RuntimeClient != nil {
+		outboundDialer = batchDialer{clientEndpoint.WrapDialer(outboundDialer)}
+	}
 	clientOptions, err := clientEndpoint.buildClientOptions(options, outboundDialer)
 	if err != nil {
 		return nil, err
@@ -115,11 +159,19 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.IKEv2EndpointOptions, time.Duration(options.UDPTimeout), clientOptions.TunnelMTU(), nil)
 	clientEndpoint.deviceOptions.PacketFrontHeadroom = packetFrontHeadroom
 	clientEndpoint.deviceOptions.PacketRearHeadroom = packetRearHeadroom
+	// A runtime handoff must not attach to a same-named device of another owner.
+	clientEndpoint.deviceOptions.ExclusiveDevice = C.IsLinux && clientEndpoint.RuntimeClient != nil
 	client, err := ikev2.NewClient(clientOptions)
 	if err != nil {
 		return nil, err
 	}
 	clientEndpoint.client = client
+	if clientEndpoint.RuntimeClient != nil {
+		err = clientEndpoint.InstallNative(client.Close)
+		if err != nil {
+			return nil, err
+		}
+	}
 	success = true
 	return clientEndpoint, nil
 }
@@ -163,6 +215,11 @@ func (c *ClientEndpoint) buildClientOptions(options option.IKEv2ClientEndpointOp
 		TCPFallbackPort:  options.TCPFallbackPort,
 		Dialer:           outboundDialer,
 		LookupAddresses: func(ctx context.Context, domain string) ([]netip.Addr, error) {
+			ctx, release, err := c.BeginSession(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
 			return c.dnsRouter.Lookup(ctx, domain, c.queryOptions)
 		},
 		LocalID:              options.LocalID,
@@ -176,6 +233,11 @@ func (c *ClientEndpoint) buildClientOptions(options option.IKEv2ClientEndpointOp
 		MTU:                  options.MTU,
 		Timing:               buildTimingOptions(options.IKEv2ProtocolOptions),
 		IncomingPacketHeadroom: func() int {
+			leave, err := c.AcquireCallback()
+			if err != nil {
+				return 0
+			}
+			defer leave()
 			return c.device.FrontHeadroom()
 		},
 		OnTunnelConfiguration: c.handleTunnelConfiguration,
@@ -205,6 +267,11 @@ func buildClientEAPTLSOptions(ctx context.Context, options option.IKEv2ClientEAP
 }
 
 func (c *ClientEndpoint) handleTunnelConfiguration(event ikev2.TunnelConfigurationEvent) error {
+	leave, err := c.AcquireCallback()
+	if err != nil {
+		return err
+	}
+	defer leave()
 	configuration := event.Configuration
 	routeSet, err := buildRouteSet(configuration)
 	if err != nil {
@@ -227,9 +294,23 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ikev2.TunnelConfigurati
 		err = c.device.Start()
 		if err != nil {
 			c.stateAccess.Unlock()
-			return E.Cause(err, "start device")
+			err = E.Cause(err, "start device")
+			if c.system && c.RuntimeClient != nil && C.RuntimeClientHandoff(runtime.GOOS, C.TypeIKEv2Client, true) {
+				// Another owner holds the exclusive device name or wintun
+				// session; reconnecting cannot release it, so the session must
+				// not retry.
+				return terminalDeviceError{err}
+			}
+			return err
 		}
 		c.deviceStarted = true
+		if c.system && c.RuntimeClient != nil && C.RuntimeClientHandoff(runtime.GOOS, C.TypeIKEv2Client, true) {
+			err = c.network.UpdateInterfaces()
+			if err != nil {
+				c.stateAccess.Unlock()
+				return E.Cause(err, "refresh system endpoint interface")
+			}
+		}
 	}
 	previousState := c.state.Load()
 	dnsUpdated := !previousState.tunnelConfigured ||
@@ -241,10 +322,18 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ikev2.TunnelConfigurati
 		state.preferredDomains = canonicalDomains(configuration.SplitDNSDomains)
 		state.configuration = configuration
 	})
-	dnsTransport := c.dnsTransport
 	c.stateAccess.Unlock()
-	if dnsUpdated && dnsTransport != nil {
-		dnsTransport.updateConfiguration(configuration)
+	if dnsUpdated {
+		attached := c
+		if c.logical != nil {
+			attached = c.logical
+		}
+		attached.stateAccess.Lock()
+		dnsTransport := attached.dnsTransport
+		attached.stateAccess.Unlock()
+		if dnsTransport != nil {
+			dnsTransport.updateConfiguration(configuration)
+		}
 	}
 	switch event.Reason {
 	case ikev2.TunnelConfigurationEventMobility:
@@ -257,6 +346,13 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ikev2.TunnelConfigurati
 		c.logger.Info("tunnel MTU updated to ", configuration.MTU)
 	}
 	return nil
+}
+
+// sing-ikev2 stops reconnecting only on ErrClientAuthenticationFailed.
+type terminalDeviceError struct{ error }
+
+func (e terminalDeviceError) Unwrap() []error {
+	return []error{e.error, ikev2.ErrClientAuthenticationFailed}
 }
 
 func buildRouteSet(configuration ikev2.TunnelConfiguration) (*netipx.IPSet, error) {
@@ -298,7 +394,7 @@ func (c *ClientEndpoint) installDNSTransport(dnsTransport *DNSTransport) error {
 		return E.New("only one DNS server is allowed for an endpoint")
 	}
 	c.dnsTransport = dnsTransport
-	state := *c.state.Load()
+	state := *c.activePhysical().state.Load()
 	c.stateAccess.Unlock()
 	if state.tunnelConfigured {
 		dnsTransport.updateConfiguration(state.configuration)
@@ -317,6 +413,10 @@ func (c *ClientEndpoint) uninstallDNSTransport(dnsTransport *DNSTransport) {
 func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
+		scope.Add(func() error {
+			c.notifyStatusUpdated()
+			return nil
+		})
 		scope.Add(func() error {
 			c.cancelLoop()
 			return nil
@@ -340,7 +440,9 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		if err != nil {
 			return err
 		}
-		scope.Add(c.client.Close)
+		if c.RuntimeClient == nil {
+			scope.Add(c.client.Close)
+		}
 		c.stateAccess.Lock()
 		c.updateState(func(state *clientState) {
 			state.started = true
@@ -356,6 +458,9 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		})
 		loopGroup.Go(func() {
 			c.readLoop(scope.Context())
+		})
+		loopGroup.Go(func() {
+			c.watchStatus(scope.Context())
 		})
 	}
 	return nil
@@ -379,6 +484,12 @@ func (c *ClientEndpoint) readLoop(ctx context.Context) {
 }
 
 func (c *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return
+	}
+	defer leave()
 	c.client.UpdateNetwork()
 }
 
@@ -387,6 +498,12 @@ func (c *ClientEndpoint) OnDemand() bool {
 }
 
 func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return
+	}
+	defer leave()
 	if keep {
 		c.client.Resume()
 	} else {
@@ -427,34 +544,92 @@ func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) ad
 }
 
 func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}
+	}
+	defer leave()
 	return c.device.PortAddresses()
 }
 
 func (c *ClientEndpoint) PortMTU() uint32 {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return 0
+	}
+	defer leave()
 	return c.device.PortMTU()
 }
 
 func (c *ClientEndpoint) UpstreamPort() any {
+	if c.RuntimeClient != nil {
+		return c
+	}
 	return c.device
 }
 
 func (c *ClientEndpoint) AttachReturn(returnPath tun.Return) error {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return err
+	}
+	defer leave()
 	return c.device.AttachReturn(returnPath)
 }
 
 func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		// Only an open client accepts a return path; a closed client took it down with its device.
+		return nil
+	}
+	defer leave()
 	return c.device.DetachReturn(returnPath)
 }
 
 func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	leave, err := c.AcquireIngress()
+	if err != nil {
+		return tun.FlowVerdict{Action: tun.ActionDrop}
+	}
+	defer leave()
 	return c.judgeFlow(c.ctx, c, c.state.Load().configuration.Addresses, network, source, destination, firstPacket)
 }
 
 func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
-	c.newDNSPacket(log.ContextWithNewID(c.ctx), c, payload, source, destination, writer)
+	c.NewDNSPacketEx(c.ctx, payload, source, destination, writer)
+}
+
+// NewDNSPacketEx forwards the borrowed packet admission synchronously.
+// HijackDNSPacket owns the fork before asynchronous DNS work is published.
+func (c *ClientEndpoint) NewDNSPacketEx(ctx context.Context, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	leave, err := c.AcquireIngress()
+	if err != nil {
+		return
+	}
+	defer leave()
+	if c.RuntimeClient != nil {
+		owned, release, err := adapter.AcquireRuntimeOperation(ctx, c.Source)
+		if err != nil {
+			return
+		}
+		defer release()
+		ctx = owned
+	}
+	c.newDNSPacket(log.ContextWithNewID(ctx), c, payload, source, destination, writer)
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if c.onDemand {
 		c.client.Resume()
 	}
@@ -472,6 +647,12 @@ func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
 }
 
 func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
+	leave, err := c.AcquireCallback()
+	if err != nil {
+		buf.ReleaseMulti(packetBuffers)
+		return err
+	}
+	defer leave()
 	if c.onDemand {
 		c.client.Resume()
 	}
@@ -490,14 +671,55 @@ func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	leave, err := c.AcquireIngress()
+	if err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
+	defer leave()
+	if c.RuntimeClient != nil {
+		ctx, conn, onClose, err = outbound.WrapRuntimeInboundConn(ctx, c.Source, conn, onClose)
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
+	}
 	c.newConnection(ctx, c, c.state.Load().configuration.Addresses, conn, source, destination, onClose)
 }
 
 func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	leave, err := c.AcquireIngress()
+	if err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
+	defer leave()
+	if c.RuntimeClient != nil {
+		ctx, conn, onClose, err = outbound.WrapRuntimeInboundPacketConn(ctx, c.Source, conn, onClose)
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
+	}
 	c.newPacketConnection(ctx, c, c.state.Load().configuration.Addresses, conn, source, destination, onClose)
 }
 
 func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	c = c.activePhysical()
+	if c.RuntimeClient == nil {
+		return c.dialContext(ctx, network, destination)
+	}
+	return outbound.DialRuntimeConn(ctx, c.Source, func(ctx context.Context) (net.Conn, error) {
+		leave, err := c.Acquire()
+		if err != nil {
+			return nil, err
+		}
+		defer leave()
+		return c.dialContext(ctx, network, destination)
+	})
+}
+
+func (c *ClientEndpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch network {
 	case N.NetworkTCP:
 		c.logger.InfoContext(ctx, "outbound connection to ", destination)
@@ -522,6 +744,25 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 }
 
 func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	c = c.activePhysical()
+	if c.RuntimeClient == nil {
+		return c.listenPacketWithDestination(ctx, destination)
+	}
+	var address netip.Addr
+	packet, err := outbound.ListenRuntimePacket(ctx, c.Source, func(ctx context.Context) (net.PacketConn, error) {
+		leave, err := c.Acquire()
+		if err != nil {
+			return nil, err
+		}
+		defer leave()
+		var packet net.PacketConn
+		packet, address, err = c.listenPacketWithDestination(ctx, destination)
+		return packet, err
+	})
+	return packet, address, err
+}
+
+func (c *ClientEndpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	readyErr := c.waitReady(ctx)
 	if readyErr != nil {
@@ -560,6 +801,12 @@ func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksad
 }
 
 func (c *ClientEndpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return false
+	}
+	defer leave()
 	state := c.state.Load()
 	if !state.started || !state.tunnelConfigured || !c.client.Ready() {
 		return false
@@ -571,6 +818,12 @@ func (c *ClientEndpoint) PreferredDomain(metadata *adapter.InboundContext, domai
 }
 
 func (c *ClientEndpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
+	c = c.activePhysical()
+	leave, err := c.Acquire()
+	if err != nil {
+		return false
+	}
+	defer leave()
 	state := c.state.Load()
 	if !state.started || !state.tunnelConfigured || !c.client.Ready() {
 		return false

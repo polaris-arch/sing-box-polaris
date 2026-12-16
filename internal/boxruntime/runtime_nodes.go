@@ -1203,7 +1203,7 @@ func runtimeTunTCPFlowCapability(options option.Options) (bool, error) {
 	}
 	for _, endpoint := range options.Endpoints {
 		switch endpoint.Type {
-		case C.TypeWireGuard, C.TypeTailscale, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeOpenVPNServer, C.TypeMASQUEClient, C.TypeMASQUEServer:
+		case C.TypeWireGuard, C.TypeTailscale, C.TypeIKEv2Client, C.TypeIKEv2Server, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeOpenVPNServer, C.TypeMASQUEClient, C.TypeMASQUEServer:
 			flow = true
 		default:
 			return false, fmt.Errorf("TUN TCP FlowOutbound capability cannot be precomputed for endpoint type %q", endpoint.Type)

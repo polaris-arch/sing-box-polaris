@@ -21,12 +21,14 @@ func (p *EndpointDNS) DNSDependencies(server option.DNSServerOptions, name strin
 	var dependencies []string
 	var callbackEndpoint string
 	switch options := server.Options.(type) {
+	case *option.IKEv2DNSServerOptions:
+		callbackEndpoint = options.Endpoint
 	case *option.OpenConnectDNSServerOptions:
 		callbackEndpoint = options.Endpoint
 	case *option.OpenVPNDNSServerOptions:
 		callbackEndpoint = options.Endpoint
 	}
-	if server.Type == C.DNSTypeOpenConnect || server.Type == C.DNSTypeOpenVPN {
+	if server.Type == C.DNSTypeIKEv2 || server.Type == C.DNSTypeOpenConnect || server.Type == C.DNSTypeOpenVPN {
 		if callbackEndpoint == "" {
 			return nil, fmt.Errorf("endpoint DNS requires an explicit endpoint tag")
 		}

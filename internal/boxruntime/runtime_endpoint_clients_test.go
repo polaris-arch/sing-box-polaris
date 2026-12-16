@@ -95,6 +95,7 @@ func TestRuntimeClientEndpointPublicationIsExplicit(t *testing.T) {
 
 func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 	endpoints := []option.Endpoint{
+		{Type: C.TypeIKEv2Client, Tag: "vpn", Options: &option.IKEv2ClientEndpointOptions{System: true}},
 		{Type: C.TypeOpenConnect, Tag: "vpn", Options: &option.OpenConnectEndpointOptions{System: true}},
 		{Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{System: true}},
 		{Type: C.TypeMASQUEClient, Tag: "vpn", Options: &option.MASQUEClientEndpointOptions{System: true}},
@@ -138,6 +139,7 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 
 func TestRuntimeSystemDeviceHandoffPlatforms(t *testing.T) {
 	endpoints := map[string]option.Endpoint{
+		C.TypeIKEv2Client:   {Type: C.TypeIKEv2Client, Tag: "vpn", Options: &option.IKEv2ClientEndpointOptions{System: true}},
 		C.TypeOpenConnect:   {Type: C.TypeOpenConnect, Tag: "vpn", Options: &option.OpenConnectEndpointOptions{System: true}},
 		C.TypeOpenVPNClient: {Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{System: true}},
 		C.TypeMASQUEClient:  {Type: C.TypeMASQUEClient, Tag: "vpn", Options: &option.MASQUEClientEndpointOptions{System: true}},
@@ -152,6 +154,7 @@ func TestRuntimeSystemDeviceHandoffPlatforms(t *testing.T) {
 		{"darwin", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, true},
 		{"windows", C.TypeOpenConnect, RuntimeClientImpactPolicyExplicit, true},
 		{"windows", C.TypeOpenVPNClient, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeIKEv2Client, RuntimeClientImpactPolicyExplicit, true},
 		{"windows", C.TypeOpenVPNClient, 0, false},
 		{"windows", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, false},
 		{"ios", C.TypeOpenVPNClient, RuntimeClientImpactPolicyExplicit, false},
@@ -163,7 +166,7 @@ func TestRuntimeSystemDeviceHandoffPlatforms(t *testing.T) {
 		}
 	}
 	// The protocol constructors install the handoff owner by the same rule.
-	// Windows installs it only for an OpenVPN or OpenConnect system device: a
+	// Windows installs it only for an IKEv2, OpenVPN or OpenConnect system device: a
 	// userspace client keeps its restart, so an OpenConnect fixed DTLS port
 	// that cannot move in place is not stopped before its successor starts.
 	for _, test := range []struct {

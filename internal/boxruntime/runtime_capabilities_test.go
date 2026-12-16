@@ -48,9 +48,9 @@ func TestRuntimeCapabilitiesKeepAppReadContract(t *testing.T) {
 
 func TestRuntimeCapabilitiesReportSystemDeviceHandoff(t *testing.T) {
 	fields := (*Box)(nil).RuntimeCapabilities().Fields
-	for _, name := range []string{C.TypeWireGuard, C.TypeOpenVPNClient, C.TypeOpenConnect, C.TypeMASQUEClient} {
+	for _, name := range []string{C.TypeWireGuard, C.TypeIKEv2Client, C.TypeOpenVPNClient, C.TypeOpenConnect, C.TypeMASQUEClient} {
 		want := "userspace-node-only"
-		if C.IsLinux || C.IsDarwin && !C.IsIos || C.IsWindows && (name == C.TypeOpenVPNClient || name == C.TypeOpenConnect) {
+		if C.IsLinux || C.IsDarwin && !C.IsIos || C.IsWindows && (name == C.TypeIKEv2Client || name == C.TypeOpenVPNClient || name == C.TypeOpenConnect) {
 			want = "system-device-handoff-requires-explicit-impact-policy"
 		}
 		index := slices.IndexFunc(fields, func(field RuntimeFieldCapability) bool {
