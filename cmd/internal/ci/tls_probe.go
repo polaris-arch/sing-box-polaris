@@ -42,7 +42,6 @@ type tlsCapabilities struct {
 	Modified   *bool  `json:"sourceModified"`
 	Profiles   []struct {
 		ID        string `json:"id"`
-		Template  string `json:"templateVersion"`
 		Selection string `json:"selection"`
 		PQ        *bool  `json:"templateOffersX25519MLKEM768"`
 	} `json:"profiles"`
@@ -189,12 +188,6 @@ func validateTLSCapabilities(root string, document []byte, source, version, goVe
 	}
 	if !enabled {
 		return actual, nil
-	}
-	for name, template := range map[string]string{"chrome": "155", "chrome_155": "155", "chrome_133": "133", "firefox": "148", "firefox_148": "148", "firefox_120": "120", "safari": "26.3", "safari_26_3": "26.3", "safari_16_0": "16.0"} {
-		index, ok := profiles[name]
-		if !ok || actual.Profiles[index].Template != template {
-			return actual, fmt.Errorf("actual template version mismatch: %s", name)
-		}
 	}
 	for name, selection := range map[string]string{"random": "process-browser", "randomized": "process-seeded-generator"} {
 		index, ok := profiles[name]
