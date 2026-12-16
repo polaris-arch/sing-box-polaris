@@ -38,7 +38,7 @@ jobs:
     - name: Setup Go
       uses: actions/setup-go@v5
       with:
-        go-version: 1.27.5
+        go-version-file: release/GO_VERSION
         cache-dependency-path: |
           go.mod
           go.sum

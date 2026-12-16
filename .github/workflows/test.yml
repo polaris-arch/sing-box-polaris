@@ -13,8 +13,6 @@ jobs:
         - windows-latest
         - macos-latest
         - xcode-27
-        go:
-        - 1.27.5
     runs-on: ${{ matrix.os }}
     steps:
     - name: Checkout
@@ -22,7 +20,7 @@ jobs:
     - name: Setup Go
       uses: actions/setup-go@v5
       with:
-        go-version: ${{ matrix.go }}
+        go-version-file: release/GO_VERSION
     - name: Set build tags and ldflags
       shell: bash
       run: |
