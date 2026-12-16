@@ -47,7 +47,7 @@ var nativeArtifactJobs = map[string]struct{ archive, build, consumer string }{
 	"linux-arm64-purego": {"binary-linux_arm64-purego", "Build binary (linux, arm64, purego, true)", ""},
 	"windows-amd64":      {"binary-windows_amd64", "Build Windows binaries (amd64, true)", "win"},
 	"darwin-amd64":       {"binary-darwin_amd64", "Build Darwin binaries (amd64, macos-26-intel)", "mac-x64"},
-	"darwin-arm64":       {"binary-darwin_arm64", "Build Darwin binaries (arm64, macos-15)", "mac-arm64"},
+	"darwin-arm64":       {"binary-darwin_arm64", "Build Darwin binaries (arm64, xcode-27)", "mac-arm64"},
 }
 
 func parseNativeReuseSources(raw string) (map[string]nativeReuseSource, error) {
