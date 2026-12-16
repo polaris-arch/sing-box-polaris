@@ -395,34 +395,26 @@ func (c *failingPacketConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error
 
 func TestSharedPacketConnDropsOnlyTargetErrors(t *testing.T) {
 	for _, test := range []struct {
-		err                    error
-		direct, proxied, stuck bool // dropped, instead of closing the session
+		err             error
+		direct, proxied bool // dropped, instead of closing the session
 	}{
 		{err: syscall.ENETUNREACH, direct: true},
 		{err: syscall.ECONNREFUSED, direct: true},
 		{err: syscall.Errno(10065), direct: true},
-		{err: syscall.EMSGSIZE, direct: true, proxied: true, stuck: true},
-		{err: syscall.ENOBUFS, direct: true, proxied: true, stuck: true},
+		{err: syscall.EMSGSIZE, direct: true, proxied: true},
+		{err: syscall.ENOBUFS, direct: true, proxied: true},
 		{err: syscall.EBADF},
 		{err: syscall.ENODEV},
 		{err: net.ErrClosed},
 	} {
 		// The kernel reports these wrapped by the net package.
 		upstream := &failingPacketConn{err: &net.OpError{Op: "write", Err: os.NewSyscallError("sendto", test.err)}}
-		write := func(conn *sharedPacketConn) bool {
+		write := func(unconnected bool) bool {
+			conn := &sharedPacketConn{PacketConn: upstream, ctx: t.Context(), logger: log.NewNOPFactory().Logger(), unconnected: unconnected}
 			return conn.WritePacket(buf.As([]byte{1}).ToOwned(), M.Socksaddr{}) == nil
 		}
-		shared := func(unconnected bool, since time.Time) *sharedPacketConn {
-			return &sharedPacketConn{PacketConn: upstream, ctx: t.Context(), logger: log.NewNOPFactory().Logger(), unconnected: unconnected, failingSince: since}
-		}
-		stuck := shared(true, time.Now().Add(-time.Minute))
-		if write(shared(true, time.Time{})) != test.direct || write(shared(false, time.Time{})) != test.proxied || write(stuck) != test.stuck {
+		if write(true) != test.direct || write(false) != test.proxied {
 			t.Fatalf("%v closed or kept the wrong session", test.err)
-		}
-		// One delivered packet proves the socket works and starts over.
-		upstream.err = nil
-		if !write(stuck) || !stuck.failingSince.IsZero() {
-			t.Fatal("a delivered packet did not clear the failures")
 		}
 	}
 }

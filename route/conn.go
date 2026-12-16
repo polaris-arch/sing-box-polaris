@@ -640,30 +640,23 @@ var targetErrors = []error{
 }
 
 // sharedPacketConn drops a packet that only its own target cannot receive, so
-// that the other targets keep the socket. A session that could not send anything for
-// 30 seconds closes. Only the upload copy writes to it.
+// that the other targets keep the socket. Only the upload copy writes to it.
 type sharedPacketConn struct {
 	N.PacketConn
-	ctx          context.Context
-	logger       logger.ContextLogger
-	unconnected  bool
-	failingSince time.Time
+	ctx         context.Context
+	logger      logger.ContextLogger
+	unconnected bool
 }
 
 func (c *sharedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	err := c.PacketConn.WritePacket(buffer, destination)
 	if err == nil {
-		c.failingSince = time.Time{}
 		return nil
 	}
 	// An oversized packet or a full send queue says nothing about the socket.
-	if !E.IsMulti(err, syscall.EMSGSIZE, syscall.ENOBUFS, syscall.Errno(10040), syscall.Errno(10055)) {
-		if c.failingSince.IsZero() {
-			c.failingSince = time.Now()
-		}
-		if !c.unconnected || !E.IsMulti(err, targetErrors...) || time.Since(c.failingSince) > 30*time.Second {
-			return err
-		}
+	if !E.IsMulti(err, syscall.EMSGSIZE, syscall.ENOBUFS, syscall.Errno(10040), syscall.Errno(10055)) &&
+		(!c.unconnected || !E.IsMulti(err, targetErrors...)) {
+		return err
 	}
 	c.logger.DebugContext(c.ctx, "dropped packet to ", destination, ": ", err)
 	return nil
