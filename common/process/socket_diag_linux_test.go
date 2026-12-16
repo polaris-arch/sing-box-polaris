@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -118,8 +119,9 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 		}
 		require.Equal(t, []string{executable}, lookup().ProcessPaths)
 		stopChild := holdSocketInChild(t, tcpConn.(*net.TCPConn))
-		// The warm snapshot's original descriptor still exists, so checking
-		// only that descriptor cannot discover the new holder.
+		// A later scan sees both holders. Until then the warm snapshot may
+		// keep naming the original one, whose descriptor is still open.
+		searcher.ResetCache()
 		require.Empty(t, lookup().ProcessPaths)
 		stopChild()
 		require.Equal(t, []string{executable}, lookup().ProcessPaths)
@@ -155,12 +157,84 @@ func TestLinuxSearcherFindProcessInfo(t *testing.T) {
 		require.Equal(t, int32(-1), unknown.UserId)
 		require.Empty(t, unknown.ProcessPaths)
 		require.True(t, unknown.SocketOwnerValid())
+		time.Sleep(udpBindRefresh)
 		rebound, err := net.ListenUDP("udp4", udpConn.LocalAddr().(*net.UDPAddr))
 		require.NoError(t, err)
 		defer rebound.Close()
 		require.False(t, unknown.SocketOwnerValid())
 		require.False(t, unknown.RelayOwnerValid(), "an empty SOCKS source must observe its next bind")
 	}
+}
+
+func TestLinuxSearcherUDPSnapshotReuse(t *testing.T) {
+	if C.IsAndroid {
+		t.Skip("requires native Linux process lookup")
+	}
+	created, err := NewSearcher(Config{Logger: log.NewNOPFactory().NewLogger("test")})
+	require.NoError(t, err)
+	searcher := created.(*linuxSearcher)
+	t.Cleanup(func() { searcher.Close() })
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	lookup := func(destination string) *adapter.ConnectionOwner {
+		info, err := searcher.FindProcessInfo(context.Background(), N.NetworkUDP, M.AddrPortFromNet(conn.LocalAddr()), netip.MustParseAddrPort(destination), FindLevelPath)
+		require.NoError(t, err)
+		return info
+	}
+	// Keep the snapshot past its lifetime so that only a scan can replace it.
+	searcher.processPathCache.SetLifetime(time.Minute)
+	active := lookup("192.0.2.1:53")
+	require.Equal(t, []string{executable}, active.ProcessPaths)
+	scanned, _ := searcher.processPathCache.Peek(processPathsAllUsers)
+	requireNoScan := func() {
+		t.Helper()
+		latest, _ := searcher.processPathCache.Peek(processPathsAllUsers)
+		require.Equal(t, scanned.started, latest.started)
+	}
+	require.Equal(t, []string{executable}, lookup("192.0.2.2:53").ProcessPaths)
+	requireNoScan()
+	time.Sleep(300 * time.Millisecond)
+	require.True(t, active.SocketOwnerValid())
+	requireNoScan()
+
+	// The sole holder passes the socket on. The same inode, still listed in
+	// the snapshot, must not keep naming it.
+	stopChild := holdSocketInChild(t, conn)
+	require.NoError(t, conn.Close())
+	require.False(t, active.SocketOwnerValid())
+	child, err := filepath.EvalSymlinks("/bin/cat")
+	require.NoError(t, err)
+	require.Equal(t, []string{child}, lookup("192.0.2.1:53").ProcessPaths)
+	stopChild()
+
+	// A socket in transit has no holder, so there is no descriptor to watch.
+	// The verdict must yield once any later scan finds its receiver.
+	conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	alias, err := conn.File()
+	require.NoError(t, err)
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { unix.Close(pair[0]); unix.Close(pair[1]) })
+	require.NoError(t, unix.Sendmsg(pair[0], []byte{0}, unix.UnixRights(int(alias.Fd())), nil, 0))
+	require.NoError(t, alias.Close())
+	require.NoError(t, conn.Close())
+	transit := lookup("192.0.2.1:53")
+	require.Empty(t, transit.ProcessPaths)
+	require.True(t, transit.SocketOwnerValid())
+	rights := make([]byte, unix.CmsgSpace(4))
+	_, n, _, _, err := unix.Recvmsg(pair[1], make([]byte, 1), rights, unix.MSG_CMSG_CLOEXEC)
+	require.NoError(t, err)
+	messages, err := unix.ParseSocketControlMessage(rights[:n])
+	require.NoError(t, err)
+	fds, err := unix.ParseUnixRights(&messages[0])
+	require.NoError(t, err)
+	t.Cleanup(func() { unix.Close(fds[0]) })
+	require.Equal(t, []string{executable}, lookup("192.0.2.2:53").ProcessPaths)
+	require.False(t, transit.SocketOwnerValid())
 }
 
 func TestLinuxSearcherUDPOverlap(t *testing.T) {
@@ -191,8 +265,8 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			before, err := searcher.FindProcessInfo(ctx, N.NetworkUDP, source, destination, FindLevelPath)
 			require.NoError(t, err)
 			require.True(t, before.SocketOwnerValid())
-			// Keep a second verdict past the refresh interval below. By then
-			// the temporary overlapping sockets will have closed again.
+			// Keep a second verdict until the temporary overlapping sockets
+			// below have closed again.
 			periodic, err := searcher.FindProcessInfo(ctx, N.NetworkUDP, source, destination, FindLevelPath)
 			require.NoError(t, err)
 			require.True(t, periodic.SocketOwnerValid())
@@ -200,6 +274,7 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			second, err := listenConfig.ListenPacket(ctx, network, netip.AddrPortFrom(netip.MustParseAddrPort(wildcard).Addr(), source.Port()).String())
 			require.NoError(t, err)
 			t.Cleanup(func() { second.Close() })
+			time.Sleep(udpBindRefresh)
 			require.False(t, before.SocketOwnerValid(), "a new bind invalidates the original tuple even while its socket stays open")
 			require.False(t, before.RelayOwnerValid(), "a SOCKS target must reject the same overlapping bind")
 
@@ -225,8 +300,11 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			require.Equal(t, []string{executable}, original.ProcessPaths)
 			stopChild := holdSocketInChild(t, second.(*net.UDPConn))
 			// The original descriptors remain open, including the one shared
-			// with another executable. The active verdict must still expire.
-			require.Eventually(t, func() bool { return !original.SocketOwnerValid() }, 4*time.Second, 20*time.Millisecond)
+			// with another executable. A scan for any other lookup reveals it,
+			// and the next lookup cannot return to the earlier snapshot.
+			_, err = searcher.(*linuxSearcher).scanProcessPaths(uint32(os.Getuid()))
+			require.NoError(t, err)
+			require.False(t, original.SocketOwnerValid())
 			ambiguous := lookup()
 			require.Empty(t, ambiguous.ProcessPaths)
 			require.True(t, ambiguous.SocketOwnerValid())
@@ -247,9 +325,9 @@ func TestLinuxSearcherUDPOverlap(t *testing.T) {
 			// A regular TCP lookup scans this UID without replacing the
 			// all-users snapshot used by UDP.
 			inode := socketInode(t, first.(*net.UDPConn))
-			paths, err := searcher.(*linuxSearcher).pathsForUID(uint32(os.Getuid()), inode)
+			snapshot, err := searcher.(*linuxSearcher).scanProcessPaths(uint32(os.Getuid()))
 			require.NoError(t, err)
-			require.Len(t, paths.paths, 2)
+			require.Len(t, snapshot.entries[inode].paths, 2)
 			require.False(t, periodic.SocketOwnerValid(), "a reusable global scan predates the UID conflict")
 			require.False(t, released.SocketOwnerValid(), "the UID scan already observed two owners")
 			require.Empty(t, lookup().ProcessPaths, "new DNS admission cannot reuse an earlier single-holder verdict")

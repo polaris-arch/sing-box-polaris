@@ -32,7 +32,7 @@ const (
 	pathProc = "/proc"
 
 	processPathsAllUsers = ^uint32(0)
-	udpHolderRefresh     = 200 * time.Millisecond
+	udpBindRefresh       = 100 * time.Millisecond
 )
 
 var _ Searcher = (*linuxSearcher)(nil)
@@ -207,7 +207,8 @@ func (s *linuxSearcher) Close() error {
 func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error) {
 	if !C.IsAndroid && network == N.NetworkUDP {
 		source = netip.AddrPortFrom(source.Addr().Unmap().WithZone(""), source.Port())
-		owner, err := s.readUDPSocketOwner(source, level, time.Now())
+		lookedUp := time.Now()
+		owner, err := s.readUDPSocketOwner(source, level)
 		if err != nil {
 			return nil, err
 		}
@@ -215,9 +216,10 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 		if owner.path != "" {
 			info.ProcessPaths = []string{owner.path}
 		}
-		// A new bind can change the sender while every old descriptor remains
-		// valid. Check this port even within a burst. Only the more expensive
-		// search for additional holders of an existing file is periodic.
+		// Recorded descriptors reveal a handoff on the next packet, so only
+		// another bind on this port waits for a port lookup. Sockets without
+		// a known holder have no such evidence and need the lookup each time.
+		watched := len(owner.checks) == len(owner.bindings)
 		var mu sync.Mutex
 		info.SocketOwnerValid = func() bool {
 			mu.Lock()
@@ -225,33 +227,19 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 			if !owner.stillHeld() {
 				return false
 			}
-			if len(owner.bindings) == 0 || level < FindLevelPath || time.Since(owner.checked) < udpHolderRefresh {
+			if now := time.Now(); !watched || now.Sub(lookedUp) >= udpBindRefresh {
 				candidates, err := s.udpSocketCandidates(source)
 				if err != nil || !maps.Equal(candidates, owner.bindings) {
 					return false
 				}
-			} else {
-				current, err := s.readUDPSocketOwner(source, level, time.Now().Add(-udpHolderRefresh))
-				if err != nil || current.path != owner.path || !maps.Equal(current.bindings, owner.bindings) {
-					return false
-				}
-				owner = current
+				lookedUp = now
 			}
-			// Even a periodic refresh can reuse an earlier scan. Reject a
-			// newer conflicting observation, including a TCP lookup for this
-			// UID. A missing entry alone does not identify the holder.
-			if owner.path == "" {
+			if level < FindLevelPath || owner.path == "" && watched {
 				return true
 			}
 			for inode, uid := range owner.bindings {
-				for _, key := range [...]uint32{processPathsAllUsers, uid} {
-					latest, ok := s.processPathCache.Peek(key)
-					if !ok || !latest.started.After(owner.checked) {
-						continue
-					}
-					if row, found := latest.entries[inode]; found && row.uniquePath() != owner.path {
-						return false
-					}
+				if s.newerScanConflicts(inode, uid, owner.path, owner.checked) {
+					return false
 				}
 			}
 			return true
@@ -267,8 +255,8 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 		UserId: int32(uid),
 	}
 	if level >= FindLevelPath {
-		if since, fresh := ctx.Value(freshSocketPathsKey{}).(time.Time); fresh && !C.IsAndroid && network == N.NetworkTCP {
-			snapshot, err := s.processPathsSince(since)
+		if ctx.Value(freshSocketPathsKey{}) != nil && !C.IsAndroid && network == N.NetworkTCP {
+			snapshot, err := s.processPathsOf(map[uint32]uint32{inode: uid})
 			if err != nil {
 				s.logger.DebugContext(ctx, "find process path: ", err)
 			} else if path := snapshot.entries[inode].uniquePath(); path != "" {
@@ -328,7 +316,7 @@ func (s *linuxSearcher) udpSocketCandidates(source netip.AddrPort) (map[uint32]u
 	return candidates, nil
 }
 
-func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLevel, since time.Time) (*udpSocketOwner, error) {
+func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLevel) (*udpSocketOwner, error) {
 	candidates, err := s.udpSocketCandidates(source)
 	if err != nil {
 		return nil, err
@@ -342,7 +330,7 @@ func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLeve
 	var pathsByInode map[uint32]socketPaths
 	if level >= FindLevelPath {
 		// Even if /proc is unavailable, netlink can still provide the UID.
-		snapshot, _ := s.processPathsSince(since)
+		snapshot, _ := s.processPathsOf(candidates)
 		owner.checked, pathsByInode = snapshot.started, snapshot.entries
 	}
 	first := true
@@ -368,15 +356,48 @@ func (s *linuxSearcher) readUDPSocketOwner(source netip.AddrPort, level FindLeve
 	return owner, nil
 }
 
-func (s *linuxSearcher) processPathsSince(since time.Time) (*uidProcessPaths, error) {
-	// SCM_RIGHTS can add a holder while all earlier descriptors remain
-	// valid. A query can share a concurrent scan started after its admission.
+// processPathsOf reuses a snapshot listing every given socket with holders
+// that still have it. Otherwise it shares a scan started after its admission.
+func (s *linuxSearcher) processPathsOf(bindings map[uint32]uint32) (*uidProcessPaths, error) {
+	since := time.Now()
+	current := func() *uidProcessPaths {
+		snapshot, ok := s.processPathCache.Get(processPathsAllUsers)
+		if !ok || !snapshot.started.Before(since) {
+			return snapshot
+		}
+		for inode, uid := range bindings {
+			row, found := snapshot.entries[inode]
+			path := row.uniquePath()
+			if !found || !row.stillHeld(inode) || path != "" && s.newerScanConflicts(inode, uid, path, snapshot.started) {
+				return nil
+			}
+		}
+		return snapshot
+	}
+	if snapshot := current(); snapshot != nil {
+		return snapshot, nil
+	}
 	s.scanAccess.Lock()
 	defer s.scanAccess.Unlock()
-	if snapshot, ok := s.processPathCache.Get(processPathsAllUsers); ok && !snapshot.started.Before(since) {
+	if snapshot := current(); snapshot != nil {
 		return snapshot, nil
 	}
 	return s.scanProcessPaths(processPathsAllUsers)
+}
+
+// Scans made for other lookups, including a TCP lookup for this UID, can
+// already have seen another holder. A missing entry does not identify one.
+func (s *linuxSearcher) newerScanConflicts(inode, uid uint32, path string, since time.Time) bool {
+	for _, key := range [...]uint32{processPathsAllUsers, uid} {
+		latest, ok := s.processPathCache.Peek(key)
+		if !ok || !latest.started.After(since) {
+			continue
+		}
+		if row, found := latest.entries[inode]; found && row.uniquePath() != path {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *linuxSearcher) scanProcessPaths(uid uint32) (*uidProcessPaths, error) {

@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"os/user"
 	"strings"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -37,10 +36,10 @@ type Config struct {
 
 type freshSocketPathsKey struct{}
 
-// ContextWithFreshSocketPaths requests a new owner snapshot even if
-// all previously known holders remain open.
+// ContextWithFreshSocketPaths requests the current owner for a new query on
+// an existing transport tuple, not the owner that first opened it.
 func ContextWithFreshSocketPaths(ctx context.Context) context.Context {
-	return context.WithValue(ctx, freshSocketPathsKey{}, time.Now())
+	return context.WithValue(ctx, freshSocketPathsKey{}, struct{}{})
 }
 
 func FindProcessInfo(searcher Searcher, ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error) {
