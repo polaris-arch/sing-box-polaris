@@ -38,6 +38,8 @@ type runtimeClientState struct {
 	nativeOnce  sync.Once
 	nativeErr   error
 	nativeClose func() error
+	replaced    atomic.Bool
+	connected   func() bool
 
 	clientAccess sync.Mutex
 	keepClient   bool
@@ -236,7 +238,22 @@ func (e *Endpoint) RuntimeStop() {
 	e = e.activePhysical()
 	if e.runtime != nil {
 		e.runtime.ingress.Store(false)
+		e.runtime.replaced.Store(true)
+		e.runtime.closeReplaced()
 	}
+}
+
+// A server that limits the sessions of one user would otherwise drop the new
+// client each time the replaced one signs in again.
+func (r *runtimeClientState) closeReplaced() {
+	if r.replaced.Load() && !r.connected() {
+		go r.close()
+	}
+}
+
+func (r *runtimeClientState) watchCarrier(fence *outbound.RuntimeIOFence) {
+	_ = fence.Wait()
+	r.closeReplaced()
 }
 
 func (e *Endpoint) RuntimeCloseAndWait() error {
@@ -344,6 +361,7 @@ func (d *runtimeClientDialer) DialContext(ctx context.Context, network string, d
 	if err != nil || registered != nil || r.ctx.Err() != nil {
 		return nil, errors.Join(err, registered, r.ctx.Err(), fence.RuntimeCloseAndWait())
 	}
+	go r.watchCarrier(fence)
 	if packet, ok := wrapped.(net.PacketConn); ok {
 		return &runtimeDTLSConn{runtimeCSTPConn{wrapped}, packet}, nil
 	}
@@ -376,6 +394,7 @@ func (d *runtimeClientDialer) ListenPacket(ctx context.Context, destination M.So
 	if err != nil || registered != nil || r.ctx.Err() != nil {
 		return nil, errors.Join(err, registered, r.ctx.Err(), fence.RuntimeCloseAndWait())
 	}
+	go r.watchCarrier(fence)
 	return wrapped, nil
 }
 

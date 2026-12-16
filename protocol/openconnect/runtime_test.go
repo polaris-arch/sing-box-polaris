@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,9 +104,21 @@ func TestRuntimeClientPublicationRequiresCompletedStage(t *testing.T) {
 	if !r.gate.Load() || !r.ingress.Load() {
 		t.Fatal("publication missing")
 	}
+	var connected atomic.Bool
+	connected.Store(true)
+	r.connected = connected.Load
 	e.RuntimeStop()
 	if r.ingress.Load() || !r.gate.Load() {
 		t.Fatal("retirement stopped retained flows")
+	}
+	connected.Store(false)
+	session := outbound.NewRuntimeIOFence(nil)
+	_ = session.Close()
+	r.watchCarrier(session)
+	select {
+	case <-r.closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replaced client stayed open to sign in again")
 	}
 }
 

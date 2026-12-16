@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,9 @@ func TestRuntimeClientPublicationRequiresCompletedStage(t *testing.T) {
 	r.stageDone = make(chan struct{})
 	r.staged = true
 	close(r.stageDone)
+	physical := new(sessionPhysical)
+	physical.connected.Store(true)
+	r.physical = physical
 	publish, err := r.RuntimePreparePublication()
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +46,49 @@ func TestRuntimeClientPublicationRequiresCompletedStage(t *testing.T) {
 	r.RuntimeStop()
 	if r.ingress.Load() || !r.gate.Load() {
 		t.Fatal("retirement stopped retained flows")
+	}
+}
+
+type sessionPhysical struct {
+	RuntimeClientPhysical
+	connected atomic.Bool
+}
+
+func (p *sessionPhysical) Connected() bool { return p.connected.Load() }
+
+func TestReplacedRuntimeClientClosesWithItsSession(t *testing.T) {
+	closed := func(r *RuntimeClient, timeout time.Duration) bool {
+		select {
+		case <-r.closeDone:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	}
+	physical := new(sessionPhysical)
+	physical.connected.Store(true)
+	r := fixtureRuntimeClient()
+	defer r.close()
+	r.physical = physical
+	r.RuntimeStop()
+	path, session := outbound.NewRuntimeIOFence(nil), outbound.NewRuntimeIOFence(nil)
+	go r.watchCarrier(path)
+	go r.watchCarrier(session)
+	_ = path.Close()
+	if closed(r, 50*time.Millisecond) {
+		t.Fatal("replaced client dropped the flows of a live session")
+	}
+	physical.connected.Store(false)
+	_ = session.Close()
+	if !closed(r, 5*time.Second) {
+		t.Fatal("replaced client stayed open to reconnect")
+	}
+
+	disconnected := fixtureRuntimeClient()
+	disconnected.physical = new(sessionPhysical)
+	disconnected.RuntimeStop()
+	if !closed(disconnected, 5*time.Second) {
+		t.Fatal("client replaced while reconnecting stayed open")
 	}
 }
 

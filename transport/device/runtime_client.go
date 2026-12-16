@@ -20,6 +20,8 @@ type RuntimeClientPhysical interface {
 	adapter.Lifecycle
 	// WaitHandoff resumes an idle client and waits until its tunnel is ready.
 	WaitHandoff(ctx context.Context) error
+	// Connected reports whether the tunnel has an established session.
+	Connected() bool
 }
 
 // RuntimeClient owns the native client, carriers and device of a prepared
@@ -39,6 +41,7 @@ type RuntimeClient struct {
 	begin        func(context.Context) (context.Context, func(), error)
 	gate         atomic.Bool
 	ingress      atomic.Bool
+	replaced     atomic.Bool
 	mu           sync.Mutex
 	staged       bool
 	stageDone    chan struct{}
@@ -284,7 +287,23 @@ func (r *RuntimeClient) RuntimePreparePublication() (func(), error) {
 func (r *RuntimeClient) RuntimeStop() {
 	if active := r.active(); active != nil {
 		active.ingress.Store(false)
+		active.replaced.Store(true)
+		active.CloseReplaced()
 	}
+}
+
+// CloseReplaced closes a replaced client, and the flows it still carries, once
+// its session has ended. A server that admits one session per identity would
+// otherwise drop the new client each time the replaced one reconnects.
+func (r *RuntimeClient) CloseReplaced() {
+	if r != nil && r.replaced.Load() && !r.physical.Connected() {
+		go r.close()
+	}
+}
+
+func (r *RuntimeClient) watchCarrier(fence *outbound.RuntimeIOFence) {
+	_ = fence.Wait()
+	r.CloseReplaced()
 }
 
 func (r *RuntimeClient) RuntimeCloseAndWait() error {
@@ -450,6 +469,7 @@ func (d *runtimeClientDialer) DialContext(ctx context.Context, network string, d
 	if err != nil || registered != nil || r.ctx.Err() != nil {
 		return nil, errors.Join(err, registered, r.ctx.Err(), fence.RuntimeCloseAndWait())
 	}
+	go r.watchCarrier(fence)
 	return wrapped, nil
 }
 
@@ -474,5 +494,6 @@ func (d *runtimeClientDialer) ListenPacket(ctx context.Context, destination M.So
 	if err != nil || registered != nil || r.ctx.Err() != nil {
 		return nil, errors.Join(err, registered, r.ctx.Err(), fence.RuntimeCloseAndWait())
 	}
+	go r.watchCarrier(fence)
 	return wrapped, nil
 }

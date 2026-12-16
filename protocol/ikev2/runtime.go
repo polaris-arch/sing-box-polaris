@@ -29,6 +29,8 @@ func (c *ClientEndpoint) WaitHandoff(ctx context.Context) error {
 	return c.client.WaitReady(ctx)
 }
 
+func (c *ClientEndpoint) Connected() bool { return c.client.Ready() }
+
 func (c *ClientEndpoint) RuntimeRestorePhysical(ctx context.Context) error {
 	err := c.RuntimeClient.RuntimeRestorePhysical(ctx)
 	if err == nil {

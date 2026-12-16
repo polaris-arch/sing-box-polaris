@@ -239,6 +239,7 @@ func newPhysicalEndpoint(ctx context.Context, router adapter.Router, logger log.
 		return nil, err
 	}
 	if openConnectEndpoint.runtime != nil {
+		openConnectEndpoint.runtime.connected = client.Ready
 		if err := openConnectEndpoint.runtime.installNative(client.Close); err != nil {
 			return nil, err
 		}

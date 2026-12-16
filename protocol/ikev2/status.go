@@ -74,6 +74,7 @@ func (c *ClientEndpoint) watchStatus(ctx context.Context) {
 	for {
 		statusUpdated := c.client.StatusUpdated()
 		c.notifyStatusUpdated()
+		c.CloseReplaced()
 		select {
 		case <-ctx.Done():
 			return
