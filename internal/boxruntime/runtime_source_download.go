@@ -5,16 +5,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/json"
 )
 
@@ -31,8 +32,8 @@ func runtimeHasRemoteSources(options option.Options) bool {
 
 // Remote bytes are explicitly fetched through the retained CURRENT revision,
 // then bound immutably to the candidate. This avoids a fictitious candidate
-// graph with placeholder rules or a process-default network fallback. This
-// first slice rejects changes to the download routing/configuration itself.
+// graph with placeholder rules or a process-default network fallback. Retained
+// sources are not fetched, so only a fetch needs its HTTP client unchanged.
 func (s *Box) prepareRuntimeSourceDownload(expected RuntimeIdentity, candidate []byte, options option.Options) (*runtimeSourceDownloadSession, *RuntimePlanError) {
 	c := s.runtime
 	reject := func(code, message string) (*runtimeSourceDownloadSession, *RuntimePlanError) {
@@ -50,20 +51,6 @@ func (s *Box) prepareRuntimeSourceDownload(expected RuntimeIdentity, candidate [
 		previous[source.identity] = source
 	}
 	c.access.Unlock()
-	if !runtimeSameDownloadConfiguration(before, candidate) {
-		return reject("RESTART_REQUIRED", "source download routing changes require an explicit restart in this capability version")
-	}
-	if options.Route != nil {
-		for _, source := range options.Route.RuleSet {
-			if source.Type != C.RuleSetTypeRemote {
-				continue
-			}
-			value := source.RemoteOptions.HTTPClient
-			if source.RemoteOptions.HasLegacyDownloadDetour() || (value != nil && !value.IsEmpty() && value.Tag == "") {
-				return reject("RESTART_REQUIRED", "inline source download transports are outside this runtime capability")
-			}
-		}
-	}
 	lease, err := c.store.Acquire()
 	if err != nil {
 		return reject("SOURCE_PREPARATION_UNAVAILABLE", "source download graph is unavailable")
@@ -101,15 +88,27 @@ func (s *Box) prepareRuntimeSourceDownload(expected RuntimeIdentity, candidate [
 	var once sync.Once
 	session := &runtimeSourceDownloadSession{ctx: adapter.ContextWithRuntimeLease(c.ctx, lease), candidateDigest: runtimeDigest(candidate), dependencyDigest: hex.EncodeToString(hash.Sum(nil)), previous: previous}
 	session.resolve = func(_ context.Context, source option.RuleSet) (http.RoundTripper, error) {
-		if source.RemoteOptions.HasLegacyDownloadDetour() {
-			return nil, errors.New("source download detour was not prevalidated")
+		restart := func(message string) (http.RoundTripper, error) {
+			return nil, &runtimeEndpointRestartRequiredError{RuntimePlanError{Code: "RESTART_REQUIRED", Path: "route.rule_set", Message: message}}
 		}
 		tag := ""
-		if value := source.RemoteOptions.HTTPClient; value != nil && !value.IsEmpty() {
-			if value.Tag == "" {
-				return nil, errors.New("source inline transport was not prevalidated")
-			}
+		value := source.RemoteOptions.HTTPClient
+		if source.RemoteOptions.HasLegacyDownloadDetour() || (value != nil && !value.IsEmpty() && value.Tag == "") {
+			return restart("inline source download transports are outside this runtime capability")
+		}
+		if value != nil {
 			tag = value.Tag
+		}
+		if !bytes.Equal(before, candidate) {
+			var current option.Options
+			if err := json.UnmarshalContext(c.ctx, before, &current); err != nil {
+				return nil, errors.New("active source download configuration unavailable")
+			}
+			old, oldErr := runtimeDownloadClientDigest(c.ctx, current, tag)
+			next, nextErr := runtimeDownloadClientDigest(c.ctx, options, tag)
+			if oldErr != nil || nextErr != nil || old != next {
+				return restart("downloading a new source through a changed HTTP client requires an explicit restart")
+			}
 		}
 		return view.httpClients.RuntimePreparedTransport(tag)
 	}
@@ -120,34 +119,43 @@ func (s *Box) prepareRuntimeSourceDownload(expected RuntimeIdentity, candidate [
 	return session, nil
 }
 
-func runtimeSameDownloadConfiguration(before, after []byte) bool {
-	var old, next map[string]stdjson.RawMessage
-	if stdjson.Unmarshal(before, &old) != nil || stdjson.Unmarshal(after, &next) != nil {
-		return false
+// runtimeDownloadClientDigest covers one HTTP client with its detour and resolver
+// closure. Consumers that a download never enters do not count as its changes.
+func runtimeDownloadClientDigest(ctx context.Context, options option.Options, tag string) (string, error) {
+	routeOptions := common.PtrValueOrDefault(options.Route)
+	if tag == "" {
+		tag = routeOptions.DefaultHTTPClient
 	}
-	for _, key := range []string{"outbounds", "endpoints", "dns", "http_clients", "certificate", "certificate_providers", "ntp", "network_namespaces"} {
-		if !bytes.Equal(old[key], next[key]) {
-			return false
+	if tag == "" && len(options.HTTPClients) > 0 {
+		tag = options.HTTPClients[0].Tag
+	}
+	routeOptions.DefaultHTTPClient = tag
+	routeOptions.Rules, routeOptions.RuleSet = nil, nil
+	options.Route = &routeOptions
+	options.Inbounds, options.Services, options.CertificateProviders = nil, nil, nil
+	// The graph requires the named clients of Realm outbounds to be defined.
+	used := map[string]bool{tag: true}
+	for _, outbound := range options.Outbounds {
+		if hysteria, ok := outbound.Options.(*option.Hysteria2OutboundOptions); ok && hysteria.Realm != nil && hysteria.Realm.HTTPClient != nil {
+			used[hysteria.Realm.HTTPClient.Tag] = true
 		}
 	}
-	var oldRoute, nextRoute map[string]stdjson.RawMessage
-	if raw := old["route"]; len(raw) != 0 && stdjson.Unmarshal(raw, &oldRoute) != nil {
-		return false
+	options.HTTPClients = common.Filter(options.HTTPClients, func(it option.HTTPClient) bool { return used[it.Tag] })
+	cohorts, _, err := runtimeDependencyCohorts(ctx, options)
+	if err != nil {
+		return "", err
 	}
-	if raw := next["route"]; len(raw) != 0 && stdjson.Unmarshal(raw, &nextRoute) != nil {
-		return false
-	}
-	keys := make(map[string]bool)
-	for key := range oldRoute {
-		keys[key] = true
-	}
-	for key := range nextRoute {
-		keys[key] = true
-	}
-	for key := range keys {
-		if key != "rules" && key != "rule_set" && !bytes.Equal(oldRoute[key], nextRoute[key]) {
-			return false
+	hashes := make([]string, len(cohorts))
+	for index, cohort := range cohorts {
+		hash := sha256.New()
+		runtimegraph.HashField(hash, cohort.Fingerprint)
+		for _, dependency := range cohort.Dependencies {
+			runtimegraph.HashField(hash, hashes[dependency])
+		}
+		hashes[index] = hex.EncodeToString(hash.Sum(nil))
+		if slices.Contains(cohort.Members, "http-manager") {
+			return hashes[index], nil
 		}
 	}
-	return true
+	return "", errors.New("source HTTP client is absent")
 }

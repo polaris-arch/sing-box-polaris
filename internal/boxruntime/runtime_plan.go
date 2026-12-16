@@ -306,16 +306,18 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		session, sourceProblem := s.prepareRuntimeSourceDownload(expected, canonical, options)
 		if sourceProblem != nil {
 			plan.Errors = []RuntimePlanError{*sourceProblem}
-			if sourceProblem.Code == "RESTART_REQUIRED" {
-				plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: sourceProblem.Path, UpdateClass: "RESTART_REQUIRED", Reason: sourceProblem.Message, ReconnectRequired: true})
-			}
 			return cloneRuntimePlan(plan), nil
 		}
 		var downloadErr error
 		trusted, downloadErr = runtimePrepareRemoteSources(ctx, options, plan.CandidateDigest, session)
 		if downloadErr != nil {
 			var inputLimit runtimeRemoteSourceInputLimitError
-			if errors.As(downloadErr, &inputLimit) && !errors.Is(downloadErr, errRuntimeCleanupIncomplete) {
+			var restart *runtimeEndpointRestartRequiredError
+			if errors.As(downloadErr, &restart) && !errors.Is(downloadErr, errRuntimeCleanupIncomplete) {
+				problem := restart.RuntimePlanError()
+				plan.Errors = []RuntimePlanError{problem}
+				plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: problem.Path, UpdateClass: "RESTART_REQUIRED", Reason: problem.Message, ReconnectRequired: true})
+			} else if errors.As(downloadErr, &inputLimit) && !errors.Is(downloadErr, errRuntimeCleanupIncomplete) {
 				plan.Errors = []RuntimePlanError{{Code: "INVALID_SOURCE", Path: fmt.Sprintf("route.rule_set[%d]", inputLimit)}}
 			} else {
 				plan.Errors = []RuntimePlanError{{Code: "SOURCE_PREPARATION_FAILED", Path: "route.rule_set", Message: "source bytes could not be prepared; active configuration unchanged"}}

@@ -121,7 +121,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 	} {
 		variant("dns.servers", item.name, item.tag, "platform-transport-available", "exact-endpoint-dependency-if-required")
 	}
-	variant("http_clients", "go-http1-http2", "", "unique-nonempty-tags", "captured-detour-default-and-resolver-closure", "old-request-and-body-epoch-retained", "remote-source-download-routing-change-requires-restart")
+	variant("http_clients", "go-http1-http2", "", "unique-nonempty-tags", "captured-detour-default-and-resolver-closure", "old-request-and-body-epoch-retained", "new-remote-source-through-changed-client-requires-restart")
 	variant("http_clients", "go-http3", "with_quic", "owned-QUIC-fallback-and-TLS-callback-join")
 	appleClass := "RUNTIME_UPDATE_UNSPECIFIED"
 	if runtime.GOOS == "darwin" && cgo {

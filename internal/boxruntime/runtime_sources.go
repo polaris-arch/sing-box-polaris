@@ -36,6 +36,7 @@ type runtimeSourceSnapshot struct {
 	candidateDigest          string
 	downloadDependencyDigest string
 	updateInterval           time.Duration
+	updated                  time.Time
 	ruleSet                  option.RuleSet
 }
 
@@ -199,6 +200,7 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 				snapshot.candidateDigest = prepared.candidateDigest
 				snapshot.downloadDependencyDigest = prepared.downloadDependencyDigest
 				snapshot.updateInterval = prepared.updateInterval
+				snapshot.updated = prepared.updated
 				runtimegraph.HashField(hash, snapshot.remoteURL)
 				runtimegraph.HashField(hash, snapshot.downloadDependencyDigest)
 			}
@@ -228,9 +230,9 @@ func runtimeCheckSources(ctx context.Context, snapshots []runtimeSourceSnapshot)
 	return nil
 }
 
-// runtimeSourceDownloadSession is supplied by Box after proving the candidate
-// download closure is unchanged from the exact retained current graph. resolve
-// uses that captured HTTP/detour/DNS closure. closeAndWait releases per-fetch
+// runtimeSourceDownloadSession is supplied by Box. resolve proves that the
+// candidate leaves the download closure of one source unchanged and uses the
+// captured HTTP/detour/DNS closure. closeAndWait releases per-fetch
 // reservations and the retained graph lease after actual fetch/body completion;
 // it must not stop the borrowed manager or its shared native workers.
 // A live mutable manager or process-default client is not a valid session.
@@ -308,16 +310,18 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			if _, duplicate := result[identity]; duplicate {
 				return nil, errors.New("duplicate remote source identity")
 			}
-			if due, scheduled := request.Value(runtimeSourceRefreshKey{}).(map[string]bool); scheduled && !due[identity] {
-				if old, ok := session.previous[identity]; ok && old.identity == identity && old.candidateDigest == candidateDigest && old.digest == runtimeDigest(old.content) && old.downloadDependencyDigest == session.dependencyDigest {
-					old.content = append([]byte(nil), old.content...)
-					result[identity] = old
-					total += len(old.content)
-					if total > 64<<20 {
-						return nil, errors.New("remote source bytes exceed budget")
-					}
-					continue
+			// An edit keeps accepted bytes and no longer reads initial_path. The
+			// producer fetches due sources and those whose initial file changed.
+			due, scheduled := request.Value(runtimeSourceRefreshKey{}).(map[string]bool)
+			if old, ok := session.previous[identity]; ok && !due[identity] && (!scheduled || old.path == "") {
+				old.path = ""
+				old.candidateDigest = candidateDigest
+				result[identity] = old
+				total += len(old.content)
+				if total > 64<<20 {
+					return nil, errors.New("remote source bytes exceed budget")
 				}
+				continue
 			}
 			address := strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag)
 			parsed, err := url.Parse(address)
@@ -326,7 +330,7 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			}
 			transport, err := session.resolve(ctx, source)
 			if err != nil {
-				return nil, errors.New("candidate source transport preparation failed")
+				return nil, err
 			}
 			if transport == nil {
 				return nil, errors.New("candidate source transport missing")
@@ -350,7 +354,7 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			if interval <= 0 {
 				interval = 24 * time.Hour
 			}
-			result[identity] = runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(content), content: append([]byte(nil), content...), remoteURL: address, candidateDigest: candidateDigest, downloadDependencyDigest: session.dependencyDigest, updateInterval: interval}
+			result[identity] = runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(content), content: append([]byte(nil), content...), remoteURL: address, candidateDigest: candidateDigest, downloadDependencyDigest: session.dependencyDigest, updateInterval: interval, updated: time.Now()}
 		}
 	}
 	if err := request.Err(); err != nil {
@@ -463,7 +467,7 @@ func runtimeInitialRemoteSources(ctx context.Context, options option.Options, ca
 			if interval <= 0 {
 				interval = 24 * time.Hour
 			}
-			result[identity] = runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), candidateDigest: candidateDigest, downloadDependencyDigest: "initial-file:" + runtimeDigest([]byte(path)), updateInterval: interval}
+			result[identity] = runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), candidateDigest: candidateDigest, downloadDependencyDigest: "initial-file:" + runtimeDigest([]byte(path)), updateInterval: interval, updated: time.Now()}
 		}
 	}
 	return result, nil

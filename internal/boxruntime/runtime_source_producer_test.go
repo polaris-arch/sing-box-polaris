@@ -217,15 +217,15 @@ func TestRuntimeSourceProducerDefersRemoteScheduleDuringAPIHandoff(t *testing.T)
 		t.Fatal(err)
 	}
 	p := &runtimeSourceProducer{
-		ctx: ctx, remoteIntervals: map[string]time.Duration{"remote": time.Minute}, remoteNext: make(map[string]time.Time),
+		ctx: ctx, remoteIntervals: map[string]time.Duration{"remote": time.Minute}, remoteNext: map[string]time.Time{"remote": {}},
 	}
 	p.box = &Box{service: services, runtime: &runtimeCoordinator{
 		resources:      []*runtimeResource{{sourceProducer: p}},
 		canonical:      []byte("{}"),
 		currentSources: []runtimeSourceSnapshot{{identity: "inline"}},
 	}}
-	if wait, retry := p.refresh(); wait != nil || !retry || len(p.remoteNext) != 0 {
-		t.Fatalf("pending handoff did not defer source work: retry=%t, scheduled=%d", retry, len(p.remoteNext))
+	if wait, retry := p.refresh(); wait != nil || !retry || !p.remoteNext["remote"].IsZero() {
+		t.Fatalf("pending handoff did not defer source work: retry=%t, next=%v", retry, p.remoteNext["remote"])
 	}
 	lookupAllocs := testing.AllocsPerRun(40, func() { p.box.runtimeAPIHandoffPending() })
 	pendingAllocs := testing.AllocsPerRun(40, func() { p.refresh() })
@@ -233,8 +233,8 @@ func TestRuntimeSourceProducerDefersRemoteScheduleDuringAPIHandoff(t *testing.T)
 		t.Fatalf("pending handoff allocated source snapshots: refresh=%v lookup=%v", pendingAllocs, lookupAllocs)
 	}
 	api.pending = false
-	if wait, retry := p.refresh(); wait != nil || retry || p.remoteNext["remote"].IsZero() {
-		t.Fatalf("source work was not reconsidered after handoff: retry=%t, scheduled=%d", retry, len(p.remoteNext))
+	if p.refresh(); p.remoteNext["remote"].IsZero() {
+		t.Fatal("source work was not reconsidered after handoff")
 	}
 }
 

@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -325,5 +329,75 @@ func TestRuntimeRemoteSourceUsesEachSelectedTransport(t *testing.T) {
 	}
 	if selected["a"] != 1 || selected["b"] != 1 || len(batch) != 2 {
 		t.Fatal("per-rule selected egress was conflated")
+	}
+}
+
+func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(runtimeTestSourceBytes("example.net"))
+	}))
+	t.Cleanup(server.Close)
+	initial := filepath.Join(t.TempDir(), "sites.json")
+	if err := os.WriteFile(initial, runtimeTestSourceBytes("example.org"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set := func(tag, client string) string {
+		return fmt.Sprintf(`{"type":"remote","tag":%q,"format":"source","url":%q,"http_client":%q}`, tag, server.URL, client)
+	}
+	config := func(port int, dns string, added ...string) []byte {
+		inline := `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.org"]}]}`
+		sites := strings.Replace(set("sites", "direct"), "{", fmt.Sprintf(`{"initial_path":%q,`, initial), 1)
+		content := strings.Replace(string(runtimeTestConfig(port, "example.org")), inline, strings.Join(append([]string{sites}, added...), ","), 1)
+		content = strings.Replace(content, "192.0.2.53", dns, 1)
+		return []byte(strings.Replace(content, `"outbounds":`, `"http_clients":[{"tag":"direct"},{"tag":"proxied","detour":"a"}],"outbounds":`, 1))
+	}
+	f := newRuntimeTestFixture(t, config(1080, "192.0.2.53"), nil)
+	f.start(t)
+	next := runtimeTestProducer(t, f).remoteNext
+	for _, test := range []struct {
+		name      string
+		content   []byte
+		downloads int32
+		restart   bool
+	}{
+		{name: "node", content: config(1081, "192.0.2.53")},
+		{name: "DNS", content: config(1080, "192.0.2.54")},
+		{name: "node and source through another client", content: config(1081, "192.0.2.53", set("added", "direct")), downloads: 1},
+		{name: "node and source through it", content: config(1081, "192.0.2.53", set("added", "proxied")), restart: true},
+		{name: "DNS and source that resolves with it", content: config(1080, "192.0.2.54", set("added", "direct")), restart: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requests.Store(0)
+			plan, err := f.box.PlanRuntimeConfig(t.Context(), "actor-a", f.identity(), test.content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.restart {
+				if plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "RESTART_REQUIRED" || plan.Errors[0].Path != "route.rule_set" {
+					t.Fatalf("expected a source restart, got %+v", plan)
+				}
+			} else if !plan.Applicable {
+				t.Fatalf("unrelated edit was rejected: %+v", plan.Errors)
+			}
+			if requests.Load() != test.downloads {
+				t.Fatalf("made %d downloads, want %d", requests.Load(), test.downloads)
+			}
+		})
+	}
+	_, apply := f.plan(t, config(1081, "192.0.2.53", set("added", "direct")))
+	if operation, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", apply); err != nil || operation.Active == operation.Before {
+		t.Fatalf("adding a source: %+v / %v", operation, err)
+	}
+	// An edit must not postpone the update of a source that it kept.
+	added := runtimeTestProducer(t, f).remoteNext
+	if len(added) != 2 {
+		t.Fatalf("scheduled %d sources, want 2", len(added))
+	}
+	for identity, deadline := range next {
+		if !added[identity].Equal(deadline) {
+			t.Fatal("edit changed the update schedule of a retained source")
+		}
 	}
 }

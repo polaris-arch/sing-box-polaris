@@ -234,12 +234,7 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	due := make(map[string]bool)
 	now := time.Now()
 	for identity, interval := range p.remoteIntervals {
-		next, scheduled := p.remoteNext[identity]
-		if !scheduled {
-			p.remoteNext[identity] = now.Add(interval)
-			continue
-		}
-		if !now.Before(next) {
+		if !now.Before(p.remoteNext[identity]) {
 			due[identity] = true
 			p.remoteNext[identity] = now.Add(interval)
 		}
@@ -279,6 +274,7 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	if unchanged {
 		c.planStorage -= record.storageCharge
 		delete(c.plans, plan.TransactionID)
+		c.currentSources = record.sources // same bytes, later download time
 	}
 	c.access.Unlock()
 	if unchanged {
@@ -308,6 +304,8 @@ func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []ru
 	var paths []string
 	var identity []byte
 	remoteIntervals := make(map[string]time.Duration)
+	// Deadlines outlive this producer: adding a source must not postpone others.
+	remoteNext := make(map[string]time.Time)
 	var remoteTick time.Duration
 	for _, source := range sources {
 		if source.remoteURL != "" {
@@ -316,6 +314,7 @@ func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []ru
 				interval = 24 * time.Hour
 			}
 			remoteIntervals[source.identity] = interval
+			remoteNext[source.identity] = source.updated.Add(interval)
 			if remoteTick == 0 || interval < remoteTick {
 				remoteTick = interval
 			}
@@ -381,7 +380,7 @@ func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []ru
 		c.catalog[id] = resource
 		c.access.Unlock()
 		ctx, cancel := context.WithCancel(resource.scope.Context())
-		p := &runtimeSourceProducer{box: s, ctx: ctx, cancel: cancel, changed: make(chan struct{}, 1), active: make(chan struct{}), done: make(chan struct{}), eventsDone: make(chan struct{}), fingerprint: fingerprint, paths: make(map[string]bool), remoteIntervals: remoteIntervals, remoteNext: make(map[string]time.Time), remoteTick: remoteTick}
+		p := &runtimeSourceProducer{box: s, ctx: ctx, cancel: cancel, changed: make(chan struct{}, 1), active: make(chan struct{}), done: make(chan struct{}), eventsDone: make(chan struct{}), fingerprint: fingerprint, paths: make(map[string]bool), remoteIntervals: remoteIntervals, remoteNext: remoteNext, remoteTick: remoteTick}
 		if g.rootResource != nil {
 			p.rootStore = g.rootResource.rootStore
 			p.rootChanges = p.rootStore.RuntimeChanges()
