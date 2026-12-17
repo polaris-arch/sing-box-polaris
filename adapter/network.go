@@ -20,6 +20,8 @@ type NetworkManager interface {
 	Initialize(ruleSets []RuleSet)
 	InterfaceFinder() control.InterfaceFinder
 	UpdateInterfaces() error
+	// UpdateInterfacesIfCurrent checks the platform notification before publishing a refreshed interface list.
+	UpdateInterfacesIfCurrent(isCurrent func() bool) error
 	DefaultNetworkInterface() *NetworkInterface
 	NetworkInterfaces() []NetworkInterface
 	NetworkEnvironment() uint64

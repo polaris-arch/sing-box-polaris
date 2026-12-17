@@ -278,14 +278,24 @@ func (m *platformDefaultInterfaceMonitor) UpdateDefaultInterface(interfaceName s
 }
 
 func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(manager adapter.NetworkManager, generation uint64, interfaceName string, interfaceIndex int, retries int) {
-	if err := manager.UpdateInterfaces(); err != nil {
+	isCurrent := func() bool {
+		m.defaultInterfaceAccess.Lock()
+		defer m.defaultInterfaceAccess.Unlock()
+		return !m.sealed && generation == m.defaultInterfaceGeneration
+	}
+	if err := manager.UpdateInterfacesIfCurrent(isCurrent); err != nil {
 		m.logger.Error(E.Cause(err, "update interfaces"))
+	}
+	if !isCurrent() {
+		return
 	}
 	var newInterface *control.Interface
 	if interfaceIndex != -1 {
-		var err error
-		newInterface, err = manager.InterfaceFinder().ByIndex(interfaceIndex)
-		if err != nil {
+		// ByIndex can refresh the finder itself on a miss. Read the snapshot
+		// so an obsolete lookup cannot write outside the guarded refresh.
+		interfaces := manager.InterfaceFinder().Interfaces()
+		index := slices.IndexFunc(interfaces, func(iface control.Interface) bool { return iface.Index == interfaceIndex })
+		if index == -1 {
 			if retries > 0 {
 				m.defaultInterfaceAccess.Lock()
 				if !m.sealed && generation == m.defaultInterfaceGeneration {
@@ -305,9 +315,10 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(manager adapter
 				m.defaultInterfaceAccess.Unlock()
 				return
 			}
-			m.logger.Error(E.Cause(err, "find updated interface: ", interfaceName))
+			m.logger.Error("default interface is not visible: ", interfaceName, ", index ", interfaceIndex)
 			return
 		}
+		newInterface = &interfaces[index]
 	}
 	var dnsServers []string
 	// Darwin's local DNS source owns DNS-only watching and resolver selection.

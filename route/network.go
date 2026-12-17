@@ -73,6 +73,7 @@ type NetworkManager struct {
 	stateAccess             sync.RWMutex
 	environmentUpdateAccess sync.Mutex
 	environmentUpdateTimer  *time.Timer
+	interfaceRefreshAccess  sync.Mutex
 	startedCtx              context.Context
 	interfaceUpdateAccess   sync.Mutex
 	interfaceUpdateCancel   context.CancelFunc
@@ -279,13 +280,31 @@ func (r *NetworkManager) InterfaceFinder() control.InterfaceFinder {
 }
 
 func (r *NetworkManager) UpdateInterfaces() error {
-	defer r.postUpdateNetworkEnvironment()
+	return r.UpdateInterfacesIfCurrent(nil)
+}
+
+func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error {
+	defer func() {
+		if isCurrent == nil || isCurrent() {
+			r.postUpdateNetworkEnvironment()
+		}
+	}()
 	if r.platformInterface == nil || !r.platformInterface.UsePlatformNetworkInterfaces() {
+		if isCurrent != nil && !isCurrent() {
+			return nil
+		}
 		return r.interfaceFinder.Update()
 	} else {
 		interfaces, err := r.platformInterface.NetworkInterfaces()
 		if err != nil {
 			return err
+		}
+		// Platform reads may reenter the monitor. Serialize only the publication
+		// and check whether its notification is still current after the read.
+		r.interfaceRefreshAccess.Lock()
+		defer r.interfaceRefreshAccess.Unlock()
+		if isCurrent != nil && !isCurrent() {
+			return nil
 		}
 		if C.IsDarwin {
 			err = r.interfaceFinder.Update()

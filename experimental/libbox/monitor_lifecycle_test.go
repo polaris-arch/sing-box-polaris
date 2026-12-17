@@ -1,6 +1,7 @@
 package libbox
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"slices"
@@ -11,9 +12,13 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/route"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
+	"github.com/sagernet/sing/service"
 )
 
 type monitorTestPlatform struct {
@@ -22,6 +27,7 @@ type monitorTestPlatform struct {
 	startError     error
 	onStart        func(InterfaceUpdateListener)
 	onRegister     func(string)
+	interfaces     func() []*NetworkInterface
 	starts, closes atomic.Int32
 }
 
@@ -38,7 +44,10 @@ func (p *monitorTestPlatform) CloseDefaultInterfaceMonitor(InterfaceUpdateListen
 	return p.closeError
 }
 
-func (*monitorTestPlatform) GetInterfaces() (NetworkInterfaceIterator, error) {
+func (p *monitorTestPlatform) GetInterfaces() (NetworkInterfaceIterator, error) {
+	if p.interfaces != nil {
+		return newIterator(p.interfaces()), nil
+	}
 	return newIterator([]*NetworkInterface{{Name: "successor", Index: 12}}), nil
 }
 
@@ -77,17 +86,24 @@ func (m *monitorTestManager) UpdateInterfaces() error {
 	return nil
 }
 
-type monitorTestFinder struct {
-	control.InterfaceFinder
-	value  *control.Interface
-	lookup func(int) (*control.Interface, error)
+func (m *monitorTestManager) UpdateInterfacesIfCurrent(func() bool) error {
+	return m.UpdateInterfaces()
 }
 
-func (f monitorTestFinder) ByIndex(index int) (*control.Interface, error) {
-	if f.lookup != nil {
-		return f.lookup(index)
+type monitorTestFinder struct {
+	control.InterfaceFinder
+	value    *control.Interface
+	snapshot func() []control.Interface
+}
+
+func (f monitorTestFinder) Interfaces() []control.Interface {
+	if f.snapshot != nil {
+		return f.snapshot()
 	}
-	return f.value, nil
+	if f.value == nil {
+		return nil
+	}
+	return []control.Interface{*f.value}
 }
 
 func createBoundMonitor(t *testing.T, w *platformInterfaceWrapper, manager *monitorTestManager, start bool) *platformDefaultInterfaceMonitor {
@@ -170,11 +186,11 @@ func successorMonitor(t *testing.T, w *platformInterfaceWrapper) (*platformDefau
 
 func assertSuccessor(t *testing.T, w *platformInterfaceWrapper, m *platformDefaultInterfaceMonitor, b *monitorTestManager, expected *control.Interface) {
 	t.Helper()
-	if b.calls.Load() != 0 || m.DefaultInterface() != expected {
+	if b.calls.Load() != 0 || tun.InterfaceChanged(m.DefaultInterface(), expected) {
 		t.Fatalf("old A changed B: calls=%d default=%v", b.calls.Load(), m.DefaultInterface())
 	}
 	defaultInterface, expensive, constrained := w.monitorSnapshot()
-	if defaultInterface != expected || !expensive || !constrained {
+	if tun.InterfaceChanged(defaultInterface, expected) || !expensive || !constrained {
 		t.Fatalf("old A changed B snapshot: default=%v expensive=%v constrained=%v", defaultInterface, expensive, constrained)
 	}
 	assertSuccessorNetworkProjection(t, w)
@@ -309,8 +325,8 @@ func TestMonitorRejectForeignAndUnbound(t *testing.T) {
 func TestMonitorAddressChangesOnSamePlatformInterface(t *testing.T) {
 	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
 	var auditedInterface *control.Interface
-	manager := &monitorTestManager{finder: monitorTestFinder{lookup: func(int) (*control.Interface, error) {
-		return auditedInterface, nil
+	manager := &monitorTestManager{finder: monitorTestFinder{snapshot: func() []control.Interface {
+		return []control.Interface{*auditedInterface}
 	}}}
 	m := createBoundMonitor(t, w, manager, true)
 	t.Cleanup(func() { m.Close() })
@@ -329,7 +345,7 @@ func TestMonitorAddressChangesOnSamePlatformInterface(t *testing.T) {
 			netip.MustParsePrefix(test.ipv4), netip.MustParsePrefix(test.ipv6),
 		}}
 		m.UpdateDefaultInterface("wifi", 12, false, false)
-		if m.DefaultInterface() != auditedInterface || updates != test.updates {
+		if current := m.DefaultInterface(); current == nil || !current.Equals(*auditedInterface) || updates != test.updates {
 			t.Fatalf("addresses %s, %s: updates = %d, want %d", test.ipv4, test.ipv6, updates, test.updates)
 		}
 	}
@@ -342,16 +358,16 @@ func TestMonitorRetriesOnlyLatestDefaultInterface(t *testing.T) {
 				var lookups int
 				entered, release := make(chan struct{}), make(chan struct{})
 				expected := &control.Interface{Name: "wifi", Index: 12}
-				manager := &monitorTestManager{finder: monitorTestFinder{lookup: func(int) (*control.Interface, error) {
+				manager := &monitorTestManager{finder: monitorTestFinder{snapshot: func() []control.Interface {
 					lookups++
 					if lookups == 1 {
-						return nil, errors.New("interface not yet visible")
+						return nil
 					}
 					if test == "superseded" {
 						close(entered)
 						<-release
 					}
-					return expected, nil
+					return []control.Interface{*expected}
 				}}}
 				w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
 				m := createBoundMonitor(t, w, manager, true)
@@ -372,7 +388,7 @@ func TestMonitorRetriesOnlyLatestDefaultInterface(t *testing.T) {
 				synctest.Wait()
 				switch test {
 				case "recover":
-					if m.DefaultInterface() != expected || lookups != 2 {
+					if tun.InterfaceChanged(m.DefaultInterface(), expected) || lookups != 2 {
 						t.Fatalf("failed to recover without another notification: lookups=%d", lookups)
 					}
 				case "superseded":
@@ -389,6 +405,71 @@ func TestMonitorRetriesOnlyLatestDefaultInterface(t *testing.T) {
 	}
 }
 
+func TestMonitorSupersededRetryDoesNotPublishInterfaceList(t *testing.T) {
+	if !C.IsLinux {
+		t.Skip("the fixture provides the interface addresses through the mobile platform")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		wifi := &NetworkInterface{Name: "wifi", Index: 10191, Flags: 1}
+		cellular := &NetworkInterface{Name: "cellular", Index: 10192, Flags: 1}
+		retryReading, finishRead := make(chan struct{}), make(chan struct{})
+		var reads atomic.Int32
+		p := &monitorTestPlatform{interfaces: func() []*NetworkInterface {
+			switch reads.Add(1) {
+			case 1:
+				return nil
+			case 2:
+				close(retryReading)
+				<-finishRead
+				return []*NetworkInterface{wifi}
+			default:
+				return []*NetworkInterface{cellular}
+			}
+		}}
+		w := &platformInterfaceWrapper{iif: p}
+		ctx := service.ContextWith[adapter.PlatformInterface](context.Background(), w)
+		logger := log.NewNOPFactory().Logger()
+		manager, err := route.NewNetworkManager(ctx, logger, option.RouteOptions{}, option.DNSOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Initialize(manager); err != nil {
+			t.Fatal(err)
+		}
+		scope := adapter.NewScope(ctx, logger)
+		defer scope.Close()
+		if err := manager.Start(adapter.StartStateInitialize, scope); err != nil {
+			t.Fatal(err)
+		}
+		var published []string
+		finder := manager.InterfaceFinder()
+		element := finder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {
+			for _, iface := range interfaces {
+				published = append(published, iface.Name)
+			}
+		})
+		defer finder.UnregisterInterfaceUpdateCallback(element)
+		monitor := manager.InterfaceMonitor().(*platformDefaultInterfaceMonitor)
+		monitor.UpdateDefaultInterface(wifi.Name, wifi.Index, false, false)
+		<-retryReading
+		monitor.UpdateDefaultInterface(cellular.Name, cellular.Index, false, false)
+		close(finishRead)
+		synctest.Wait()
+		if current := monitor.DefaultInterface(); current == nil || current.Name != cellular.Name {
+			t.Fatalf("default interface = %v, want %s", current, cellular.Name)
+		}
+		if interfaces := manager.NetworkInterfaces(); len(interfaces) != 1 || interfaces[0].Name != cellular.Name {
+			t.Fatalf("published platform interfaces = %v", interfaces)
+		}
+		if interfaces := finder.Interfaces(); len(interfaces) != 1 || interfaces[0].Name != cellular.Name {
+			t.Fatalf("finder interfaces = %v", interfaces)
+		}
+		if !slices.Equal(published, []string{cellular.Name}) {
+			t.Fatalf("finder notifications = %v", published)
+		}
+	})
+}
+
 // A joining fake mirrors dnsinfo.Watcher.Close without native DNS/network writes.
 func TestMonitorDNSChangeOnSamePlatformInterface(t *testing.T) {
 	if C.IsDarwin {
@@ -400,7 +481,7 @@ func TestMonitorDNSChangeOnSamePlatformInterface(t *testing.T) {
 	manager.dnsRead = func() []string { return servers }
 	var callbacks int
 	m.RegisterCallback(func(value *control.Interface, _ int) {
-		if value != nil && value != expected {
+		if value != nil && tun.InterfaceChanged(value, expected) {
 			t.Fatal("DNS update changed interface")
 		}
 		callbacks++
