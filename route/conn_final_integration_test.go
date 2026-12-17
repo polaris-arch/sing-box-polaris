@@ -396,11 +396,14 @@ func TestLazyStreamSetupIgnoresEmptyWrites(t *testing.T) {
 
 type setupProtocolCarrier struct {
 	net.Conn
-	err error
+	err           error
+	failFirstOnly bool
+	writes        int
 }
 
 func (c *setupProtocolCarrier) Write(payload []byte) (int, error) {
-	if c.err != nil {
+	c.writes++
+	if c.err != nil && (!c.failFirstOnly || c.writes == 1) {
 		return 0, c.err
 	}
 	return len(payload), nil
@@ -431,7 +434,8 @@ func TestRuntimeProtocolSetupObservesFirstWriteWithoutExposingCarrier(t *testing
 			t.Run(protocol+"/"+test.name, func(t *testing.T) {
 				wire, peer := net.Pipe()
 				defer peer.Close()
-				parent, fence := out.WrapRuntimeOwnedConn(&setupProtocolCarrier{Conn: wire, err: test.writeErr})
+				carrier := &setupProtocolCarrier{Conn: wire, err: test.writeErr, failFirstOnly: protocol == "VLESS UDP" && test.writeErr != nil}
+				parent, fence := out.WrapRuntimeOwnedConn(carrier)
 				defer fence.RuntimeCloseAndWait()
 				metadata := routedSetupMetadata("127.0.0.1:53")
 				var connection any
@@ -474,13 +478,20 @@ func TestRuntimeProtocolSetupObservesFirstWriteWithoutExposingCarrier(t *testing
 					cancel()
 					packetCount, payload = 0, ""
 				}
+				var copyErr error
 				switch conn := connection.(type) {
 				case net.PacketConn:
 					writer := &packetSetupWriter{PacketWriter: bufio.NewPacketConn(conn), firstWriteSetup: firstWriteSetup{report: report}}
-					_, _ = bufio.CopyPacket(writer, &setupPacketReader{remaining: packetCount})
+					_, copyErr = bufio.CopyPacket(writer, &setupPacketReader{remaining: packetCount})
 				case net.Conn:
 					writer := &streamSetupWriter{ExtendedWriter: bufio.NewExtendedWriter(conn), firstWriteSetup: firstWriteSetup{report: report}}
-					_, _ = bufio.Copy(writer, strings.NewReader(payload))
+					_, copyErr = bufio.Copy(writer, strings.NewReader(payload))
+				}
+				if carrier.failFirstOnly {
+					pending := out.ConnectionWriteSetupPending(connection)
+					if !errors.Is(copyErr, test.writeErr) || carrier.writes != 1 || !pending {
+						t.Errorf("failed VLESS header: copy error = %v, carrier writes = %d, header pending = %v", copyErr, carrier.writes, pending)
+					}
 				}
 				success, failed := manager.trafficStats.ConnectionSetupTotals()
 				if success != test.wantOK || failed != test.wantErr {

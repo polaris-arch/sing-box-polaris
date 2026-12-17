@@ -228,15 +228,15 @@ func (c *PacketConn) Read(b []byte) (n int, err error) {
 func (c *PacketConn) Write(b []byte) (n int, err error) {
 	if !c.requestWritten {
 		c.access.Lock()
-		if c.requestWritten {
-			c.access.Unlock()
-		} else {
+		if !c.requestWritten {
 			err = WritePacketRequest(c.Conn, Request{c.key, vmess.CommandUDP, c.destination, c.flow}, nil)
 			if err == nil {
-				n = len(b)
+				c.requestWritten = true
 			}
-			c.requestWritten = true
-			c.access.Unlock()
+		}
+		c.access.Unlock()
+		if err != nil {
+			return 0, err
 		}
 	}
 	err = binary.Write(c.Conn, binary.BigEndian, uint16(len(b)))
