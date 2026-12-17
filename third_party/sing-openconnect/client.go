@@ -16,7 +16,6 @@ import (
 
 const (
 	defaultClientVersion            = "v9.21"
-	defaultReconnectTimeout         = 300 * time.Second
 	defaultDataPacketQueueCapacity  = 32
 	defaultCertificateExpiryWarning = 60 * 24 * time.Hour
 	minimumConfiguredMTU            = 576
@@ -70,9 +69,6 @@ func NewClient(options ClientOptions) (*Client, error) {
 	}
 	if options.CompressionMode == "" {
 		options.CompressionMode = CompressionModeStateless
-	}
-	if options.ReconnectTimeout == 0 {
-		options.ReconnectTimeout = defaultReconnectTimeout
 	}
 	if options.MTU != 0 && options.MTU < minimumConfiguredMTU {
 		options.MTU = minimumConfiguredMTU

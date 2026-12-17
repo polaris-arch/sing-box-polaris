@@ -1,6 +1,7 @@
 package openconnect
 
 import (
+	"bufio"
 	"context"
 	stdtls "crypto/tls"
 	"crypto/x509"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -65,11 +67,12 @@ func TestMaterialSourcePreservesEmptyAndUsesWindowsResourceBase(t *testing.T) {
 
 type interruptedCSTPDialer struct {
 	N.Dialer
-	offline atomic.Bool
-	failed  chan struct{}
+	gatewayTLS *stdtls.Config
+	offline    atomic.Bool
+	failed     chan struct{}
 }
 
-func (d *interruptedCSTPDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (d *interruptedCSTPDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
 	if d.offline.Load() {
 		select {
 		case d.failed <- struct{}{}:
@@ -77,88 +80,93 @@ func (d *interruptedCSTPDialer) DialContext(ctx context.Context, network string,
 		}
 		return nil, syscall.ENETUNREACH
 	}
-	return d.Dialer.DialContext(ctx, network, destination)
+
+	client, gateway := net.Pipe()
+	go func() {
+		server := stdtls.Server(gateway, d.gatewayTLS)
+		defer server.Close()
+		stream := bufio.NewReader(server)
+		request, err := http.ReadRequest(stream)
+		if err != nil || request.Method != http.MethodConnect {
+			return
+		}
+		_, err = io.WriteString(server, "HTTP/1.1 200 OK\r\nX-CSTP-MTU: 1400\r\nX-CSTP-Address: 10.99.0.2\r\n\r\n")
+		if err == nil {
+			_, _ = io.Copy(server, stream)
+		}
+	}()
+	return client, nil
 }
 
 func TestRuntimeOpenConnectReconnectBudget(t *testing.T) {
-	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			http.Error(w, "authentication refused", http.StatusForbidden)
-			return
-		}
-		conn, stream, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_, err = stream.WriteString("HTTP/1.1 200 OK\r\nX-CSTP-MTU: 1400\r\nX-CSTP-Address: 10.99.0.2\r\n\r\n")
-		if err == nil && stream.Flush() == nil {
-			_, _ = io.Copy(conn, stream)
-		}
-	}))
-	defer gateway.Close()
+	// Use the standard TLS fixture over in-memory pipes so the reconnect
+	// supervisor can exercise several minutes of backoff with a fake clock.
+	fixture := httptest.NewTLSServer(nil)
 	certificates := x509.NewCertPool()
-	certificates.AddCert(gateway.Certificate())
-
+	certificates.AddCert(fixture.Certificate())
+	fixture.Close()
 	for _, test := range []struct {
 		name           string
-		networkOffline bool
+		noDefaultRoute bool
+		limit          time.Duration
+		outage         time.Duration
+		wantTerminal   bool
 	}{
-		{"online limit remains terminal", false},
-		{"offline time does not consume the limit", true},
+		{name: "online limit remains terminal", limit: 200 * time.Millisecond, outage: 550 * time.Millisecond, wantTerminal: true},
+		{name: "LAN gateway remains usable without a default route", noDefaultRoute: true, outage: 6 * time.Minute},
+		{name: "WAN recovers without an interface change", outage: 6 * time.Minute},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dialer := &interruptedCSTPDialer{Dialer: N.SystemDialer, failed: make(chan struct{}, 1)}
-			ctx := pause.WithDefaultManager(service.ContextWithDefaultRegistry(t.Context()))
-			manager := service.FromContext[pause.Manager](ctx)
-			client, err := native.NewClient(native.ClientOptions{
-				Context:          ctx,
-				Server:           gateway.URL,
-				Cookie:           "fixture-cookie",
-				NoUDP:            true,
-				Dialer:           dialer,
-				ReconnectTimeout: 200 * time.Millisecond,
-				TLSConfig:        native.ClientTLSOptions{Config: &stdtls.Config{RootCAs: certificates}},
-			})
-			require.NoError(t, err)
-			defer client.Close()
-			endpoint := &Endpoint{client: client}
-			require.NoError(t, client.Start())
-			exchange := func(payload []byte) {
-				t.Helper()
-				ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				defer cancel()
-				require.NoError(t, client.WaitReady(ctx))
-				require.NoError(t, client.WriteDataPacket(payload))
-				packet, err := client.ReadDataPacket(ctx)
+			synctest.Test(t, func(t *testing.T) {
+				dialer := &interruptedCSTPDialer{Dialer: N.SystemDialer, gatewayTLS: fixture.TLS, failed: make(chan struct{}, 1)}
+				ctx := pause.WithDefaultManager(service.ContextWithDefaultRegistry(t.Context()))
+				if test.noDefaultRoute {
+					service.FromContext[pause.Manager](ctx).NetworkPause()
+				}
+				client, err := native.NewClient(native.ClientOptions{
+					Context:          ctx,
+					Server:           fixture.URL,
+					Cookie:           "fixture-cookie",
+					NoUDP:            true,
+					Dialer:           dialer,
+					ReconnectTimeout: test.limit,
+					TLSConfig:        native.ClientTLSOptions{Config: &stdtls.Config{RootCAs: certificates}},
+				})
 				require.NoError(t, err)
-				require.Equal(t, payload, packet)
-			}
-			payload := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 99, 0, 2, 10, 99, 0, 1}
-			exchange(payload)
-			dialer.offline.Store(true)
-			endpoint.InterfaceUpdated(ctx)
-			select {
-			case <-dialer.failed:
-			case <-time.After(2 * time.Second):
-				t.Fatal("client did not attempt a reconnect")
-			}
-			if test.networkOffline {
-				manager.NetworkPause()
-			}
-			wait, cancel := context.WithTimeout(ctx, 550*time.Millisecond)
-			_, err = client.ReadDataPacket(wait)
-			cancel()
-			if !test.networkOffline {
-				require.ErrorIs(t, err, native.ErrReconnectTimeout)
-				return
-			}
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			dialer.offline.Store(false)
-			manager.NetworkWake()
-			endpoint.InterfaceUpdated(ctx)
-			payload[5] = 1
-			exchange(payload)
+				defer client.Close()
+				endpoint := &Endpoint{client: client}
+				require.NoError(t, client.Start())
+				exchange := func(payload []byte, timeout time.Duration) {
+					t.Helper()
+					ctx, cancel := context.WithTimeout(ctx, timeout)
+					defer cancel()
+					require.NoError(t, client.WaitReady(ctx))
+					require.NoError(t, client.WriteDataPacket(payload))
+					packet, err := client.ReadDataPacket(ctx)
+					require.NoError(t, err)
+					require.Equal(t, payload, packet)
+				}
+				payload := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 99, 0, 2, 10, 99, 0, 1}
+				exchange(payload, 2*time.Second)
+				dialer.offline.Store(true)
+				endpoint.InterfaceUpdated(ctx)
+				select {
+				case <-dialer.failed:
+				case <-time.After(2 * time.Second):
+					t.Fatal("client did not attempt a reconnect")
+				}
+				wait, cancel := context.WithTimeout(ctx, test.outage)
+				_, err = client.ReadDataPacket(wait)
+				cancel()
+				if test.wantTerminal {
+					require.ErrorIs(t, err, native.ErrReconnectTimeout)
+					return
+				}
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				dialer.offline.Store(false)
+				payload[5] = 1
+				exchange(payload, time.Minute+2*time.Second)
+			})
 		})
 	}
 }
