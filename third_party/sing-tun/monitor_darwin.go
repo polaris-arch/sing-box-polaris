@@ -94,8 +94,16 @@ func (m *networkUpdateMonitor) loopUpdate1(routeSocketFile *os.File) {
 		return
 	}
 	for _, message := range messages {
-		switch message.(type) {
-		case *route.RouteMessage, *route.InterfaceMessage, *route.InterfaceAddrMessage:
+		switch message := message.(type) {
+		case *route.RouteMessage:
+			// A failed lookup broadcasts RTM_MISS. Dials bound to a dead interface
+			// produce them nonstop and would keep postponing the delayed check.
+			switch message.Type {
+			case unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE:
+				m.emit()
+				return
+			}
+		case *route.InterfaceMessage, *route.InterfaceAddrMessage:
 			m.emit()
 			return
 		}
