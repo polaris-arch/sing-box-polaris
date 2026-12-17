@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -117,6 +118,54 @@ func TestRuntimeWaitHandoffStopsAfterEveryServerFailed(t *testing.T) {
 	if err == nil || ctx.Err() != nil {
 		t.Fatalf("candidate kept waiting after every server failed: %v", err)
 	}
+}
+
+func TestRuntimeOpenVPNInterfaceUpdateWakesReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempted := make(chan struct{})
+		client, err := ovpn.NewClient(ovpn.ClientOptions{
+			Context: t.Context(),
+			Mode:    ovpn.ModeStaticKey,
+			Transport: ovpn.ClientTransportOptions{
+				Remotes:  []ovpn.Remote{{Host: "127.0.0.1", Port: 1194}},
+				Protocol: "tcp",
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					select {
+					case attempted <- struct{}{}:
+						return nil, syscall.ENETUNREACH
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				},
+			},
+			DataChannel: ovpn.ClientDataChannelOptions{Cipher: "AES-256-CBC"},
+			StaticKey:   ovpn.Material{Content: make([]byte, 256)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		endpoint := &ClientEndpoint{client: client}
+		if err := client.Start(); err != nil {
+			t.Fatal(err)
+		}
+		<-attempted
+		synctest.Wait()
+		started := time.Now()
+		endpoint.InterfaceUpdated(t.Context())
+		<-attempted
+		if time.Since(started) != 0 {
+			t.Fatalf("interface update left client waiting %v before retry", time.Since(started))
+		}
+		synctest.Wait()
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+		endpoint.InterfaceUpdated(t.Context())
+		if err := client.WaitReady(t.Context()); !errors.Is(err, ovpn.ErrClientClosed) {
+			t.Fatalf("interface update changed the closed client: %v", err)
+		}
+	})
 }
 
 type mtuRecordingDevice struct {

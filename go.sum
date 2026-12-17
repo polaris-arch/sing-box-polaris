@@ -235,8 +235,6 @@ github.com/pires/go-proxyproto v0.15.0/go.mod h1:OXsCrKwrK2tXS9YrI5tkHx5xaQlO8FH
 github.com/pkg/sftp v1.13.10 h1:+5FbKNTe5Z9aspU88DPIKJ9z2KZoaGCu6Sr6kKR/5mU=
 github.com/pkg/sftp v1.13.10/go.mod h1:bJ1a7uDhrX/4OII+agvy28lzRvQrmIQuaHrcI1HbeGA=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/polaris-arch/sing-openconnect v0.1.1-0.20261212192538-146d0e55c427 h1:JrvRkpettRBzwa4jvO06l+PY2Uc4vxTA0nWMcxTiZ8M=
-github.com/polaris-arch/sing-openconnect v0.1.1-0.20261212192538-146d0e55c427/go.mod h1:4AKZLVcvY3r54UaK2Gbnm7aN8pOwdLz+y4EP0QFZ5Eg=
 github.com/polaris-arch/tailscale v1.102.1-sing-box-1.14-mod.5.0.20261016043520-2f8810107046 h1:+7AyRBB7rvyU/QQ7eOQuGvLxmPF3kA7O/r+ar0I1X50=
 github.com/polaris-arch/tailscale v1.102.1-sing-box-1.14-mod.5.0.20261016043520-2f8810107046/go.mod h1:Z8Eql5l0q6mQ+etunojfaZxNJVhEkpbKGS/nnx9ZQpE=
 github.com/prometheus/client_model v0.0.0-20190812154241-14fe0d1b01d4/go.mod h1:xMI15A0UPsDsEKsMN9yxemIoYk6Tm2C1GtYGdfGttqA=
@@ -341,10 +339,6 @@ github.com/sagernet/sing-ikev2 v0.0.0-20261212033313-16fa337ebd5d h1:Rothm3oqpwz
 github.com/sagernet/sing-ikev2 v0.0.0-20261212033313-16fa337ebd5d/go.mod h1:0l5e/NJO/1nw5vb8OfE0OX4R7LQz1dJtfXE2qrqzgmU=
 github.com/sagernet/sing-mux v0.3.10-0.20261130041448-9cdc0254e52b h1:vRpvCumeLvtiKIWRFHjq3PG+cHuCAtzgHwFwo3nf9jY=
 github.com/sagernet/sing-mux v0.3.10-0.20261130041448-9cdc0254e52b/go.mod h1:jricpwCOndDsTEM1TM3piJvhL/2Mm7OhLkm+JadJJ1Q=
-github.com/sagernet/sing-openconnect v0.1.1-0.20261212042432-a68be7bbf3dd h1:X18z1+2upofLVC2CRVZfSuNRyAub914YzDXHeCoSky0=
-github.com/sagernet/sing-openconnect v0.1.1-0.20261212042432-a68be7bbf3dd/go.mod h1:4AKZLVcvY3r54UaK2Gbnm7aN8pOwdLz+y4EP0QFZ5Eg=
-github.com/sagernet/sing-openvpn v0.1.1-0.20261212042432-d665e5f26dc0 h1:cG7FW9qYAlZkbAq/6ySUKy50SftDtZ5FyZluGH5UNyw=
-github.com/sagernet/sing-openvpn v0.1.1-0.20261212042432-d665e5f26dc0/go.mod h1:PWX7WygD8jpwfqfaGNySXpJYTn0SOwjBI1BKHHC2+Bw=
 github.com/sagernet/sing-quic v0.7.2-0.20261207120018-5d931954bd65 h1:Ph1ha4HexIUC57ebW0gCXzud2QUHkOkHnzGv2AHm0Jg=
 github.com/sagernet/sing-quic v0.7.2-0.20261207120018-5d931954bd65/go.mod h1:KeWhvh2LMLjXS92V6DYVdH2xcjHaA1psaCcN2XVEdAk=
 github.com/sagernet/sing-shadowsocks v0.2.9-0.20260929204512-65740e0f0e3e h1:LKgE/uuqp/D2kgxYViOz8vf4slaCUfpFywXjtuwD5gU=

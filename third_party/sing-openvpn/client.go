@@ -28,6 +28,7 @@ type clientLifecycle struct {
 	closed           bool
 	resumed          chan struct{}
 	stateChanged     chan struct{}
+	retryUpdated     chan struct{}
 	terminalError    error
 	supervisorCancel context.CancelFunc
 	supervisorDone   chan struct{}
@@ -124,6 +125,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		lifecycle: clientLifecycle{
 			dataReadDone: make(chan struct{}),
 			stateChanged: make(chan struct{}),
+			retryUpdated: make(chan struct{}),
 		},
 		dataPlane: clientDataPlane{
 			options:                options.DataChannel,
@@ -225,6 +227,8 @@ func (c *Client) Resume() {
 func (c *Client) RestartSession() {
 	c.lifecycle.access.Lock()
 	session := c.lifecycle.currentSession
+	close(c.lifecycle.retryUpdated)
+	c.lifecycle.retryUpdated = make(chan struct{})
 	c.lifecycle.access.Unlock()
 	if session != nil {
 		session.Fail(E.New("session restart requested"))

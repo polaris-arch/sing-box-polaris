@@ -8,6 +8,8 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 const (
@@ -84,7 +86,16 @@ func (c *Client) maintainTunnel(ctx context.Context) error {
 	var established, rekey, reconnecting bool
 	var remaining time.Duration
 	backoff := clientReconnectInitialBackoff
+	networkPause := service.FromContext[pause.Manager](ctx)
 	for c.waitResumed(ctx) {
+		if networkPause != nil && networkPause.IsPaused() {
+			networkPause.WaitActiveContext(ctx)
+			backoff = clientReconnectInitialBackoff
+			continue
+		}
+		c.lifecycleAccess.Lock()
+		retryUpdated := c.retryUpdated
+		c.lifecycleAccess.Unlock()
 		var err error
 		var published bool
 		if state == nil {
@@ -137,23 +148,37 @@ func (c *Client) maintainTunnel(ctx context.Context) error {
 			}
 			continue
 		}
+		// An unavailable host network cannot spend the session retry budget.
+		if networkPause != nil && networkPause.IsPaused() {
+			continue
+		}
 		wait := backoff
 		if reconnecting {
 			if remaining <= 0 {
 				return ErrReconnectTimeout
 			}
 			wait = min(wait, remaining)
-			remaining -= wait
 		}
 		if c.logger != nil {
 			c.logger.DebugContext(ctx, "session setup failed, retrying in ", wait, ": ", err)
 		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
-		case <-time.After(wait):
+		case <-retryUpdated:
+			timer.Stop()
+			backoff = clientReconnectInitialBackoff
+		case <-timer.C:
+			if networkPause != nil && networkPause.IsPaused() {
+				continue
+			}
+			if reconnecting {
+				remaining -= wait
+			}
+			backoff = nextClientReconnectBackoff(backoff)
 		}
-		backoff = nextClientReconnectBackoff(backoff)
 	}
 	return nil
 }

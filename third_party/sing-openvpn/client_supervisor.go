@@ -118,6 +118,9 @@ func (c *Client) runSupervisor(ctx context.Context) {
 		if !c.waitResumed(ctx) {
 			return
 		}
+		c.lifecycle.access.Lock()
+		retryUpdated := c.lifecycle.retryUpdated
+		c.lifecycle.access.Unlock()
 		if c.mode == ModeTLS {
 			var previous TunnelConfiguration
 			if !firstSession {
@@ -162,7 +165,8 @@ func (c *Client) runSupervisor(ctx context.Context) {
 			return
 		}
 		cursor = c.nextConnectionCursor(cursor, sessionErr, established)
-		backoff = applyClientSessionErrorBackoff(sessionErr, backoff)
+		serverBackoff := clientSessionAuthBackoff(sessionErr)
+		backoff = max(backoff, serverBackoff)
 		if c.options.Logger != nil {
 			status := " failed; retrying in "
 			if established {
@@ -174,10 +178,21 @@ func (c *Client) runSupervisor(ctx context.Context) {
 				c.options.Logger.DebugContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, status, backoff, ": ", sessionErr)
 			}
 		}
-		if !waitClientReconnectBackoff(ctx, backoff) {
-			return
+		// Preserve authentication backoff requested by the gateway.
+		if serverBackoff > 0 {
+			retryUpdated = nil
 		}
-		backoff = min(backoff*2, clientReconnectMaximumBackoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-retryUpdated:
+			timer.Stop()
+			backoff = clientReconnectInitialBackoff
+		case <-timer.C:
+			backoff = min(backoff*2, clientReconnectMaximumBackoff)
+		}
 	}
 }
 
@@ -192,24 +207,12 @@ func (c *Client) closeSupervisorReadableState() {
 	c.lifecycle.access.Unlock()
 }
 
-func waitClientReconnectBackoff(ctx context.Context, backoff time.Duration) bool {
-	timer := time.NewTimer(backoff)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func applyClientSessionErrorBackoff(err error, backoff time.Duration) time.Duration {
+func clientSessionAuthBackoff(err error) time.Duration {
 	temporaryError, retryableAuthFailure := E.Cast[*AuthFailedTemporaryError](err)
-	if !retryableAuthFailure || temporaryError.BackoffSeconds == 0 {
-		return backoff
+	if !retryableAuthFailure {
+		return 0
 	}
-	serverBackoff := time.Duration(temporaryError.BackoffSeconds) * time.Second
-	return max(backoff, serverBackoff)
+	return time.Duration(temporaryError.BackoffSeconds) * time.Second
 }
 
 func (c *Client) runSession(ctx context.Context, remote clientRemote, reconnecting bool) (bool, error) {

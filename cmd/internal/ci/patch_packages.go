@@ -53,6 +53,9 @@ var moduleRunners = map[string]moduleRunner{
 	"third_party/wireguard-go":    {"github.com/sagernet/wireguard-go", "wireguard-go-selected"},
 	"third_party/tfo-go":          {"github.com/database64128/tfo-go/v2", "tfo-go-selected"},
 	"third_party/sing-vmess":      {"github.com/sagernet/sing-vmess", "sing-vmess-selected"},
+
+	"third_party/sing-openconnect": {"github.com/sagernet/sing-openconnect", "sing-openconnect-selected"},
+	"third_party/sing-openvpn":     {"github.com/sagernet/sing-openvpn", "sing-openvpn-selected"},
 }
 
 type selectedModule struct {

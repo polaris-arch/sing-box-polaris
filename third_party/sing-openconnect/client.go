@@ -41,6 +41,7 @@ type Client struct {
 	currentSession   clientSession
 	output           *sessionOutput
 	stateChanged     chan struct{}
+	retryUpdated     chan struct{}
 	supervisorCancel context.CancelFunc
 	supervisorDone   chan struct{}
 	closeOnce        sync.Once
@@ -123,6 +124,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		queueLength:      int(options.QueueLength),
 		outgoing:         newDataPacketWriter(int(options.QueueLength)),
 		stateChanged:     make(chan struct{}),
+		retryUpdated:     make(chan struct{}),
 	}, nil
 }
 
@@ -293,6 +295,8 @@ func (c *Client) Start() error {
 func (c *Client) RestartSession() {
 	c.lifecycleAccess.Lock()
 	session := c.currentSession
+	close(c.retryUpdated)
+	c.retryUpdated = make(chan struct{})
 	c.lifecycleAccess.Unlock()
 	c.network.httpTransport.CloseIdleConnections()
 	if session != nil {

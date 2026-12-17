@@ -601,6 +601,13 @@ jobs:
             go test -mod=readonly -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m \
               -tags "$tags" github.com/sagernet/sing-vmess/...
           fi
+          for vpn in openconnect openvpn; do
+            if [ -f "$selection_dir/sing-$vpn-selected" ]; then
+              # Exercise the local replacement through the product endpoint.
+              go test -mod=readonly -race -count=1 -timeout=10m \
+                -ldflags "$(cat release/LDFLAGS)" "github.com/sagernet/sing-$vpn/..." "./protocol/$vpn"
+            fi
+          done
           if [ "$netns_selected" = true ]; then
             # CI compiles the original raced test; native validation belongs to development machines.
             binary_dir="$(mktemp -d "$RUNNER_TEMP/netns-patch-test.XXXXXX")"
