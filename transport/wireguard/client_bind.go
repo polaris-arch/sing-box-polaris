@@ -113,7 +113,12 @@ func (c *ClientBind) currentContext() context.Context {
 }
 
 func (c *ClientBind) record(err error) {
-	if err == nil {
+	// A previously closed socket has no cleanup left to block the next bind.
+	// Keep joined failures and errors from an uncertain runtime close intact.
+	if err == nil || err == net.ErrClosed {
+		return
+	}
+	if op, ok := err.(*net.OpError); ok && op.Op == "close" && op.Err == net.ErrClosed {
 		return
 	}
 	c.closeAccess.Lock()

@@ -165,6 +165,41 @@ func readIdleHandshake(t *testing.T, peer *net.UDPConn) {
 	}
 }
 
+type wireguardRecoveryDialer struct {
+	N.Dialer
+	opened chan net.Conn
+}
+
+func (d wireguardRecoveryDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	connection, err := d.Dialer.DialContext(ctx, network, destination)
+	if err == nil {
+		d.opened <- connection
+	}
+	return connection, err
+}
+
+func TestClientBindRecoversAfterCarrierAlreadyClosed(t *testing.T) {
+	opened := make(chan net.Conn, 2)
+	endpoint, peer := newIdleTestEndpoint(t, wireguardRecoveryDialer{Dialer: N.SystemDialer, opened: opened}, nil)
+	if err := endpoint.resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	readIdleHandshake(t, peer)
+	previous := <-opened
+	if err := previous.Close(); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.setNetworkPaused(true)
+	endpoint.setNetworkPaused(false)
+	if err := endpoint.resume(t.Context()); err != nil {
+		t.Fatalf("resume after the old carrier was closed: %v", err)
+	}
+	readIdleHandshake(t, peer)
+	if next := <-opened; next == previous {
+		t.Fatal("resume reused the closed carrier")
+	}
+}
+
 func TestWireGuardProbeHoldsOneActivationAcrossDestinationLookup(t *testing.T) {
 	for _, scenario := range []struct {
 		name string
