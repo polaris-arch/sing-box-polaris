@@ -654,16 +654,7 @@ func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, flags int) 
 	}
 	r.interfaceUpdateAccess.Lock()
 	defer r.interfaceUpdateAccess.Unlock()
-	r.networkResetPending = true
-	// Invalidate before any early offline/not-started return. Only this transition
-	// owner advances history; ResetNetwork has unrelated callers.
-	r.urlTestHistory.AdvanceNetworkEpoch()
-	if r.interfaceUpdateCancel != nil {
-		r.interfaceUpdateCancel()
-	}
-	if r.startedCtx != nil {
-		r.dispatchInterfaceUpdateLocked()
-	}
+	r.interfaceChangedLocked()
 }
 
 func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interface) {
@@ -680,7 +671,18 @@ func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interfac
 		return
 	}
 	r.bindInterface.Store(bindInterface)
+	r.interfaceChangedLocked()
+}
+
+func (r *NetworkManager) interfaceChangedLocked() {
 	r.networkResetPending = true
+	// Invalidate before any early offline/not-started return. Only this transition
+	// owner advances history; ResetNetwork has unrelated callers.
+	r.urlTestHistory.AdvanceNetworkEpoch()
+	if r.interfaceUpdateCancel != nil {
+		r.interfaceUpdateCancel()
+		r.interfaceUpdateCancel = nil
+	}
 	if r.startedCtx != nil {
 		r.dispatchInterfaceUpdateLocked()
 	}
@@ -697,9 +699,6 @@ func (r *NetworkManager) dispatchInterfaceUpdateLocked() {
 		r.pauseManager.NetworkPause()
 		r.logger.Error("missing default interface")
 		return
-	}
-	if r.interfaceUpdateCancel != nil {
-		r.interfaceUpdateCancel()
 	}
 	updateContext, updateCancel := context.WithCancel(r.startedCtx)
 	r.interfaceUpdateCancel = updateCancel

@@ -122,3 +122,39 @@ func TestNetworkReadinessFollowsEnvironmentPreparation(t *testing.T) {
 		t.Fatal("missing Wake")
 	}
 }
+
+func TestBoundInterfaceLossCancelsInFlightRecovery(t *testing.T) {
+	ctx := pause.WithDefaultManager(context.Background())
+	pm := service.FromContext[pause.Manager](ctx)
+	pm.NetworkPause()
+	history := urltest.NewHistoryStorage()
+	defer history.Close()
+	epoch := history.AdvanceNetworkEpoch()
+	previous, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wifi := &heldEpochWIFI{make(chan struct{}), make(chan struct{})}
+	iface := &control.Interface{Index: 1, Name: "bound"}
+	r := &NetworkManager{
+		ctx: ctx, startedCtx: ctx, defaultOptions: adapter.NetworkOptions{BindInterface: iface.Name},
+		urlTestHistory: history, pauseManager: pm, needWIFIState: true, wifiMonitor: wifi,
+		interfaceUpdateCancel: cancel, logger: log.NewNOPFactory().Logger(),
+	}
+	r.bindInterface.Store(iface)
+	finished := make(chan struct{})
+	go func() { r.updateInterface(previous, iface, epoch); close(finished) }()
+	select {
+	case <-wifi.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bound interface preparation did not start")
+	}
+	r.notifyBindInterfaceUpdate(nil)
+	close(wifi.release)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("superseded preparation did not finish")
+	}
+	if previous.Err() == nil || history.Epoch() == epoch || !pm.IsNetworkPaused() {
+		t.Fatal("stale preparation woke the disconnected bound interface")
+	}
+}
