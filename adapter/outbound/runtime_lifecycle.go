@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/logger"
+	N "github.com/sagernet/sing/common/network"
 )
 
 var ErrRuntimeClosePending = errors.New("runtime connection close is still in progress")
@@ -763,6 +764,43 @@ func PreserveRuntimePacketConnClose(conn net.PacketConn, parent io.Closer) net.P
 	state := runtimeCarrierState(wrapped)
 	state.ownedClose = runtimeWrappedClose(conn, wait, state.methods.Wait)
 	return wrapped
+}
+
+// ConnectionWriteSetupPending projects only write setup state for accounting.
+// It does not make an opaque carrier an EarlyWriter or expose its transport.
+// Call before handing the connection to its concurrent copy workers.
+func ConnectionWriteSetupPending(connection any) bool {
+	for connection != nil {
+		switch conn := connection.(type) {
+		case interface{ WriteSetupPending() bool }:
+			return conn.WriteSetupPending()
+		case N.EarlyWriter:
+			return conn.NeedHandshakeForWrite()
+		case interface{ NeedHandshake() bool }:
+			return conn.NeedHandshake()
+		case *runtimeConn:
+			connection = conn.conn
+		case *runtimeConnPacket:
+			connection = conn.conn
+		case *runtimePacketConn:
+			connection = conn.conn
+		case *runtimeTLSStateConn:
+			connection = conn.Conn
+		case *runtimeLegacyJoinedConn:
+			connection = conn.Conn
+		case *runtimeLegacyJoinedConnPacket:
+			connection = conn.Conn
+		case *runtimeLegacyPacketConn:
+			connection = conn.PacketConn
+		case common.WithUpstream:
+			connection = conn.Upstream()
+		case interface{ NetConn() net.Conn }:
+			connection = conn.NetConn()
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func runtimeWrappedClose(conn io.Closer, wait func() error, methodsDone func()) func() error {

@@ -198,6 +198,14 @@ type PacketConn struct {
 	responseRead   bool
 }
 
+// WriteSetupPending reports whether the first packet still has to send the
+// request. It is an observation, independent of early-writer copy behavior.
+func (c *PacketConn) WriteSetupPending() bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return !c.requestWritten
+}
+
 func (c *PacketConn) Read(b []byte) (n int, err error) {
 	if !c.responseRead {
 		err = ReadResponse(c.Conn)

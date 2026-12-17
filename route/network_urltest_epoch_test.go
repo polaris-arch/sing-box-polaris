@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -120,6 +121,51 @@ func TestInterfaceChangesSegmentCellularTrafficBeforeStatusRead(t *testing.T) {
 	next.CountForward(23)
 	next.CountReverse(29)
 	assertTotals(79, 102, 48, 126)
+}
+
+type testTrafficInventory struct {
+	rulesNetworkTestPlatform
+	interfaces []adapter.NetworkInterface
+}
+
+func (*testTrafficInventory) UsePlatformNetworkInterfaces() bool { return true }
+func (p *testTrafficInventory) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
+	return p.interfaces, nil
+}
+
+func TestTrafficUsesRefreshedTypeWithoutDefaultInterfaceChange(t *testing.T) {
+	traffic := trafficcontrol.NewManager()
+	iface := control.Interface{Index: 40000, Name: "traffic-test", Flags: net.FlagUp}
+	platform := new(testTrafficInventory)
+	r := &NetworkManager{
+		platformInterface: platform, interfaceMonitor: &readyEpochMonitor{current: &iface},
+		trafficStats: traffic, interfaceFinder: control.NewDefaultInterfaceFinder(), logger: log.NewNOPFactory().Logger(),
+	}
+	defer func() {
+		r.environmentUpdateAccess.Lock()
+		if r.environmentUpdateTimer != nil {
+			r.environmentUpdateTimer.Stop()
+		}
+		r.environmentUpdateAccess.Unlock()
+	}()
+	outbound := &referenceTestOutbound{tag: "routed"}
+	metadata := adapter.InboundContext{OutboundChain: []adapter.Outbound{outbound}}
+	flow := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
+	flow.AttachFlow(nil)
+	flow.CountForward(7)
+	platform.interfaces = []adapter.NetworkInterface{{Interface: iface, Type: C.InterfaceTypeCellular}}
+	if err := r.UpdateInterfaces(); err != nil {
+		t.Fatal(err)
+	}
+	flow.CountForward(11)
+	platform.interfaces = nil
+	if err := r.UpdateInterfaces(); err != nil {
+		t.Fatal(err)
+	}
+	flow.CountForward(13)
+	if up, _, cellular, nonCellular := traffic.TotalsByNetwork(); up != 31 || cellular != 11 || nonCellular != 0 || r.networkResetPending {
+		t.Fatalf("totals = (%d, %d, %d), route reset pending = %v", up, cellular, nonCellular, r.networkResetPending)
+	}
 }
 
 type heldEpochWIFI struct{ entered, release chan struct{} }

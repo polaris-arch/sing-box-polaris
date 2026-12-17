@@ -186,7 +186,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			}
 			if r.trafficStats != nil {
 				r.interfaceUpdateAccess.Lock()
-				r.updateCellularTrafficLocked()
+				r.updateTrafficNetworkLocked()
 				r.interfaceUpdateAccess.Unlock()
 			}
 		}
@@ -296,9 +296,14 @@ func (r *NetworkManager) UpdateInterfaces() error {
 }
 
 func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error {
-	var superseded bool
+	var superseded, published bool
 	defer func() {
 		if !superseded && (isCurrent == nil || isCurrent()) {
+			if published && r.trafficStats != nil {
+				r.interfaceUpdateAccess.Lock()
+				r.updateTrafficNetworkLocked()
+				r.interfaceUpdateAccess.Unlock()
+			}
 			r.postUpdateNetworkEnvironment()
 		}
 	}()
@@ -343,6 +348,7 @@ func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error 
 		})
 		r.networkInterfaces.Store(newInterfaces)
 		r.interfacePublishedSeq = seq
+		published = true
 		if len(newInterfaces) > 0 && !slices.EqualFunc(oldInterfaces, newInterfaces, func(oldInterface adapter.NetworkInterface, newInterface adapter.NetworkInterface) bool {
 			return oldInterface.Interface.Index == newInterface.Interface.Index &&
 				oldInterface.Interface.Name == newInterface.Interface.Name &&
@@ -384,7 +390,7 @@ func (r *NetworkManager) defaultNetworkInterface() (*adapter.NetworkInterface, b
 	}
 	for _, it := range r.networkInterfaces.Load() {
 		if it.Interface.Index == iif.Index {
-			return &it, true
+			return &it, it.Interface.Name == iif.Name
 		}
 	}
 	return &adapter.NetworkInterface{Interface: *iif}, false
@@ -715,7 +721,7 @@ func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interfac
 }
 
 func (r *NetworkManager) interfaceChangedLocked() {
-	r.updateCellularTrafficLocked()
+	r.updateTrafficNetworkLocked()
 	r.networkResetPending = true
 	// Invalidate before any early offline/not-started return. Only this transition
 	// owner advances history; ResetNetwork has unrelated callers.
@@ -729,7 +735,7 @@ func (r *NetworkManager) interfaceChangedLocked() {
 	}
 }
 
-func (r *NetworkManager) updateCellularTrafficLocked() {
+func (r *NetworkManager) updateTrafficNetworkLocked() {
 	if r.trafficStats == nil {
 		return
 	}

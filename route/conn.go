@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/tlsfragment"
@@ -492,7 +493,10 @@ func (m *ConnectionManager) recordConnectionSetup(ctx context.Context, metadata 
 }
 
 func (m *ConnectionManager) recordOrDeferConnectionSetup(ctx context.Context, metadata *adapter.InboundContext, destination any) func(error) {
-	if m.tracksConnectionSetup(ctx, metadata) && N.NeedHandshakeForWriteAny(destination) {
+	if !m.tracksConnectionSetup(ctx, metadata) {
+		return nil
+	}
+	if outbound.ConnectionWriteSetupPending(destination) {
 		return func(err error) { m.recordConnectionSetup(ctx, metadata, err) }
 	}
 	m.recordConnectionSetup(ctx, metadata, nil)

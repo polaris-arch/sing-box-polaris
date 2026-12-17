@@ -18,6 +18,8 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
+	vm "github.com/sagernet/sing-vmess"
+	vl "github.com/sagernet/sing-vmess/vless"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -389,6 +391,103 @@ func TestLazyStreamSetupIgnoresEmptyWrites(t *testing.T) {
 				t.Fatalf("first payload outcomes = %v, want one %v and a released writer", outcomes, test.writeError)
 			}
 		})
+	}
+}
+
+type setupProtocolCarrier struct {
+	net.Conn
+	err error
+}
+
+func (c *setupProtocolCarrier) Write(payload []byte) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
+	return len(payload), nil
+}
+
+func TestRuntimeProtocolSetupObservesFirstWriteWithoutExposingCarrier(t *testing.T) {
+	const userID = "00000000-0000-0000-0000-000000000001"
+	vmessClient, err := vm.NewClient(userID, "zero", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlessClient, err := vl.NewClient(userID, "", log.NewNOPFactory().Logger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFailure := errors.New("protocol carrier write failed")
+	for _, protocol := range []string{"VLESS UDP", "VMess UDP", "VMess XUDP", "VLESS TCP"} {
+		for _, test := range []struct {
+			name            string
+			writeErr        error
+			cancel          bool
+			wantOK, wantErr int64
+		}{
+			{name: "success", wantOK: 1},
+			{name: "failure", writeErr: writeFailure, wantErr: 1},
+			{name: "cancel-before-payload", cancel: true},
+		} {
+			t.Run(protocol+"/"+test.name, func(t *testing.T) {
+				wire, peer := net.Pipe()
+				defer peer.Close()
+				parent, fence := out.WrapRuntimeOwnedConn(&setupProtocolCarrier{Conn: wire, err: test.writeErr})
+				defer fence.RuntimeCloseAndWait()
+				metadata := routedSetupMetadata("127.0.0.1:53")
+				var connection any
+				switch protocol {
+				case "VLESS UDP":
+					packet, dialErr := vlessClient.DialEarlyPacketConn(parent, metadata.Destination)
+					if dialErr != nil {
+						t.Fatal(dialErr)
+					}
+					connection = out.PreserveRuntimePacketConnClose(packet, parent)
+				case "VMess UDP":
+					connection = out.PreserveRuntimePacketConnClose(vmessClient.DialEarlyPacketConn(parent, metadata.Destination), parent)
+				case "VMess XUDP":
+					connection = out.PreserveRuntimePacketConnClose(vmessClient.DialEarlyXUDPPacketConn(parent, metadata.Destination), parent)
+				case "VLESS TCP":
+					stream, dialErr := vlessClient.DialEarlyConn(parent, metadata.Destination)
+					if dialErr != nil {
+						t.Fatal(dialErr)
+					}
+					connection = out.PreserveRuntimeConnClose(stream, parent)
+				}
+				wait, known := out.RuntimeConnectionCloseWaiter(connection.(io.Closer))
+				if !known || N.NeedHandshakeForWriteAny(connection) {
+					t.Fatal("accounting must keep the original opaque carrier and handshake behavior")
+				}
+				defer wait()
+				manager := finalManager()
+				manager.trafficStats = trafficcontrol.NewManager()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				report := manager.recordOrDeferConnectionSetup(ctx, &metadata, connection)
+				if report == nil {
+					t.Fatal("the protocol had not sent its request yet")
+				}
+				if success, failed := manager.trafficStats.ConnectionSetupTotals(); success != 0 || failed != 0 {
+					t.Fatalf("outcome recorded before first write: (%d, %d)", success, failed)
+				}
+				packetCount, payload := 1, "payload"
+				if test.cancel {
+					cancel()
+					packetCount, payload = 0, ""
+				}
+				switch conn := connection.(type) {
+				case net.PacketConn:
+					writer := &packetSetupWriter{PacketWriter: bufio.NewPacketConn(conn), firstWriteSetup: firstWriteSetup{report: report}}
+					_, _ = bufio.CopyPacket(writer, &setupPacketReader{remaining: packetCount})
+				case net.Conn:
+					writer := &streamSetupWriter{ExtendedWriter: bufio.NewExtendedWriter(conn), firstWriteSetup: firstWriteSetup{report: report}}
+					_, _ = bufio.Copy(writer, strings.NewReader(payload))
+				}
+				success, failed := manager.trafficStats.ConnectionSetupTotals()
+				if success != test.wantOK || failed != test.wantErr {
+					t.Fatalf("first write outcomes = (%d, %d), want (%d, %d)", success, failed, test.wantOK, test.wantErr)
+				}
+			})
+		}
 	}
 }
 
