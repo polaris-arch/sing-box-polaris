@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,8 +18,10 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
 )
 
@@ -287,6 +290,103 @@ func TestConnectionSetupCountsOnlyRoutedOutcomes(t *testing.T) {
 			}
 			if succeeded, failed := manager.trafficStats.ConnectionSetupTotals(); succeeded != 0 || failed != test.want {
 				t.Fatalf("setup totals = (%d, %d), want (0, %d)", succeeded, failed, test.want)
+			}
+		})
+	}
+}
+
+type setupPacketReader struct{ remaining int }
+
+func (r *setupPacketReader) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	if r.remaining == 0 {
+		return M.Socksaddr{}, io.EOF
+	}
+	r.remaining--
+	buffer.Extend(1)[0] = 42
+	return M.ParseSocksaddr("127.0.0.1:53"), nil
+}
+
+type setupPacketSink struct {
+	writes int
+	failAt int
+	err    error
+}
+
+func (w *setupPacketSink) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	buffer.Release()
+	w.writes++
+	if w.writes == w.failAt {
+		return w.err
+	}
+	return nil
+}
+
+func TestLazyPacketSetupUsesOnlyTheFirstActualWrite(t *testing.T) {
+	firstWriteError := errors.New("lazy write failed")
+	for _, test := range []struct {
+		name      string
+		packets   int
+		failAt    int
+		wantCount int
+		wantError error
+	}{
+		{name: "no datagram"},
+		{name: "first write fails", packets: 2, failAt: 1, wantCount: 1, wantError: firstWriteError},
+		{name: "later write fails", packets: 2, failAt: 2, wantCount: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sink := &setupPacketSink{failAt: test.failAt, err: firstWriteError}
+			var outcomes []error
+			writer := &packetSetupWriter{PacketWriter: sink, firstWriteSetup: firstWriteSetup{report: func(err error) { outcomes = append(outcomes, err) }}}
+			_, _ = bufio.CopyPacket(writer, &setupPacketReader{remaining: test.packets})
+			if len(outcomes) != test.wantCount || len(outcomes) != 0 && outcomes[0] != test.wantError {
+				t.Fatalf("setup outcomes = %v, want count %d and error %v", outcomes, test.wantCount, test.wantError)
+			}
+			if test.failAt == 2 && (sink.writes != 2 || N.UnwrapPacketWriter(writer) != sink) {
+				t.Fatal("successful first write did not release the wrapper for subsequent packets")
+			}
+		})
+	}
+}
+
+type setupStreamSink struct{ err error }
+
+func (w setupStreamSink) Write(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, io.EOF
+	}
+	if w.err != nil {
+		return 0, w.err
+	}
+	return len(data), nil
+}
+
+func TestLazyStreamSetupIgnoresEmptyWrites(t *testing.T) {
+	writeError := errors.New("lazy stream write failed")
+	for _, test := range []struct {
+		name, payload string
+		writeError    error
+	}{
+		{name: "no payload"},
+		{name: "first payload succeeds", payload: "data"},
+		{name: "first payload fails", payload: "data", writeError: writeError},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var outcomes []error
+			writer := &streamSetupWriter{
+				ExtendedWriter:  bufio.NewExtendedWriter(setupStreamSink{err: test.writeError}),
+				firstWriteSetup: firstWriteSetup{report: func(err error) { outcomes = append(outcomes, err) }},
+			}
+			if _, err := writer.Write(nil); err != io.EOF || len(outcomes) != 0 {
+				t.Fatalf("empty write = %v, %v", err, outcomes)
+			}
+			_, _ = bufio.Copy(writer, io.LimitReader(strings.NewReader(test.payload), int64(len(test.payload))))
+			if test.payload == "" {
+				if len(outcomes) != 0 {
+					t.Fatalf("no payload recorded an outcome: %v", outcomes)
+				}
+			} else if len(outcomes) != 1 || outcomes[0] != test.writeError || !writer.WriterReplaceable() {
+				t.Fatalf("first payload outcomes = %v, want one %v and a released writer", outcomes, test.writeError)
 			}
 		})
 	}

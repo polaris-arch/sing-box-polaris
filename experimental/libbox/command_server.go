@@ -136,6 +136,7 @@ func newCommandServer(handler CommandServerHandler, platformInterface PlatformIn
 		// SystemProxyEnabled: false,
 
 		FinalCleanupBudget: finalCleanupBudget,
+		WidgetTraffic:      (C.IsAndroid || C.IsIos) && !C.IsTvOS && !transient,
 	})
 	if !transient {
 		oomRecorder := oomkiller.NewRecorder(OOMRecorderOptions(server.StartedService))
@@ -388,9 +389,10 @@ func (s *CommandServer) CloseService() error {
 	return s.StartedService.CloseService()
 }
 
-// ReadStatus samples the local service without opening a status stream.
-func (s *CommandServer) ReadStatus() *StatusMessage {
-	return statusMessageFromGRPC(s.StartedService.ReadStatus())
+// ReadWidgetStatus remains readable after CloseService, including the traffic
+// recorded while the last instance was closing.
+func (s *CommandServer) ReadWidgetStatus() *WidgetStatus {
+	return (*WidgetStatus)(s.StartedService.ReadWidgetStatus())
 }
 
 func (s *CommandServer) WriteMessage(level int32, message string) {

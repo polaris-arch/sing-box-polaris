@@ -112,9 +112,6 @@ message Status {
   int64 downlink = 7;
   int64 uplinkTotal = 8;
   int64 downlinkTotal = 9;
-  int64 cellularTotal = 10;
-  int64 connectionsSucceeded = 11;
-  int64 connectionsFailed = 12;
 }
 
 message Groups {

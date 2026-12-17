@@ -85,6 +85,7 @@ type StartedService struct {
 	logSubscriber             *observable.Subscriber[*log.Entry]
 	logObserver               *observable.Observer[*log.Entry]
 	instance                  *Instance
+	widgetTraffic             *widgetTraffic
 	startedAt                 time.Time
 	urlTestSubscriber         *observable.Subscriber[struct{}]
 	urlTestObserver           *observable.Observer[struct{}]
@@ -114,6 +115,7 @@ type ServiceOptions struct {
 	// FinalCleanupBudget bounds confirmation on final strict CloseService,
 	// measured from entry and including the initial cleanup wait.
 	FinalCleanupBudget time.Duration
+	WidgetTraffic      bool
 }
 
 func NewStartedService(options ServiceOptions) *StartedService {
@@ -147,6 +149,9 @@ func NewStartedService(options ServiceOptions) *StartedService {
 	s.urlTestObserver = observable.NewObserver(s.urlTestSubscriber, 1)
 	s.clashModeObserver = observable.NewObserver(s.clashModeSubscriber, 1)
 	s.notificationObserver = observable.NewObserver(s.notificationSubscriber, notificationQueueSize)
+	if options.WidgetTraffic {
+		s.widgetTraffic = new(widgetTraffic)
+	}
 	return s
 }
 
@@ -331,6 +336,7 @@ func (s *StartedService) closeInstance(instance *Instance, cleanupDeadline time.
 	} else {
 		err = instance.Close()
 	}
+	s.retireWidgetTraffic(instance)
 	return err
 }
 
@@ -415,7 +421,7 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 	}
 	oldInstance := s.instance
 	if oldInstance != nil {
-		s.instance = nil
+		s.detachInstanceLocked()
 		s.updateStatus(ServiceStatus_STOPPING)
 		s.serviceAccess.Unlock()
 		oomRecorder := service.FromContext[*oomkiller.Recorder](s.ctx)
@@ -457,7 +463,7 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 	s.serviceAccess.Lock()
 	if s.startInterrupted {
 		s.startInterrupted = false
-		s.instance = nil
+		s.detachInstanceLocked()
 		s.serviceAccess.Unlock()
 		closeErr := s.closeInstance(instance, time.Time{})
 		runtimeDebug.FreeOSMemory()
@@ -467,7 +473,7 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 		return nil
 	}
 	if err != nil {
-		s.instance = nil
+		s.detachInstanceLocked()
 		s.updateStatusError(err)
 		s.serviceAccess.Unlock()
 		closeErr := s.closeInstance(instance, time.Time{})
@@ -525,7 +531,7 @@ func (s *StartedService) CloseService() error {
 		}
 		return nil
 	}
-	s.instance = nil
+	s.detachInstanceLocked()
 	s.updateStatus(ServiceStatus_STOPPING)
 	s.serviceAccess.Unlock()
 	if instance != nil {
@@ -664,7 +670,7 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	status := s.ReadStatus()
+	status := s.readStatus()
 	uploadTotal := status.UplinkTotal
 	downloadTotal := status.DownlinkTotal
 	for {
@@ -679,7 +685,7 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 			return server.Context().Err()
 		case <-ticker.C:
 		}
-		status = s.ReadStatus()
+		status = s.readStatus()
 		upload := status.UplinkTotal - uploadTotal
 		download := status.DownlinkTotal - downloadTotal
 		uploadTotal = status.UplinkTotal
@@ -689,7 +695,7 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 	}
 }
 
-func (s *StartedService) ReadStatus() *Status {
+func (s *StartedService) readStatus() *Status {
 	var status Status
 	status.Memory = memory.Total()
 	status.Goroutines = int32(runtime.NumGoroutine())
@@ -701,8 +707,7 @@ func (s *StartedService) ReadStatus() *Status {
 	}
 	if nowService != nil && nowService.trafficManager != nil {
 		status.TrafficAvailable = true
-		status.UplinkTotal, status.DownlinkTotal, status.CellularTotal = nowService.trafficManager.TotalsWithCellular()
-		status.ConnectionsSucceeded, status.ConnectionsFailed = nowService.trafficManager.ConnectionSetupTotals()
+		status.UplinkTotal, status.DownlinkTotal = nowService.trafficManager.Total()
 		status.ConnectionsIn = int32(nowService.trafficManager.ConnectionsLen())
 	}
 	return &status

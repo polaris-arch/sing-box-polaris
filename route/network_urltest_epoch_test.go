@@ -84,6 +84,9 @@ func TestInterfaceChangesSegmentCellularTrafficBeforeStatusRead(t *testing.T) {
 	metadata := adapter.InboundContext{OutboundChain: []adapter.Outbound{outbound}}
 	flow := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
 	flow.AttachFlow(nil)
+	flow.CountForward(2) // default interface has not been observed yet
+	flow.CountReverse(3)
+	changeInterface(wifi)
 	flow.CountForward(20)
 	flow.CountReverse(30)
 	changeInterface(cellular)
@@ -99,21 +102,24 @@ func TestInterfaceChangesSegmentCellularTrafficBeforeStatusRead(t *testing.T) {
 	flow.CloseFlow(tun.FlowCloseFinished)
 	traffic.Clear()
 
-	assertTotals := func(wantUp, wantDown, wantCellular int64) {
+	assertTotals := func(wantUp, wantDown, wantCellular, wantNonCellular int64) {
 		t.Helper()
-		up, down, cell := traffic.TotalsWithCellular()
-		if up != wantUp || down != wantDown || cell != wantCellular {
-			t.Fatalf("totals = (%d, %d, %d), want (%d, %d, %d)", up, down, cell, wantUp, wantDown, wantCellular)
+		up, down, cell, other := traffic.TotalsByNetwork()
+		if up != wantUp || down != wantDown || cell != wantCellular || other != wantNonCellular {
+			t.Fatalf("totals = (%d, %d, %d, %d), want (%d, %d, %d, %d)", up, down, cell, other, wantUp, wantDown, wantCellular, wantNonCellular)
 		}
 	}
-	assertTotals(53, 69, 48) // first status read, after multiple changes
+	assertTotals(55, 72, 48, 74) // first status read, after multiple changes
 	changeInterface(nil)
-	changeInterface(wifi)
+	changeInterface(&control.Interface{Index: 3, Name: "pending"}) // type metadata is absent
 	next := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
 	next.AttachFlow(nil)
+	next.CountForward(1)
+	next.CountReverse(1)
+	changeInterface(wifi)
 	next.CountForward(23)
 	next.CountReverse(29)
-	assertTotals(76, 98, 48)
+	assertTotals(79, 102, 48, 126)
 }
 
 type heldEpochWIFI struct{ entered, release chan struct{} }

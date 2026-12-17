@@ -368,6 +368,11 @@ func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error 
 }
 
 func (r *NetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
+	current, _ := r.defaultNetworkInterface()
+	return current
+}
+
+func (r *NetworkManager) defaultNetworkInterface() (*adapter.NetworkInterface, bool) {
 	var iif *control.Interface
 	if !r.autoDetectInterface && r.defaultOptions.BindInterface != "" {
 		iif = r.bindInterface.Load()
@@ -375,14 +380,14 @@ func (r *NetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
 		iif = r.interfaceMonitor.DefaultInterface()
 	}
 	if iif == nil {
-		return nil
+		return nil, false
 	}
 	for _, it := range r.networkInterfaces.Load() {
 		if it.Interface.Index == iif.Index {
-			return &it
+			return &it, true
 		}
 	}
-	return &adapter.NetworkInterface{Interface: *iif}
+	return &adapter.NetworkInterface{Interface: *iif}, false
 }
 
 func (r *NetworkManager) NetworkInterfaces() []adapter.NetworkInterface {
@@ -730,8 +735,12 @@ func (r *NetworkManager) updateCellularTrafficLocked() {
 	}
 	// Read the committed interface under our callback lock. An older
 	// notification delivered late must not restore the preceding segment.
-	current := r.DefaultNetworkInterface()
-	r.trafficStats.SetCellular(current != nil && current.Type == C.InterfaceTypeCellular)
+	current, known := r.defaultNetworkInterface()
+	var networkType C.InterfaceType
+	if known {
+		networkType = current.Type
+	}
+	r.trafficStats.SetNetworkType(networkType, known)
 }
 
 func (r *NetworkManager) dispatchInterfaceUpdateLocked() {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/compatible"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/cleanup"
 	"github.com/sagernet/sing/common/x/list"
 
@@ -30,6 +31,14 @@ type ConnectionEvent struct {
 
 const closedConnectionsLimit = 1000
 
+type trafficMedium uint8
+
+const (
+	trafficUnknown trafficMedium = iota
+	trafficCellular
+	trafficNonCellular
+)
+
 var (
 	_ adapter.ConnectionTracker = (*Manager)(nil)
 	_ adapter.LifecycleService  = (*Manager)(nil)
@@ -41,9 +50,10 @@ type Manager struct {
 	closedConnections       list.List[TrackerMetadata]
 	closedUploadTotal       int64
 	closedDownloadTotal     int64
-	cellular                bool // guarded by closedConnectionsAccess
-	cellularStart           int64
+	medium                  trafficMedium // segment state guarded by closedConnectionsAccess
+	segmentStart            int64
 	cellularTotal           int64
+	nonCellularTotal        int64
 	connectionsSucceeded    atomic.Int64
 	connectionsFailed       atomic.Int64
 
@@ -153,29 +163,43 @@ func (m *Manager) totalLocked() (uplinkTotal int64, downlinkTotal int64) {
 	return
 }
 
-// SetCellular cuts over at the interface event, even when nobody reads status.
-func (m *Manager) SetCellular(cellular bool) {
+// SetNetworkType cuts over at the interface event, even without a status reader.
+func (m *Manager) SetNetworkType(networkType C.InterfaceType, known bool) {
+	next := trafficUnknown
+	if known {
+		next = trafficNonCellular
+		if networkType == C.InterfaceTypeCellular {
+			next = trafficCellular
+		}
+	}
 	m.closedConnectionsAccess.Lock()
 	defer m.closedConnectionsAccess.Unlock()
-	if m.cellular == cellular {
+	if m.medium == next {
 		return
 	}
 	uplink, downlink := m.totalLocked()
-	if cellular {
-		m.cellularStart = uplink + downlink
-	} else {
-		m.cellularTotal += uplink + downlink - m.cellularStart
+	total := uplink + downlink
+	switch m.medium {
+	case trafficCellular:
+		m.cellularTotal += total - m.segmentStart
+	case trafficNonCellular:
+		m.nonCellularTotal += total - m.segmentStart
 	}
-	m.cellular = cellular
+	m.medium = next
+	m.segmentStart = total
 }
 
-func (m *Manager) TotalsWithCellular() (uplink, downlink, cellular int64) {
+func (m *Manager) TotalsByNetwork() (uplink, downlink, cellular, nonCellular int64) {
 	m.closedConnectionsAccess.Lock()
 	defer m.closedConnectionsAccess.Unlock()
 	uplink, downlink = m.totalLocked()
 	cellular = m.cellularTotal
-	if m.cellular {
-		cellular += uplink + downlink - m.cellularStart
+	nonCellular = m.nonCellularTotal
+	switch m.medium {
+	case trafficCellular:
+		cellular += uplink + downlink - m.segmentStart
+	case trafficNonCellular:
+		nonCellular += uplink + downlink - m.segmentStart
 	}
 	return
 }
