@@ -2,7 +2,6 @@ package tun
 
 import (
 	"encoding/binary"
-	"net"
 	"net/netip"
 	"os"
 	"sync"
@@ -47,9 +46,16 @@ func (m *networkUpdateMonitor) loopUpdate() {
 		default:
 		}
 		err := m.loopUpdate0()
-		if err != nil {
-			m.logger.Error("listen network update: ", err)
+		select {
+		case <-m.done:
 			return
+		default:
+		}
+		m.logger.Error("listen network update: ", err)
+		select {
+		case <-m.done:
+			return
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -66,46 +72,47 @@ func (m *networkUpdateMonitor) loopUpdate0() error {
 	}
 	routeSocketFile := os.NewFile(uintptr(routeSocket), "route")
 	defer routeSocketFile.Close()
+	m.access.Lock()
+	select {
+	case <-m.done:
+		m.access.Unlock()
+		return nil
+	default:
+	}
 	m.routeSocketFile = routeSocketFile
-	m.loopUpdate1(routeSocketFile)
-	return nil
-}
+	m.access.Unlock()
 
-func (m *networkUpdateMonitor) loopUpdate1(routeSocketFile *os.File) {
+	// Refresh observations after any gap in listening.
+	m.emit()
 	buffer := buf.NewPacket()
 	defer buffer.Release()
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-m.done:
-			routeSocketFile.Close()
-		case <-done:
+	for {
+		n, err := routeSocketFile.Read(buffer.FreeBytes())
+		if err != nil {
+			return err
 		}
-	}()
-	n, err := routeSocketFile.Read(buffer.FreeBytes())
-	close(done)
-	if err != nil {
-		return
+		if isRouteUpdate(buffer.FreeBytes()[:n]) {
+			m.emit()
+		}
 	}
-	buffer.Truncate(n)
-	data := buffer.Bytes()
+}
+
+func isRouteUpdate(data []byte) bool {
 	messages, err := route.ParseRIB(route.RIBTypeRoute, data)
 	if err != nil {
-		return
+		return false
 	}
 	for _, message := range messages {
 		switch message := message.(type) {
 		case *route.RouteMessage:
-			// A failed lookup broadcasts RTM_MISS. Dials bound to a dead interface
-			// produce them nonstop and would keep postponing the delayed check.
+			// Dials on a dead interface can broadcast RTM_MISS continuously.
+			// Failed lookups do not change the route table.
 			switch message.Type {
 			case unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE:
-				m.emit()
-				return
+				return true
 			}
 		case *route.InterfaceMessage, *route.InterfaceAddrMessage:
-			m.emit()
-			return
+			return true
 		}
 	}
 	// xnu's rt_ifmsg leaves ifm_addrs empty on RTM_IFINFO, which x/net/route skips as nil.
@@ -115,16 +122,22 @@ func (m *networkUpdateMonitor) loopUpdate1(routeSocketFile *os.File) {
 			break
 		}
 		if data[2] == unix.RTM_VERSION && (data[3] == unix.RTM_IFINFO || data[3] == unix.RTM_IFINFO2) {
-			m.emit()
-			return
+			return true
 		}
 		data = data[length:]
 	}
+	return false
 }
 
 func (m *networkUpdateMonitor) Close() error {
 	m.closeOnce.Do(func() {
+		m.access.Lock()
 		close(m.done)
+		routeSocketFile := m.routeSocketFile
+		m.access.Unlock()
+		if routeSocketFile != nil {
+			routeSocketFile.Close()
+		}
 	})
 	return nil
 }
@@ -148,55 +161,47 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 		if err != nil {
 			return err
 		}
-		for _, rawRouteMessage := range routeMessages {
-			routeMessage := rawRouteMessage.(*route.RouteMessage)
-			if len(routeMessage.Addrs) <= unix.RTAX_NETMASK {
-				continue
-			}
-			destination, isIPv4Destination := routeMessage.Addrs[unix.RTAX_DST].(*route.Inet4Addr)
-			if !isIPv4Destination {
-				continue
-			}
-			if destination.IP != netip.IPv4Unspecified().As4() {
-				continue
-			}
-			mask, isIPv4Mask := routeMessage.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr)
-			if !isIPv4Mask {
-				continue
-			}
-			ones, _ := net.IPMask(mask.IP[:]).Size()
-			if ones != 0 {
-				continue
-			}
-			routeInterface, err := m.interfaceFinder.ByIndex(routeMessage.Index)
-			if err != nil {
-				return err
-			}
-			if routeMessage.Flags&unix.RTF_UP == 0 {
-				continue
-			}
-			if routeMessage.Flags&unix.RTF_GATEWAY == 0 {
-				continue
-			}
-			// if routeMessage.Flags&unix.RTF_IFSCOPE != 0 {
-			//continue
-			//}
-			defaultInterface = routeInterface
-			break
+		index := defaultRouteInterfaceIndex(routeMessages)
+		if index == 0 {
+			return ErrNoRoute
+		}
+		defaultInterface, err = m.interfaceFinder.ByIndex(index)
+		if err != nil {
+			return E.Cause(err, "find updated interface index ", index)
 		}
 	}
 	if defaultInterface == nil {
 		return ErrNoRoute
 	}
-	newInterface, err := m.interfaceFinder.ByIndex(defaultInterface.Index)
-	if err != nil {
-		return E.Cause(err, "find updated interface: ", defaultInterface.Name)
-	}
-	oldInterface := m.defaultInterface.Swap(newInterface)
-	if InterfaceChanged(oldInterface, newInterface) {
-		m.emit(newInterface, 0)
+	oldInterface := m.defaultInterface.Swap(defaultInterface)
+	if InterfaceChanged(oldInterface, defaultInterface) {
+		m.emit(defaultInterface, 0)
 	}
 	return nil
+}
+
+func defaultRouteInterfaceIndex(messages []route.Message) int {
+	var ipv6Index int
+	for _, message := range messages {
+		routeMessage, isRoute := message.(*route.RouteMessage)
+		if !isRoute || len(routeMessage.Addrs) <= unix.RTAX_NETMASK ||
+			routeMessage.Flags&(unix.RTF_UP|unix.RTF_GATEWAY) != unix.RTF_UP|unix.RTF_GATEWAY {
+			continue
+		}
+		switch destination := routeMessage.Addrs[unix.RTAX_DST].(type) {
+		case *route.Inet4Addr:
+			mask, ok := routeMessage.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr)
+			if ok && destination.IP == [4]byte{} && mask.IP == [4]byte{} {
+				return routeMessage.Index
+			}
+		case *route.Inet6Addr:
+			mask, ok := routeMessage.Addrs[unix.RTAX_NETMASK].(*route.Inet6Addr)
+			if ipv6Index == 0 && ok && destination.IP == [16]byte{} && mask.IP == [16]byte{} {
+				ipv6Index = routeMessage.Index
+			}
+		}
+	}
+	return ipv6Index
 }
 
 func (m *defaultInterfaceMonitor) getDefaultInterfaceBySocket() (*control.Interface, error) {

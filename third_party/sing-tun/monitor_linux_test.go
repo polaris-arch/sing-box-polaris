@@ -6,14 +6,47 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/netlink"
+	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+type countingInterfaceFinder struct {
+	control.InterfaceFinder
+	checks int
+}
+
+func (f *countingInterfaceFinder) Update() error {
+	f.checks++
+	return os.ErrInvalid
+}
+
+func TestDefaultInterfaceMonitorChecksDuringContinuousUpdates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		finder := &countingInterfaceFinder{}
+		network := &networkUpdateMonitor{}
+		monitor, err := NewDefaultInterfaceMonitor(network, logger.NOP(), DefaultInterfaceMonitorOptions{InterfaceFinder: finder})
+		require.NoError(t, err)
+		require.NoError(t, monitor.Start())
+		for range 25 {
+			network.emit()
+			time.Sleep(100 * time.Millisecond)
+		}
+		synctest.Wait()
+		require.Equal(t, 3, finder.checks)
+		require.NoError(t, monitor.Close())
+		network.emit()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 3, finder.checks)
+	})
+}
 
 func TestNetworkUpdateMonitorReceiveOverrun(t *testing.T) {
 	if os.Getuid() != 0 {

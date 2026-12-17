@@ -45,6 +45,7 @@ type defaultInterfaceMonitor struct {
 	logger                logger.Logger
 	checkAccess           sync.Mutex
 	checkUpdateTimer      *time.Timer
+	closed                bool
 	element               *list.Element[NetworkUpdateCallback]
 	access                sync.Mutex
 	callbacks             list.List[DefaultInterfaceUpdateCallback]
@@ -62,24 +63,37 @@ func NewDefaultInterfaceMonitor(networkMonitor NetworkUpdateMonitor, logger logg
 }
 
 func (m *defaultInterfaceMonitor) Start() error {
+	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		return nil
+	}
 	m.element = m.networkMonitor.RegisterCallback(m.delayCheckUpdate)
-	m.postCheckUpdate()
+	m.access.Unlock()
+	m.postCheckUpdate(false)
 	return nil
 }
 
 func (m *defaultInterfaceMonitor) delayCheckUpdate() {
 	m.access.Lock()
 	defer m.access.Unlock()
-	if m.checkUpdateTimer == nil {
-		m.checkUpdateTimer = time.AfterFunc(time.Second, m.postCheckUpdate)
-	} else {
-		m.checkUpdateTimer.Reset(time.Second)
+	if !m.closed && m.checkUpdateTimer == nil {
+		m.checkUpdateTimer = time.AfterFunc(time.Second, func() { m.postCheckUpdate(true) })
 	}
 }
 
-func (m *defaultInterfaceMonitor) postCheckUpdate() {
+func (m *defaultInterfaceMonitor) postCheckUpdate(scheduled bool) {
 	m.checkAccess.Lock()
 	defer m.checkAccess.Unlock()
+	m.access.Lock()
+	if scheduled {
+		m.checkUpdateTimer = nil
+	}
+	closed := m.closed
+	m.access.Unlock()
+	if closed {
+		return
+	}
 	err := m.interfaceFinder.Update()
 	if err != nil {
 		m.logger.Error("update interface: ", err)
@@ -102,8 +116,17 @@ func (m *defaultInterfaceMonitor) postCheckUpdate() {
 }
 
 func (m *defaultInterfaceMonitor) Close() error {
-	if m.element != nil {
-		m.networkMonitor.UnregisterCallback(m.element)
+	m.access.Lock()
+	m.closed = true
+	if m.checkUpdateTimer != nil {
+		m.checkUpdateTimer.Stop()
+		m.checkUpdateTimer = nil
+	}
+	element := m.element
+	m.element = nil
+	m.access.Unlock()
+	if element != nil {
+		m.networkMonitor.UnregisterCallback(element)
 	}
 	return nil
 }
@@ -134,6 +157,10 @@ func (m *defaultInterfaceMonitor) UnregisterCallback(element *list.Element[Defau
 
 func (m *defaultInterfaceMonitor) emit(defaultInterface *control.Interface, flags int) {
 	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		return
+	}
 	callbacks := m.callbacks.Array()
 	m.access.Unlock()
 	for _, callback := range callbacks {

@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/sagernet/sing-tun/internal/winipcfg"
@@ -58,7 +59,10 @@ func (m *networkUpdateMonitor) Close() error {
 }
 
 func (m *defaultInterfaceMonitor) checkUpdate() error {
-	rows, err := winipcfg.GetIPForwardTable2(windows.AF_INET)
+	rows, err := winipcfg.GetIPForwardTable2(windows.AF_UNSPEC)
+	if errors.Is(err, windows.ERROR_NOT_FOUND) {
+		return ErrNoRoute
+	}
 	if err != nil {
 		return err
 	}
@@ -66,9 +70,14 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 	lowestMetric := ^uint32(0)
 	alias := ""
 	var index int
+	var selectedFamily winipcfg.AddressFamily
 
 	for _, row := range rows {
 		if row.DestinationPrefix.PrefixLength != 0 {
+			continue
+		}
+		family := row.DestinationPrefix.RawPrefix.Family
+		if selectedFamily == windows.AF_INET && family != windows.AF_INET {
 			continue
 		}
 
@@ -81,7 +90,7 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 			continue
 		}
 
-		iface, err := row.InterfaceLUID.IPInterface(windows.AF_INET)
+		iface, err := row.InterfaceLUID.IPInterface(family)
 		if err != nil {
 			continue
 		}
@@ -91,10 +100,12 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 		}
 
 		metric := row.Metric + iface.Metric
-		if metric < lowestMetric {
+		// Keep the IPv4 preference when both families have a default route.
+		if selectedFamily != family || metric < lowestMetric {
 			lowestMetric = metric
 			alias = ifrow.Alias()
 			index = int(ifrow.InterfaceIndex)
+			selectedFamily = family
 		}
 	}
 

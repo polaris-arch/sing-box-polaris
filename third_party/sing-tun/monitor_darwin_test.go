@@ -1,10 +1,7 @@
 package tun
 
 import (
-	"os"
 	"testing"
-
-	"github.com/sagernet/sing/common/logger"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -30,22 +27,30 @@ func TestNetworkUpdateMonitorRouteMessages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reader, writer, err := os.Pipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reader.Close()
-			defer writer.Close()
-			if _, err = writer.Write(data); err != nil {
-				t.Fatal(err)
-			}
-			emitted := false
-			monitor := &networkUpdateMonitor{done: make(chan struct{}), logger: logger.NOP()}
-			monitor.RegisterCallback(func() { emitted = true })
-			monitor.loopUpdate1(reader)
-			if emitted != test.emits {
-				t.Fatalf("emitted = %v, want %v", emitted, test.emits)
+			if isUpdate := isRouteUpdate(data); isUpdate != test.emits {
+				t.Fatalf("network update = %v, want %v", isUpdate, test.emits)
 			}
 		})
+	}
+}
+
+func TestDefaultRouteInterfaceIndex(t *testing.T) {
+	makeRoute := func(index, flags int, destination, mask route.Addr) *route.RouteMessage {
+		addrs := make([]route.Addr, unix.RTAX_NETMASK+1)
+		addrs[unix.RTAX_DST] = destination
+		addrs[unix.RTAX_NETMASK] = mask
+		return &route.RouteMessage{Index: index, Flags: flags, Addrs: addrs}
+	}
+	const active = unix.RTF_UP | unix.RTF_GATEWAY
+	messages := []route.Message{
+		makeRoute(1, active, &route.Inet6Addr{}, &route.Inet6Addr{IP: [16]byte{255}}),
+		makeRoute(2, unix.RTF_GATEWAY, &route.Inet4Addr{}, &route.Inet4Addr{}),
+		makeRoute(3, active, &route.Inet6Addr{}, &route.Inet6Addr{}),
+		makeRoute(4, active, &route.Inet4Addr{}, &route.Inet4Addr{}),
+	}
+	for length, expected := range []int{0, 0, 0, 3, 4} {
+		if got := defaultRouteInterfaceIndex(messages[:length]); got != expected {
+			t.Fatalf("with %d routes: default interface = %d, want %d", length, got, expected)
+		}
 	}
 }
