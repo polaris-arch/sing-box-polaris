@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	out "github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
+	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/bufio"
@@ -43,6 +46,10 @@ func (c *finalReadObserved) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
+func routedSetupMetadata(destination string) adapter.InboundContext {
+	return adapter.InboundContext{Destination: M.ParseSocksaddr(destination), OutboundChain: []adapter.Outbound{&referenceTestOutbound{tag: "routed"}}}
+}
+
 // This tests a shared route/lease contract with actual bidirectional Copy loops,
 // not MASQUE/Cronet, a full Box, or the CI failure's unretained error body.
 func TestFinalLogicalFlowActualTCPAndOwner(t *testing.T) {
@@ -69,9 +76,10 @@ func TestFinalLogicalFlowActualTCPAndOwner(t *testing.T) {
 	inboundObserved := &finalReadObserved{Conn: incoming, entered: make(chan struct{})}
 	outboundObserved := &finalReadObserved{Conn: raw, entered: make(chan struct{})}
 	manager := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
+	manager.trafficStats = trafficcontrol.NewManager()
 	flowDone := make(chan struct{})
 	var doneOnce sync.Once
-	manager.NewConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalVirtualDialer{owner, outboundObserved}, inboundObserved, adapter.InboundContext{Destination: M.ParseSocksaddr("virtual.invalid:443")}, func(error) { doneOnce.Do(func() { close(flowDone) }) })
+	manager.NewConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalVirtualDialer{owner, outboundObserved}, inboundObserved, routedSetupMetadata("virtual.invalid:443"), func(error) { doneOnce.Do(func() { close(flowDone) }) })
 	for _, ready := range []<-chan struct{}{inboundObserved.entered, outboundObserved.entered} {
 		select {
 		case <-ready:
@@ -153,6 +161,9 @@ func TestFinalLogicalFlowActualTCPAndOwner(t *testing.T) {
 	default:
 		t.Fatal("terminal callback missing")
 	}
+	if succeeded, failed := manager.trafficStats.ConnectionSetupTotals(); succeeded != 1 || failed != 0 {
+		t.Fatalf("TCP setup totals = (%d, %d), want (1, 0)", succeeded, failed)
+	}
 	t.Log("actual bidirectional payload passed; host cancel+owner seal+CloseAll left virtual flow alive; new final-only logical stop joined tasks and released owner")
 }
 
@@ -195,7 +206,8 @@ func TestFinalLogicalFlowActualPacketCopyAndOwner(t *testing.T) {
 	local := bufio.NewPacketConn(bufio.NewUnbindPacketConn(a))
 	remote := bufio.NewUnbindPacketConn(b)
 	manager := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
-	manager.NewPacketConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalPacketDialer{owner, remote}, local, adapter.InboundContext{Destination: M.ParseSocksaddr("virtual.invalid:12345")}, nil)
+	manager.trafficStats = trafficcontrol.NewManager()
+	manager.NewPacketConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalPacketDialer{owner, remote}, local, routedSetupMetadata("virtual.invalid:12345"), nil)
 	managerAwait(t, a.entered)
 	managerAwait(t, b.entered)
 	if manager.Count() != 0 || manager.diagnosticTasks.Load() != 2 {
@@ -222,6 +234,61 @@ func TestFinalLogicalFlowActualPacketCopyAndOwner(t *testing.T) {
 	}
 	if manager.diagnosticTasks.Load() != 0 {
 		t.Fatal("packet tails remain")
+	}
+	if succeeded, failed := manager.trafficStats.ConnectionSetupTotals(); succeeded != 1 || failed != 0 {
+		t.Fatalf("UDP setup totals = (%d, %d), want (1, 0)", succeeded, failed)
+	}
+}
+
+type failedSetupDialer struct{ err error }
+
+func (d failedSetupDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, d.err
+}
+
+func (d failedSetupDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, d.err
+}
+
+func TestConnectionSetupCountsOnlyRoutedOutcomes(t *testing.T) {
+	manager := finalManager()
+	manager.trafficStats = trafficcontrol.NewManager()
+	dialError := errors.New("dial failed")
+	for _, test := range []struct {
+		name      string
+		udp       bool
+		connected bool
+		probe     bool
+		dialErr   error
+		want      int64
+	}{
+		{name: "TCP", dialErr: dialError, want: 1},
+		{name: "UDP connect", udp: true, connected: true, dialErr: context.DeadlineExceeded, want: 2},
+		{name: "UDP listen", udp: true, dialErr: dialError, want: 3},
+		{name: "probe", probe: true, dialErr: dialError, want: 3},
+		{name: "cancellation", dialErr: context.Canceled, want: 3},
+		{name: "closed", dialErr: net.ErrClosed, want: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			metadata := routedSetupMetadata("virtual.invalid:443")
+			metadata.UDPConnect = test.connected
+			ctx := t.Context()
+			if test.probe {
+				ctx = urltest.ContextWithScopedProbe(ctx)
+			}
+			incoming, caller := net.Pipe()
+			defer caller.Close()
+			defer incoming.Close()
+			dialer := failedSetupDialer{test.dialErr}
+			if test.udp {
+				manager.NewPacketConnection(ctx, dialer, bufio.NewPacketConn(bufio.NewUnbindPacketConn(incoming)), metadata, nil)
+			} else {
+				manager.NewConnection(ctx, dialer, incoming, metadata, nil)
+			}
+			if succeeded, failed := manager.trafficStats.ConnectionSetupTotals(); succeeded != 0 || failed != test.want {
+				t.Fatalf("setup totals = (%d, %d), want (0, %d)", succeeded, failed, test.want)
+			}
+		})
 	}
 }
 

@@ -664,7 +664,7 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	status := s.readStatus()
+	status := s.ReadStatus()
 	uploadTotal := status.UplinkTotal
 	downloadTotal := status.DownlinkTotal
 	for {
@@ -679,7 +679,7 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 			return server.Context().Err()
 		case <-ticker.C:
 		}
-		status = s.readStatus()
+		status = s.ReadStatus()
 		upload := status.UplinkTotal - uploadTotal
 		download := status.DownlinkTotal - downloadTotal
 		uploadTotal = status.UplinkTotal
@@ -689,7 +689,7 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 	}
 }
 
-func (s *StartedService) readStatus() *Status {
+func (s *StartedService) ReadStatus() *Status {
 	var status Status
 	status.Memory = memory.Total()
 	status.Goroutines = int32(runtime.NumGoroutine())
@@ -701,7 +701,8 @@ func (s *StartedService) readStatus() *Status {
 	}
 	if nowService != nil && nowService.trafficManager != nil {
 		status.TrafficAvailable = true
-		status.UplinkTotal, status.DownlinkTotal = nowService.trafficManager.Total()
+		status.UplinkTotal, status.DownlinkTotal, status.CellularTotal = nowService.trafficManager.TotalsWithCellular()
+		status.ConnectionsSucceeded, status.ConnectionsFailed = nowService.trafficManager.ConnectionSetupTotals()
 		status.ConnectionsIn = int32(nowService.trafficManager.ConnectionsLen())
 	}
 	return &status

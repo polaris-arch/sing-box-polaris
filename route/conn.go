@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/tlsfragment"
 	"github.com/sagernet/sing-box/common/tlsspoof"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/constant/goos"
@@ -53,17 +54,22 @@ type ConnectionManager struct {
 	closeErr        error
 	logger          logger.ContextLogger
 	urlTestHistory  *urltest.HistoryStorage
+	trafficStats    *trafficcontrol.Manager
 	access          sync.Mutex
 	connections     list.List[io.Closer]
 	dialing         chan struct{}
 }
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
-	return &ConnectionManager{
+	m := &ConnectionManager{
 		logger:         logger,
 		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
 		dialing:        make(chan struct{}, connectionDialLimit),
 	}
+	if (C.IsAndroid || C.IsIos) && !C.IsTvOS {
+		m.trafficStats = service.PtrFromContext[trafficcontrol.Manager](ctx)
+	}
+	return m
 }
 
 // reserveDial waits for a dial slot for a proxy handshake. Direct and block
@@ -185,6 +191,7 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 	}
 	dialDone()
 	if err != nil {
+		m.recordConnectionSetup(ctx, &metadata, err)
 		if verifyProbe != nil &&
 			!errors.Is(err, context.Canceled) &&
 			!errors.Is(err, urltest.ErrProbeNotRun) &&
@@ -222,6 +229,7 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 	if metadata.TLSSpoof != "" {
 		spoofConn, spoofErr := tlsspoof.NewConn(remoteConn, metadata.TLSSpoofMethod, metadata.TLSSpoof)
 		if spoofErr != nil {
+			m.recordConnectionSetup(ctx, &metadata, spoofErr)
 			spoofErr = E.Cause(spoofErr, "tls_spoof setup")
 			remoteConn.Close()
 			N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, spoofErr)
@@ -239,6 +247,9 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 	}
 	err = N.ReportConnHandshakeSuccess(conn, remoteConn)
 	if err != nil {
+		if !E.IsClosed(err) {
+			m.recordConnectionSetup(ctx, &metadata, err)
+		}
 		err = E.Cause(err, "report handshake success")
 		m.closer(ctx, remoteConn).Close()
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, err)
@@ -249,25 +260,28 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 		var spliced bool
 		spliced, err = m.spliceConnection(ctx, conn, remoteConn, onClose)
 		if err != nil {
+			m.recordConnectionSetup(ctx, &metadata, err)
 			N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, err)
 			m.closer(ctx, remoteConn).Close()
 			m.logger.ErrorContext(ctx, err)
 			return
 		}
 		if spliced {
+			m.recordConnectionSetup(ctx, &metadata, nil)
 			anchorManagedFlow(ctx, this)
 			return
 		}
 	}
 	var done atomic.Bool
-	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
+	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose, &metadata); closed {
 		return
 	}
 	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
-	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose)
+	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose, &metadata)
 	if closed {
 		return
 	}
+	m.recordConnectionSetup(ctx, &metadata, nil)
 	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) {
 		if sourceEOF {
 			m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, onClose)
@@ -316,6 +330,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		}
 		dialDone()
 		if err != nil {
+			m.recordConnectionSetup(ctx, &metadata, err)
 			var remoteString string
 			if len(metadata.DestinationAddresses) > 0 {
 				remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -353,6 +368,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		}
 		dialDone()
 		if err != nil {
+			m.recordConnectionSetup(ctx, &metadata, err)
 			var dialerString string
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
@@ -379,11 +395,15 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	}
 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
 	if err != nil {
+		if !E.IsClosed(err) {
+			m.recordConnectionSetup(ctx, &metadata, err)
+		}
 		m.closer(ctx, conn).Close()
 		m.closer(ctx, remotePacketConn).Close()
 		m.logger.ErrorContext(ctx, "report handshake success: ", err)
 		return
 	}
+	m.recordConnectionSetup(ctx, &metadata, nil)
 	udpTimeout := packetTimeout(&metadata)
 	var (
 		spliceRemote any = remotePacketConn
@@ -449,6 +469,18 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		return
 	}
 	anchorManagedFlow(ctx, this)
+}
+
+func (m *ConnectionManager) recordConnectionSetup(ctx context.Context, metadata *adapter.InboundContext, err error) {
+	// The outbound chain is set by routing. Internal dialers and measurement
+	// probes are outside the routed connection count.
+	if m.trafficStats == nil || len(metadata.OutboundChain) == 0 || urltest.IsScopedProbe(ctx) {
+		return
+	}
+	if errors.Is(ctx.Err(), context.Canceled) || E.IsMulti(err, context.Canceled, net.ErrClosed, io.ErrClosedPipe) {
+		return
+	}
+	m.trafficStats.RecordConnectionSetup(err == nil)
 }
 
 func anchorManagedFlow(ctx context.Context, dialer N.Dialer) {
@@ -535,16 +567,17 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	}
 }
 
-func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
+func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc, metadata *adapter.InboundContext) (bool, bool) {
 	if !N.NeedHandshakeForWrite(destination) {
 		return false, false
 	}
 	sourceReader, readCounters := N.UnwrapCountReader(source, nil)
 	destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
 	var (
-		payload   *buf.Buffer
-		sourceEOF bool
-		err       error
+		payload    *buf.Buffer
+		sourceEOF  bool
+		readFailed bool
+		err        error
 	)
 	if cachedReader, ok := sourceReader.(N.CachedReader); ok {
 		payload = cachedReader.ReadCached()
@@ -560,6 +593,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 		} else if E.IsTimeout(err) {
 			err = nil
 		} else if err != nil {
+			readFailed = true
 			err = E.Cause(err, "read payload")
 		}
 		if err != nil || payload.IsEmpty() {
@@ -589,6 +623,9 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 		if err == nil || E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err) {
 			return false, sourceEOF
 		}
+	}
+	if !E.IsClosed(err) || !direction && !readFailed {
+		m.recordConnectionSetup(ctx, metadata, err)
 	}
 	if !done.Swap(true) {
 		if onClose != nil {

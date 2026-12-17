@@ -27,15 +27,18 @@ func (s *streamSession) Close() error {
 }
 
 type StatusMessage struct {
-	Memory           int64
-	Goroutines       int32
-	ConnectionsIn    int32
-	ConnectionsOut   int32
-	TrafficAvailable bool
-	Uplink           int64
-	Downlink         int64
-	UplinkTotal      int64
-	DownlinkTotal    int64
+	Memory               int64
+	Goroutines           int32
+	ConnectionsIn        int32
+	ConnectionsOut       int32
+	TrafficAvailable     bool
+	Uplink               int64
+	Downlink             int64
+	UplinkTotal          int64
+	DownlinkTotal        int64
+	CellularTotal        int64
+	ConnectionsSucceeded int64
+	ConnectionsFailed    int64
 }
 
 type SystemProxyStatus struct {
@@ -327,15 +330,18 @@ func statusMessageFromGRPC(status *daemon.Status) *StatusMessage {
 		return nil
 	}
 	return &StatusMessage{
-		Memory:           int64(status.Memory),
-		Goroutines:       status.Goroutines,
-		ConnectionsIn:    status.ConnectionsIn,
-		ConnectionsOut:   status.ConnectionsOut,
-		TrafficAvailable: status.TrafficAvailable,
-		Uplink:           status.Uplink,
-		Downlink:         status.Downlink,
-		UplinkTotal:      status.UplinkTotal,
-		DownlinkTotal:    status.DownlinkTotal,
+		Memory:               int64(status.Memory),
+		Goroutines:           status.Goroutines,
+		ConnectionsIn:        status.ConnectionsIn,
+		ConnectionsOut:       status.ConnectionsOut,
+		TrafficAvailable:     status.TrafficAvailable,
+		Uplink:               status.Uplink,
+		Downlink:             status.Downlink,
+		UplinkTotal:          status.UplinkTotal,
+		DownlinkTotal:        status.DownlinkTotal,
+		CellularTotal:        status.CellularTotal,
+		ConnectionsSucceeded: status.ConnectionsSucceeded,
+		ConnectionsFailed:    status.ConnectionsFailed,
 	}
 }
 

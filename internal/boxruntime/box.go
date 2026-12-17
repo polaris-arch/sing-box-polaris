@@ -315,6 +315,11 @@ func newBox(options Options, constructionScope **adapter.Scope) (*Box, error) {
 	}
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
+	var trafficManager *trafficcontrol.Manager
+	if needClashAPI || needAPIService || options.PlatformLogWriter != nil {
+		trafficManager = trafficcontrol.NewManager()
+		service.MustRegisterPtr(ctx, trafficManager)
+	}
 	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
 	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
@@ -336,9 +341,7 @@ func newBox(options Options, constructionScope **adapter.Scope) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
-	if needClashAPI || needAPIService || options.PlatformLogWriter != nil {
-		trafficManager := trafficcontrol.NewManager()
-		service.MustRegisterPtr(ctx, trafficManager)
+	if trafficManager != nil {
 		router.AppendTracker(trafficManager)
 		internalServices = append(internalServices, trafficManager)
 		var clashDefaultMode string

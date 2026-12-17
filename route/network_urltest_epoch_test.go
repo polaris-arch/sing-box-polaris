@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
@@ -63,6 +65,56 @@ func (m *readyEpochMonitor) DefaultInterface() *control.Interface {
 	return m.current
 }
 func (m *readyEpochMonitor) AndroidVPNEnabled() bool { return false }
+
+func TestInterfaceChangesSegmentCellularTrafficBeforeStatusRead(t *testing.T) {
+	traffic := trafficcontrol.NewManager()
+	wifi := &control.Interface{Index: 1, Name: "wifi"}
+	cellular := &control.Interface{Index: 2, Name: "cellular"}
+	monitor := &readyEpochMonitor{current: wifi}
+	r := &NetworkManager{interfaceMonitor: monitor, trafficStats: traffic}
+	r.networkInterfaces.Store([]adapter.NetworkInterface{
+		{Interface: *wifi, Type: C.InterfaceTypeWIFI},
+		{Interface: *cellular, Type: C.InterfaceTypeCellular},
+	})
+	changeInterface := func(current *control.Interface) {
+		monitor.current = current
+		r.notifyInterfaceUpdate(current, 0)
+	}
+	outbound := &referenceTestOutbound{tag: "routed"}
+	metadata := adapter.InboundContext{OutboundChain: []adapter.Outbound{outbound}}
+	flow := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
+	flow.AttachFlow(nil)
+	flow.CountForward(20)
+	flow.CountReverse(30)
+	changeInterface(cellular)
+	flow.CountForward(5)
+	r.notifyInterfaceUpdate(wifi, 0) // a late callback cannot restore the old interface
+	flow.CountReverse(7)
+	changeInterface(wifi)
+	flow.CountForward(11)
+	flow.CountReverse(13)
+	changeInterface(cellular)
+	flow.CountForward(17)
+	flow.CountReverse(19)
+	flow.CloseFlow(tun.FlowCloseFinished)
+	traffic.Clear()
+
+	assertTotals := func(wantUp, wantDown, wantCellular int64) {
+		t.Helper()
+		up, down, cell := traffic.TotalsWithCellular()
+		if up != wantUp || down != wantDown || cell != wantCellular {
+			t.Fatalf("totals = (%d, %d, %d), want (%d, %d, %d)", up, down, cell, wantUp, wantDown, wantCellular)
+		}
+	}
+	assertTotals(53, 69, 48) // first status read, after multiple changes
+	changeInterface(nil)
+	changeInterface(wifi)
+	next := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
+	next.AttachFlow(nil)
+	next.CountForward(23)
+	next.CountReverse(29)
+	assertTotals(76, 98, 48)
+}
 
 type heldEpochWIFI struct{ entered, release chan struct{} }
 

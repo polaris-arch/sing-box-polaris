@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/settings"
 	"github.com/sagernet/sing-box/common/taskmonitor"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -38,6 +39,7 @@ type NetworkManager struct {
 	runtimeWIFIProvider     RuntimeWIFIProvider
 	runtimeInventory        RuntimeNetworkInventory
 	urlTestHistory          *urltest.HistoryStorage
+	trafficStats            *trafficcontrol.Manager
 	ctx                     context.Context
 	logger                  logger.ContextLogger
 	router                  adapter.Router
@@ -105,6 +107,9 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 		inbound:             service.FromContext[adapter.InboundManager](ctx),
 		outbound:            service.FromContext[adapter.OutboundManager](ctx),
 		needWIFIState:       hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
+	}
+	if (C.IsAndroid || C.IsIos) && !C.IsTvOS && nm.platformInterface != nil {
+		nm.trafficStats = service.PtrFromContext[trafficcontrol.Manager](ctx)
 	}
 	usePlatformDefaultInterfaceMonitor := nm.platformInterface != nil && nm.platformInterface.UsePlatformDefaultInterfaceMonitor()
 	enforceInterfaceMonitor := options.AutoDetectInterface
@@ -178,6 +183,11 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 					r.interfaceMonitor.UnregisterCallback(interfaceUpdateElement)
 					return nil
 				})
+			}
+			if r.trafficStats != nil {
+				r.interfaceUpdateAccess.Lock()
+				r.updateCellularTrafficLocked()
+				r.interfaceUpdateAccess.Unlock()
 			}
 		}
 	case adapter.StartStateStart:
@@ -700,6 +710,7 @@ func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interfac
 }
 
 func (r *NetworkManager) interfaceChangedLocked() {
+	r.updateCellularTrafficLocked()
 	r.networkResetPending = true
 	// Invalidate before any early offline/not-started return. Only this transition
 	// owner advances history; ResetNetwork has unrelated callers.
@@ -711,6 +722,16 @@ func (r *NetworkManager) interfaceChangedLocked() {
 	if r.startedCtx != nil {
 		r.dispatchInterfaceUpdateLocked()
 	}
+}
+
+func (r *NetworkManager) updateCellularTrafficLocked() {
+	if r.trafficStats == nil {
+		return
+	}
+	// Read the committed interface under our callback lock. An older
+	// notification delivered late must not restore the preceding segment.
+	current := r.DefaultNetworkInterface()
+	r.trafficStats.SetCellular(current != nil && current.Type == C.InterfaceTypeCellular)
 }
 
 func (r *NetworkManager) dispatchInterfaceUpdateLocked() {

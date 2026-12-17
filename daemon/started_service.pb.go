@@ -536,18 +536,21 @@ func (x *DefaultLogLevel) GetLevel() LogLevel {
 }
 
 type Status struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	Memory           uint64                 `protobuf:"varint,1,opt,name=memory,proto3" json:"memory,omitempty"`
-	Goroutines       int32                  `protobuf:"varint,2,opt,name=goroutines,proto3" json:"goroutines,omitempty"`
-	ConnectionsIn    int32                  `protobuf:"varint,3,opt,name=connectionsIn,proto3" json:"connectionsIn,omitempty"`
-	ConnectionsOut   int32                  `protobuf:"varint,4,opt,name=connectionsOut,proto3" json:"connectionsOut,omitempty"`
-	TrafficAvailable bool                   `protobuf:"varint,5,opt,name=trafficAvailable,proto3" json:"trafficAvailable,omitempty"`
-	Uplink           int64                  `protobuf:"varint,6,opt,name=uplink,proto3" json:"uplink,omitempty"`
-	Downlink         int64                  `protobuf:"varint,7,opt,name=downlink,proto3" json:"downlink,omitempty"`
-	UplinkTotal      int64                  `protobuf:"varint,8,opt,name=uplinkTotal,proto3" json:"uplinkTotal,omitempty"`
-	DownlinkTotal    int64                  `protobuf:"varint,9,opt,name=downlinkTotal,proto3" json:"downlinkTotal,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	Memory               uint64                 `protobuf:"varint,1,opt,name=memory,proto3" json:"memory,omitempty"`
+	Goroutines           int32                  `protobuf:"varint,2,opt,name=goroutines,proto3" json:"goroutines,omitempty"`
+	ConnectionsIn        int32                  `protobuf:"varint,3,opt,name=connectionsIn,proto3" json:"connectionsIn,omitempty"`
+	ConnectionsOut       int32                  `protobuf:"varint,4,opt,name=connectionsOut,proto3" json:"connectionsOut,omitempty"`
+	TrafficAvailable     bool                   `protobuf:"varint,5,opt,name=trafficAvailable,proto3" json:"trafficAvailable,omitempty"`
+	Uplink               int64                  `protobuf:"varint,6,opt,name=uplink,proto3" json:"uplink,omitempty"`
+	Downlink             int64                  `protobuf:"varint,7,opt,name=downlink,proto3" json:"downlink,omitempty"`
+	UplinkTotal          int64                  `protobuf:"varint,8,opt,name=uplinkTotal,proto3" json:"uplinkTotal,omitempty"`
+	DownlinkTotal        int64                  `protobuf:"varint,9,opt,name=downlinkTotal,proto3" json:"downlinkTotal,omitempty"`
+	CellularTotal        int64                  `protobuf:"varint,10,opt,name=cellularTotal,proto3" json:"cellularTotal,omitempty"`
+	ConnectionsSucceeded int64                  `protobuf:"varint,11,opt,name=connectionsSucceeded,proto3" json:"connectionsSucceeded,omitempty"`
+	ConnectionsFailed    int64                  `protobuf:"varint,12,opt,name=connectionsFailed,proto3" json:"connectionsFailed,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *Status) Reset() {
@@ -639,6 +642,27 @@ func (x *Status) GetUplinkTotal() int64 {
 func (x *Status) GetDownlinkTotal() int64 {
 	if x != nil {
 		return x.DownlinkTotal
+	}
+	return 0
+}
+
+func (x *Status) GetCellularTotal() int64 {
+	if x != nil {
+		return x.CellularTotal
+	}
+	return 0
+}
+
+func (x *Status) GetConnectionsSucceeded() int64 {
+	if x != nil {
+		return x.ConnectionsSucceeded
+	}
+	return 0
+}
+
+func (x *Status) GetConnectionsFailed() int64 {
+	if x != nil {
+		return x.ConnectionsFailed
 	}
 	return 0
 }
@@ -8066,7 +8090,7 @@ const file_daemon_started_service_proto_rawDesc = "" +
 	"\x05level\x18\x01 \x01(\x0e2\x10.daemon.LogLevelR\x05level\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"9\n" +
 	"\x0fDefaultLogLevel\x12&\n" +
-	"\x05level\x18\x01 \x01(\x0e2\x10.daemon.LogLevelR\x05level\"\xb6\x02\n" +
+	"\x05level\x18\x01 \x01(\x0e2\x10.daemon.LogLevelR\x05level\"\xbe\x03\n" +
 	"\x06Status\x12\x16\n" +
 	"\x06memory\x18\x01 \x01(\x04R\x06memory\x12\x1e\n" +
 	"\n" +
@@ -8078,7 +8102,11 @@ const file_daemon_started_service_proto_rawDesc = "" +
 	"\x06uplink\x18\x06 \x01(\x03R\x06uplink\x12\x1a\n" +
 	"\bdownlink\x18\a \x01(\x03R\bdownlink\x12 \n" +
 	"\vuplinkTotal\x18\b \x01(\x03R\vuplinkTotal\x12$\n" +
-	"\rdownlinkTotal\x18\t \x01(\x03R\rdownlinkTotal\"-\n" +
+	"\rdownlinkTotal\x18\t \x01(\x03R\rdownlinkTotal\x12$\n" +
+	"\rcellularTotal\x18\n" +
+	" \x01(\x03R\rcellularTotal\x122\n" +
+	"\x14connectionsSucceeded\x18\v \x01(\x03R\x14connectionsSucceeded\x12,\n" +
+	"\x11connectionsFailed\x18\f \x01(\x03R\x11connectionsFailed\"-\n" +
 	"\x06Groups\x12#\n" +
 	"\x05group\x18\x01 \x03(\v2\r.daemon.GroupR\x05group\"\xae\x01\n" +
 	"\x05Group\x12\x10\n" +

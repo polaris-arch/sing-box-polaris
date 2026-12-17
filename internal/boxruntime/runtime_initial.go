@@ -196,6 +196,12 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	service.MustRegister[adapter.OutboundManager](ctx, &runtimeOutboundManager{coordinator})
 	service.MustRegister[adapter.ServiceManager](ctx, instance.service)
 	service.MustRegister[adapter.CertificateProviderManager](ctx, instance.certificateProvider)
+	if options.PlatformLogWriter != nil || experimentalOptions.ClashAPI != nil || len(options.Services) > 0 {
+		traffic := trafficcontrol.NewManager()
+		service.MustRegisterPtr(ctx, traffic)
+		coordinator.trackers.Append(traffic)
+		instance.internalService = append(instance.internalService, traffic)
+	}
 	instance.connection = route.NewConnectionManager(ctx, factory.NewLogger("connection"))
 	service.MustRegister[adapter.ConnectionManager](ctx, instance.connection)
 	routeOptions := common.PtrValueOrDefault(options.Route)
@@ -219,12 +225,6 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	coordinator.referenceReservation, err = stable.owner.Acquire()
 	if err != nil {
 		return nil, err
-	}
-	if options.PlatformLogWriter != nil || experimentalOptions.ClashAPI != nil || len(options.Services) > 0 {
-		traffic := trafficcontrol.NewManager()
-		service.MustRegisterPtr(ctx, traffic)
-		coordinator.trackers.Append(traffic)
-		instance.internalService = append(instance.internalService, traffic)
 	}
 	if experimentalOptions.ClashAPI != nil {
 		server, serverErr := experimental.NewClashServer(ctx, factory.(log.ObservableFactory), *experimentalOptions.ClashAPI)

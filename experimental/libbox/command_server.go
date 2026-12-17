@@ -388,6 +388,11 @@ func (s *CommandServer) CloseService() error {
 	return s.StartedService.CloseService()
 }
 
+// ReadStatus samples the local service without opening a status stream.
+func (s *CommandServer) ReadStatus() *StatusMessage {
+	return statusMessageFromGRPC(s.StartedService.ReadStatus())
+}
+
 func (s *CommandServer) WriteMessage(level int32, message string) {
 	s.StartedService.WriteMessage(log.Level(level), message)
 }

@@ -41,6 +41,11 @@ type Manager struct {
 	closedConnections       list.List[TrackerMetadata]
 	closedUploadTotal       int64
 	closedDownloadTotal     int64
+	cellular                bool // guarded by closedConnectionsAccess
+	cellularStart           int64
+	cellularTotal           int64
+	connectionsSucceeded    atomic.Int64
+	connectionsFailed       atomic.Int64
 
 	events connectionEventObserver
 }
@@ -129,6 +134,10 @@ func (m *Manager) leave(tracker Tracker) {
 func (m *Manager) Total() (uplinkTotal int64, downlinkTotal int64) {
 	m.closedConnectionsAccess.Lock()
 	defer m.closedConnectionsAccess.Unlock()
+	return m.totalLocked()
+}
+
+func (m *Manager) totalLocked() (uplinkTotal int64, downlinkTotal int64) {
 	uplinkTotal = m.closedUploadTotal
 	downlinkTotal = m.closedDownloadTotal
 	for element := m.closedConnections.Front(); element != nil; element = element.Next() {
@@ -142,6 +151,45 @@ func (m *Manager) Total() (uplinkTotal int64, downlinkTotal int64) {
 		return true
 	})
 	return
+}
+
+// SetCellular cuts over at the interface event, even when nobody reads status.
+func (m *Manager) SetCellular(cellular bool) {
+	m.closedConnectionsAccess.Lock()
+	defer m.closedConnectionsAccess.Unlock()
+	if m.cellular == cellular {
+		return
+	}
+	uplink, downlink := m.totalLocked()
+	if cellular {
+		m.cellularStart = uplink + downlink
+	} else {
+		m.cellularTotal += uplink + downlink - m.cellularStart
+	}
+	m.cellular = cellular
+}
+
+func (m *Manager) TotalsWithCellular() (uplink, downlink, cellular int64) {
+	m.closedConnectionsAccess.Lock()
+	defer m.closedConnectionsAccess.Unlock()
+	uplink, downlink = m.totalLocked()
+	cellular = m.cellularTotal
+	if m.cellular {
+		cellular += uplink + downlink - m.cellularStart
+	}
+	return
+}
+
+func (m *Manager) RecordConnectionSetup(succeeded bool) {
+	if succeeded {
+		m.connectionsSucceeded.Add(1)
+	} else {
+		m.connectionsFailed.Add(1)
+	}
+}
+
+func (m *Manager) ConnectionSetupTotals() (succeeded, failed int64) {
+	return m.connectionsSucceeded.Load(), m.connectionsFailed.Load()
 }
 
 func (m *Manager) ConnectionsLen() int {
