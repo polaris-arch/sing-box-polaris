@@ -74,6 +74,8 @@ type NetworkManager struct {
 	environmentUpdateAccess sync.Mutex
 	environmentUpdateTimer  *time.Timer
 	interfaceRefreshAccess  sync.Mutex
+	interfaceReadSeq        atomic.Uint64
+	interfacePublishedSeq   uint64 // under interfaceRefreshAccess
 	startedCtx              context.Context
 	interfaceUpdateAccess   sync.Mutex
 	interfaceUpdateCancel   context.CancelFunc
@@ -284,8 +286,9 @@ func (r *NetworkManager) UpdateInterfaces() error {
 }
 
 func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error {
+	var superseded bool
 	defer func() {
-		if isCurrent == nil || isCurrent() {
+		if !superseded && (isCurrent == nil || isCurrent()) {
 			r.postUpdateNetworkEnvironment()
 		}
 	}()
@@ -295,15 +298,17 @@ func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error 
 		}
 		return r.interfaceFinder.Update()
 	} else {
+		seq := r.interfaceReadSeq.Add(1)
 		interfaces, err := r.platformInterface.NetworkInterfaces()
 		if err != nil {
 			return err
 		}
-		// Platform reads may reenter the monitor. Serialize only the publication
-		// and check whether its notification is still current after the read.
+		// Platform reads may reenter the monitor. Order the commits, not the reads:
+		// e.g. an endpoint starting up can overlap a newer default network change.
 		r.interfaceRefreshAccess.Lock()
 		defer r.interfaceRefreshAccess.Unlock()
-		if isCurrent != nil && !isCurrent() {
+		superseded = seq < r.interfacePublishedSeq
+		if superseded || (isCurrent != nil && !isCurrent()) {
 			return nil
 		}
 		if C.IsDarwin {
@@ -327,6 +332,7 @@ func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error 
 			return it.Flags&net.FlagUp != 0
 		})
 		r.networkInterfaces.Store(newInterfaces)
+		r.interfacePublishedSeq = seq
 		if len(newInterfaces) > 0 && !slices.EqualFunc(oldInterfaces, newInterfaces, func(oldInterface adapter.NetworkInterface, newInterface adapter.NetworkInterface) bool {
 			return oldInterface.Interface.Index == newInterface.Interface.Index &&
 				oldInterface.Interface.Name == newInterface.Interface.Name &&

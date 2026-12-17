@@ -409,6 +409,12 @@ func TestMonitorSupersededRetryDoesNotPublishInterfaceList(t *testing.T) {
 	if !C.IsLinux {
 		t.Skip("the fixture provides the interface addresses through the mobile platform")
 	}
+	t.Run("retry", func(t *testing.T) { testSupersededPlatformRead(t, false) })
+	t.Run("runtime", func(t *testing.T) { testSupersededPlatformRead(t, true) })
+}
+
+func testSupersededPlatformRead(t *testing.T, endpointStart bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		wifi := &NetworkInterface{Name: "wifi", Index: 10191, Flags: 1}
 		cellular := &NetworkInterface{Name: "cellular", Index: 10192, Flags: 1}
@@ -450,7 +456,17 @@ func TestMonitorSupersededRetryDoesNotPublishInterfaceList(t *testing.T) {
 		})
 		defer finder.UnregisterInterfaceUpdateCallback(element)
 		monitor := manager.InterfaceMonitor().(*platformDefaultInterfaceMonitor)
-		monitor.UpdateDefaultInterface(wifi.Name, wifi.Index, false, false)
+		if endpointStart {
+			// An endpoint starting concurrently calls UpdateInterfaces without a monitor token.
+			reads.Store(1)
+			go func() {
+				if err := manager.UpdateInterfaces(); err != nil {
+					t.Error(err)
+				}
+			}()
+		} else {
+			monitor.UpdateDefaultInterface(wifi.Name, wifi.Index, false, false)
+		}
 		<-retryReading
 		monitor.UpdateDefaultInterface(cellular.Name, cellular.Index, false, false)
 		close(finishRead)
