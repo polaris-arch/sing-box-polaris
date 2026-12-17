@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -77,10 +79,16 @@ func (m *monitorTestManager) UpdateInterfaces() error {
 
 type monitorTestFinder struct {
 	control.InterfaceFinder
-	value *control.Interface
+	value  *control.Interface
+	lookup func(int) (*control.Interface, error)
 }
 
-func (f monitorTestFinder) ByIndex(int) (*control.Interface, error) { return f.value, nil }
+func (f monitorTestFinder) ByIndex(index int) (*control.Interface, error) {
+	if f.lookup != nil {
+		return f.lookup(index)
+	}
+	return f.value, nil
+}
 
 func createBoundMonitor(t *testing.T, w *platformInterfaceWrapper, manager *monitorTestManager, start bool) *platformDefaultInterfaceMonitor {
 	t.Helper()
@@ -295,6 +303,89 @@ func TestMonitorRejectForeignAndUnbound(t *testing.T) {
 	}
 	if w.Initialize(&monitorTestManager{monitor: (*platformDefaultInterfaceMonitor)(nil)}) == nil {
 		t.Fatal("typed nil monitor bound")
+	}
+}
+
+func TestMonitorAddressChangesOnSamePlatformInterface(t *testing.T) {
+	w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
+	var auditedInterface *control.Interface
+	manager := &monitorTestManager{finder: monitorTestFinder{lookup: func(int) (*control.Interface, error) {
+		return auditedInterface, nil
+	}}}
+	m := createBoundMonitor(t, w, manager, true)
+	t.Cleanup(func() { m.Close() })
+	updates := 0
+	m.RegisterCallback(func(_ *control.Interface, _ int) { updates++ })
+	for _, test := range []struct {
+		ipv4, ipv6 string
+		updates    int
+	}{
+		{"192.0.2.1/24", "2001:db8:1::1/64", 1},
+		{"192.0.2.2/24", "2001:db8:1::1/64", 2},
+		{"192.0.2.2/24", "2001:db8:1::2/64", 2},
+		{"192.0.2.2/24", "2001:db8:2::1/64", 3},
+	} {
+		auditedInterface = &control.Interface{Name: "wifi", Index: 12, Addresses: []netip.Prefix{
+			netip.MustParsePrefix(test.ipv4), netip.MustParsePrefix(test.ipv6),
+		}}
+		m.UpdateDefaultInterface("wifi", 12, false, false)
+		if m.DefaultInterface() != auditedInterface || updates != test.updates {
+			t.Fatalf("addresses %s, %s: updates = %d, want %d", test.ipv4, test.ipv6, updates, test.updates)
+		}
+	}
+}
+
+func TestMonitorRetriesOnlyLatestDefaultInterface(t *testing.T) {
+	for _, test := range []string{"recover", "superseded", "closed"} {
+		t.Run(test, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lookups int
+				entered, release := make(chan struct{}), make(chan struct{})
+				expected := &control.Interface{Name: "wifi", Index: 12}
+				manager := &monitorTestManager{finder: monitorTestFinder{lookup: func(int) (*control.Interface, error) {
+					lookups++
+					if lookups == 1 {
+						return nil, errors.New("interface not yet visible")
+					}
+					if test == "superseded" {
+						close(entered)
+						<-release
+					}
+					return expected, nil
+				}}}
+				w := &platformInterfaceWrapper{iif: &monitorTestPlatform{}}
+				m := createBoundMonitor(t, w, manager, true)
+				defer m.Close()
+				m.UpdateDefaultInterface("wifi", 12, false, false)
+				if got := m.DefaultInterface(); got != nil {
+					t.Fatalf("failed lookup projected %v", got)
+				}
+				if test == "closed" {
+					m.Close()
+				}
+				if test == "superseded" {
+					<-entered
+					m.UpdateDefaultInterface("", -1, false, false)
+					close(release)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				switch test {
+				case "recover":
+					if m.DefaultInterface() != expected || lookups != 2 {
+						t.Fatalf("failed to recover without another notification: lookups=%d", lookups)
+					}
+				case "superseded":
+					if m.DefaultInterface() != nil || lookups != 2 {
+						t.Fatalf("the previous retry woke an offline interface: lookups=%d", lookups)
+					}
+				case "closed":
+					if m.DefaultInterface() != nil || lookups != 1 {
+						t.Fatalf("retry survived close: lookups=%d", lookups)
+					}
+				}
+			})
+		})
 	}
 }
 

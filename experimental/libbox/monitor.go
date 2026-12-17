@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -50,24 +51,25 @@ func InterfaceUpdateListenerIdentity(listener InterfaceUpdateListener) string {
 }
 
 type platformDefaultInterfaceMonitor struct {
-	platform                    *platformInterfaceWrapper
-	logger                      logger.Logger
-	identity                    string
-	defaultInterfaceAccess      sync.Mutex
-	networkManager              adapter.NetworkManager // assigned exactly once by Initialize
-	started                     bool
-	sealed                      bool
-	inFlight                    int
-	closeError                  error
-	callbacks                   list.List[tun.DefaultInterfaceUpdateCallback]
-	myInterfaces                []string
-	androidTunName              string
-	defaultInterface            *control.Interface
-	isExpensive                 bool
-	isConstrained               bool
-	defaultInterfaceInitialized bool
-	defaultDNSServers           []string
-	lastNetworkPath             string
+	platform                   *platformInterfaceWrapper
+	logger                     logger.Logger
+	identity                   string
+	defaultInterfaceAccess     sync.Mutex
+	networkManager             adapter.NetworkManager // assigned exactly once by Initialize
+	started                    bool
+	sealed                     bool
+	inFlight                   int
+	closeError                 error
+	callbacks                  list.List[tun.DefaultInterfaceUpdateCallback]
+	myInterfaces               []string
+	androidTunName             string
+	defaultInterface           *control.Interface
+	isExpensive                bool
+	isConstrained              bool
+	defaultDNSServers          []string
+	defaultInterfaceGeneration uint64
+	defaultInterfaceRetry      *time.Timer
+	lastNetworkPath            string
 }
 
 func (m *platformDefaultInterfaceMonitor) bind(manager adapter.NetworkManager) error {
@@ -131,6 +133,10 @@ func (m *platformDefaultInterfaceMonitor) Close() error {
 		return err
 	}
 	m.sealed = true
+	if m.defaultInterfaceRetry != nil {
+		m.defaultInterfaceRetry.Stop()
+		m.defaultInterfaceRetry = nil
+	}
 	if w.activeMonitor == m {
 		w.activeMonitor = nil
 	}
@@ -147,9 +153,7 @@ func (m *platformDefaultInterfaceMonitor) Close() error {
 	return err
 }
 
-func (m *platformDefaultInterfaceMonitor) beginUpdate() adapter.NetworkManager {
-	m.defaultInterfaceAccess.Lock()
-	defer m.defaultInterfaceAccess.Unlock()
+func (m *platformDefaultInterfaceMonitor) beginUpdateLocked() adapter.NetworkManager {
 	if m.sealed || !m.started || m.networkManager == nil {
 		return nil
 	}
@@ -207,11 +211,12 @@ func (m *platformDefaultInterfaceMonitor) UnregisterCallback(element *list.Eleme
 }
 
 func (m *platformDefaultInterfaceMonitor) UpdateNetworkPath(networkPath string) {
-	if m.beginUpdate() == nil {
+	m.defaultInterfaceAccess.Lock()
+	if m.beginUpdateLocked() == nil {
+		m.defaultInterfaceAccess.Unlock()
 		return
 	}
 	defer m.finishUpdate()
-	m.defaultInterfaceAccess.Lock()
 	changed := networkPath != m.lastNetworkPath
 	m.lastNetworkPath = networkPath
 	m.defaultInterfaceAccess.Unlock()
@@ -222,52 +227,84 @@ func (m *platformDefaultInterfaceMonitor) UpdateNetworkPath(networkPath string) 
 }
 
 func (m *platformDefaultInterfaceMonitor) UpdateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
-	manager := m.beginUpdate()
+	m.defaultInterfaceAccess.Lock()
+	manager := m.beginUpdateLocked()
 	if manager == nil {
+		m.defaultInterfaceAccess.Unlock()
 		return
+	}
+	m.defaultInterfaceGeneration++
+	generation := m.defaultInterfaceGeneration
+	m.isExpensive = isExpensive
+	m.isConstrained = isConstrained
+	if m.defaultInterfaceRetry != nil {
+		m.defaultInterfaceRetry.Stop()
+		m.defaultInterfaceRetry = nil
+	}
+	m.defaultInterfaceAccess.Unlock()
+
+	runUpdate := func() {
+		defer m.finishUpdate()
+		m.report(func(recorder *powerreport.Recorder) {
+			if generation != m.defaultInterfaceGeneration {
+				return
+			}
+			networkType := interfaceName
+			if interfaceIndex32 == -1 {
+				networkType = "none"
+			} else {
+				if isExpensive {
+					networkType += ",expensive"
+				}
+				if isConstrained {
+					networkType += ",constrained"
+				}
+			}
+			recorder.UpdateNetworkType(networkType)
+		})
+		m.updateDefaultInterface(manager, generation, interfaceName, int(interfaceIndex32), 10)
 	}
 	if sFixAndroidStack {
 		// Admission precedes the worker. Its actual exit owns the return count.
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			defer m.finishUpdate()
-			m.updateDefaultInterface(manager, interfaceName, interfaceIndex32, isExpensive, isConstrained)
+			runUpdate()
 		}()
 		<-done
 	} else {
-		defer m.finishUpdate()
-		m.updateDefaultInterface(manager, interfaceName, interfaceIndex32, isExpensive, isConstrained)
+		runUpdate()
 	}
 }
 
-func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(manager adapter.NetworkManager, interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
-	m.report(func(recorder *powerreport.Recorder) {
-		networkType := interfaceName
-		if interfaceIndex32 == -1 {
-			networkType = "none"
-		} else {
-			if isExpensive {
-				networkType += ",expensive"
-			}
-			if isConstrained {
-				networkType += ",constrained"
-			}
-		}
-		recorder.UpdateNetworkType(networkType)
-	})
-	m.defaultInterfaceAccess.Lock()
-	m.isExpensive = isExpensive
-	m.isConstrained = isConstrained
-	m.defaultInterfaceAccess.Unlock()
+func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(manager adapter.NetworkManager, generation uint64, interfaceName string, interfaceIndex int, retries int) {
 	if err := manager.UpdateInterfaces(); err != nil {
 		m.logger.Error(E.Cause(err, "update interfaces"))
 	}
 	var newInterface *control.Interface
-	if interfaceIndex32 != -1 {
+	if interfaceIndex != -1 {
 		var err error
-		newInterface, err = manager.InterfaceFinder().ByIndex(int(interfaceIndex32))
+		newInterface, err = manager.InterfaceFinder().ByIndex(interfaceIndex)
 		if err != nil {
+			if retries > 0 {
+				m.defaultInterfaceAccess.Lock()
+				if !m.sealed && generation == m.defaultInterfaceGeneration {
+					// The notification can arrive before the interface list catches up.
+					m.defaultInterfaceRetry = time.AfterFunc(100*time.Millisecond, func() {
+						m.defaultInterfaceAccess.Lock()
+						if generation != m.defaultInterfaceGeneration || m.beginUpdateLocked() == nil {
+							m.defaultInterfaceAccess.Unlock()
+							return
+						}
+						m.defaultInterfaceRetry = nil
+						m.defaultInterfaceAccess.Unlock()
+						defer m.finishUpdate()
+						m.updateDefaultInterface(manager, generation, interfaceName, interfaceIndex, retries-1)
+					})
+				}
+				m.defaultInterfaceAccess.Unlock()
+				return
+			}
 			m.logger.Error(E.Cause(err, "find updated interface: ", interfaceName))
 			return
 		}
@@ -280,19 +317,22 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(manager adapter
 			return it.Index == newInterface.Index
 		}).DNSServers...)
 	}
-	m.publishDefaultInterface(newInterface, dnsServers)
+	m.publishDefaultInterface(generation, newInterface, dnsServers)
 }
 
-func (m *platformDefaultInterfaceMonitor) publishDefaultInterface(newInterface *control.Interface, dnsServers []string) {
+func (m *platformDefaultInterfaceMonitor) publishDefaultInterface(generation uint64, newInterface *control.Interface, dnsServers []string) {
 	m.defaultInterfaceAccess.Lock()
+	if m.sealed || generation != m.defaultInterfaceGeneration {
+		m.defaultInterfaceAccess.Unlock()
+		return
+	}
 	oldDNSServers := m.defaultDNSServers
 	m.defaultDNSServers = dnsServers
 	oldInterface := m.defaultInterface
 	m.defaultInterface = newInterface
-	changed := newInterface == nil || !m.defaultInterfaceInitialized || oldInterface == nil || oldInterface.Name != newInterface.Name || oldInterface.Index != newInterface.Index || !slices.Equal(oldDNSServers, dnsServers)
-	m.defaultInterfaceInitialized = true
+	changed := newInterface == nil || tun.InterfaceChanged(oldInterface, newInterface) || !slices.Equal(oldDNSServers, dnsServers)
 	var callbacks []tun.DefaultInterfaceUpdateCallback
-	if changed && !m.sealed {
+	if changed {
 		callbacks = m.callbacks.Array()
 	}
 	m.defaultInterfaceAccess.Unlock()
