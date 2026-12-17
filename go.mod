@@ -239,7 +239,10 @@ replace github.com/sagernet/sing-vmess => ./third_party/sing-vmess
 // Pinned NAT discovery/mapping completion; upstream identity and full license are retained in-tree.
 replace github.com/libp2p/go-nat => ./third_party/go-nat
 
-replace github.com/sagernet/sing-openconnect => github.com/polaris-arch/sing-openconnect v0.1.1-0.20261212192538-146d0e55c427
+// Pinned VPN client recovery carriers. Provenance is recorded beside each module.
+replace github.com/sagernet/sing-openconnect => ./third_party/sing-openconnect
+
+replace github.com/sagernet/sing-openvpn => ./third_party/sing-openvpn
 
 // Pinned official nftables: one 32-bit panic-format fix; provenance/removal gate in third_party/google-nftables/UPSTREAM.json.
 replace github.com/google/nftables => ./third_party/google-nftables
