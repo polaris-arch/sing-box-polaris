@@ -499,7 +499,8 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return E.Cause(err, "configure tun interface")
 		}
-		if C.IsLinux && !C.IsAndroid && !t.usePlatformInterface && tunOptions.NetNs == "" {
+		nativeLinux := C.IsLinux && !C.IsAndroid && !t.usePlatformInterface && tunOptions.NetNs == ""
+		if nativeLinux {
 			// Process rules need the new local addresses before the first TUN packet.
 			if err := t.networkManager.InterfaceFinder().Update(); err != nil {
 				return E.Cause(err, "refresh TUN interface addresses")
@@ -527,6 +528,8 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if oomKiller != nil {
 			memoryPressure = oomKiller.MemoryPressure
 		}
+		multicast, supported := t.networkManager.InterfaceMonitor().(tun.MulticastInterfaceMonitor)
+		forwardMulticast := nativeLinux && supported && tunOptions.AutoRoute && t.networkManager.AutoDetectInterface() && (t.stack == "" || t.stack == "go")
 		tunStack, err := tun.NewStack(t.stack, tun.StackOptions{
 			Context:                t.ctx,
 			Tun:                    tunInterface,
@@ -539,12 +542,16 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			Handler:                t,
 			Logger:                 t.logger,
 			ForwarderBindInterface: C.IsDarwin,
+			ForwardMulticast:       forwardMulticast,
 			InterfaceFinder:        t.networkManager.InterfaceFinder(),
 			IncludeAllNetworks:     includeAllNetworks,
 			MemoryPressure:         memoryPressure,
 		})
 		if err != nil {
 			return err
+		}
+		if forwardMulticast {
+			scope.Add(multicast.RegisterMulticastInterface(tunOptions.Name))
 		}
 		t.stackShutdown = newStackShutdown(tunStack)
 		scope.Add(t.stackShutdown.Close)

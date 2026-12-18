@@ -320,6 +320,11 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 			switch N.NetworkName(network) {
 			case N.NetworkUDP:
 				if !address.IsIPv6() {
+					if bind := d.multicastControl(address, d.udpDialer4.Control); bind != nil {
+						dialer := d.udpDialer4
+						dialer.Control = bind
+						return dialer.DialContext(ctx, network, address.String())
+					}
 					return d.udpDialer4.DialContext(ctx, network, address.String())
 				} else {
 					return d.udpDialer6.DialContext(ctx, network, address.String())
@@ -395,7 +400,9 @@ func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
 		packetConn, err := listener.ListenNetworkNamespace[net.PacketConn](ctx, d.netns, func() (net.PacketConn, error) {
 			listenConfig := d.udpListener
-			if d.autoDetectBindFunc != nil {
+			if bind := d.multicastControl(destination, listenConfig.Control); bind != nil {
+				listenConfig.Control = bind
+			} else if d.autoDetectBindFunc != nil {
 				listenConfig.Control = control.Append(listenConfig.Control, func(network, address string, conn syscall.RawConn) error {
 					if destination.Addr.IsValid() {
 						return d.autoDetectBindFunc(network, destination.String(), conn)

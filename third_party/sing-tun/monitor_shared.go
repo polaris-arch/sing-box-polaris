@@ -4,6 +4,7 @@ package tun
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,6 +51,7 @@ type defaultInterfaceMonitor struct {
 	access                sync.Mutex
 	callbacks             list.List[DefaultInterfaceUpdateCallback]
 	myInterfaces          []string
+	multicastInterfaces   []string
 }
 
 func NewDefaultInterfaceMonitor(networkMonitor NetworkUpdateMonitor, logger logger.Logger, options DefaultInterfaceMonitorOptions) (DefaultInterfaceMonitor, error) {
@@ -178,4 +180,24 @@ func (m *defaultInterfaceMonitor) MyInterfaces() []string {
 	m.access.Lock()
 	defer m.access.Unlock()
 	return m.myInterfaces
+}
+
+func (m *defaultInterfaceMonitor) RegisterMulticastInterface(name string) func() error {
+	m.access.Lock()
+	m.multicastInterfaces = append(m.multicastInterfaces, name)
+	m.access.Unlock()
+	return func() error {
+		m.access.Lock()
+		defer m.access.Unlock()
+		if i := slices.Index(m.multicastInterfaces, name); i >= 0 {
+			m.multicastInterfaces = slices.Delete(m.multicastInterfaces, i, i+1)
+		}
+		return nil
+	}
+}
+
+func (m *defaultInterfaceMonitor) MulticastInterfaces() []string {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return slices.Clone(m.multicastInterfaces)
 }

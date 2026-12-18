@@ -415,20 +415,27 @@ func (r *NetworkManager) AutoDetectInterfaceFunc() control.Func {
 		if r.interfaceMonitor == nil {
 			return nil
 		}
-		return control.BindToInterfaceFunc(r.interfaceFinder, func(network string, address string) (interfaceName string, interfaceIndex int, err error) {
+		return func(network, address string, conn syscall.RawConn) error {
 			remoteAddr := M.ParseSocksaddr(address).Addr
 			if remoteAddr.IsValid() {
+				// A dedicated group route can work with no default gateway.
+				// The UDP dialer selects it after applying socket marks.
+				if remoteAddr.Is4() && remoteAddr.IsMulticast() && strings.HasPrefix(network, "udp") {
+					if monitor, ok := r.interfaceMonitor.(tun.MulticastInterfaceMonitor); ok && len(monitor.MulticastInterfaces()) != 0 {
+						return nil
+					}
+				}
 				iif, err := r.interfaceFinder.ByAddr(remoteAddr)
 				if err == nil {
-					return iif.Name, iif.Index, nil
+					return control.BindToInterface0(r.interfaceFinder, conn, network, address, iif.Name, iif.Index, false)
 				}
 			}
 			defaultInterface := r.interfaceMonitor.DefaultInterface()
 			if defaultInterface == nil {
-				return "", -1, tun.ErrNoRoute
+				return tun.ErrNoRoute
 			}
-			return defaultInterface.Name, defaultInterface.Index, nil
-		})
+			return control.BindToInterface0(r.interfaceFinder, conn, network, address, defaultInterface.Name, defaultInterface.Index, false)
+		}
 	}
 }
 

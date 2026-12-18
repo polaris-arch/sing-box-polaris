@@ -824,7 +824,8 @@ func (e *goEngine) dropNonUnicast(parsed *forwardPacket) bool {
 	if parsed.ipVersion == 4 && destination == e.stack.broadcastAddr {
 		return true
 	}
-	if e.stack.forwardMulticast && parsed.protocol == uint8(header.UDPProtocolNumber) && destination.IsMulticast() {
+	// A forwarded IPv6 multicast datagram would lose its original interface scope.
+	if e.stack.forwardMulticast && parsed.ipVersion == 4 && parsed.protocol == uint8(header.UDPProtocolNumber) && destination.IsMulticast() {
 		return false
 	}
 	return !destination.IsGlobalUnicast()

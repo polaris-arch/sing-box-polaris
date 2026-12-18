@@ -31,6 +31,13 @@ type NetworkUpdateMonitor interface {
 	UnregisterCallback(element *list.Element[NetworkUpdateCallback])
 }
 
+// MulticastInterfaceMonitor tracks only stacks which can forward captured
+// multicast. MyInterfaces also includes manually routed and unicast-only TUNs.
+type MulticastInterfaceMonitor interface {
+	RegisterMulticastInterface(name string) func() error
+	MulticastInterfaces() []string
+}
+
 type DefaultInterfaceMonitor interface {
 	Start() error
 	Close() error
