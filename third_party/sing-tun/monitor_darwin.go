@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -193,6 +194,11 @@ func addedAddressFamily(old, current *control.Interface) bool {
 	}
 	var has4, has6 bool
 	for _, prefix := range old.Addresses {
+		// InterfaceChanged groups IPv6 privacy addresses by /64. Existing
+		// sockets still need the exact source they were using.
+		if !slices.Contains(current.Addresses, prefix) {
+			return false
+		}
 		addr := prefix.Addr()
 		if addr.IsGlobalUnicast() {
 			has4 = has4 || addr.Is4()

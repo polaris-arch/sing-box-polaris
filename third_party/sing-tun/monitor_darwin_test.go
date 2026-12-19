@@ -73,12 +73,13 @@ func TestAddedAddressFamily(t *testing.T) {
 		before, after *control.Interface
 		want          bool
 	}{
-		"DHCP after IPv6": {iface(1, link, v6), dual, true},
-		"IPv6 after DHCP": {iface(1, link, v4), dual, true},
-		"link local only": {iface(1, link), dual, false},
-		"new network":     {iface(1, link, other), dual, false},
-		"reused name":     {iface(2, link, v6), dual, false},
-		"loss":            {dual, iface(1, link, v6), false},
+		"DHCP after IPv6":      {iface(1, link, v6), dual, true},
+		"IPv6 after DHCP":      {iface(1, link, v4), dual, true},
+		"link local only":      {iface(1, link), dual, false},
+		"new network":          {iface(1, link, other), dual, false},
+		"same /64, new source": {iface(1, link, netip.MustParsePrefix("2001:db8::2/64")), dual, false},
+		"reused name":          {iface(2, link, v6), dual, false},
+		"loss":                 {dual, iface(1, link, v6), false},
 	} {
 		if got := addedAddressFamily(tc.before, tc.after); got != tc.want {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
