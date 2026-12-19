@@ -159,9 +159,13 @@ func TestProcessRequirementsFollowOwnerAvailability(t *testing.T) {
 	predicate.Type = C.RuleTypeDefault
 	predicate.DefaultOptions.ProcessName = []string{"worker"}
 	source.InlineOptions.Rules = []option.HeadlessRule{predicate}
+	disabled := process.ContextWithLookupDisabled(context.Background())
 	for _, cfg := range []option.RouteOptions{explicit, {RuleSet: []option.RuleSet{source}}} {
-		if RuntimeRequirementsFor(cfg, option.DNSOptions{}).Process == C.IsIos {
+		if RuntimeRequirementsFor(context.Background(), cfg, option.DNSOptions{}).Process == C.IsIos {
 			t.Fatal("native preparation disagrees with platform availability")
+		}
+		if RuntimeRequirementsFor(disabled, cfg, option.DNSOptions{}).Process {
+			t.Fatal("disabled process lookup still requires native preparation")
 		}
 	}
 	router := &Router{staticFindProcessLevel: process.FindLevelOwner}
@@ -233,5 +237,15 @@ func TestProcessRequirementsFollowOwnerAvailability(t *testing.T) {
 	router.updateRuleSetFindProcessLevel()
 	if !router.ruleSetProcessRoute.Load() {
 		t.Fatal("traffic rule set needs relay owner tracking")
+	}
+
+	router = NewRouter(disabled, log.NewNOPFactory(), explicit, dns)
+	if err := router.Initialize(nil, []option.RuleSet{source}); err != nil {
+		t.Fatal(err)
+	}
+	router.updateRuleSetFindProcessLevel()
+	if router.NeedFindProcess() || router.findProcessLevel(true) != process.FindLevelNone ||
+		router.hasProcessRoute || router.ruleSetProcessRoute.Load() {
+		t.Fatal("disabled process lookup resumed after loading a process rule set")
 	}
 }

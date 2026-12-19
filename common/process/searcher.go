@@ -34,6 +34,18 @@ type Config struct {
 	PackageManager tun.PackageManager
 }
 
+type lookupDisabledKey struct{}
+
+// ContextWithLookupDisabled binds the launcher's process lookup policy to one instance.
+func ContextWithLookupDisabled(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lookupDisabledKey{}, struct{}{})
+}
+
+func LookupDisabled(ctx context.Context) bool {
+	_, disabled := ctx.Value(lookupDisabledKey{}).(struct{})
+	return disabled
+}
+
 type freshSocketPathsKey struct{}
 
 // ContextWithFreshSocketPaths requests the current owner for a new query on

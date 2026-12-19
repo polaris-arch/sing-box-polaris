@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	runtimeDebug "runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -36,6 +38,9 @@ var commandRun = &cobra.Command{
 		}
 	},
 }
+
+// Polaris desktop's non-TUN RunMain passes this once for the lifetime of the process.
+var polarisDisableProcessLookup = !C.IsAndroid && !C.IsIos && os.Getenv("POLARIS_DISABLE_PROCESS_LOOKUP") == "1"
 
 func init() {
 	mainCommand.AddCommand(commandRun)
@@ -140,6 +145,9 @@ func create(options option.Options, persist func(box.RuntimeIdentity, []byte) er
 		options.Log.DisableColor = true
 	}
 	ctx, cancel := context.WithCancel(service.ExtendContext(globalCtx))
+	if polarisDisableProcessLookup && !slices.ContainsFunc(options.Inbounds, func(inbound option.Inbound) bool { return inbound.Type == C.TypeTun }) {
+		ctx = process.ContextWithLookupDisabled(ctx)
+	}
 	if envelope := options.PolarisWindowsDirectory; envelope != nil &&
 		envelope.Version == option.WindowsDirectoryEmptyStandaloneVersion &&
 		workingDir != "" && resourceDirectory != "" &&

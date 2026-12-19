@@ -334,11 +334,12 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Errors = sourceErrors
 		return cloneRuntimePlan(plan), nil
 	}
-	if sourcePlan != nil && !sourcePlan.covers(route.RuntimeRequirementsFor(common.PtrValueOrDefault(options.Route), common.PtrValueOrDefault(options.DNS))) {
+	requirements := route.RuntimeRequirementsFor(parseContext, common.PtrValueOrDefault(options.Route), common.PtrValueOrDefault(options.DNS))
+	if sourcePlan != nil && !sourcePlan.covers(requirements) {
 		plan.Errors = []RuntimePlanError{runtimeSourceConfirmationProblem("route", "source content requires a platform dependency outside the accepted current owner closure")}
 		return cloneRuntimePlan(plan), nil
 	}
-	if !runtimePlatformRequirementsAvailableForPolicy(parseContext, provisioned, route.RuntimeRequirementsFor(common.PtrValueOrDefault(options.Route), common.PtrValueOrDefault(options.DNS)), version) {
+	if !runtimePlatformRequirementsAvailableForPolicy(parseContext, provisioned, requirements, version) {
 		plan.Errors = []RuntimePlanError{{Code: "RESTART_REQUIRED", Path: "route", DependencyPath: []string{"runtime.platform"}, Message: "candidate requires a platform resource not provisioned by the running instance"}}
 		plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: "route", UpdateClass: "RESTART_REQUIRED", Reason: "additional platform resource required", ReconnectRequired: true})
 		return cloneRuntimePlan(plan), nil

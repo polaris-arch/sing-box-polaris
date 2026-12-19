@@ -160,7 +160,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	provisioned := c.platformRequirements
 	c.access.Unlock()
 	if !prepared.initial {
-		after := route.RuntimeRequirementsFor(common.PtrValueOrDefault(options.Route), common.PtrValueOrDefault(options.DNS))
+		after := route.RuntimeRequirementsFor(c.ctx, common.PtrValueOrDefault(options.Route), common.PtrValueOrDefault(options.DNS))
 		if !runtimePlatformRequirementsAvailableForPolicy(c.ctx, provisioned, after, prepared.clientImpactPolicy) {
 			return prepared, errors.New("runtime platform requirement adapter pending")
 		}
@@ -446,7 +446,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	platformComponent := getComponent("platform-runtime")
 	platformResource := bindings["platform-runtime"]
 	if owned[platformResource] {
-		platformComponent.platform = route.NewRuntimePlatform(platformResource.scope.Context(), s.network, c.initialRouter, route.RuntimeRequirementsFor(routeOptions, dnsOptions), prepared.initial)
+		platformComponent.platform = route.NewRuntimePlatform(platformResource.scope.Context(), s.network, c.initialRouter, route.RuntimeRequirementsFor(c.ctx, routeOptions, dnsOptions), prepared.initial)
 		platformResource.scope.Add(func() error { return runtimeCleanupResult(platformComponent.platform.Close()) })
 		platformResource.addRuntimeStop(platformComponent.platform.Stop, platformComponent.platform.Stop)
 		prepared.activate = append(prepared.activate, platformComponent.platform.Activate)

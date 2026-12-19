@@ -44,6 +44,7 @@ type Router struct {
 	httpClientManager             adapter.HTTPClientManager
 	rules                         []adapter.Rule
 	staticFindProcessLevel        process.FindLevel
+	processLookupDisabled         bool
 	ruleSetFindProcessLevel       atomic.Uint32
 	staticDNSProcessLevel         process.FindLevel
 	ruleSetDNSProcessLevel        atomic.Uint32
@@ -68,6 +69,7 @@ type Router struct {
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
+	processLookupDisabled := process.LookupDisabled(ctx)
 	findProcessLevel := configuredProcessFindLevel(options, dnsOptions)
 	if findProcessLevel == process.FindLevelNone && C.IsAndroid && platformInterface != nil {
 		findProcessLevel = process.FindLevelOwner
@@ -94,9 +96,10 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 		rules:                  make([]adapter.Rule, 0, len(options.Rules)),
 		ruleSetMap:             make(map[string]adapter.RuleSet),
 		staticFindProcessLevel: findProcessLevel,
+		processLookupDisabled:  processLookupDisabled,
 		staticDNSProcessLevel:  configuredProcessFindLevel(option.RouteOptions{FindProcess: options.FindProcess}, dnsOptions),
 		dnsRuleSetTags:         RuntimeDNSRuleSetTags(dnsOptions.Rules),
-		hasProcessRoute:        hasProcessRoute,
+		hasProcessRoute:        hasProcessRoute && !processLookupDisabled,
 		routeRuleSetTags:       routeRuleSetTags,
 		needFindNeighbor:       hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
 		leaseFiles:             options.DHCPLeaseFiles,
@@ -265,7 +268,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		r.updateRuleSetFindProcessLevel()
 		// PacketTunnel cannot identify the process behind a packet.
-		if !C.IsIos && (r.NeedFindProcess() || r.hasUpdatableRuleSet && !r.immutableRuleSets) && r.processSearcher == nil {
+		if !C.IsIos && !r.processLookupDisabled && (r.NeedFindProcess() || r.hasUpdatableRuleSet && !r.immutableRuleSets) && r.processSearcher == nil {
 			// A candidate may provision its first process rule privately. Borrowed
 			// stable searchers are never replaced or registered for leaf cleanup.
 			ownerScope := platformScope
@@ -331,7 +334,7 @@ func (r *Router) NeedFindProcess() bool {
 }
 
 func (r *Router) findProcessLevel(dnsQuery bool) process.FindLevel {
-	if C.IsIos {
+	if C.IsIos || r.processLookupDisabled {
 		return process.FindLevelNone
 	}
 	// A hijacked DNS query can recheck the socket independently of
@@ -343,6 +346,9 @@ func (r *Router) findProcessLevel(dnsQuery bool) process.FindLevel {
 }
 
 func (r *Router) updateRuleSetFindProcessLevel() {
+	if r.processLookupDisabled {
+		return
+	}
 	r.ruleSetFindProcessLevelAccess.Lock()
 	defer r.ruleSetFindProcessLevelAccess.Unlock()
 	var level, dnsLevel process.FindLevel

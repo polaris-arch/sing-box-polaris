@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
@@ -47,8 +48,9 @@ func NewDefaultHeadlessRule(ctx context.Context, options option.DefaultHeadlessR
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	rule := &DefaultHeadlessRule{
 		abstractDefaultRule{
-			androidPlatformOwner: usesAndroidPlatformOwner(ctx),
-			invert:               options.Invert,
+			androidPlatformOwner:  usesAndroidPlatformOwner(ctx),
+			processLookupDisabled: process.LookupDisabled(ctx),
+			invert:                options.Invert,
 		},
 	}
 	if len(options.QueryType) > 0 {

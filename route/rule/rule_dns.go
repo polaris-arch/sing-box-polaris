@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
@@ -117,12 +118,13 @@ type DefaultDNSRule struct {
 
 func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options option.DefaultDNSRule, legacyDNSMode bool) (*DefaultDNSRule, error) {
 	rule := &DefaultDNSRule{
-		androidPlatformOwner: usesAndroidPlatformOwner(ctx),
-		invert:               options.Invert,
-		action:               NewDNSRuleAction(logger, options.DNSRuleAction),
-		matchResponse:        options.MatchResponse.IsEnabled(),
-		matchResponseTag:     options.MatchResponse.ResponseTag(),
-		race:                 options.Race,
+		androidPlatformOwner:  usesAndroidPlatformOwner(ctx),
+		processLookupDisabled: process.LookupDisabled(ctx),
+		invert:                options.Invert,
+		action:                NewDNSRuleAction(logger, options.DNSRuleAction),
+		matchResponse:         options.MatchResponse.IsEnabled(),
+		matchResponseTag:      options.MatchResponse.ResponseTag(),
+		race:                  options.Race,
 	}
 	if options.ResolverPolicy != nil {
 		item := &dnsResolverPolicyItem{policy: *options.ResolverPolicy}

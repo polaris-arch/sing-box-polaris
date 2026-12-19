@@ -82,7 +82,7 @@ func (c *runtimeCoordinator) captureRuntimeSourceOwnerClosureLocked(expected Run
 		lease.Release()
 		return nil, errors.New("current platform owner unavailable")
 	}
-	accepted := route.RuntimeRequirementsFor(common.PtrValueOrDefault(c.options.Route), common.PtrValueOrDefault(c.options.DNS))
+	accepted := route.RuntimeRequirementsFor(c.ctx, common.PtrValueOrDefault(c.options.Route), common.PtrValueOrDefault(c.options.DNS))
 	// This queries immutable published objects, not initial requested flags or
 	// native I/O. The graph lease retains their complete resource closure.
 	available := router.RuntimeProvisionedRequirements(accepted)
@@ -209,7 +209,7 @@ func (s *Box) validateRuntimeSourcePreparation(ctx context.Context, identity Run
 		return err
 	}
 	defer current.lease.Release()
-	need := route.RuntimeRequirementsFor(common.PtrValueOrDefault(options.Route), common.PtrValueOrDefault(options.DNS))
+	need := route.RuntimeRequirementsFor(c.ctx, common.PtrValueOrDefault(options.Route), common.PtrValueOrDefault(options.DNS))
 	if !proof.closure.covers(need) || !current.covers(need) {
 		return errors.New("source preparation requires new platform authority")
 	}

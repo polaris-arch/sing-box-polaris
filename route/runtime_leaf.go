@@ -1,6 +1,8 @@
 package route
 
 import (
+	"context"
+
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
@@ -45,7 +47,7 @@ func RuntimeDNSRuleSetTags(rules []option.DNSRule) map[string]bool {
 	return tags
 }
 
-func RuntimeRequirementsFor(options option.RouteOptions, dns option.DNSOptions) RuntimeRequirements {
+func RuntimeRequirementsFor(ctx context.Context, options option.RouteOptions, dns option.DNSOptions) RuntimeRequirements {
 	result := RuntimeRequirements{
 		Process:        configuredProcessFindLevel(options, dns) != process.FindLevelNone,
 		Neighbor:       len(options.DHCPLeaseFiles) != 0 || options.FindNeighbor || hasRule(options.Rules, isNeighborRule) || hasDNSRule(dns.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dns.Servers),
@@ -57,8 +59,8 @@ func RuntimeRequirementsFor(options option.RouteOptions, dns option.DNSOptions) 
 		result.Process = result.Process || metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule
 		result.WIFI = result.WIFI || metadata.ContainsWIFIRule
 	}
-	// PacketTunnel has no source-app identity, including after a rule-set update.
-	result.Process = result.Process && !C.IsIos
+	// A rule-set update cannot acquire process authority the instance lacks.
+	result.Process = result.Process && !C.IsIos && !process.LookupDisabled(ctx)
 	return result
 }
 

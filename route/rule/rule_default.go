@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -59,9 +60,10 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 	}
 	rule := &DefaultRule{
 		abstractDefaultRule{
-			androidPlatformOwner: usesAndroidPlatformOwner(ctx),
-			invert:               options.Invert,
-			action:               action,
+			androidPlatformOwner:  usesAndroidPlatformOwner(ctx),
+			processLookupDisabled: process.LookupDisabled(ctx),
+			invert:                options.Invert,
+			action:                action,
 		},
 	}
 	router := service.FromContext[adapter.Router](ctx)

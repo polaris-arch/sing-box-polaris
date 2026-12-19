@@ -15,6 +15,7 @@ import (
 
 type abstractDefaultRule struct {
 	androidPlatformOwner    bool
+	processLookupDisabled   bool
 	items                   []RuleItem
 	sourceAddressItems      []RuleItem
 	sourcePortItems         []RuleItem
@@ -96,16 +97,27 @@ func (r *abstractDefaultRule) evaluateForMerge(metadata *adapter.InboundContext)
 
 func (r *abstractDefaultRule) matchItems(metadata *adapter.InboundContext) bool {
 	for _, item := range r.items {
-		if !item.Match(metadata) {
-			// An unknown owner condition cannot establish its own negation.
-			if metadata.OwnerPredicateInverted && r.ownerDataMissing(item, metadata) {
-				metadata.OwnerPredicateUnknown = true
-				continue
-			}
-			return false
+		unavailable := r.processLookupDisabled && isOwnerPredicate(item)
+		if !unavailable && item.Match(metadata) {
+			continue
 		}
+		// An unknown owner condition cannot establish its own negation.
+		if metadata.OwnerPredicateInverted && (unavailable || r.ownerDataMissing(item, metadata)) {
+			metadata.OwnerPredicateUnknown = true
+			continue
+		}
+		return false
 	}
 	return true
+}
+
+func isOwnerPredicate(item RuleItem) bool {
+	switch item.(type) {
+	case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem, *PackageNameItem, *PackageNameRegexItem, *UserIdItem, *UserItem:
+		return true
+	default:
+		return false
+	}
 }
 
 func usesAndroidPlatformOwner(ctx context.Context) bool {

@@ -727,7 +727,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 			}
 		}
 	}
-	platformNode, platformErr := makeNode("platform-runtime", route.RuntimeRequirementsFor(routeOptions, dnsOptions), nil, false)
+	platformNode, platformErr := makeNode("platform-runtime", route.RuntimeRequirementsFor(ctx, routeOptions, dnsOptions), nil, false)
 	if platformErr != nil {
 		return nil, nil, platformErr
 	}

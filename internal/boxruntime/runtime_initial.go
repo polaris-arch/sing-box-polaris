@@ -307,7 +307,7 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	}
 	coordinator.canonical = canonical
 	coordinator.options = frozen
-	coordinator.platformRequirements = route.RuntimeRequirementsFor(common.PtrValueOrDefault(frozen.Route), common.PtrValueOrDefault(frozen.DNS))
+	coordinator.platformRequirements = route.RuntimeRequirementsFor(ctx, common.PtrValueOrDefault(frozen.Route), common.PtrValueOrDefault(frozen.DNS))
 	identity := coordinator.active
 	identity.Revision = 1
 	identity.EffectiveDigest = runtimeDigest(canonical)
