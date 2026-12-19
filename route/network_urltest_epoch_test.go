@@ -54,6 +54,23 @@ func TestInterfaceEpochInvalidatesBeforeStartAndOfflineReturn(t *testing.T) {
 	}
 }
 
+func TestSecondAddressFamilyRefreshesEpochWithoutRequestingReset(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	defer history.Close()
+	r := &NetworkManager{urlTestHistory: history}
+	previous := history.Epoch()
+	iface := &control.Interface{Index: 1, Name: "en0"}
+	r.notifyInterfaceUpdate(iface, tun.FlagAddressFamilyAdded)
+	if history.Epoch() == previous || r.networkResetPending {
+		t.Fatal("expected a fresh probe epoch without a connection reset")
+	}
+	r.notifyInterfaceUpdate(nil, 0)
+	r.notifyInterfaceUpdate(iface, tun.FlagAddressFamilyAdded)
+	if !r.networkResetPending {
+		t.Fatal("address addition erased a pending network loss")
+	}
+}
+
 type readyEpochMonitor struct {
 	tun.DefaultInterfaceMonitor
 	mu      sync.Mutex

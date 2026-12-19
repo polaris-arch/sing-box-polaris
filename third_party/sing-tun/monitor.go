@@ -22,6 +22,9 @@ const (
 	// FlagDNSServersUpdate marks an update in which only the default
 	// interface's DNS servers changed.
 	FlagDNSServersUpdate
+	// FlagAddressFamilyAdded means the same interface gained a second
+	// address family without losing the first one.
+	FlagAddressFamilyAdded
 )
 
 type NetworkUpdateMonitor interface {

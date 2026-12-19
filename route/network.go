@@ -707,7 +707,7 @@ func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, flags int) 
 	}
 	r.interfaceUpdateAccess.Lock()
 	defer r.interfaceUpdateAccess.Unlock()
-	r.interfaceChangedLocked()
+	r.interfaceChangedLocked(flags != tun.FlagAddressFamilyAdded)
 }
 
 func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interface) {
@@ -724,12 +724,14 @@ func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interfac
 		return
 	}
 	r.bindInterface.Store(bindInterface)
-	r.interfaceChangedLocked()
+	r.interfaceChangedLocked(true)
 }
 
-func (r *NetworkManager) interfaceChangedLocked() {
+func (r *NetworkManager) interfaceChangedLocked(resetConnections bool) {
 	r.updateTrafficNetworkLocked()
-	r.networkResetPending = true
+	// A second address family refreshes probes and DNS without tearing down
+	// fresh connections. It must not cancel a pending reset from a real loss.
+	r.networkResetPending = r.networkResetPending || resetConnections
 	// Invalidate before any early offline/not-started return. Only this transition
 	// owner advances history; ResetNetwork has unrelated callers.
 	r.urlTestHistory.AdvanceNetworkEpoch()

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -175,9 +176,37 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 	}
 	oldInterface := m.defaultInterface.Swap(defaultInterface)
 	if InterfaceChanged(oldInterface, defaultInterface) {
-		m.emit(defaultInterface, 0)
+		var flags int
+		if !m.underNetworkExtension && addedAddressFamily(oldInterface, defaultInterface) {
+			flags = FlagAddressFamilyAdded
+		}
+		m.emit(defaultInterface, flags)
 	}
 	return nil
+}
+
+// DHCP and IPv6 router advertisements can complete in either order. Compare
+// the rest of the interface as usual, including any change to its old network.
+func addedAddressFamily(old, current *control.Interface) bool {
+	if old == nil {
+		return false
+	}
+	var has4, has6 bool
+	for _, prefix := range old.Addresses {
+		addr := prefix.Addr()
+		if addr.IsGlobalUnicast() {
+			has4 = has4 || addr.Is4()
+			has6 = has6 || addr.Is6()
+		}
+	}
+	if has4 == has6 {
+		return false
+	}
+	existing := *current
+	existing.Addresses = common.Filter(current.Addresses, func(prefix netip.Prefix) bool {
+		return !prefix.Addr().IsGlobalUnicast() || prefix.Addr().Is4() == has4
+	})
+	return len(existing.Addresses) < len(current.Addresses) && !InterfaceChanged(old, &existing)
 }
 
 func defaultRouteInterfaceIndex(messages []route.Message) int {
@@ -185,7 +214,7 @@ func defaultRouteInterfaceIndex(messages []route.Message) int {
 	for _, message := range messages {
 		routeMessage, isRoute := message.(*route.RouteMessage)
 		if !isRoute || len(routeMessage.Addrs) <= unix.RTAX_NETMASK ||
-			routeMessage.Flags&(unix.RTF_UP|unix.RTF_GATEWAY) != unix.RTF_UP|unix.RTF_GATEWAY {
+			routeMessage.Flags&(unix.RTF_UP|unix.RTF_GATEWAY|unix.RTF_IFSCOPE) != unix.RTF_UP|unix.RTF_GATEWAY {
 			continue
 		}
 		switch destination := routeMessage.Addrs[unix.RTAX_DST].(type) {

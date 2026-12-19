@@ -1,7 +1,10 @@
 package tun
 
 import (
+	"net/netip"
 	"testing"
+
+	"github.com/sagernet/sing/common/control"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -45,12 +48,40 @@ func TestDefaultRouteInterfaceIndex(t *testing.T) {
 	messages := []route.Message{
 		makeRoute(1, active, &route.Inet6Addr{}, &route.Inet6Addr{IP: [16]byte{255}}),
 		makeRoute(2, unix.RTF_GATEWAY, &route.Inet4Addr{}, &route.Inet4Addr{}),
+		makeRoute(5, active|unix.RTF_IFSCOPE, &route.Inet6Addr{}, &route.Inet6Addr{}),
+		makeRoute(6, active|unix.RTF_IFSCOPE, &route.Inet4Addr{}, &route.Inet4Addr{}),
 		makeRoute(3, active, &route.Inet6Addr{}, &route.Inet6Addr{}),
 		makeRoute(4, active, &route.Inet4Addr{}, &route.Inet4Addr{}),
 	}
-	for length, expected := range []int{0, 0, 0, 3, 4} {
+	for length, expected := range []int{0, 0, 0, 0, 0, 3, 4} {
 		if got := defaultRouteInterfaceIndex(messages[:length]); got != expected {
 			t.Fatalf("with %d routes: default interface = %d, want %d", length, got, expected)
+		}
+	}
+}
+
+func TestAddedAddressFamily(t *testing.T) {
+	v4 := netip.MustParsePrefix("192.0.2.10/24")
+	v6 := netip.MustParsePrefix("2001:db8::1/64")
+	other := netip.MustParsePrefix("2001:db8:1::1/64")
+	link := netip.MustParsePrefix("fe80::1/64")
+	iface := func(index int, addresses ...netip.Prefix) *control.Interface {
+		return &control.Interface{Index: index, Name: "en0", Addresses: addresses}
+	}
+	dual := iface(1, link, v6, v4)
+	for name, tc := range map[string]struct {
+		before, after *control.Interface
+		want          bool
+	}{
+		"DHCP after IPv6": {iface(1, link, v6), dual, true},
+		"IPv6 after DHCP": {iface(1, link, v4), dual, true},
+		"link local only": {iface(1, link), dual, false},
+		"new network":     {iface(1, link, other), dual, false},
+		"reused name":     {iface(2, link, v6), dual, false},
+		"loss":            {dual, iface(1, link, v6), false},
+	} {
+		if got := addedAddressFamily(tc.before, tc.after); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
 	}
 }
