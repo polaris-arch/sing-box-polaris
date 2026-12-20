@@ -18,28 +18,48 @@ import (
 	"github.com/sagernet/sing-box/service/powerreport"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
 
-var _ adapter.PlatformInterface = (*platformInterfaceWrapper)(nil)
+var (
+	_ adapter.PlatformInterface       = (*platformInterfaceWrapper)(nil)
+	_ adapter.PlatformInterfaceBinder = (*platformInterfaceWrapper)(nil)
+)
 
 type platformInterfaceWrapper struct {
-	iif                    PlatformInterface
-	networkManager         adapter.NetworkManager
-	powerManager           *powerreport.Manager
-	myTunName              string
-	myTunAddress           []netip.Addr
-	defaultInterfaceAccess sync.Mutex
-	defaultInterface       *control.Interface
-	isExpensive            bool
-	isConstrained          bool
+	iif PlatformInterface
+
+	powerManager       *powerreport.Manager
+	myTunName          string
+	myTunAddress       []netip.Addr
+	monitorAccess      sync.Mutex
+	activeMonitor      *platformDefaultInterfaceMonitor
+	tunAccess          sync.Mutex
+	tunFrozen          bool
+	runtimeTunPlatform RuntimeTunPlatform
+	runtimeTunFailure  error
+
+	androidTailscaleHost        bool
+	runtimeTailscaleAccess      sync.Mutex
+	runtimeTailscaleFrozen      bool
+	runtimeTailscalePlatform    RuntimeTailscalePlatform
+	runtimeTailscaleStartup     RuntimeTailscalePlatformV2
+	runtimeTailscaleQuarantined bool
 }
 
 func (w *platformInterfaceWrapper) Initialize(networkManager adapter.NetworkManager) error {
-	w.networkManager = networkManager
-	return nil
+	w.tunAccess.Lock()
+	w.tunFrozen = true
+	w.tunAccess.Unlock()
+	w.runtimeTailscaleAccess.Lock()
+	w.runtimeTailscaleFrozen = true
+	w.runtimeTailscaleAccess.Unlock()
+	monitor, ok := networkManager.InterfaceMonitor().(*platformDefaultInterfaceMonitor)
+	if !ok || monitor == nil || monitor.platform != w {
+		return E.New("platform: network manager has a different interface monitor")
+	}
+	return monitor.bind(networkManager)
 }
 
 func (w *platformInterfaceWrapper) UsePlatformAutoDetectInterfaceControl() bool {
@@ -50,16 +70,33 @@ func (w *platformInterfaceWrapper) AutoDetectInterfaceControl(fd int) error {
 	return w.iif.AutoDetectInterfaceControl(int32(fd))
 }
 
+func (w *platformInterfaceWrapper) BindInterfaceControl(fd int, interfaceName string) error {
+	return w.iif.BindInterfaceControl(int32(fd), interfaceName)
+}
+
 func (w *platformInterfaceWrapper) UsePlatformInterface() bool {
 	return true
 }
 
-func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
+func validatePlatformTunOptions(options *tun.Options) error {
 	if len(options.IncludeUID) > 0 || len(options.ExcludeUID) > 0 {
-		return nil, E.New("platform: unsupported uid options")
+		return E.New("platform: unsupported uid options")
 	}
 	if len(options.IncludeAndroidUser) > 0 {
-		return nil, E.New("platform: unsupported android_user option")
+		return E.New("platform: unsupported android_user option")
+	}
+	return nil
+}
+
+func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
+	w.tunAccess.Lock()
+	registered := w.runtimeTunPlatform != nil
+	w.tunAccess.Unlock()
+	if registered {
+		return nil, errors.New("registered native TUN bridge requires the retained original session")
+	}
+	if err := validatePlatformTunOptions(options); err != nil {
+		return nil, err
 	}
 	routeRanges, err := options.BuildAutoRouteRanges(true)
 	if err != nil {
@@ -69,20 +106,74 @@ func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformO
 	if err != nil {
 		return nil, err
 	}
+	return w.openTunFD(options, tunFd)
+}
+
+func (w *platformInterfaceWrapper) openTunFD(options *tun.Options, tunFd int32) (tun.Tun, error) {
+	var err error
 	options.Name, err = getTunnelName(tunFd)
 	if err != nil {
 		return nil, E.Cause(err, "query tun name")
 	}
-	options.InterfaceMonitor.RegisterMyInterface(options.Name)
+	var androidMonitor *platformDefaultInterfaceMonitor
+	if C.IsAndroid {
+		var ok bool
+		androidMonitor, ok = options.InterfaceMonitor.(*platformDefaultInterfaceMonitor)
+		if !ok || androidMonitor == nil || androidMonitor.platform != w {
+			return nil, errors.New("missing Android TUN interface monitor")
+		}
+	} else {
+		options.InterfaceMonitor.RegisterMyInterface(options.Name)
+	}
 	dupFd, err := dup(int(tunFd))
 	if err != nil {
 		return nil, E.Cause(err, "dup tun file descriptor")
 	}
+	if dupFd == 0 {
+		return nil, errors.Join(errors.New("duplicate TUN descriptor collides with allocation sentinel"), closeDup(dupFd))
+	}
 	options.FileDescriptor = dupFd
-	w.myTunName = options.Name
-	w.myTunAddress = myTunAddress(options)
-	w.iif.RegisterMyInterface(options.Name)
-	return tun.New(*options)
+	if !C.IsAndroid {
+		w.tunAccess.Lock()
+		w.myTunName = options.Name
+		w.myTunAddress = myTunAddress(options)
+		w.tunAccess.Unlock()
+		w.iif.RegisterMyInterface(options.Name)
+	}
+	device, err := tun.New(*options)
+	if err != nil {
+		return nil, errors.Join(err, closeDup(dupFd))
+	}
+	if C.IsAndroid {
+		if err := w.registerAndroidTunInterface(androidMonitor, options.Name, options); err != nil {
+			return nil, errors.Join(err, device.Close())
+		}
+	}
+	return device, nil
+}
+
+func (w *platformInterfaceWrapper) registerAndroidTunInterface(monitor *platformDefaultInterfaceMonitor, name string, initialOptions *tun.Options) error {
+	w.monitorAccess.Lock()
+	monitor.defaultInterfaceAccess.Lock()
+	if w.activeMonitor != monitor || name == "" || (initialOptions == nil && monitor.androidTunName == "") {
+		monitor.defaultInterfaceAccess.Unlock()
+		w.monitorAccess.Unlock()
+		return errors.New("Android TUN interface registration is unavailable")
+	}
+	changed := monitor.androidTunName != name
+	monitor.androidTunName = name
+	w.tunAccess.Lock()
+	w.myTunName = name
+	if initialOptions != nil {
+		w.myTunAddress = myTunAddress(initialOptions)
+	}
+	w.tunAccess.Unlock()
+	monitor.defaultInterfaceAccess.Unlock()
+	w.monitorAccess.Unlock()
+	if changed {
+		w.iif.RegisterMyInterface(name)
+	}
+	return nil
 }
 
 func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {
@@ -101,7 +192,9 @@ func myTunAddress(options *tun.Options) []netip.Addr {
 }
 
 func (w *platformInterfaceWrapper) MyInterfaceAddress() []netip.Addr {
-	return w.myTunAddress
+	w.tunAccess.Lock()
+	defer w.tunAccess.Unlock()
+	return append([]netip.Addr(nil), w.myTunAddress...)
 }
 
 func (w *platformInterfaceWrapper) UsePlatformDefaultInterfaceMonitor() bool {
@@ -110,8 +203,9 @@ func (w *platformInterfaceWrapper) UsePlatformDefaultInterfaceMonitor() bool {
 
 func (w *platformInterfaceWrapper) CreateDefaultInterfaceMonitor(logger logger.Logger) tun.DefaultInterfaceMonitor {
 	return &platformDefaultInterfaceMonitor{
-		platformInterfaceWrapper: w,
-		logger:                   logger,
+		platform: w,
+		logger:   logger,
+		identity: newInterfaceUpdateListenerIdentity(),
 	}
 }
 
@@ -124,22 +218,24 @@ func (w *platformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInterfa
 	if err != nil {
 		return nil, err
 	}
+	// Preserve all snapshot fields for the Expensive/Constrained projections below.
+	//nolint:staticcheck // SA4006: Windows analysis reports this assignment although isExpensive feeds Expensive below.
+	defaultInterface, isExpensive, isConstrained := w.monitorSnapshot()
+	w.tunAccess.Lock()
+	myTunName := w.myTunName
+	w.tunAccess.Unlock()
 	var interfaces []adapter.NetworkInterface
 	for _, netInterface := range iteratorToArray[*NetworkInterface](interfaceIterator) {
-		w.defaultInterfaceAccess.Lock()
 		// (GOOS=windows) SA4006: this value of `isDefault` is never used
 		// Why not used?
 		//nolint:staticcheck
-		isDefault := netInterface.Name != w.myTunName && w.defaultInterface != nil && int(netInterface.Index) == w.defaultInterface.Index
-		w.defaultInterfaceAccess.Unlock()
+		isDefault := netInterface.Name != myTunName && defaultInterface != nil && int(netInterface.Index) == defaultInterface.Index
 		interfaces = append(interfaces, adapter.NetworkInterface{
-			Interface: control.Interface{
-				Index:     int(netInterface.Index),
-				MTU:       int(netInterface.MTU),
-				Name:      netInterface.Name,
-				Addresses: common.Map(iteratorToArray[string](netInterface.Addresses), netip.MustParsePrefix),
-				Flags:     linkFlags(uint32(netInterface.Flags)),
-			},
+			Index:            int(netInterface.Index),
+			MTU:              int(netInterface.MTU),
+			Name:             netInterface.Name,
+			Addresses:        common.Map(iteratorToArray[string](netInterface.Addresses), netip.MustParsePrefix),
+			Flags:            linkFlags(uint32(netInterface.Flags)),
 			Type:             C.InterfaceType(netInterface.Type),
 			DNSServers:       iteratorToArray[string](netInterface.DNSServer),
 			DNSSearchDomains: iteratorToArray[string](netInterface.DNSSearchDomain),
@@ -147,8 +243,8 @@ func (w *platformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInterfa
 				gateway, _ := netip.ParseAddr(it)
 				return gateway.Unmap().WithZone("")
 			}), netip.Addr.IsValid),
-			Expensive:   netInterface.Metered || isDefault && w.isExpensive,
-			Constrained: isDefault && w.isConstrained,
+			Expensive:   netInterface.Metered || isDefault && isExpensive,
+			Constrained: isDefault && isConstrained,
 		})
 	}
 	interfaces = common.UniqBy(interfaces, func(it adapter.NetworkInterface) string {
@@ -162,7 +258,7 @@ func (w *platformInterfaceWrapper) UnderNetworkExtension() bool {
 }
 
 func (w *platformInterfaceWrapper) UnderAppStore() bool {
-	return w.iif.UnderAppStore()
+	return sUnderAppStore
 }
 
 func (w *platformInterfaceWrapper) NetworkExtensionIncludeAllNetworks() bool {

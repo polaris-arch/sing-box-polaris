@@ -314,7 +314,7 @@ func (s *judgeFlowServer) handleRequest(requestID uint64, network uint8, source 
 	verdict := s.handler.JudgeFlow(network, source, destination, firstPacket)
 	var response [judgeFlowResponseSize]byte
 	binary.BigEndian.PutUint64(response[0:8], requestID)
-	response[8] = uint8(verdict.Action)
+	response[8] = uint8(verdict.ClassifyAndRelease())
 	s.writeAccess.Lock()
 	_, err := s.conn.Write(response[:])
 	s.writeAccess.Unlock()
@@ -393,6 +393,12 @@ func (c *judgeFlowClient) loopRead() {
 }
 
 func (c *judgeFlowClient) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) (tun.FlowAction, error) {
+	if !source.IsValid() {
+		return 0, E.New("invalid judge flow source address")
+	}
+	if !destination.IsValid() {
+		return 0, E.New("invalid judge flow destination address")
+	}
 	requestID := c.nextID.Add(1)
 	responseChan := make(chan tun.FlowAction, 1)
 	c.pendingAccess.Lock()

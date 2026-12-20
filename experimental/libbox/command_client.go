@@ -2,6 +2,7 @@ package libbox
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -39,6 +41,8 @@ type CommandClient struct {
 type CommandClientOptions struct {
 	commands       []int32
 	StatusInterval int64
+	// ConnectionEventFrames delivers validated snapshot frames to the handler as they arrive.
+	ConnectionEventFrames bool
 }
 
 func (o *CommandClientOptions) AddCommand(command int32) {
@@ -545,24 +549,134 @@ func (c *CommandClient) handleClashModeStream(client daemon.StartedServiceClient
 }
 
 func (c *CommandClient) handleConnectionsStream(client daemon.StartedServiceClient, ctx context.Context) {
-	interval := c.options.StatusInterval
-
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var callOptions []grpc.CallOption
+	if c.options.ConnectionEventFrames {
+		// Match the daemon's bounded connection event frame size.
+		callOptions = append(callOptions, grpc.MaxCallRecvMsgSize(1024*1024))
+	}
 	stream, err := client.SubscribeConnections(ctx, &daemon.SubscribeConnectionsRequest{
-		Interval: interval,
-	})
+		Interval:    c.options.StatusInterval,
+		BatchFrames: true,
+	}, callOptions...)
 	if err != nil {
-		c.handler.Disconnected(E.Cause(err, "subscribe connections").Error())
+		c.connectionEventsDisconnected(ctx, err, "subscribe connections")
 		return
+	}
+	c.receiveConnectionEvents(ctx, stream.Recv)
+}
+
+func (c *CommandClient) receiveConnectionEvents(ctx context.Context, recv func() (*daemon.ConnectionEvents, error)) {
+	framed := c.options.ConnectionEventFrames
+	emit := func(frame *daemon.ConnectionEvents) {
+		events := connectionEventsFromGRPC(frame)
+		if !framed || ctx.Err() == nil {
+			c.handler.WriteConnectionEvents(events)
+		}
+	}
+	var emitSnapshotFrame func(*daemon.ConnectionEvents)
+	if framed {
+		recvFrame := recv
+		recv = func() (*daemon.ConnectionEvents, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			frame, err := recvFrame()
+			// gRPC may return a buffered frame when cancellation is already visible.
+			if cancelErr := ctx.Err(); cancelErr != nil {
+				return nil, cancelErr
+			}
+			return frame, err
+		}
+		emitSnapshotFrame = emit
+	}
+	reset, err := readConnectionEventReset(recv, emitSnapshotFrame)
+	if err != nil {
+		c.connectionEventsDisconnected(ctx, err, "connections stream recv")
+		return
+	}
+	if reset != nil {
+		emit(reset)
 	}
 
 	for {
-		events, err := stream.Recv()
+		events, err := recv()
+		if err == nil && (events.SnapshotComplete != nil || framed && events.Reset_) {
+			err = status.Error(codes.DataLoss, "unexpected connection snapshot frame")
+		}
 		if err != nil {
-			c.handler.Disconnected(E.Cause(err, "connections stream recv").Error())
+			c.connectionEventsDisconnected(ctx, err, "connections stream recv")
 			return
 		}
-		libboxEvents := connectionEventsFromGRPC(events)
-		c.handler.WriteConnectionEvents(libboxEvents)
+		emit(events)
+	}
+}
+
+func (c *CommandClient) connectionEventsDisconnected(ctx context.Context, err error, operation string) {
+	if c.options.ConnectionEventFrames {
+		if ctx.Err() != nil {
+			return
+		}
+		failure := status.Convert(err)
+		// Other ResourceExhausted statuses may describe transport or admission limits.
+		if errors.Is(err, daemon.ErrConnectionEventSnapshotTooLarge) ||
+			failure.Code() == codes.ResourceExhausted && failure.Message() == "connection event exceeds stream frame limit" {
+			c.handler.WriteConnectionEvents(&ConnectionEvents{SnapshotState: ConnectionSnapshotTooLarge})
+		}
+	}
+	if !c.options.ConnectionEventFrames || ctx.Err() == nil {
+		c.handler.Disconnected(E.Cause(err, operation).Error())
+	}
+}
+
+func readConnectionEventReset(recv func() (*daemon.ConnectionEvents, error), emitFrame func(*daemon.ConnectionEvents)) (*daemon.ConnectionEvents, error) {
+	reset, err := recv()
+	if err != nil {
+		return nil, err
+	}
+	if reset.SnapshotComplete == nil {
+		if emitFrame != nil {
+			return nil, status.Error(codes.FailedPrecondition, "connection snapshot framing is unavailable")
+		}
+		return reset, nil
+	}
+	if !reset.Reset_ || reset.GetSnapshotComplete() {
+		return nil, status.Error(codes.DataLoss, "invalid connection snapshot start")
+	}
+	size := proto.Size(reset)
+	if emitFrame != nil {
+		emitFrame(reset)
+		reset = nil
+	}
+	for {
+		frame, err := recv()
+		if err != nil {
+			return nil, err
+		}
+		if frame.SnapshotComplete == nil || frame.Reset_ {
+			return nil, status.Error(codes.DataLoss, "invalid connection snapshot continuation")
+		}
+		if frame.GetSnapshotComplete() && len(frame.Events) == 0 {
+			if emitFrame != nil {
+				emitFrame(frame)
+			} else {
+				reset.SnapshotComplete = nil
+			}
+			return reset, nil
+		}
+		if frame.GetSnapshotComplete() || len(frame.Events) == 0 {
+			return nil, status.Error(codes.DataLoss, "invalid connection snapshot data")
+		}
+		size += proto.Size(frame)
+		if size > daemon.ConnectionEventSnapshotLimit {
+			return nil, daemon.ErrConnectionEventSnapshotTooLarge
+		}
+		if emitFrame != nil {
+			emitFrame(frame)
+		} else {
+			reset.Events = append(reset.Events, frame.Events...)
+		}
 	}
 }
 
@@ -788,11 +902,9 @@ func (c *CommandClient) StartNetworkQualityTest(configURL string, outboundTag st
 
 	streamCtx, cancel := context.WithCancel(parentCtx)
 	session := &NetworkQualityTestSession{
-		streamSession: streamSession{
-			ctx:       streamCtx,
-			cancel:    cancel,
-			closeDone: make(chan struct{}),
-		},
+		ctx:       streamCtx,
+		cancel:    cancel,
+		closeDone: make(chan struct{}),
 	}
 
 	failStart := func(cause error, message string) (*NetworkQualityTestSession, error) {
@@ -864,11 +976,9 @@ func (c *CommandClient) StartSTUNTest(server string, outboundTag string, handler
 
 	streamCtx, cancel := context.WithCancel(parentCtx)
 	session := &STUNTestSession{
-		streamSession: streamSession{
-			ctx:       streamCtx,
-			cancel:    cancel,
-			closeDone: make(chan struct{}),
-		},
+		ctx:       streamCtx,
+		cancel:    cancel,
+		closeDone: make(chan struct{}),
 	}
 
 	failStart := func(cause error, message string) (*STUNTestSession, error) {
@@ -1157,11 +1267,9 @@ func (c *CommandClient) StartTailscalePing(endpointTag string, peerIP string, ha
 
 	streamCtx, cancel := context.WithCancel(parentCtx)
 	session := &TailscalePingSession{
-		streamSession: streamSession{
-			ctx:       streamCtx,
-			cancel:    cancel,
-			closeDone: make(chan struct{}),
-		},
+		ctx:       streamCtx,
+		cancel:    cancel,
+		closeDone: make(chan struct{}),
 	}
 
 	failStart := func(cause error, message string) (*TailscalePingSession, error) {
@@ -1422,12 +1530,10 @@ func (c *CommandClient) SendTaildropFiles(options *TaildropSendOptions, handler 
 		return failStart(sendErr, "send taildrop start")
 	}
 	session := &TaildropSendSession{
-		streamSession: streamSession{
-			ctx:       streamCtx,
-			cancel:    cancel,
-			closeDone: make(chan struct{}),
-		},
-		stream: stream,
+		ctx:       streamCtx,
+		cancel:    cancel,
+		closeDone: make(chan struct{}),
+		stream:    stream,
 	}
 
 	standalone := c.standalone
@@ -1497,11 +1603,9 @@ func (c *CommandClient) DownloadTaildropFile(endpointTag string, name string, de
 	}
 
 	session := &TaildropDownloadSession{
-		streamSession: streamSession{
-			ctx:       streamCtx,
-			cancel:    cancel,
-			closeDone: make(chan struct{}),
-		},
+		ctx:       streamCtx,
+		cancel:    cancel,
+		closeDone: make(chan struct{}),
 	}
 
 	standalone := c.standalone
