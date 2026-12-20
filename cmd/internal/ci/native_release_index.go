@@ -1,0 +1,246 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"reflect"
+	"strconv"
+	"strings"
+
+	"github.com/sagernet/sing-box/common/badversion"
+)
+
+const nativeIndexSchema = "release/ci/native-release-index.schema.json"
+
+// validateFinalNativeIndex verifies the index against the selected immutable
+// source and the publisher's fresh view of the Actions run. The publisher
+// separately checks the indexed archive hashes and sizes against artifact bytes.
+func validateFinalNativeIndex(index io.Reader, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func(int64) ([]map[string]any, error)) error {
+	return validateNativeIndex(index, nativeIndexSchema, sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, fetchJobs, downloadOwnedReplacement, source, nil)
+}
+
+func validateSelectedNativeIndex(index io.Reader, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow, controller string, origins nativePlatformOrigins, download ownedModuleDownload) error {
+	if !sourceCommit.MatchString(controller) || len(origins) != len(nativeArtifactJobs) {
+		return fmt.Errorf("all five verified native platform origins required")
+	}
+	return validateNativeIndex(index, nativeControllerSchema(), sourceRoot, source, tree, tag, tagObject, runID, attempt, workflow, nil, download, controller, origins)
+}
+
+func nativeOriginsJSON(origins nativePlatformOrigins) (map[string]any, error) {
+	data, err := json.Marshal(origins)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	err = uniqueJSON(bytes.NewReader(data), &out)
+	return out, err
+}
+
+func validateNativeSmoke(row map[string]any) error {
+	smoke, _ := row["finalPackageCronetSmoke"].(map[string]any)
+	core, _ := row["core"].(map[string]any)
+	if smoke["status"] != "passed" || smoke["coreSha256"] != core["sha256"] {
+		return fmt.Errorf("native smoke differs from the packaged Core: %v", row["id"])
+	}
+	return nil
+}
+
+func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag, tagObject string, runID int64, attempt int, workflow string, fetchJobs func(int64) ([]map[string]any, error), download ownedModuleDownload, controller string, origins nativePlatformOrigins) error {
+	var document map[string]any
+	if err := decodeNativeJSON(index, &document); err != nil {
+		return fmt.Errorf("final native index JSON: %w", err)
+	}
+	if err := validateDocument(schema, "", document); err != nil {
+		return fmt.Errorf("final native index schema: %w", err)
+	}
+	version := strings.TrimPrefix(tag, "v")
+	if tag == version || !badversion.IsCanonicalPolaris(version) || !nativeFieldsMatch(document, map[string]any{
+		"repository": repository, "repositoryId": json.Number(repositoryID), "version": version, "tag": tag,
+		"sourceCommit": source, "sourceTree": tree, "tagObject": tagObject,
+	}) {
+		return fmt.Errorf("final native index binding mismatch")
+	}
+	producer := document["producer"].(map[string]any)
+	if origins != nil {
+		actual, err := nativeOriginsJSON(origins)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(producer["platformArtifacts"], actual) {
+			return fmt.Errorf("selected native origin differs from fresh producer/API evidence")
+		}
+	} else if _, present := producer["platformArtifacts"]; present {
+		return fmt.Errorf("mixed native index requires selected artifact verification")
+	}
+	// Rerunning only the receipt job keeps the index from an earlier attempt.
+	indexAttempt, exact := nativePositiveInteger(producer["runAttempt"])
+	if runID <= 0 || !exact || indexAttempt > int64(attempt) || !nativeFieldsMatch(producer, map[string]any{
+		"repository": repository, "repositoryId": json.Number(repositoryID), "workflow": workflow,
+		"workflowCommit": controller, "runId": json.Number(strconv.FormatInt(runID, 10)),
+	}) {
+		return fmt.Errorf("final native producer identity mismatch")
+	}
+
+	expected := expectedNativeArchives(version)
+	rows := document["platforms"].([]any)
+	if len(rows) != len(expected) {
+		return fmt.Errorf("exact native identities required")
+	}
+	for _, item := range rows {
+		row := item.(map[string]any)
+		id := row["id"].(string)
+		target, exists := expected[id]
+		if !exists {
+			return fmt.Errorf("unexpected or duplicate native identity %s", id)
+		}
+		delete(expected, id)
+		if origins != nil || row["finalPackageCronetSmoke"] != nil {
+			if err := validateNativeSmoke(row); err != nil {
+				return err
+			}
+		}
+		if err := validateNativePlatform(row, target, source, tree, version, tag); err != nil {
+			return err
+		}
+	}
+	var selected map[string]any
+	if origins != nil {
+		selected = origins.jobs()
+	} else {
+		jobs, err := fetchJobs(indexAttempt)
+		if err != nil {
+			return fmt.Errorf("native producer API job evidence: %w", err)
+		}
+		selected, err = selectNativeJobs(jobs, source, producer["runId"], producer["runAttempt"])
+		if err != nil {
+			return err
+		}
+	}
+	if !reflect.DeepEqual(producer["nativeJobs"], selected) {
+		return fmt.Errorf("native producer job mapping differs from retained proof/API evidence")
+	}
+	if document["sourceArchive"].(map[string]any)["name"] != "sing-box-polaris-source-"+source+".tar.gz" {
+		return fmt.Errorf("immutable source archive basename required")
+	}
+	materials, err := distributionMaterials(document, sourceRoot, download)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(document["distributionMaterials"], materials) {
+		return fmt.Errorf("source/notice bindings differ from actual index or committed inputs")
+	}
+	return nil
+}
+
+func validateNativePlatform(row map[string]any, target nativeTarget, source, tree, version, tag string) error {
+	id := row["id"].(string)
+	if !nativeFieldsMatch(row, map[string]any{
+		"target": target.target, "sourceCommit": source, "sourceTree": tree, "version": version, "tag": tag,
+		"variant": map[string]any{"linkage": target.linkage, "libc": "", "goarm": "", "gomips": "", "go386": "", "legacy": false},
+	}) {
+		return fmt.Errorf("native source or matrix binding differs: %s", id)
+	}
+	suffix := ".tar.gz"
+	if strings.HasPrefix(target.target, "windows/") {
+		suffix = ".zip"
+	}
+	filename := id + suffix
+	publicName, err := publicProductName(filename)
+	if err != nil {
+		return err
+	}
+	archive := row["archive"].(map[string]any)
+	if !nativeFieldsMatch(archive, map[string]any{
+		"root": id, "name": filename, "releaseName": publicName,
+	}) {
+		return fmt.Errorf("native archive identity mismatch: %s", id)
+	}
+	return nil
+}
+
+type nativeTarget struct {
+	target  string
+	linkage string
+}
+
+func expectedNativeArchives(version string) map[string]nativeTarget {
+	result := make(map[string]nativeTarget)
+	for platform := range nativeArtifactJobs {
+		name := strings.TrimSuffix(platform, "-purego")
+		linkage := "shared-purego"
+		if strings.HasPrefix(name, "darwin-") {
+			linkage = "static-cgo"
+		}
+		result["sing-box-"+version+"-"+name] = nativeTarget{strings.Replace(name, "-", "/", 1), linkage}
+	}
+	return result
+}
+
+func selectNativeJobs(jobs []map[string]any, source string, runID, attempt any) (map[string]any, error) {
+	if jobs == nil || len(jobs) > 1000 {
+		return nil, fmt.Errorf("native job API evidence scope differs")
+	}
+	expected := map[string]string{"linux": "linux-amd64-purego", "win": "windows-amd64", "mac-x64": "darwin-amd64", "mac-arm64": "darwin-arm64"}
+	selected := make(map[string]any, len(expected))
+	ids := make(map[any]bool, len(expected))
+	for key, target := range expected {
+		name := "Native final-package Cronet and gVisor smoke (" + target + ")"
+		for _, job := range jobs {
+			if job["name"] != name {
+				continue
+			}
+			if _, exists := selected[key]; exists {
+				return nil, fmt.Errorf("duplicate native producer API evidence: %s", name)
+			}
+			if _, valid := nativePositiveInteger(job["id"]); !valid || !nativeFieldsMatch(job, map[string]any{
+				"conclusion": "success", "status": "completed", "head_sha": source, "run_id": runID, "run_attempt": attempt,
+			}) {
+				return nil, fmt.Errorf("native producer API source/run/attempt/status differs: %s", name)
+			}
+			if ids[job["id"]] {
+				return nil, fmt.Errorf("native producer job IDs collide")
+			}
+			ids[job["id"]] = true
+			selected[key] = map[string]any{"id": job["id"], "name": name}
+		}
+		if _, exists := selected[key]; !exists {
+			return nil, fmt.Errorf("missing native producer API evidence: %s", name)
+		}
+	}
+	return selected, nil
+}
+
+func nativeFieldsMatch(actual, expected map[string]any) bool {
+	for name, want := range expected {
+		if actual, present := actual[name]; !present || !reflect.DeepEqual(actual, want) {
+			return false
+		}
+	}
+	return true
+}
+
+func readNativeSourceJSON(root, name string, target any) error {
+	input, err := openNativeSource(root, name)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	if err := decodeNativeJSON(input, target); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+func decodeNativeJSON(input io.Reader, target any) error {
+	const limit = 32 << 20
+	bounded := &io.LimitedReader{R: input, N: limit + 1}
+	if err := uniqueJSON(bounded, target); err != nil {
+		return err
+	}
+	if bounded.N == 0 {
+		return fmt.Errorf("native JSON exceeds byte bound")
+	}
+	return nil
+}

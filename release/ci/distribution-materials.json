@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "status": "reviewed-current-scope",
+  "historicalEvidence": "release/desktop-source-candidate is frozen prior-scope evidence; do not relabel it.",
+  "sharedDelivery": "Existing immutable source archive and final native index; publisher receipt associates every payload with both.",
+  "scope": [
+    "5 native CLI archives: linux-amd64, linux-arm64, windows-amd64, darwin-amd64, darwin-arm64"
+  ],
+  "openItems": [],
+  "legalConclusion": false,
+  "resolvedItems": [
+    {
+      "id": "go-current-notices",
+      "evidence": "release/licenses/go-1.27.5/provenance.json",
+      "scope": "Official fixed-commit LICENSE and PATENTS texts; target patches remain .github/go-toolchains.json."
+    },
+    {
+      "id": "current-module-delta",
+      "evidence": "release/ci/current-module-sources.json",
+      "scope": "11 current source ZIPs full GET + h1/SHA256 and 33 extracted notice texts; 11 additional Cronet modules only metadata/availability checked."
+    },
+    {
+      "id": "go-module-source-updates",
+      "evidence": "release/dependency-sources/go-modules.json",
+      "scope": "Additional external Go module ZIPs verified against their Go h1 and archive SHA256. Each license and notice member is bound to identical historical bundle bytes or an original tracked file."
+    },
+    {
+      "id": "windivert-driver-source",
+      "evidence": "release/dependency-sources/windivert/",
+      "scope": "Official v2.2.2 release drivers exactly match in-tree .sys; fixed source archive full GET with47 Git blob checks;10 build/license inputs retained."
+    },
+    {
+      "id": "current-go-module-notice-source-map",
+      "evidence": "release/ci/current44-notice-mappings.json and current-module-sources.json",
+      "scope": "Actual148 external Go source modules (147 normal+remote replacement),145 old public pins include137 normal+8 acquisition; exact reused notice slices plus11 fresh module ZIPs. h1 and ZIP hashes distinguish source identity from licence conclusion."
+    },
+    {
+      "id": "current44-cronet-static-library-origin",
+      "evidence": "release/ci/current44-static-cronet-origin-bindings.json",
+      "scope": "13 static current rows exact origin/wrapper Git blobs+size and libcronet_cgo.go direct-link route; no new independent.a SHA256 claimed."
+    },
+    {
+      "id": "native-windivert-inclusion",
+      "evidence": "release/dependency-sources/windivert/current44-inclusion-proof.json",
+      "scope": "4 windows386/amd64 variants embed matching driver; ARM64 excluded. Published source/build and original LGPLv3 text shared. Desktop external stage separately mapped."
+    },
+    {
+      "id": "cronet-current-platform-applicability",
+      "evidence": "release/ci/current44-notice-mappings.json; current44-static-cronet-origin-bindings.json; original fixed engine/driver provenance",
+      "scope": "80 conservative engine texts and exact current fixed-source/library linkage reconciled. No concrete missing required notice or generator identified by this bounded engineering pass; no Chromium rebuild or bit-reproduction claim."
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+name: CI contract static checks
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('tip-{0}', github.ref) || format('audit-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      with:
+        go-version-file: release/GO_VERSION
+        cache: false
+    - run: go test -mod=readonly ./cmd/internal/ci ./common/badversion
+    - uses: ./.github/actions/pinned-formatter
+    - name: Check pinned owned-source formatting without product compilation
+      run: golangci-lint fmt --diff
+'on':
+  push:
+    branches:
+    - polaris-main
+  workflow_dispatch: null

@@ -1,0 +1,46 @@
+{
+  "version": "1.27.5",
+  "officialCommit": "f5502b774a978526436e7e00b1ddcdd37467d183",
+  "sourceURL": "https://go.dev/dl/?mode=json",
+  "archives": {
+    "linux-amd64": {
+      "filename": "go1.27.5.linux-amd64.tar.gz",
+      "sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+      "bytes": 70771336
+    },
+    "darwin-arm64": {
+      "filename": "go1.27.5.darwin-arm64.tar.gz",
+      "sha256": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
+      "bytes": 68324942
+    },
+    "darwin-amd64": {
+      "filename": "go1.27.5.darwin-amd64.tar.gz",
+      "sha256": "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597",
+      "bytes": 71849432
+    }
+  },
+  "iosCPU": {
+    "patch": ".github/go_ios_cpu_features.patch",
+    "patchSHA256": "d828e92f552764952a07b0002f3d0827c915a61d4aef68cde2bb7832c6c958d3",
+    "before": {
+      "src/internal/cpu/cpu_arm64_other.go": "810f3fed4a62636bc78b5896eccdcc46ba78129b13f4fe200ffa7285042cf0ba",
+      "src/internal/cpu/cpu_arm64_ios.go": null
+    },
+    "after": {
+      "src/internal/cpu/cpu_arm64_other.go": "4e2fbc29055e8607d16fb17a4572c83daab876787f7eada3555dea625b1b4d1e",
+      "src/internal/cpu/cpu_arm64_ios.go": "c3d9e06f0bc502d078ebb13847d4e5e9517b5879946cfe63f6b29b12a470e7f6"
+    },
+    "features": [
+      "AES",
+      "PMULL",
+      "SHA1",
+      "SHA2"
+    ],
+    "notAsserted": [
+      "ATOMICS",
+      "SHA512",
+      "SHA3"
+    ],
+    "sourceCommit": "f5502b774a978526436e7e00b1ddcdd37467d183"
+  }
+}

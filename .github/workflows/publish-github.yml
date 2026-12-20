@@ -1,0 +1,127 @@
+name: GitHub-only reviewed release
+'on':
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options:
+        - inventory
+        - publish
+        default: inventory
+        required: true
+        description: Inventory is read-only; publish requires the release environment and explicitly enabled publication variable
+      source_sha:
+        type: string
+        required: true
+        description: Exact 40-character producer source SHA
+      all_run:
+        type: string
+        required: true
+        description: Exact successful All or Reuse assembly run ID
+      inventory_run:
+        type: string
+        required: false
+        description: 'Required for publish: successful inventory run ID'
+      inventory_sha256:
+        type: string
+        required: false
+        description: 'Explicitly reviewed proposal SHA-256 from inventory log'
+permissions:
+  contents: read
+concurrency:
+  group: polaris-github-release
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    if: >-
+      github.repository == 'polaris-arch/sing-box-polaris' && github.repository_id == '1421657509' &&
+      inputs.mode == 'inventory'
+    permissions:
+      contents: read
+      actions: read
+    steps:
+    - name: Checkout reviewed publisher revision
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: release/GO_VERSION
+        cache: false
+    - name: Build the publisher
+      run: go build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
+    - name: Checkout exact build source separately
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ inputs.source_sha }}
+        path: reviewed-source
+        persist-credentials: false
+    - name: Inventory the exact run without remote writes
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE: ${{ inputs.source_sha }}
+        ALL_RUN: ${{ inputs.all_run }}
+      run: |
+        "$RUNNER_TEMP/polaris-ci" publish-github inventory --source "$SOURCE" --all-run "$ALL_RUN" --output release-inventory-proposal.json
+    - name: Retain bounded validation evidence (not a full public payload copy)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: github-release-validation
+        path: |-
+          release-inventory-proposal.json
+          github-release-audit
+        if-no-files-found: warn
+  publish:
+    # The publisher checks the reviewed proposal and the actual bytes before release writes.
+    if: >-
+      github.repository == 'polaris-arch/sing-box-polaris' && github.repository_id == '1421657509' &&
+      inputs.mode == 'publish' && vars.POLARIS_GITHUB_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    environment: polaris-github-release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+    - name: Checkout reviewed publisher revision
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: release/GO_VERSION
+        cache: false
+    - name: Build the publisher
+      run: go build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
+    - name: Checkout exact build source separately
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ inputs.source_sha }}
+        path: reviewed-source
+        persist-credentials: false
+    - name: Revalidate actual bytes and perform the explicitly selected publication
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE: ${{ inputs.source_sha }}
+        ALL_RUN: ${{ inputs.all_run }}
+        POLARIS_GITHUB_PUBLISH_ENABLED: ${{ vars.POLARIS_GITHUB_PUBLISH_ENABLED }}
+        INVENTORY_RUN: ${{ inputs.inventory_run }}
+        INVENTORY_SHA256: ${{ inputs.inventory_sha256 }}
+      run: |
+        "$RUNNER_TEMP/polaris-ci" publish-github publish --source "$SOURCE" --all-run "$ALL_RUN" --inventory-run "$INVENTORY_RUN" --inventory-sha256 "$INVENTORY_SHA256"
+    - name: Retain publication result and source materials
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: github-release-publication-audit
+        path: github-release-audit
+        if-no-files-found: warn
