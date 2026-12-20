@@ -180,7 +180,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		if err != nil {
 			return err
 		}
-		scope.Add(tunnelDevice.Close)
+		scope.Add(func() error { return device.CloseAndWait(tunnelDevice) })
 		tunnelDevice.SetPacketWriter(s.writePacketBuffersByDestination)
 		s.device = tunnelDevice
 	case adapter.StartStatePostStart:

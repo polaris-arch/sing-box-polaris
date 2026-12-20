@@ -3,7 +3,10 @@ package http
 import (
 	"context"
 	"net"
+	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -35,6 +38,7 @@ type Inbound struct {
 	server      *http.Server
 	tlsConfig   tls.ServerConfig
 	http3       bool
+	poolProbe   bool
 	quicOptions option.QUICOptions
 }
 
@@ -49,6 +53,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if !serveHTTP1 && !serveHTTP2 && options.SetSystemProxy {
 		return nil, E.New("set_system_proxy requires HTTP/1 or HTTP/2")
 	}
+	probeIndex, hasProbeTag := strings.CutPrefix(tag, "probe-in-")
+	index, indexErr := strconv.ParseUint(probeIndex, 10, 64)
+	probeConnect := hasProbeTag && indexErr == nil && strconv.FormatUint(index, 10) == probeIndex &&
+		options.Listen.Build(netip.Addr{}).Unmap().IsLoopback()
 	inbound := &Inbound{
 		Adapter: inbound.NewAdapter(C.TypeHTTP, tag),
 		ctx:     ctx,
@@ -61,8 +69,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			HTTP2:         serveHTTP2,
 			HTTP2Options:  options.HTTP2Options,
 			UDP:           true,
+			ProbeConnect:  probeConnect,
 		}),
 		http3:       serveHTTP3,
+		poolProbe:   probeConnect && serveHTTP1,
 		quicOptions: options.HTTP3Options,
 	}
 	if options.TLS != nil {
@@ -96,6 +106,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
+func (h *Inbound) PoolProbeEnabled() bool { return h.poolProbe }
+
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
@@ -126,7 +138,9 @@ func (h *Inbound) startHTTP3(scope *adapter.Scope) error {
 	if err != nil {
 		return err
 	}
-	scope.Add(http3Server.Close)
+	if scope != nil {
+		scope.Add(http3Server.Close)
+	}
 	return nil
 }
 

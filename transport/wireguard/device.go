@@ -22,12 +22,15 @@ type Device interface {
 	Inet4Address() netip.Addr
 	Inet6Address() netip.Addr
 	UpstreamPort() any
+	WaitDetached(context.Context) error
 }
 
 type DeviceOptions struct {
 	Context         context.Context
 	Logger          logger.ContextLogger
 	System          bool
+	ExclusiveDevice bool
+	StartSuspended  bool
 	Handler         tun.Handler
 	UDPTimeout      time.Duration
 	ICMPTimeout     time.Duration

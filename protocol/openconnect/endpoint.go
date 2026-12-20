@@ -27,6 +27,7 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 }
 
 type endpointBase struct {
+	runtime *runtimeClientState
 	endpoint.Adapter
 	router  adapter.Router
 	logger  log.ContextLogger
@@ -99,14 +100,21 @@ func (e *endpointBase) judgeFlow(ctx context.Context, endpoint adapter.Endpoint,
 			if e.system {
 				return tun.FlowVerdict{Action: tun.ActionAccept}
 			}
-			return adapter.JudgeHostFlow(ctx, e.network, e.logger, network, source, destination)
+			return adapter.JudgeHostFlow(ctx, e.router, e.network, e.logger, network, source, destination)
 		}
 	}
 	return adapter.JudgeFlow(e.router, adapter.InboundContext{Inbound: endpoint.Tag(), InboundType: endpoint.Type()}, network, source, destination, firstPacket)
 }
 
-func materialSource(name string, inlineValues []string, path string) (openconnect.Material, error) {
-	material := openconnect.Material{Path: path}
+func materialPath(ctx context.Context, path string) string {
+	if C.IsWindows && path != "" {
+		return adapter.ConfigurationDirectoryPath(ctx, path)
+	}
+	return path
+}
+
+func materialSource(ctx context.Context, name string, inlineValues []string, path string) (openconnect.Material, error) {
+	material := openconnect.Material{Path: materialPath(ctx, path)}
 	if len(inlineValues) > 0 {
 		material.Content = []byte(strings.Join(inlineValues, "\n"))
 	}

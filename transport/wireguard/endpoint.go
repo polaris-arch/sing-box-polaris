@@ -11,7 +11,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/service/powerreport"
 	"github.com/sagernet/sing-tun"
@@ -29,6 +32,7 @@ import (
 )
 
 type Endpoint struct {
+	runtime        *endpointRuntime
 	options        EndpointOptions
 	peers          []peerConfig
 	ipcConf        string
@@ -43,17 +47,22 @@ type Endpoint struct {
 	stateAccess    sync.Mutex
 	suspended      atomic.Bool
 	networkPaused  bool
+	probeReopenAt  time.Time // protected by stateAccess
+	probe          atomic.Pointer[probeActivation]
+	returnAttached bool // protected by stateAccess
+	closeOnce      sync.Once
+	closeDone      chan struct{}
+	closeErr       error
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	if options.PrivateKey == "" {
 		return nil, E.New("missing private key")
 	}
-	privateKeyBytes, err := base64.StdEncoding.DecodeString(options.PrivateKey)
+	privateKey, err := privateKeyHex(options.PrivateKey)
 	if err != nil {
 		return nil, E.Cause(err, "decode private key")
 	}
-	privateKey := hex.EncodeToString(privateKeyBytes)
 	ipcConf := "private_key=" + privateKey
 	if options.ListenPort != 0 {
 		ipcConf += "\nlisten_port=" + F.ToString(options.ListenPort)
@@ -69,14 +78,10 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		} else if rawPeer.Endpoint.IsDomain() {
 			peer.destination = rawPeer.Endpoint
 		}
-		publicKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PublicKey)
+		peer.publicKey, err = ParsePeerPublicKey(rawPeer.PublicKey)
 		if err != nil {
-			return nil, E.Cause(err, "decode public key for peer ", peerIndex)
+			return nil, E.Cause(err, "peer ", peerIndex)
 		}
-		if len(publicKeyBytes) != device.NoisePublicKeySize {
-			return nil, E.New("invalid public key for peer ", peerIndex, ", required ", device.NoisePublicKeySize, " bytes, got ", len(publicKeyBytes))
-		}
-		peer.publicKey = device.NoisePublicKey(publicKeyBytes)
 		if rawPeer.PreSharedKey != "" {
 			preSharedKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PreSharedKey)
 			if err != nil {
@@ -109,12 +114,56 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	if options.MTU == 0 {
 		options.MTU = 1408
 	}
-	return &Endpoint{
+	options.StartSuspended = options.StartSuspended && !options.System && options.ListenPort == 0
+	endpoint := &Endpoint{
+		closeDone:      make(chan struct{}),
 		options:        options,
 		peers:          peers,
 		ipcConf:        ipcConf,
 		allowedAddress: allowedAddresses,
-	}, nil
+	}
+	endpoint.suspended.Store(options.StartSuspended)
+	if adapter.IsRuntimePreparation(options.Context) {
+		if err := endpoint.initializeRuntime(); err != nil {
+			return nil, err
+		}
+	}
+	return endpoint, nil
+}
+
+func privateKeyHex(encoded string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+// SharesPrivateIdentity uses the same clamping and zero-key semantics as
+// wireguard-go's private_key configuration.
+func SharesPrivateIdentity(before, after string) bool {
+	beforeHex, err := privateKeyHex(before)
+	if err != nil {
+		return false
+	}
+	afterHex, err := privateKeyHex(after)
+	if err != nil {
+		return false
+	}
+	var beforeKey, afterKey device.NoisePrivateKey
+	return beforeKey.FromMaybeZeroHex(beforeHex) == nil && !beforeKey.IsZero() &&
+		afterKey.FromMaybeZeroHex(afterHex) == nil && beforeKey.Equals(afterKey)
+}
+
+func ParsePeerPublicKey(encoded string) (device.NoisePublicKey, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return device.NoisePublicKey{}, E.Cause(err, "decode public key")
+	}
+	if len(raw) != device.NoisePublicKeySize {
+		return device.NoisePublicKey{}, E.New("invalid public key, required ", device.NoisePublicKeySize, " bytes, got ", len(raw))
+	}
+	return device.NoisePublicKey(raw), nil
 }
 
 func (e *Endpoint) Initialize(memoryPressure func() tun.MemoryPressure) error {
@@ -123,6 +172,8 @@ func (e *Endpoint) Initialize(memoryPressure func() tun.MemoryPressure) error {
 		Context:         options.Context,
 		Logger:          options.Logger,
 		System:          options.System,
+		ExclusiveDevice: options.ExclusiveDevice,
+		StartSuspended:  options.StartSuspended,
 		Handler:         options.Handler,
 		UDPTimeout:      options.UDPTimeout,
 		ICMPTimeout:     options.ICMPTimeout,
@@ -173,28 +224,40 @@ func (e *Endpoint) Start(postStart bool) error {
 			if recorder != nil {
 				attribution := &powerreport.Attribution{Endpoint: e.options.Tag}
 				counter := recorder.TrafficCounter(powerreport.TrafficEndpoint, e.options.Tag)
-				standardBind.SetIOActivityFuncs(func(size int) {
+				standardBind.SetIOActivityFuncs(e.runtimeActivity(func(size int) {
 					counter.CountIn(int64(size))
 					recorder.Touch(powerreport.DirectionInbound, size, attribution)
-				}, func(size int) {
+				}), e.runtimeActivity(func(size int) {
 					counter.CountOut(int64(size))
 					recorder.Touch(powerreport.DirectionOutbound, size, attribution)
-				})
+				}))
 			}
 		}
 		bind = standardBind
+		if e.runtime != nil {
+			bind = &runtimeStandardBind{StdNetBind: standardBind, owner: e.runtime}
+		}
 	} else {
 		var (
-			destination = M.Socksaddr{Addr: netip.IPv4Unspecified()}
+			isConnect   bool
+			connectAddr netip.AddrPort
 			reserved    [3]uint8
 		)
 		if len(e.peers) == 1 {
 			reserved = e.peers[0].reserved
 			if e.peers[0].endpoint.IsValid() {
-				destination = M.SocksaddrFromNetIP(e.peers[0].endpoint)
+				isConnect = true
+				connectAddr = e.peers[0].endpoint
 			}
 		}
-		bind = NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, destination, reserved)
+		clientBind := NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)
+		if e.options.StartSuspended {
+			clientBind.openContext = e.activationContext
+		}
+		bind = clientBind
+		if e.runtime != nil {
+			bind = &runtimeClientBind{ClientBind: clientBind, owner: e.runtime}
+		}
 	}
 	if isUDPListener || len(e.peers) > 1 {
 		for _, peer := range e.peers {
@@ -216,6 +279,14 @@ func (e *Endpoint) Start(postStart bool) error {
 		},
 	}
 	wgDevice := device.NewDevice(e.options.Context, e.returnDevice, bind, logger, e.options.Workers)
+	if e.options.StartSuspended {
+		wgDevice.SetSessionStateFunc(func(_ device.NoisePublicKey, state device.PeerSessionState) {
+			if probe := e.probe.Load(); state == device.PeerSessionEstablished && probe != nil &&
+				probe.device == wgDevice && probe.path.phase.Load() <= probeBorrowed {
+				probe.recordHandshake()
+			}
+		})
+	}
 	domainPeers := make(map[device.NoisePublicKey]*peerConfig)
 	for peerIndex, peer := range e.peers {
 		if peer.destination.IsDomain() {
@@ -228,7 +299,7 @@ func (e *Endpoint) Start(postStart bool) error {
 			if !found {
 				return nil, nil
 			}
-			addresses, lookupErr := e.options.ResolvePeer(peer.destination.Fqdn)
+			addresses, lookupErr := e.options.ResolvePeer(e.activationContext(), peer.destination.Fqdn)
 			if lookupErr != nil {
 				return nil, lookupErr
 			}
@@ -255,7 +326,7 @@ func (e *Endpoint) Start(postStart bool) error {
 	err = wgDevice.IpcSet(ipcConf.String())
 	if err != nil {
 		wgDevice.Close()
-		return E.Cause(err, "setup wireguard: \n", ipcConf.String())
+		return E.Cause(err, "setup wireguard")
 	}
 	wgPeers := make([]*device.Peer, 0, len(e.peers))
 	for _, peer := range e.peers {
@@ -268,7 +339,15 @@ func (e *Endpoint) Start(postStart bool) error {
 	e.device.Store(wgDevice)
 	e.pause = service.FromContext[pause.Manager](e.options.Context)
 	if e.pause != nil {
+		if e.runtime != nil {
+			e.runtime.startPause(e)
+		}
 		e.pauseCallback = e.pause.RegisterCallback(e.onPauseUpdated)
+		if e.options.StartSuspended {
+			e.stateAccess.Lock()
+			e.networkPaused = e.pause.IsNetworkPaused()
+			e.stateAccess.Unlock()
+		}
 	}
 	e.allowedIPs = wgDevice.AllowedIPs()
 	return nil
@@ -278,79 +357,179 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 	if !destination.Addr.IsValid() {
 		return nil, E.Cause(os.ErrInvalid, "invalid non-IP destination")
 	}
-	e.resume()
-	return e.tunDevice.DialContext(ctx, network, destination)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	release, err := e.acquireFlow(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	connection, err := e.tunDevice.DialContext(ctx, network, destination)
+	if release != nil {
+		if err != nil || connection == nil {
+			release()
+		} else {
+			connection = outbound.WrapRuntimeConn(context.Background(), release, connection)
+		}
+	}
+	return connection, err
 }
 
 func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if !destination.Addr.IsValid() {
 		return nil, E.Cause(os.ErrInvalid, "invalid non-IP destination")
 	}
-	e.resume()
-	return e.tunDevice.ListenPacket(ctx, destination)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	release, err := e.acquireFlow(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	connection, err := e.tunDevice.ListenPacket(ctx, destination)
+	if release != nil {
+		if err != nil || connection == nil {
+			release()
+		} else {
+			connection = outbound.WrapRuntimePacketConn(context.Background(), release, connection)
+		}
+	}
+	return connection, err
 }
 
 func (e *Endpoint) SetIdle(idle bool) {
-	e.stateAccess.Lock()
-	defer e.stateAccess.Unlock()
-	wgDevice := e.device.Load()
-	if wgDevice == nil {
+	if err := e.lockState(e.options.Context, false, !idle); err != nil {
 		return
 	}
-	if idle {
-		if e.suspended.Load() {
+	wgDevice := e.device.Load()
+	if wgDevice == nil {
+		e.stateAccess.Unlock()
+		return
+	}
+	if probe := e.probe.Load(); probe != nil {
+		if !idle {
+			probe.promote()
+		} else if probe.path.phase.Load() != probePromoted {
+			// A reference refresh does not withdraw a live scoped demand.
+			e.stateAccess.Unlock()
+			return
+		} else {
+			e.retireProbeLocked(probe, true)
 			return
 		}
+	}
+	defer e.stateAccess.Unlock()
+	if !idle {
+		if err := e.resumeLocked(wgDevice); err != nil {
+			e.options.Logger.Error(err)
+		}
+		return
+	}
+	if !e.suspended.Load() {
 		e.suspended.Store(true)
 		wgDevice.Down()
-	} else {
-		e.resumeLocked(wgDevice)
 	}
 }
 
-func (e *Endpoint) resume() {
-	if !e.suspended.Load() {
-		return
+func (e *Endpoint) resume(ctx context.Context) error {
+	if !e.suspended.Load() && e.probe.Load() == nil && !e.suspended.Load() {
+		return nil
 	}
-	e.stateAccess.Lock()
+	if err := e.lockState(ctx, false, true); err != nil {
+		return err
+	}
 	defer e.stateAccess.Unlock()
 	wgDevice := e.device.Load()
 	if wgDevice == nil {
-		return
+		return net.ErrClosed
 	}
-	e.resumeLocked(wgDevice)
+	if probe := e.probe.Load(); probe != nil {
+		probe.promote()
+	}
+	return e.resumeLocked(wgDevice)
 }
 
-func (e *Endpoint) resumeLocked(wgDevice *device.Device) {
+func (e *Endpoint) resumeLocked(wgDevice *device.Device) error {
 	if !e.suspended.Load() {
-		return
+		return nil
+	}
+	if !e.networkPaused {
+		if err := wgDevice.Up(); err != nil {
+			return E.Cause(err, "resume WireGuard")
+		}
 	}
 	e.suspended.Store(false)
-	if !e.networkPaused {
-		wgDevice.Up()
+	return nil
+}
+
+// ShutdownRuntimeStack drains a managed userspace stack while keeping its
+// native wireguard-go device and its incoming return path intact.
+func (e *Endpoint) ShutdownRuntimeStack() error {
+	if device, ok := e.tunDevice.(*stackDevice); ok {
+		return device.closeStack()
 	}
+	return nil
 }
 
 func (e *Endpoint) Close() error {
+	e.closeOnce.Do(func() {
+		e.closeErr = E.New("device shutdown did not complete")
+		defer close(e.closeDone)
+		e.closeErr = e.close()
+	})
+	return e.closeErr
+}
+
+func (e *Endpoint) close() error {
+	if e.runtime != nil {
+		e.runtime.stop()
+	}
 	if e.pauseCallback != nil {
 		e.pause.UnregisterCallback(e.pauseCallback)
 		e.pauseCallback = nil
 	}
-	if e.egressPool != nil {
-		e.egressPool.Close()
-		e.egressPool = nil
-	}
 	e.stateAccess.Lock()
 	wgDevice := e.device.Swap(nil)
+	probe := e.probe.Load()
+	var wait <-chan struct{}
+	if probe != nil {
+		wait = probe.ready
+		if probe.path.phase.Swap(probeRetiring) == probeRetiring {
+			wait = probe.done
+		}
+		// Keep the cancelled activation visible to any resolver started as the
+		// original native timers and workers are joining.
+		e.suspended.Store(true)
+		probe.cancel()
+	}
+	e.stateAccess.Unlock()
+	if wait != nil {
+		<-wait
+	}
+	// Native shutdown and its nested Device.Close run outside stateAccess:
+	// copied packet callbacks may need resume, which takes that same guard.
 	if wgDevice != nil {
 		wgDevice.Down()
 		wgDevice.Close()
 	}
-	e.stateAccess.Unlock()
-	if wgDevice != nil {
-		return nil
+	if probe != nil {
+		e.probe.CompareAndSwap(probe, nil)
 	}
-	return common.Close(e.tunDevice)
+	var closeErr error
+	if e.tunDevice != nil {
+		closeErr = E.Errors(e.tunDevice.Close(), e.tunDevice.WaitDetached(context.Background()))
+	}
+	if e.runtime != nil {
+		closeErr = E.Errors(closeErr, e.runtime.wait())
+	}
+	// Native bind.Close has already set port zero, waking receives. Terminal
+	// pool disposal comes after every native rebind and pause worker returned;
+	// otherwise a late Open can re-register the shared finder after unregister.
+	if e.egressPool != nil {
+		e.egressPool.Close()
+		e.egressPool = nil
+	}
+	return closeErr
 }
 
 func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
@@ -369,24 +548,54 @@ func (e *Endpoint) BindUpdate() error {
 }
 
 func (e *Endpoint) onPauseUpdated(event int) {
+	if e.runtime != nil {
+		e.runtime.notifyPause()
+		return
+	}
 	switch event {
 	case pause.EventNetworkPause, pause.EventNetworkWake:
-		go e.updateNetworkPause()
+		go func() {
+			e.stateAccess.Lock()
+			e.setNetworkPausedLocked(e.pause.IsNetworkPaused())
+		}()
 	}
 }
 
-func (e *Endpoint) updateNetworkPause() {
+func (e *Endpoint) setNetworkPaused(paused bool) {
 	e.stateAccess.Lock()
-	defer e.stateAccess.Unlock()
+	e.setNetworkPausedLocked(paused)
+}
+
+func (e *Endpoint) setNetworkPausedLocked(paused bool) {
 	wgDevice := e.device.Load()
 	if wgDevice == nil {
+		e.stateAccess.Unlock()
 		return
 	}
-	e.networkPaused = e.pause.IsNetworkPaused()
-	if e.networkPaused {
+	e.networkPaused = paused
+	if probe := e.probe.Load(); probe != nil {
+		phase := probe.path.phase.Load()
+		if phase == probeOpening || phase == probeRetiring {
+			if paused {
+				probe.cancel()
+			}
+			e.stateAccess.Unlock()
+			return
+		}
+		if paused {
+			phase = probe.path.phase.Swap(probeRetiring)
+			e.retireProbeLocked(probe, phase != probePromoted)
+			return
+		}
+	}
+	defer e.stateAccess.Unlock()
+	if paused {
 		wgDevice.Down()
 	} else if !e.suspended.Load() {
-		wgDevice.Up()
+		if err := wgDevice.Up(); err != nil {
+			e.suspended.Store(true)
+			e.options.Logger.Error(E.Cause(err, "resume WireGuard"))
+		}
 	}
 }
 

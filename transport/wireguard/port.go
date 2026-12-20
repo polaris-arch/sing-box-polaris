@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"net"
 	"net/netip"
 	"sync/atomic"
 
@@ -27,7 +28,6 @@ func (e *Endpoint) WritePackets(packets [][]byte) error {
 	if wgDevice == nil {
 		return E.New("WireGuard device is not ready")
 	}
-	e.resume()
 	packetRefs := make([]*device.InputPacketRef, 0, len(packets))
 	refs := make([]device.InputPacketRef, len(packets))
 	packetSlices := make([][]byte, len(packets))
@@ -60,6 +60,9 @@ func (e *Endpoint) WritePackets(packets [][]byte) error {
 	if len(packetRefs) == 0 {
 		return nil
 	}
+	if err := e.resumeRaw(wgDevice); err != nil {
+		return err
+	}
 	unmatchedRefs := wgDevice.InputPackets(packetRefs)
 	if len(unmatchedRefs) == 0 {
 		return nil
@@ -88,10 +91,44 @@ func (e *Endpoint) WritePackets(packets [][]byte) error {
 	return nil
 }
 
+func (e *Endpoint) resumeRaw(wgDevice *device.Device) error {
+	if !e.suspended.Load() && e.probe.Load() == nil && !e.suspended.Load() {
+		return nil
+	}
+	if err := e.lockForProbeReopen(e.options.Context); err != nil {
+		return err
+	}
+	defer e.stateAccess.Unlock()
+	if e.device.Load() != wgDevice {
+		return net.ErrClosed
+	}
+	if probe := e.probe.Load(); probe != nil && !probe.promote() {
+		// The opener promotes an attached path after Up; wireguard-go stages these packets until then.
+		if e.returnAttached && probe.path.phase.Load() == probeOpening {
+			return nil
+		}
+		return net.ErrClosed
+	}
+	return e.resumeLocked(wgDevice)
+}
+
 func (e *Endpoint) AttachReturn(returnPath tun.Return) error {
 	headroom := returnPath.ReturnHeadroom()
 	if headroom > device.MessageTransportOffsetContent {
 		return E.New("return path headroom ", headroom, " exceeds available ", device.MessageTransportOffsetContent)
+	}
+	if e.options.StartSuspended {
+		e.stateAccess.Lock()
+		defer e.stateAccess.Unlock()
+		if probe := e.probe.Load(); probe != nil {
+			if e.device.Load() == nil {
+				return net.ErrClosed
+			}
+			// Register the callback without waiting for the native transition.
+			probe.promote()
+		}
+		// A detached Return may still be executing on a native peer worker.
+		e.returnAttached = true
 	}
 	newState := &returnPathState{
 		returnPath: returnPath,

@@ -20,6 +20,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
 	C "github.com/sagernet/sing-box/constant"
@@ -77,23 +78,30 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 }
 
 type Endpoint struct {
+	runtime         *runtimeEndpointState
+	runtimePhysical *runtimeEndpointPhysical
 	endpoint.Adapter
-	ctx               context.Context
-	router            adapter.Router
-	logger            logger.ContextLogger
-	queryOptions      adapter.DNSQueryOptions
-	dnsRouter         adapter.DNSRouter
-	network           adapter.NetworkManager
-	platformInterface adapter.PlatformInterface
-	detour            string
-	binding           systemBinding
-	server            *tsnet.Server
-	stack             *tun.Go
-	returnAccess      sync.Mutex
-	returnPath        tun.Return
-	wgEngine          wgengine.ExportedUserspaceEngine
-	onReconfigHook    wgengine.ReconfigListener
-	sshReconfigHook   wgengine.ReconfigListener
+	ctx                    context.Context
+	router                 adapter.Router
+	logger                 logger.ContextLogger
+	queryOptions           adapter.DNSQueryOptions
+	dnsRouter              adapter.DNSRouter
+	network                adapter.NetworkManager
+	platformInterface      adapter.PlatformInterface
+	detour                 string
+	binding                systemBinding
+	stateStore             *guardedStateStore
+	directory              *directoryOwner
+	directoryStartMu       sync.Mutex
+	preparedDirectoryCheck func() error
+	server                 *tsnet.Server
+	stack                  *tun.Go
+	returnAccess           sync.Mutex
+	returnPath             tun.Return
+	wgEngine               wgengine.ExportedUserspaceEngine
+	onReconfigHook         wgengine.ReconfigListener
+	reconfigAccess         sync.Mutex
+	sshReconfigHook        wgengine.ReconfigListener
 
 	cfg       *wgcfg.Config
 	routerCfg *router.Config
@@ -127,9 +135,25 @@ type Endpoint struct {
 	keyAuth             bool
 	started             atomic.Bool
 	systemDialer        *dialer.DefaultDialer
+	systemExitRoute     *scopedExitRoute
+}
+
+type scopedExitRoute struct {
+	set    func(bool, bool) error
+	closed <-chan struct{}
+	result func() error
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
+	physical, _ := ctx.Value(runtimePhysicalEndpointKey{}).(*runtimeEndpointPhysical)
+	if adapter.IsRuntimePreparation(ctx) && physical == nil {
+		endpoint := &Endpoint{Adapter: endpoint.NewAdapter(C.TypeTailscale, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil), ctx: ctx, router: router, logger: logger, detour: options.Detour, onDemand: options.OnDemand, systemInterface: options.SystemInterface, systemInterfaceName: options.SystemInterfaceName, systemInterfaceMTU: options.SystemInterfaceMTU}
+		if err := endpoint.initializeRuntime(options); err != nil {
+			return nil, err
+		}
+		return endpoint, nil
+	}
+
 	stateDirectory := options.StateDirectory
 	if stateDirectory == "" {
 		stateDirectory = "tailscale"
@@ -147,7 +171,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if hostname == "" {
 		hostname = "sing-box"
 	}
-	stateDirectory = filemanager.BasePath(ctx, os.ExpandEnv(stateDirectory))
+	stateDirectory = expandedDirectoryBasePath(ctx, stateDirectory)
 	stateDirectory, _ = filepath.Abs(stateDirectory)
 	if options.SSHServer != nil && options.SSHServer.Enabled {
 		err := adapter.CheckSecurityFeature(ctx, "Tailscale `ssh_server`")
@@ -163,25 +187,48 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.AdvertiseExitNode && options.ExitNode != "" {
 		return nil, E.New("cannot advertise an exit node and use an exit node at the same time.")
 	}
-	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:          ctx,
-		Options:          options.DialerOptions,
-		RemoteIsDomain:   true,
-		ResolverOnDetour: true,
-		NewDialer:        true,
-	})
-	if err != nil {
-		return nil, err
+	var outboundDialer N.Dialer
+	var dialerQueryOptions adapter.DNSQueryOptions
+	var dnsRouter adapter.DNSRouter
+	var err error
+	if physical != nil {
+		outboundDialer = &runtimeEndpointDialer{physical: physical}
+	} else {
+		outboundDialer, err = dialer.NewWithOptions(dialer.Options{Context: ctx, Options: options.DialerOptions, RemoteIsDomain: true, ResolverOnDetour: true, NewDialer: true})
+		if err != nil {
+			return nil, err
+		}
+		dialerQueryOptions = outboundDialer.(dialer.ResolveDialer).QueryOptions()
+		dnsRouter = service.FromContext[adapter.DNSRouter](ctx)
 	}
-	dialerQueryOptions := outboundDialer.(dialer.ResolveDialer).QueryOptions()
-	dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
 	taildropDirectory := options.TaildropDirectory
 	if taildropDirectory == "" {
 		taildropDirectory = "Taildrop"
 	}
-	taildropDirectory = filemanager.BasePath(ctx, os.ExpandEnv(taildropDirectory))
+	taildropDirectory = expandedDirectoryBasePath(ctx, taildropDirectory)
 	taildropDirectory, _ = filepath.Abs(taildropDirectory)
+	if physical != nil && physical.nativeWriter != nil &&
+		(physical.nativeWriter.State != stateDirectory || physical.nativeWriter.Taildrop != taildropDirectory) {
+		return nil, E.New("Tailscale writer paths changed after original native admission")
+	}
+	// Only the trusted original native owner can supply this whole-config plan.
+	// Filesystem selection is atomic under the directory protocol, before any
+	// SDK store/server/taildrop handle can capture a path.
+	var initialLease *directoryLease
+	binding, err := beginPreparedDirectoryBinding(ctx, tag, stateDirectory, taildropDirectory)
+	if err != nil {
+		return nil, err
+	}
+	bindingSuccess := false
+	if binding != nil {
+		defer func() { binding.finish(bindingSuccess) }()
+		if err := binding.entry.validate(); err != nil {
+			return nil, err
+		}
+		stateDirectory, taildropDirectory = binding.entry.state, binding.entry.taildrop
+	}
 	tailscaleEndpoint := &Endpoint{
+		runtimePhysical:   physical,
 		Adapter:           endpoint.NewAdapter(C.TypeTailscale, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil),
 		ctx:               ctx,
 		router:            router,
@@ -207,6 +254,14 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 			AdvertiseTags: options.AdvertiseTags,
 			Dialer:        &endpointDialer{Dialer: outboundDialer, logger: logger},
 			LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				if physical != nil {
+					b, owned, release, err := physical.bindingContext(ctx, false)
+					if err != nil {
+						return nil, err
+					}
+					defer release()
+					return b.dns.Lookup(owned, host, b.query)
+				}
 				return dnsRouter.Lookup(ctx, host, dialerQueryOptions)
 			},
 			DNS: &dnsConfigurtor{},
@@ -239,7 +294,55 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		keyAuth:                    options.AuthKey != "",
 		onDemand:                   options.OnDemand,
 	}
-	tailscaleEndpoint.server.NetstackHandler = tailscaleEndpoint
+	if binding != nil {
+		tailscaleEndpoint.directory = binding.entry.owner
+		tailscaleEndpoint.preparedDirectoryCheck = binding.entry.validate
+	} else {
+		tailscaleEndpoint.directory = newDirectoryOwner(ctx, tag, stateDirectory)
+	}
+	if physical != nil {
+		physical.observe(tailscaleEndpoint, tailscaleEndpoint.directory, nil)
+		tailscaleEndpoint.server.HTTPClient = &http.Client{Transport: &runtimeHTTPDispatcher{physical: physical}}
+		tailscaleEndpoint.server.AcquireHTTPClient = physical.acquireHTTPClient
+	}
+	if mapping := adapter.TailscaleDirectoryMappingFromContext(ctx); mapping != nil && binding == nil {
+		physicalState, physicalTaildrop, allowed := mapping.Resolve(stateDirectory, taildropDirectory)
+		if !allowed {
+			return nil, E.New("managed directory mapping lost authority")
+		}
+		actual, lease, leaseErr := acquireMappedDirectory(stateDirectory, physicalState)
+		if leaseErr != nil {
+			return nil, leaseErr
+		}
+		initialLease = lease
+		if actual == physicalState {
+			taildropDirectory = physicalTaildrop
+		}
+		stateDirectory = actual
+	}
+	tailscaleEndpoint.server.Dir = stateDirectory
+	tailscaleEndpoint.taildrop.directory = taildropDirectory
+	tailscaleEndpoint.directory.mu.Lock()
+	tailscaleEndpoint.directory.node.StateDirectory = stateDirectory
+	tailscaleEndpoint.directory.mu.Unlock()
+	if initialLease != nil {
+		d := tailscaleEndpoint.directory
+		d.leaseOnce.Do(func() {
+			d.lease, d.admitted = initialLease, true
+			d.node.DirectoryIdentity, d.node.Incarnation, d.node.DirectoryEpoch = initialLease.Identity, initialLease.Incarnation, initialLease.Epoch
+		})
+	}
+	tailscaleEndpoint.server.DirectoryScope = tailscaleEndpoint.directory.scope
+	tailscaleEndpoint.taildrop.directoryReady = tailscaleEndpoint.directory.ready
+	if options.SSHServer != nil && options.SSHServer.Enabled {
+		// Arbitrary shell/SFTP subprocess IO is not a bounded directory
+		// capability. Preserve SSH behavior but never certify this directory.
+		tailscaleEndpoint.directory.node.Failure = "SSH filesystem capability is not retirement-scoped"
+	}
+	if err := tailscaleEndpoint.finishDirectoryConstruction(ctx, tag, stateDirectory, binding); err != nil {
+		return nil, err
+	}
+	bindingSuccess = true
 	return tailscaleEndpoint, nil
 }
 
@@ -251,6 +354,32 @@ func (t *Endpoint) References() ([]string, []string) {
 }
 
 func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if t.runtime != nil {
+		return t.PrepareRuntime(stage, scope)
+	}
+	t.directoryStartMu.Lock()
+	defer t.directoryStartMu.Unlock()
+	// A permanently sealed Store cannot re-enter Start, including before the
+	// directory owner was initialized. Reject it before acquiring any lease.
+	if t.stateStore != nil && t.stateStore.isSealed() {
+		return os.ErrClosed
+	}
+	release, directoryErr := t.directory.scope.Begin()
+	if directoryErr != nil {
+		return directoryErr
+	}
+	defer release()
+	if t.preparedDirectoryCheck != nil {
+		if err := t.preparedDirectoryCheck(); err != nil {
+			return err
+		}
+	}
+	if err := t.directory.acquire(); err != nil {
+		return err
+	}
+	if t.stateStore != nil && t.stateStore.isSealed() {
+		return os.ErrClosed
+	}
 	switch stage {
 	case adapter.StartStateInitialize:
 		t.server.NetstackMemoryPressure = oomkiller.MemoryPressure(t.ctx)
@@ -259,7 +388,11 @@ func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return E.Cause(mkdirErr, "create state directory")
 		}
 		if !version.IsAppleTV() {
-			mkdirErr = filemanager.MkdirAll(t.ctx, t.taildrop.directory, 0o700)
+			if t.directory.managedPaths {
+				mkdirErr = t.prepareTaildropDirectory()
+			} else {
+				mkdirErr = filemanager.MkdirAll(t.ctx, t.taildrop.directory, 0o700)
+			}
 			if mkdirErr != nil {
 				return E.Cause(mkdirErr, "create taildrop directory")
 			}
@@ -282,6 +415,10 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 	t.server.ControlFunc = binding.control
 	t.server.ListenPacketFunc = binding.listenPacket
 	t.server.DefaultRouteFunc = binding.defaultRoute
+	t.server.InterfacesFunc = binding.interfaces
+	if t.runtimePhysical != nil {
+		t.server.PacketListenerHook = t.runtimePhysical.packetListener
+	}
 	if t.systemInterface {
 		mtu := t.systemInterfaceMTU
 		if mtu == 0 {
@@ -311,14 +448,16 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
+		t.systemExitRoute, err = newSystemExitRoute(scope, systemTun)
+		if err != nil {
+			return E.Cause(err, "initialize scoped Tailscale exit routes")
+		}
 		wgTunDevice, err := newTunDeviceAdapter(systemTun, int(mtu), t.logger)
 		if err != nil {
 			return err
 		}
 		systemDialer, err := dialer.NewDefault(t.ctx, option.DialerOptions{
-			AbstractDialerOptions: option.AbstractDialerOptions{
-				BindInterface: tunName,
-			},
+			BindInterface: tunName,
 		})
 		if err != nil {
 			return err
@@ -332,9 +471,15 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 func (t *Endpoint) postStart(scope *adapter.Scope) error {
 	err := t.server.Start()
 	if err != nil {
+		t.directory.scope.Fail(err)
 		return err
 	}
-	scope.Add(t.server.Close)
+	t.directory.mu.Lock()
+	t.directory.serverStarted = true
+	t.directory.mu.Unlock()
+	// This bounded coordinator seals all directory IO and retains the original
+	// shutdown worker after timeout. Construction cleanup also calls it.
+	scope.Add(t.closeDirectory)
 	unwatch := t.binding.watch(t.server.Sys().NetMon.Get())
 	scope.Add(func() error {
 		unwatch()
@@ -347,7 +492,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 		return nil
 	})
 	scope.Add(func() error {
-		t.taildrop.close()
+		t.taildrop.seal()
 		return nil
 	})
 	if !version.IsAppleTV() {
@@ -356,7 +501,13 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 			unregisterTaildropEndpoint(localBackend)
 			return nil
 		})
-		go t.taildrop.start()
+		if t.runtimePhysical != nil {
+			if err := t.runtimePhysical.launch(t.taildrop.start); err != nil {
+				return err
+			}
+		} else {
+			go t.taildrop.start()
+		}
 	}
 	wgEngine := localBackend.ExportEngine().(wgengine.ExportedUserspaceEngine)
 	wgEngine.SetOnReconfigListener(t.onReconfig)
@@ -391,7 +542,13 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 		t.sshReconfigHook = sshServer.OnReconfig
 		t.sshServerInstance = sshServer
 	}
-	go t.watchState(scope.Context())
+	if t.runtimePhysical != nil {
+		if err := t.runtimePhysical.launch(func() { t.watchState(scope.Context()) }); err != nil {
+			return err
+		}
+	} else {
+		go t.watchState(scope.Context())
+	}
 	t.started.Store(true)
 	scope.Add(func() error {
 		t.started.Store(false)
@@ -478,11 +635,9 @@ func (t *Endpoint) watchState(ctx context.Context) {
 
 func (t *Endpoint) editPrefs(sshEnabled bool) error {
 	perfs := &ipn.MaskedPrefs{
-		Prefs: ipn.Prefs{
-			RouteAll:        t.acceptRoutes,
-			AdvertiseRoutes: t.advertiseRoutes,
-			RunSSH:          sshEnabled,
-		},
+		RouteAll:                      t.acceptRoutes,
+		AdvertiseRoutes:               t.advertiseRoutes,
+		RunSSH:                        sshEnabled,
 		RouteAllSet:                   true,
 		ExitNodeIPSet:                 true,
 		AdvertiseRoutesSet:            true,
@@ -512,9 +667,7 @@ func (t *Endpoint) applyExitNode() error {
 		return err
 	}
 	perfs := &ipn.MaskedPrefs{
-		Prefs: ipn.Prefs{
-			ExitNodeAllowLANAccess: t.exitNodeAllowLANAccess,
-		},
+		ExitNodeAllowLANAccess:    t.exitNodeAllowLANAccess,
 		ExitNodeIPSet:             true,
 		ExitNodeAllowLANAccessSet: true,
 	}
@@ -526,7 +679,57 @@ func (t *Endpoint) applyExitNode() error {
 	return err
 }
 
+// SetScopedExitRoute controls only the native routes of this physical endpoint.
+// The graph lease keeps the endpoint alive while publishing or removing them.
+func (t *Endpoint) SetScopedExitRoute(ctx context.Context, enabled, ipv6 bool) error {
+	if t.runtime != nil {
+		child, owned, leave, err := t.runtimeBoundChild(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.SetScopedExitRoute(owned, enabled, ipv6)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.systemExitRoute == nil {
+		if !enabled {
+			return nil
+		}
+		return E.New("scoped Tailscale exit routes require a supported system interface")
+	}
+	return t.systemExitRoute.set(enabled, ipv6)
+}
+
+// ScopedExitRouteRetirement identifies this physical route owner without
+// retaining a graph lease. The result may be read after the channel closes.
+func (t *Endpoint) ScopedExitRouteRetirement(ctx context.Context) (<-chan struct{}, func() error, error) {
+	if t.runtime != nil {
+		child, owned, leave, err := t.runtimeBoundChild(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer leave()
+		return child.ScopedExitRouteRetirement(owned)
+	}
+	owner := t.systemExitRoute
+	if owner == nil {
+		return nil, nil, E.New("scoped Tailscale exit routes require a supported system interface")
+	}
+	return owner.closed, owner.result, nil
+}
+
 func (t *Endpoint) SetTailscaleExitNode(ctx context.Context, stableID string) error {
+	if t.runtime != nil {
+		child, ctx, leave, err := t.runtimeOperation(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.SetTailscaleExitNode(ctx, stableID)
+	}
+
 	if !t.started.Load() {
 		return E.New("Tailscale is not ready yet")
 	}
@@ -534,10 +737,8 @@ func (t *Endpoint) SetTailscaleExitNode(ctx context.Context, stableID string) er
 		return E.New("cannot advertise an exit node and use an exit node at the same time")
 	}
 	perfs := &ipn.MaskedPrefs{
-		Prefs: ipn.Prefs{
-			ExitNodeID:             tailcfg.StableNodeID(stableID),
-			ExitNodeAllowLANAccess: t.exitNodeAllowLANAccess,
-		},
+		ExitNodeID:                tailcfg.StableNodeID(stableID),
+		ExitNodeAllowLANAccess:    t.exitNodeAllowLANAccess,
 		ExitNodeIDSet:             true,
 		ExitNodeIPSet:             true,
 		ExitNodeAllowLANAccessSet: true,
@@ -570,6 +771,15 @@ func (t *Endpoint) SetTailscaleExitNode(ctx context.Context, stableID string) er
 }
 
 func (t *Endpoint) Logout(ctx context.Context) error {
+	if t.runtime != nil {
+		child, ctx, leave, err := t.runtimeOperation(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.Logout(ctx)
+	}
+
 	if !t.started.Load() {
 		return E.New("Tailscale is not ready yet")
 	}
@@ -602,10 +812,20 @@ func (t *Endpoint) Logout(ctx context.Context) error {
 }
 
 func (t *Endpoint) Reauthenticate(ctx context.Context) error {
+	if t.runtime != nil {
+		child, owned, leave, err := t.runtimeOperation(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.Reauthenticate(owned)
+	}
 	if !t.started.Load() {
 		return E.New("Tailscale is not ready yet")
 	}
-	err := t.server.ExportLocalBackend().StartLoginInteractive(ctx)
+	err := t.WithDirectoryAccess(func() error {
+		return t.server.ExportLocalBackend().StartLoginInteractive(ctx)
+	})
 	if err != nil {
 		return E.Cause(err, "start interactive login")
 	}
@@ -617,6 +837,16 @@ func (t *Endpoint) MultiplexEnabled() bool {
 }
 
 func (t *Endpoint) InterfaceUpdated(ctx context.Context) {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return
+		}
+		defer leave()
+		child.InterfaceUpdated(ctx)
+		return
+	}
+
 	if !t.started.Load() {
 		return
 	}
@@ -631,6 +861,26 @@ func (t *Endpoint) OnDemand() bool {
 }
 
 func (t *Endpoint) SetKeepIdleConnections(keep bool) {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return
+		}
+		defer leave()
+		// Reference reconciliation must finish its native effect before observer
+		// Pause permits another logical binding to publish on this physical owner.
+		if keep {
+			child.idleRequested.Store(false)
+			if err = child.resume(child.ctx); err != nil {
+				child.logger.Error(E.Cause(err, "resume"))
+			}
+		} else {
+			child.SetKeepIdleConnections(false)
+		}
+		child.waitRuntimeResumeCompletion()
+		return
+	}
+
 	wasIdleRequested := t.idleRequested.Swap(!keep)
 	if !keep {
 		t.suspendAccess.Lock()
@@ -645,17 +895,35 @@ func (t *Endpoint) SetKeepIdleConnections(keep bool) {
 	t.requestResume()
 }
 
+// Even a canceled resume caller can leave awaitRunning reverting native prefs.
+// Join that actual completion without holding the state or physical owner locks.
+func (t *Endpoint) waitRuntimeResumeCompletion() {
+	t.suspendAccess.Lock()
+	done := t.resumeDone
+	t.suspendAccess.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
 func (t *Endpoint) requestResume() {
 	if !t.suspended.Load() || !t.resumePending.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
+	worker := func() {
 		defer t.resumePending.Store(false)
 		err := t.resume(t.ctx)
 		if err != nil {
 			t.logger.Error(E.Cause(err, "resume"))
 		}
-	}()
+	}
+	if t.runtimePhysical != nil {
+		if err := t.runtimePhysical.launch(worker); err != nil {
+			t.resumePending.Store(false)
+		}
+	} else {
+		go worker()
+	}
 }
 
 func (t *Endpoint) suspendIfRequested() {
@@ -680,7 +948,7 @@ func (t *Endpoint) suspendLocked() {
 	}
 	t.suspendPending.Store(false)
 	_, err := localBackend.EditPrefs(&ipn.MaskedPrefs{
-		Prefs:          ipn.Prefs{WantRunning: false},
+		WantRunning:    false,
 		WantRunningSet: true,
 	})
 	if err != nil {
@@ -707,7 +975,7 @@ func (t *Endpoint) resume(ctx context.Context) error {
 			return E.New("Tailscale is not ready yet")
 		}
 		_, err := localBackend.EditPrefs(&ipn.MaskedPrefs{
-			Prefs:          ipn.Prefs{WantRunning: true},
+			WantRunning:    true,
 			WantRunningSet: true,
 		})
 		if err != nil {
@@ -716,7 +984,16 @@ func (t *Endpoint) resume(ctx context.Context) error {
 		}
 		resumeDone = make(chan struct{})
 		t.resumeDone = resumeDone
-		go t.awaitRunning(localBackend, resumeDone)
+		if t.runtimePhysical != nil {
+			if err := t.runtimePhysical.launch(func() { t.awaitRunning(localBackend, resumeDone) }); err != nil {
+				t.resumeDone = nil
+				close(resumeDone)
+				t.suspendAccess.Unlock()
+				return err
+			}
+		} else {
+			go t.awaitRunning(localBackend, resumeDone)
+		}
 	}
 	t.suspendAccess.Unlock()
 	select {
@@ -752,7 +1029,7 @@ func (t *Endpoint) awaitRunning(localBackend *ipnlocal.LocalBackend, resumeDone 
 		}
 	} else {
 		_, err := localBackend.EditPrefs(&ipn.MaskedPrefs{
-			Prefs:          ipn.Prefs{WantRunning: false},
+			WantRunning:    false,
 			WantRunningSet: true,
 		})
 		if err != nil {
@@ -764,6 +1041,17 @@ func (t *Endpoint) awaitRunning(localBackend *ipnlocal.LocalBackend, resumeDone 
 }
 
 func (t *Endpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if t.runtime != nil {
+		return outbound.DialRuntimeConn(ctx, t.runtime.source, func(ctx context.Context) (net.Conn, error) {
+			child, owned, leave, err := t.runtimeBoundChild(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer leave()
+			return child.DialContext(owned, network, destination)
+		})
+	}
+
 	switch network {
 	case N.NetworkTCP:
 		t.logger.InfoContext(ctx, "outbound connection to ", destination)
@@ -778,7 +1066,7 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 		return nil, resumeErr
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := t.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := t.runtimeLookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, err
 		}
@@ -840,9 +1128,24 @@ func (t *Endpoint) listenPacketWithAddress(ctx context.Context, destination M.So
 }
 
 func (t *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	if t.runtime != nil {
+		var address netip.Addr
+		packet, err := outbound.ListenRuntimePacket(ctx, t.runtime.source, func(ctx context.Context) (net.PacketConn, error) {
+			child, owned, leave, err := t.runtimeBoundChild(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer leave()
+			var packet net.PacketConn
+			packet, address, err = child.ListenPacketWithDestination(owned, destination)
+			return packet, err
+		})
+		return packet, address, err
+	}
+
 	t.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	if destination.IsDomain() {
-		destinationAddresses, err := t.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := t.runtimeLookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
@@ -877,10 +1180,24 @@ func (t *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return packetConn, nil
 }
 
-func (t *Endpoint) NewConnectionEx(_ context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	ctx := log.ContextWithNewID(t.ctx)
+func (t *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	routeRouter := t.router
+	inboundTag := t.Tag()
+	if t.runtimePhysical != nil {
+		b, owned, release, err := t.runtimePhysical.bindingContext(ctx, true)
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
+		defer release()
+		ctx = owned
+		routeRouter = b.router
+		inboundTag = b.logical.Tag()
+	}
+
+	ctx = log.ContextWithNewID(ctx)
 	var metadata adapter.InboundContext
-	metadata.Inbound = t.Tag()
+	metadata.Inbound = inboundTag
 	metadata.InboundType = t.Type()
 	metadata.Source = source
 	destinationAddress := tsaddr.UnmapVia(destination.Addr)
@@ -898,13 +1215,27 @@ func (t *Endpoint) NewConnectionEx(_ context.Context, conn net.Conn, source M.So
 	metadata.Destination = destination
 	t.logger.InfoContext(ctx, "inbound connection from ", source)
 	t.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
-	t.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+	routeRouter.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (t *Endpoint) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	ctx := log.ContextWithNewID(t.ctx)
+func (t *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	routeRouter := t.router
+	inboundTag := t.Tag()
+	if t.runtimePhysical != nil {
+		b, owned, release, err := t.runtimePhysical.bindingContext(ctx, true)
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
+		defer release()
+		ctx = owned
+		routeRouter = b.router
+		inboundTag = b.logical.Tag()
+	}
+
+	ctx = log.ContextWithNewID(ctx)
 	var metadata adapter.InboundContext
-	metadata.Inbound = t.Tag()
+	metadata.Inbound = inboundTag
 	metadata.InboundType = t.Type()
 	metadata.Source = source
 	originDestination := destination
@@ -927,10 +1258,19 @@ func (t *Endpoint) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, s
 	metadata.Destination = destination
 	t.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	t.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
-	t.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+	routeRouter.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return false
+		}
+		defer leave()
+		return child.PreferredDomain(metadata, domain)
+	}
+
 	domains := t.domains.Load()
 	if domains == nil {
 		return false
@@ -947,6 +1287,15 @@ func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain stri
 }
 
 func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return false
+		}
+		defer leave()
+		return child.PreferredAddress(metadata, address)
+	}
+
 	if !t.started.Load() {
 		return false
 	}
@@ -954,11 +1303,16 @@ func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address ne
 	return found && !peer.IsSelf && peer.Route.Bits() > 0
 }
 
-func (t *Endpoint) Server() *tsnet.Server {
-	return t.server
-}
-
 func (t *Endpoint) onReconfig(cfg *wgcfg.Config, routerCfg *router.Config, dnsCfg *tsDNS.Config) {
+	t.reconfigAccess.Lock()
+	defer t.reconfigAccess.Unlock()
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.callbacks.Acquire()
+		if err != nil {
+			return
+		}
+		defer leave()
+	}
 	if cfg == nil || dnsCfg == nil {
 		return
 	}
@@ -971,6 +1325,9 @@ func (t *Endpoint) onReconfig(cfg *wgcfg.Config, routerCfg *router.Config, dnsCf
 	if t.cfg != nil && reflect.DeepEqual(t.cfg, cfg) &&
 		t.routerCfg != nil && reflect.DeepEqual(t.routerCfg, routerCfg) &&
 		t.dnsCfg != nil && reflect.DeepEqual(t.dnsCfg, dnsCfg) {
+		if t.runtimePhysical != nil {
+			t.runtimePhysical.reconfigured(t, cfg, routerCfg, dnsCfg)
+		}
 		return
 	}
 	t.cfg = cfg
@@ -982,6 +1339,9 @@ func (t *Endpoint) onReconfig(cfg *wgcfg.Config, routerCfg *router.Config, dnsCf
 
 	if t.onReconfigHook != nil {
 		t.onReconfigHook(cfg, routerCfg, dnsCfg)
+	}
+	if t.runtimePhysical != nil {
+		t.runtimePhysical.reconfigured(t, cfg, routerCfg, dnsCfg)
 	}
 }
 
@@ -1029,6 +1389,19 @@ func (c *dnsConfigurtor) Close() error {
 type peerDNSQueryHandler Endpoint
 
 func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []byte, sourceAddress netip.AddrPort, allowName func(name string) bool) ([]byte, error) {
+	dnsRouter := t.dnsRouter
+	inboundTag := t.Tag()
+	if t.runtimePhysical != nil {
+		b, owned, leave, err := t.runtimePhysical.bindingContext(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		defer leave()
+		ctx = owned
+		dnsRouter = b.dns
+		inboundTag = b.logical.Tag()
+	}
+
 	var message mDNS.Msg
 	err := message.Unpack(query)
 	if err != nil {
@@ -1040,10 +1413,10 @@ func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []by
 		}
 	}
 	var metadata adapter.InboundContext
-	metadata.Inbound = t.Tag()
+	metadata.Inbound = inboundTag
 	metadata.InboundType = t.Type()
 	metadata.Source = M.SocksaddrFromNetIP(sourceAddress)
-	response, err := t.dnsRouter.Exchange(adapter.WithContext(ctx, &metadata), &message, adapter.DNSQueryOptions{})
+	response, err := dnsRouter.Exchange(adapter.WithContext(ctx, &metadata), &message, adapter.DNSQueryOptions{})
 	if err != nil {
 		if !R.IsRejected(err) && !E.IsClosedOrCanceled(err) {
 			t.logger.ErrorContext(ctx, E.Cause(err, "process peer DNS query"))

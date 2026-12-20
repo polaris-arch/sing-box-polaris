@@ -5,18 +5,17 @@ package naive
 import (
 	"context"
 	"encoding/pem"
+	"errors"
 	"net"
-	"os"
 	"strings"
-	"sync"
 
 	"github.com/sagernet/cronet-go"
 	_ "github.com/sagernet/cronet-go/all"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
@@ -27,12 +26,32 @@ import (
 	"github.com/sagernet/sing/common/uot"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
-
-	mDNS "github.com/miekg/dns"
 )
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.NaiveOutboundOptions](registry, C.TypeNaive, NewOutbound)
+}
+
+const RuntimeClientSharing = true
+
+type runtimeClientKey struct{}
+
+type poolProbeResolver interface{ PoolProbeResolverEligible() bool }
+
+// NewRuntimeClientGroup constructs the shared slot with the physical node's
+// context and scope. The returned binding is used by the members of each graph
+// retaining the node; each registers its server with the slot's registry.
+func NewRuntimeClientGroup(ctx context.Context, logger log.ContextLogger, options option.NaiveOutboundOptions) (func(context.Context) context.Context, error) {
+	if _, bound := adapter.RuntimeResourceSourceFromContext(ctx); !bound {
+		return nil, errors.New("shared Naive client requires a runtime owner")
+	}
+	clients, err := newNaiveClientSlot(ctx, logger, options, new(cronet.NaiveServerRegistry))
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, runtimeClientKey{}, clients)
+	}, nil
 }
 
 var (
@@ -41,17 +60,74 @@ var (
 )
 
 type Outbound struct {
+	runtime *outboundRuntime
 	outbound.Adapter
-	ctx          context.Context
-	logger       logger.ContextLogger
-	client       *cronet.NaiveClient
-	uotClient    *uot.Client
-	streamAccess sync.Mutex
-	streams      int
-	closeIdle    bool
+	ctx       context.Context
+	logger    logger.ContextLogger
+	clients   *naiveClientSlot
+	server    *naiveServer
+	uotClient *uot.Client
 }
 
-func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NaiveOutboundOptions) (adapter.Outbound, error) {
+func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.NaiveOutboundOptions) (adapter.Outbound, error) {
+	clients, _ := ctx.Value(runtimeClientKey{}).(*naiveClientSlot)
+	var server *naiveServer
+	if clients != nil {
+		server = &naiveServer{slot: clients, options: clients.options}
+		server.options.Registry = nil
+		err := setNaiveServerOptions(ctx, options, &server.options)
+		if err != nil {
+			return nil, err
+		}
+		server.NaiveServer, err = clients.options.Registry.Register(server.options)
+		if err != nil {
+			// The name is registered for another address, e.g. by a retiring member.
+			logger.Debug("use a dedicated engine: ", err)
+			clients, server = nil, nil
+		}
+	}
+	var runtime *outboundRuntime
+	var dialer N.Dialer
+	if clients == nil {
+		var err error
+		clients, err = newNaiveClientSlot(ctx, logger, options, nil)
+		if err != nil {
+			return nil, err
+		}
+		runtime, dialer = clients.owner, clients
+	} else {
+		runtime, dialer = newOutboundRuntime(ctx), server
+		runtime.client = server
+		clients.mu.Lock()
+		if clients.servers == nil {
+			clients.servers = make(map[*naiveServer]bool)
+		}
+		clients.servers[server] = true
+		clients.keep = true
+		clients.mu.Unlock()
+		if err := runtime.install(ctx); err != nil {
+			return nil, errors.Join(err, runtime.close())
+		}
+	}
+	networks := []string{N.NetworkTCP}
+	var uotClient *uot.Client
+	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
+	if uotOptions.Enabled {
+		uotClient = &uot.Client{Dialer: dialer, Version: uotOptions.Version}
+		networks = append(networks, N.NetworkUDP)
+	}
+	return &Outbound{
+		runtime:   runtime,
+		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeNaive, tag, networks, options.DialerOptions),
+		ctx:       ctx,
+		logger:    logger,
+		clients:   clients,
+		server:    server,
+		uotClient: uotClient,
+	}, nil
+}
+
+func newNaiveClientSlot(ctx context.Context, logger log.ContextLogger, options option.NaiveOutboundOptions, registry *cronet.NaiveServerRegistry) (result *naiveClientSlot, resultErr error) {
 	if options.TLS == nil || !options.TLS.Enabled {
 		return nil, C.ErrTLSRequired
 	}
@@ -95,14 +171,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, E.New("reality is not supported on naive outbound")
 	}
 
-	serverAddress := options.ServerOptions.Build()
-
-	var serverName string
-	if options.TLS.ServerName != "" {
-		serverName = options.TLS.ServerName
-	} else {
-		serverName = serverAddress.AddrString()
-	}
+	runtime := newOutboundRuntime(ctx)
+	constructed := false
+	defer func() {
+		if !constructed {
+			resultErr = errors.Join(resultErr, runtime.close())
+		}
+	}()
 
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:          ctx,
@@ -126,50 +201,27 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		trustedRootCertificates = string(content)
 	}
 
-	extraHeaders := make(map[string]string)
-	for key, values := range options.ExtraHeaders.Build() {
-		if len(values) > 0 {
-			extraHeaders[key] = values[0]
-		}
-	}
-
 	dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
-	var dnsResolver cronet.DNSResolverFunc
+	var resolverForLogger func(log.ContextLogger) cronet.DNSResolverFunc
+	var probeResolver poolProbeResolver
+	var fixedFlowDNS bool
 	if dnsRouter != nil {
-		dnsResolver = func(dnsContext context.Context, request *mDNS.Msg) *mDNS.Msg {
-			response, err := dnsRouter.Exchange(dnsContext, request, outboundDialer.(dialer.ResolveDialer).QueryOptions())
-			if err != nil {
-				logger.Error("DNS exchange failed: ", err)
-				return dns.FixedResponseStatus(request, mDNS.RcodeServerFailure)
-			}
-			return response
+		queryOptions := outboundDialer.(dialer.ResolveDialer).QueryOptions()
+		// Native queries outside the synthetic proxy address must use a
+		// resolver whose exact dial path can be verified after graph startup.
+		if !queryOptions.UseRules && queryOptions.Policy == "" {
+			probeResolver, _ = queryOptions.Transport.(poolProbeResolver)
+			// The runtime graph gives the captured transport (explicit, default
+			// or single implicit) an owner edge; the DNS router is not one.
+			// A per-outbound resolver on an IP peer stays outside fixed flow DNS.
+			resolver := options.DomainResolver
+			fixedFlowDNS = queryOptions.Transport != nil && (options.ServerIsDomain() || resolver == nil || resolver.Server == "")
+		}
+		resolverForLogger = func(logger log.ContextLogger) cronet.DNSResolverFunc {
+			return newDNSResolver(dnsRouter, queryOptions, logger)
 		}
 	}
 
-	var echEnabled bool
-	var echConfigList []byte
-	var echQueryServerName string
-	if options.TLS.ECH != nil && options.TLS.ECH.Enabled {
-		echEnabled = true
-		echQueryServerName = options.TLS.ECH.QueryServerName
-		var echConfig []byte
-		if len(options.TLS.ECH.Config) > 0 {
-			echConfig = []byte(strings.Join(options.TLS.ECH.Config, "\n"))
-		} else if options.TLS.ECH.ConfigPath != "" {
-			content, err := filemanager.ReadFile(ctx, options.TLS.ECH.ConfigPath)
-			if err != nil {
-				return nil, E.Cause(err, "read ECH config")
-			}
-			echConfig = content
-		}
-		if len(echConfig) > 0 {
-			block, rest := pem.Decode(echConfig)
-			if block == nil || block.Type != "ECH CONFIGS" || len(rest) > 0 {
-				return nil, E.New("invalid ECH configs pem")
-			}
-			echConfigList = block.Bytes
-		}
-	}
 	var quicCongestionControl cronet.QUICCongestionControl
 	switch options.QUICCongestionControl {
 	case "":
@@ -185,69 +237,154 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	default:
 		return nil, E.New("unknown quic congestion control: ", options.QUICCongestionControl)
 	}
-	client, err := cronet.NewNaiveClient(cronet.NaiveClientOptions{
+	clientOptions := cronet.NaiveClientOptions{
 		Context:                  ctx,
 		Logger:                   logger,
-		ServerAddress:            serverAddress,
-		ServerName:               serverName,
-		Username:                 options.Username,
-		Password:                 options.Password,
 		InsecureConcurrency:      options.InsecureConcurrency,
-		ExtraHeaders:             extraHeaders,
 		ReceiveWindow:            options.ReceiveWindow.Value(),
 		TrustedRootCertificates:  trustedRootCertificates,
 		Dialer:                   outboundDialer,
-		DNSResolver:              dnsResolver,
-		ECHEnabled:               echEnabled,
-		ECHConfigList:            echConfigList,
-		ECHQueryServerName:       echQueryServerName,
 		QUIC:                     options.QUIC,
 		QUICCongestionControl:    quicCongestionControl,
 		QUICSessionReceiveWindow: options.QUICSessionReceiveWindow.Value(),
-	})
+		Registry:                 registry,
+	}
+	if err = setNaiveServerOptions(ctx, options, &clientOptions); err != nil {
+		return nil, err
+	}
+	if resolverForLogger != nil {
+		clientOptions.DNSResolver = resolverForLogger(logger)
+	}
+	clients := &naiveClientSlot{
+		owner: runtime, options: clientOptions, resolverForLogger: resolverForLogger,
+		poolProbeResolver: probeResolver, fixedFlowDNS: fixedFlowDNS, keep: true,
+	}
+	runtime.client = clients
+	clients.current, err = clients.newIncarnation()
 	if err != nil {
 		return nil, err
 	}
-	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
-	var networks []string
-	if uotOptions.Enabled {
-		networks = []string{N.NetworkTCP, N.NetworkUDP}
-	} else {
-		networks = []string{N.NetworkTCP}
+	if err = runtime.install(ctx); err != nil {
+		return nil, err
 	}
-	outbound := &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeNaive, tag, networks, options.DialerOptions),
-		ctx:     ctx,
-		logger:  logger,
-		client:  client,
+	clients.current.runtime.begin = runtime.begin
+	constructed = true
+	return clients, nil
+}
+
+// setNaiveServerOptions sets the server identity of clientOptions.
+func setNaiveServerOptions(ctx context.Context, options option.NaiveOutboundOptions, clientOptions *cronet.NaiveClientOptions) error {
+	clientOptions.ServerAddress = options.ServerOptions.Build()
+	clientOptions.ServerName = options.TLS.ServerName
+	if clientOptions.ServerName == "" {
+		clientOptions.ServerName = clientOptions.ServerAddress.AddrString()
 	}
-	if uotOptions.Enabled {
-		outbound.uotClient = &uot.Client{
-			Dialer:  (*naiveDialer)(outbound),
-			Version: uotOptions.Version,
+	clientOptions.Username = options.Username
+	clientOptions.Password = options.Password
+	clientOptions.ExtraHeaders = make(map[string]string)
+	for key, values := range options.ExtraHeaders.Build() {
+		if len(values) > 0 {
+			clientOptions.ExtraHeaders[key] = values[0]
 		}
 	}
-	return outbound, nil
+	if options.TLS.ECH != nil && options.TLS.ECH.Enabled {
+		clientOptions.ECHEnabled = true
+		clientOptions.ECHQueryServerName = options.TLS.ECH.QueryServerName
+		var echConfig []byte
+		if len(options.TLS.ECH.Config) > 0 {
+			echConfig = []byte(strings.Join(options.TLS.ECH.Config, "\n"))
+		} else if options.TLS.ECH.ConfigPath != "" {
+			content, err := filemanager.ReadFile(ctx, options.TLS.ECH.ConfigPath)
+			if err != nil {
+				return E.Cause(err, "read ECH config")
+			}
+			echConfig = content
+		}
+		if len(echConfig) > 0 {
+			block, rest := pem.Decode(echConfig)
+			if block == nil || block.Type != "ECH CONFIGS" || len(rest) > 0 {
+				return E.New("invalid ECH configs pem")
+			}
+			clientOptions.ECHConfigList = block.Bytes
+		}
+	}
+	return nil
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	err := h.client.Start()
+	leave, err := h.runtime.fence.Acquire()
 	if err != nil {
 		return err
 	}
-	scope.Add(h.client.Close)
-	h.logger.Info("NaiveProxy started, version: ", h.client.Engine().Version())
+	err = func() error {
+		defer leave()
+		if h.clients.owner == h.runtime {
+			return h.clients.start()
+		}
+		h.clients.startOnce.Do(func() { h.clients.startErr = h.clients.start() })
+		return h.clients.startErr
+	}()
+	if err != nil {
+		return errors.Join(err, h.runtime.close())
+	}
+	if !h.runtime.registered {
+		scope.Add(h.runtime.close)
+	}
 	return nil
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return outbound.DialRuntimeConn(ctx, h.runtime.source, func(ctx context.Context) (net.Conn, error) { return h.dialContextOwned(ctx, network, destination) })
+}
+
+func (h *Outbound) RuntimeFlowUsesResourceClosure() bool {
+	// Native dial and DNS callbacks use the physical client's registered
+	// fence. Only a fixed, captured DNS transport avoids late rule selection.
+	return h.clients.fixedFlowDNS && len(h.Dependencies()) == 0
+}
+
+// PoolProbeNaiveEligible checks the physical proxy path of a graph-owned Naive
+// outbound. Cronet sends the tunnel target as the remote CONNECT authority.
+func (h *Outbound) PoolProbeNaiveEligible() bool {
+	if h.runtime == nil || h.runtime.source == nil || !h.runtime.registered || h.clients == nil {
+		return false
+	}
+	owner := h.clients.owner
+	if owner == nil || owner.source == nil || !owner.registered {
+		return false
+	}
+	options := &h.clients.options
+	if h.server != nil {
+		options = &h.server.options
+	}
+	if !options.ServerAddress.IsIP() || options.ECHEnabled || h.clients.poolProbeResolver == nil {
+		return false
+	}
+	for header := range options.ExtraHeaders {
+		// Extra headers are applied after Cronet's CONNECT controls.
+		if strings.HasPrefix(header, "-") || strings.HasPrefix(header, ":") || strings.EqualFold(header, "Host") {
+			return false
+		}
+	}
+	resolveDialer, ok := options.Dialer.(interface{ Upstream() any })
+	if !ok {
+		return false
+	}
+	_, direct := resolveDialer.Upstream().(*dialer.DefaultDialer)
+	return direct && h.clients.poolProbeResolver.PoolProbeResolverEligible()
+}
+
+func (h *Outbound) dialContextOwned(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return h.dialStream(ctx, destination)
+		if h.server != nil {
+			return h.server.DialContext(ctx, network, destination)
+		}
+		return h.clients.DialContext(ctx, network, destination)
 	case N.NetworkUDP:
 		if h.uotClient == nil {
 			return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
@@ -260,6 +397,10 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return outbound.ListenRuntimePacket(ctx, h.runtime.source, func(ctx context.Context) (net.PacketConn, error) { return h.listenPacketOwned(ctx, destination) })
+}
+
+func (h *Outbound) listenPacketOwned(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if h.uotClient == nil {
 		return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
 	}
@@ -271,82 +412,55 @@ func (h *Outbound) MultiplexEnabled() bool {
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
-	h.client.CloseAllConnections()
+	leave, err := h.clients.owner.fence.Acquire()
+	if err != nil {
+		return
+	}
+	defer leave()
+	h.clients.closeAllConnections()
 }
 
 func (h *Outbound) SetKeepIdleConnections(keep bool) {
-	h.streamAccess.Lock()
-	h.closeIdle = !keep
-	h.streamAccess.Unlock()
-	if !keep {
-		h.CloseIdleConnections()
+	leave, err := h.clients.owner.fence.Acquire()
+	if err != nil {
+		return
 	}
+	defer leave()
+	h.clients.setKeep(h.server, keep)
+}
+
+func (h *Outbound) RuntimeSharedConnectionOwner() (adapter.RuntimeResourceID, bool) {
+	if h.clients.owner == h.runtime {
+		return adapter.RuntimeResourceID{}, false
+	}
+	return h.clients.owner.source.ID(), true
 }
 
 func (h *Outbound) CloseIdleConnections() {
-	h.streamAccess.Lock()
-	defer h.streamAccess.Unlock()
-	if h.streams == 0 {
-		h.client.CloseAllConnections()
-	}
-}
-
-func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	h.streamAccess.Lock()
-	h.streams++
-	h.streamAccess.Unlock()
-	keepSession := adapter.KeepSessionFromContext(ctx)
-	conn, err := h.client.DialEarly(ctx, destination)
+	leave, err := h.clients.owner.fence.Acquire()
 	if err != nil {
-		h.releaseStream(keepSession)
-		return nil, err
+		return
 	}
-	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
-}
-
-func (h *Outbound) releaseStream(keepSession bool) {
-	h.streamAccess.Lock()
-	defer h.streamAccess.Unlock()
-	h.streams--
-	if h.closeIdle && !keepSession && h.streams == 0 {
-		h.client.CloseAllConnections()
-	}
+	defer leave()
+	h.clients.closeIdle()
 }
 
 func (h *Outbound) Client() *cronet.NaiveClient {
-	return h.client
+	// Native clients expose Engine and unmanaged entry points. Never export one
+	// from a runtime-owned generation. Standalone test access remains compatible.
+	if h.clients == nil || (h.runtime != nil && h.runtime.source != nil) {
+		return nil
+	}
+	return h.clients.rawClient()
 }
 
-type naiveDialer Outbound
+type naiveDialer struct {
+	*cronet.NaiveClient
+}
 
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return (*Outbound)(d).dialStream(ctx, destination)
-}
-
-func (d *naiveDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	return nil, os.ErrInvalid
-}
-
-type streamConn struct {
-	cronet.NaiveConn
-	closeOnce sync.Once
-	onClose   func()
-}
-
-func (c *streamConn) Close() error {
-	err := c.NaiveConn.Close()
-	c.closeOnce.Do(c.onClose)
-	return err
-}
-
-func (c *streamConn) Upstream() any {
-	return c.NaiveConn
-}
-
-func (c *streamConn) ReaderReplaceable() bool {
-	return true
-}
-
-func (c *streamConn) WriterReplaceable() bool {
-	return true
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(urltest.ErrProbeNotRun, err)
+	}
+	return d.NaiveClient.DialEarly(ctx, destination)
 }

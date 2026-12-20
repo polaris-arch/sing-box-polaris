@@ -572,9 +572,7 @@ func TestOpenVPNDockerClientRoutes(t *testing.T) {
 		routesClientOptions.Routes = []netip.Prefix{localRoute}
 		routesInstance := startInstance(routesTest, openVPNClientInstanceOptions(routesClientOptions, routesProxyPort))
 		waitForOpenVPNRemoteReady(routesTest, routesProxyPort, "10.8.0.1", environment.echoPort, 30*time.Second)
-		routesEndpoint, loaded := routesInstance.Endpoint().Get("openvpn-client")
-		require.True(routesTest, loaded)
-		preferredRoutes, supported := routesEndpoint.(adapter.OutboundWithPreferredRoutes)
+		preferredRoutes, supported := requireEndpoint(routesTest, routesInstance, "openvpn-client").(adapter.OutboundWithPreferredRoutes)
 		require.True(routesTest, supported)
 		require.True(routesTest, preferredRoutes.PreferredAddress(nil, netip.MustParseAddr("192.0.2.1")))
 		require.False(routesTest, preferredRoutes.PreferredAddress(nil, netip.MustParseAddr("198.51.100.1")))
@@ -596,9 +594,7 @@ func TestOpenVPNDockerClientRoutes(t *testing.T) {
 		redirectClientOptions.RedirectGatewayFlags = []string{"def1"}
 		redirectInstance := startInstance(redirectTest, openVPNClientInstanceOptions(redirectClientOptions, redirectProxyPort))
 		waitForOpenVPNRemoteReady(redirectTest, redirectProxyPort, "10.8.0.1", environment.echoPort, 30*time.Second)
-		redirectEndpoint, loaded := redirectInstance.Endpoint().Get("openvpn-client")
-		require.True(redirectTest, loaded)
-		preferredRoutes, supported := redirectEndpoint.(adapter.OutboundWithPreferredRoutes)
+		preferredRoutes, supported := requireEndpoint(redirectTest, redirectInstance, "openvpn-client").(adapter.OutboundWithPreferredRoutes)
 		require.True(redirectTest, supported)
 		require.True(redirectTest, preferredRoutes.PreferredAddress(nil, netip.MustParseAddr("192.0.2.1")))
 		require.True(redirectTest, preferredRoutes.PreferredAddress(nil, netip.MustParseAddr("198.51.100.1")))
@@ -710,9 +706,7 @@ func writeOpenVPNDockerStaticChallengeScript(t *testing.T, workspace string) {
 
 func requireOpenVPNEndpoint(t *testing.T, instance *box.Box, tag string) adapter.OpenVPNEndpoint {
 	t.Helper()
-	endpoint, loaded := instance.Endpoint().Get(tag)
-	require.True(t, loaded)
-	openVPNEndpoint, supported := endpoint.(adapter.OpenVPNEndpoint)
+	openVPNEndpoint, supported := requireEndpoint(t, instance, tag).(adapter.OpenVPNEndpoint)
 	require.True(t, supported)
 	return openVPNEndpoint
 }

@@ -16,6 +16,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	boxDNS "github.com/sagernet/sing-box/dns"
 	dnsTransport "github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/dns/transport/lifecycle"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	ovpntransport "github.com/sagernet/sing-box/transport/openvpn"
@@ -34,8 +35,10 @@ func RegisterDNSTransport(registry *boxDNS.TransportRegistry) {
 }
 
 type DNSTransport struct {
+	dnsLifecycle lifecycle.EndpointResolvers
+	resource     adapter.RuntimeResourceSource
+
 	boxDNS.TransportAdapter
-	ctx                    context.Context
 	logger                 logger.ContextLogger
 	endpointTag            string
 	acceptDefaultResolvers bool
@@ -56,18 +59,28 @@ func NewDNSTransport(ctx context.Context, logger log.ContextLogger, tag string, 
 	if options.Endpoint == "" {
 		return nil, E.New("missing endpoint tag")
 	}
-	return &DNSTransport{
+	t := &DNSTransport{
 		TransportAdapter:       boxDNS.NewTransportAdapter(C.DNSTypeOpenVPN, tag, nil),
-		ctx:                    ctx,
 		logger:                 logger,
 		endpointTag:            options.Endpoint,
 		acceptDefaultResolvers: options.AcceptDefaultResolvers,
 		acceptSearchDomain:     options.AcceptSearchDomain,
 		endpointManager:        service.FromContext[adapter.EndpointManager](ctx),
-	}, nil
+	}
+	t.resource, _ = adapter.RuntimeResourceSourceFromContext(ctx)
+	if err := t.dnsLifecycle.Init(ctx, logger, t.snapshotResolvers, t.clearResolverSnapshot); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	done, err := t.dnsLifecycle.ReserveStart(scope)
+	if err != nil {
+		return err
+	}
+	defer done()
+
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
@@ -79,26 +92,15 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if !isOpenVPN {
 		return E.New("endpoint is not an OpenVPN client: ", t.endpointTag)
 	}
-	t.dialer = endpoint
-	scope.Add(func() error {
-		t.updateAccess.Lock()
-		t.access.Lock()
-		resolverScope := t.resolverScope
-		t.closed = true
-		t.routes = nil
-		t.searchDomains = nil
-		t.serverAddresses = nil
-		t.defaultResolvers = nil
-		t.resolverScope = nil
-		t.access.Unlock()
-		t.updateAccess.Unlock()
-		if resolverScope != nil {
-			return resolverScope.Close()
-		}
-		return nil
-	})
-	err := endpoint.installDNSTransport(t)
-	if err != nil {
+	if t.resource != nil && endpoint.RuntimeResourceID() != t.resource.ID() {
+		return E.New("endpoint DNS callback requires the same runtime resource cohort")
+	}
+	if endpoint.RuntimeClient != nil {
+		t.dnsLifecycle.LinkProducer(endpoint.LifetimeContext())
+	}
+	t.dialer = t.dnsLifecycle.SessionDialer(endpoint, t.resource)
+
+	if err := endpoint.installDNSTransport(t); err != nil {
 		return err
 	}
 	scope.Add(func() error {
@@ -116,6 +118,12 @@ func (t *DNSTransport) onReconfiguration(configuration ovpntransport.Configurati
 }
 
 func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration) error {
+	done, ok := t.dnsLifecycle.ReserveProducer()
+	if !ok {
+		return lifecycle.ErrStopped
+	}
+	defer done()
+
 	t.updateAccess.Lock()
 	defer t.updateAccess.Unlock()
 	t.access.RLock()
@@ -127,7 +135,13 @@ func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration
 	routes := make(map[string][]adapter.DNSTransport)
 	searchDomains := normalizeOpenVPNDomains(configuration.SearchDomains)
 	var defaultResolvers []adapter.DNSTransport
-	resolverScope := adapter.NewScope(t.ctx, t.logger)
+	if err := t.dnsLifecycle.WaitReady(); err != nil {
+		return err
+	}
+	resolverScope, scopeErr := t.dnsLifecycle.NewScope()
+	if scopeErr != nil {
+		return scopeErr
+	}
 	servers := slices.Clone(configuration.DNSServers)
 	slices.SortFunc(servers, func(left ovpntransport.DNSServer, right ovpntransport.DNSServer) int {
 		return left.Priority - right.Priority
@@ -140,11 +154,11 @@ func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration
 			return t.failResolverUpdate(resolverScope, E.New("DNSSEC validation is required but is not supported"))
 		}
 		for _, address := range server.Addresses {
-			resolver, err := t.createResolver(server, address)
+			resolver, err := t.createResolver(resolverScope, server, address)
 			if err != nil {
 				return t.failResolverUpdate(resolverScope, err)
 			}
-			err = resolver.Start(adapter.StartStateStart, resolverScope)
+			err = t.dnsLifecycle.StartResolver(resolver, resolverScope)
 			if err != nil {
 				return t.failResolverUpdate(resolverScope, err)
 			}
@@ -167,7 +181,7 @@ func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration
 	} else {
 		for _, address := range configuration.DNS {
 			resolver := dnsTransport.NewUDPRaw(t.logger, t.TransportAdapter, t.dialer, M.SocksaddrFrom(address, 53))
-			err := resolver.Start(adapter.StartStateStart, resolverScope)
+			err := t.dnsLifecycle.StartResolver(resolver, resolverScope)
 			if err != nil {
 				return t.failResolverUpdate(resolverScope, err)
 			}
@@ -203,16 +217,15 @@ func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration
 	t.defaultResolvers = defaultResolvers
 	t.resolverScope = resolverScope
 	t.access.Unlock()
-	var closeErr error
 	if oldResolverScope != nil {
-		closeErr = oldResolverScope.Close()
+		t.dnsLifecycle.Retire(oldResolverScope)
 	}
 	t.logger.Info("updated ", len(routes), " DNS routes, ", len(searchDomains), " search domains and ", len(defaultResolvers), " default resolvers")
-	return closeErr
+	return nil
 }
 
 func (t *DNSTransport) failResolverUpdate(resolverScope *adapter.Scope, updateErr error) error {
-	newCloseErr := resolverScope.Close()
+	t.dnsLifecycle.Retire(resolverScope)
 	t.access.Lock()
 	oldResolverScope := t.resolverScope
 	t.routes = nil
@@ -221,14 +234,13 @@ func (t *DNSTransport) failResolverUpdate(resolverScope *adapter.Scope, updateEr
 	t.defaultResolvers = nil
 	t.resolverScope = nil
 	t.access.Unlock()
-	var oldCloseErr error
 	if oldResolverScope != nil {
-		oldCloseErr = oldResolverScope.Close()
+		t.dnsLifecycle.Retire(oldResolverScope)
 	}
-	return E.Errors(updateErr, newCloseErr, oldCloseErr)
+	return updateErr
 }
 
-func (t *DNSTransport) createResolver(server ovpntransport.DNSServer, address netip.AddrPort) (adapter.DNSTransport, error) {
+func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, server ovpntransport.DNSServer, address netip.AddrPort) (adapter.DNSTransport, error) {
 	transportType := strings.ToLower(server.Transport)
 	if transportType == "" {
 		transportType = "plain"
@@ -252,7 +264,7 @@ func (t *DNSTransport) createResolver(server ovpntransport.DNSServer, address ne
 		if port == 0 {
 			port = 853
 		}
-		tlsConfig, err := boxTLS.NewClient(t.ctx, t.logger, serverName, option.OutboundTLSOptions{
+		tlsConfig, err := boxTLS.NewClient(adapter.ContextWithConstructionScope(t.dnsLifecycle.OperationContext(), resolverScope), t.logger, serverName, option.OutboundTLSOptions{
 			Enabled:    true,
 			ServerName: serverName,
 		})
@@ -264,7 +276,7 @@ func (t *DNSTransport) createResolver(server ovpntransport.DNSServer, address ne
 	if port == 0 {
 		port = 443
 	}
-	tlsConfig, err := boxTLS.NewClient(t.ctx, t.logger, serverName, option.OutboundTLSOptions{
+	tlsConfig, err := boxTLS.NewClient(adapter.ContextWithConstructionScope(t.dnsLifecycle.OperationContext(), resolverScope), t.logger, serverName, option.OutboundTLSOptions{
 		Enabled:    true,
 		ServerName: serverName,
 		ALPN:       []string{"h2", "http/1.1"},
@@ -287,6 +299,11 @@ func (t *DNSTransport) References() ([]string, []string) {
 }
 
 func (t *DNSTransport) Reset() {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return
+	}
+	defer done()
 	t.access.RLock()
 	resolvers := t.collectResolversLocked()
 	t.access.RUnlock()
@@ -300,18 +317,33 @@ func (t *DNSTransport) Raw() bool {
 }
 
 func (t *DNSTransport) ServerAddresses() []netip.Addr {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	t.access.RLock()
 	defer t.access.RUnlock()
-	return t.serverAddresses
+	return append([]netip.Addr(nil), t.serverAddresses...)
 }
 
 func (t *DNSTransport) SearchDomains() []string {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	t.access.RLock()
 	defer t.access.RUnlock()
-	return t.searchDomains
+	return append([]string(nil), t.searchDomains...)
 }
 
 func (t *DNSTransport) PreferredDomain(domain string) bool {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return false
+	}
+	defer done()
 	t.access.RLock()
 	defer t.access.RUnlock()
 	for route := range t.routes {
@@ -327,9 +359,18 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	ctx, callback, release, err := t.dnsLifecycle.BeginExchange(ctx, t.resource, callback)
+	if err != nil {
+		callback(nil, err)
+		return
+	}
+	defer release()
+
 	var searchDomains []string
 	if t.acceptSearchDomain {
-		searchDomains = t.SearchDomains()
+		t.access.RLock()
+		searchDomains = slices.Clone(t.searchDomains)
+		t.access.RUnlock()
 	}
 	dnsTransport.ExchangeWithSearchDomains(ctx, message, searchDomains, t.selectResolvers, callback)
 }
@@ -349,6 +390,39 @@ func (t *DNSTransport) selectResolvers(name string, expanded bool) []adapter.DNS
 		return t.defaultResolvers
 	}
 	return matchedResolvers
+}
+
+func (t *DNSTransport) StopRuntimeProducers() {
+	t.dnsLifecycle.StopRuntimeProducers()
+}
+
+func (t *DNSTransport) StopRuntimeOperations() {
+	t.dnsLifecycle.StopRuntimeOperations()
+}
+
+func (t *DNSTransport) SetKeepIdleConnections(keep bool) {
+	t.dnsLifecycle.SetKeepIdleConnections(keep)
+}
+
+func (t *DNSTransport) CloseIdleConnections() {
+	t.dnsLifecycle.CloseIdleConnections()
+}
+
+func (t *DNSTransport) snapshotResolvers() []adapter.DNSTransport {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.collectResolversLocked()
+}
+
+func (t *DNSTransport) clearResolverSnapshot() {
+	t.access.Lock()
+	t.closed = true
+	t.routes = nil
+	t.searchDomains = nil
+	t.serverAddresses = nil
+	t.defaultResolvers = nil
+	t.resolverScope = nil
+	t.access.Unlock()
 }
 
 func (t *DNSTransport) collectResolversLocked() []adapter.DNSTransport {
@@ -384,6 +458,7 @@ func normalizeOpenVPNDomains(domains []string) []string {
 }
 
 var (
+	_ adapter.IdleConnectionKeeper            = (*DNSTransport)(nil)
 	_ adapter.DNSTransportWithPreferredDomain = (*DNSTransport)(nil)
 	_ adapter.DNSTransportWithConfiguration   = (*DNSTransport)(nil)
 )

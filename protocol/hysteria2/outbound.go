@@ -2,17 +2,18 @@ package hysteria2
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -41,15 +42,25 @@ var (
 )
 
 type Outbound struct {
+	runtime *outboundRuntime
+
 	outbound.Adapter
 	logger logger.ContextLogger
 	client *hysteria2.Client
 }
 
-func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (adapter.Outbound, error) {
+func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (result adapter.Outbound, resultErr error) {
 	if options.TLS == nil || !options.TLS.Enabled {
 		return nil, C.ErrTLSRequired
 	}
+	runtime := newOutboundRuntime(ctx)
+	runtime.allowNativeDescriptor = options.Realm == nil && options.Obfs == nil && len(options.ServerPorts) == 0
+	constructed := false
+	defer func() {
+		if !constructed {
+			resultErr = errors.Join(resultErr, runtime.close())
+		}
+	}()
 	tlsServerAddress, tlsOptions, err := outboundTLSOptions(options)
 	if err != nil {
 		return nil, err
@@ -82,36 +93,45 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return nil, E.New("unknown obfs type: ", options.Obfs.Type)
 		}
 	}
-	realmSTUNServersIsDomain := options.Realm != nil && options.Realm.STUNServersIsDomain()
-	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:          ctx,
-		Options:          options.DialerOptions,
-		RemoteIsDomain:   options.ServerIsDomain() || realmSTUNServersIsDomain,
-		ResolverOnDetour: realmSTUNServersIsDomain,
-		NewDialer:        realmSTUNServersIsDomain,
-	})
+	dialerOptions := dialer.Hysteria2OutboundOptions(ctx, options)
+	realmSTUNServersIsDomain := dialerOptions.ResolverOnDetour
+	outboundDialer, err := dialer.NewWithOptions(dialerOptions)
 	if err != nil {
 		return nil, err
 	}
 	var realmOptions *realm.Options
 	if options.Realm != nil {
 		var queryOptions adapter.DNSQueryOptions
+		var dnsRouter adapter.DNSRouter
+		if realmSTUNServersIsDomain || (options.Realm.PortMapping != nil && options.Realm.PortMapping.Enabled) {
+			dnsRouter = service.FromContext[adapter.DNSRouter](ctx)
+			if dnsRouter == nil {
+				return nil, E.New("Realm hostname discovery requires its captured DNS router")
+			}
+		}
 		if realmSTUNServersIsDomain {
 			queryOptions = outboundDialer.(dialer.ResolveDialer).QueryOptions()
+		} else if options.Realm.PortMapping != nil && options.Realm.PortMapping.Enabled {
+			queryOptions, err = dialer.NewDNSQueryOptions(ctx, options.DomainResolver, true)
+			if err != nil {
+				return nil, err
+			}
 		}
 		var httpClientTransport adapter.HTTPTransport
 		httpClientTransport, err = service.FromContext[adapter.HTTPClientManager](ctx).ResolveTransport(ctx, logger, common.PtrValueOrDefault(options.Realm.HTTPClient))
 		if err != nil {
 			return nil, E.Cause(err, "create realm http client")
 		}
-		dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
 		realmOptions = &realm.Options{
 			ServerURL:   options.Realm.ServerURL,
 			Token:       options.Realm.Token,
 			RealmID:     options.Realm.RealmID,
 			STUNServers: options.Realm.STUNServers,
-			HTTPClient:  &http.Client{Transport: httpClientTransport},
+			HTTPClient:  &http.Client{Transport: &outboundRealmHTTPTransport{owner: runtime, transport: httpClientTransport}},
 			Resolver: func(ctx context.Context, host string, ipv4, ipv6 bool) ([]netip.Addr, error) {
+				if dnsRouter == nil {
+					return nil, E.New("literal-only Realm discovery has no captured hostname resolver")
+				}
 				dnsOptions := queryOptions
 				switch {
 				case ipv4 && !ipv6:
@@ -119,23 +139,31 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 				case !ipv4 && ipv6:
 					dnsOptions.Strategy = C.DomainStrategyIPv6Only
 				}
-				return dnsRouter.Lookup(ctx, host, dnsOptions)
+				return runtime.realmLookup(ctx, func(ctx context.Context) ([]netip.Addr, error) {
+					return dnsRouter.Lookup(ctx, host, dnsOptions)
+				})
 			},
 			Logger:    logger,
 			IPVersion: options.Realm.IPVersion,
 		}
 		if options.Realm.PortMapping != nil && options.Realm.PortMapping.Enabled {
 			realmOptions.PortMapping = &realm.PortMappingOptions{
-				Timeout:  time.Duration(options.Realm.PortMapping.Timeout),
-				Lifetime: time.Duration(options.Realm.PortMapping.Lifetime),
+				HTTPClient: runtime.realmMappingHTTP(httpClientTransport),
+				Resolver:   realmOptions.Resolver,
+				Timeout:    time.Duration(options.Realm.PortMapping.Timeout),
+				Lifetime:   time.Duration(options.Realm.PortMapping.Lifetime),
 			}
 		}
 	}
 	networkList := options.Network.Build()
+	tlsConfig, err = runtime.guardTLS(tlsConfig)
+	if err != nil {
+		return nil, err
+	}
 	client, err := hysteria2.NewClient(hysteria2.ClientOptions{
-		Context:            ctx,
-		Dialer:             outboundDialer,
-		Logger:             logger,
+		Context:            runtime.ctx,
+		Dialer:             runtime.guardDialer(outboundDialer),
+		Logger:             outbound.WrapRuntimeLogger(logger, runtime.fence),
 		BrutalDebug:        options.BrutalDebug,
 		ServerAddress:      options.ServerOptions.Build(),
 		ServerPorts:        options.ServerPorts,
@@ -162,11 +190,21 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		BBRProfile:   options.BBRProfile,
 		ChromeParrot: !options.DisableChromeParrot,
 		RealmOptions: realmOptions,
+		ProbeAdmission: &qtls.ClientProbeAdmission{
+			IsBackground:     urltest.IsBackgroundProbe,
+			Context:          urltest.ContextWithSharedBackgroundProbe,
+			IsForegroundSlot: adapter.IsOutboundForegroundSlot,
+		},
 	})
 	if err != nil {
 		return nil, err
 	}
+	if err = runtime.install(ctx, client); err != nil {
+		return nil, err
+	}
+	constructed = true
 	return &Outbound{
+		runtime: runtime,
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
 		logger:  logger,
 		client:  client,
@@ -193,12 +231,16 @@ func outboundTLSOptions(options option.Hysteria2OutboundOptions) (string, option
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return outbound.DialRuntimeConn(ctx, h.runtime.source, func(ctx context.Context) (net.Conn, error) { return h.dialContextOwned(ctx, network, destination) })
+}
+
+func (h *Outbound) dialContextOwned(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
 		return h.client.DialConn(ctx, destination)
 	case N.NetworkUDP:
-		conn, err := h.ListenPacket(ctx, destination)
+		conn, err := h.listenPacketOwned(ctx, destination)
 		if err != nil {
 			return nil, err
 		}
@@ -209,11 +251,20 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return outbound.ListenRuntimePacket(ctx, h.runtime.source, func(ctx context.Context) (net.PacketConn, error) { return h.listenPacketOwned(ctx, destination) })
+}
+
+func (h *Outbound) listenPacketOwned(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	return h.client.ListenPacket(ctx)
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+	leave, err := h.runtime.fence.Acquire()
+	if err != nil {
+		return
+	}
+	defer leave()
 	h.client.CloseWithError(E.New("network changed"))
 }
 
@@ -222,10 +273,20 @@ func (h *Outbound) MultiplexEnabled() bool {
 }
 
 func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	leave, err := h.runtime.fence.Acquire()
+	if err != nil {
+		return
+	}
+	defer leave()
 	h.client.SetKeepIdleConnections(keep)
 }
 
 func (h *Outbound) CloseIdleConnections() {
+	leave, err := h.runtime.fence.Acquire()
+	if err != nil {
+		return
+	}
+	defer leave()
 	h.client.CloseIdleConnections()
 }
 
@@ -233,8 +294,8 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
-	scope.Add(func() error {
-		return h.client.CloseWithError(os.ErrClosed)
-	})
+	if !h.runtime.registered {
+		scope.Add(h.runtime.close)
+	}
 	return nil
 }

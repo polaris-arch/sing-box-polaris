@@ -2,6 +2,7 @@ package vmess
 
 import (
 	"context"
+	"errors"
 	"net"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -35,16 +36,20 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
-	logger          logger.ContextLogger
-	dialer          N.Dialer
-	client          *vmess.Client
-	serverAddr      M.Socksaddr
-	multiplexDialer *mux.Client
-	tlsConfig       tls.Config
-	tlsDialer       tls.Dialer
-	transport       adapter.V2RayClientTransport
-	packetAddr      bool
-	xudp            bool
+	runtimeSource       adapter.RuntimeResourceSource
+	runtimeContext      context.Context
+	runtimeCleanup      func() error
+	constructionCleanup bool
+	logger              logger.ContextLogger
+	dialer              N.Dialer
+	client              *vmess.Client
+	serverAddr          M.Socksaddr
+	multiplexDialer     *mux.Client
+	tlsConfig           tls.Config
+	tlsDialer           tls.Dialer
+	transport           adapter.V2RayClientTransport
+	packetAddr          bool
+	xudp                bool
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessOutboundOptions) (adapter.Outbound, error) {
@@ -58,6 +63,15 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		dialer:     outboundDialer,
 		serverAddr: options.ServerOptions.Build(),
 	}
+	if err := outbound.initRuntimeCleanup(ctx); err != nil {
+		return nil, err
+	}
+	constructed := false
+	defer func() {
+		if !constructed && !outbound.constructionCleanup {
+			_ = outbound.runtimeCleanup()
+		}
+	}()
 	if options.TLS != nil {
 		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
 			Context:        ctx,
@@ -79,7 +93,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return nil, E.Cause(err, "create client transport: ", options.Transport.Type)
 		}
 	}
-	outbound.multiplexDialer, err = mux.NewClientWithOptions((*vmessDialer)(outbound), logger, common.PtrValueOrDefault(options.Multiplex))
+	outbound.multiplexDialer, err = mux.NewClientWithContext(ctx, (*vmessDialer)(outbound), logger, common.PtrValueOrDefault(options.Multiplex))
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +128,22 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	outbound.client = client
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := adapter.ConstructionScopeErr(ctx); err != nil {
+		return nil, err
+	}
+	if err := outbound.finishRuntimeConstruction(ctx); err != nil {
+		return nil, err
+	}
+	constructed = true
 	return outbound, nil
+}
+
+// PacketConnBoundToDestination reports that plain UDP requests carry one target.
+func (h *Outbound) PacketConnBoundToDestination(M.Socksaddr) bool {
+	return h.multiplexDialer == nil && !h.packetAddr && !h.xudp
 }
 
 func (h *Outbound) MultiplexEnabled() bool {
@@ -126,6 +155,11 @@ func (h *Outbound) MultiplexEnabled() bool {
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+	_, release, err := adapter.AcquireRuntimeOperation(ctx, h.runtimeSource)
+	if err != nil {
+		return
+	}
+	defer release()
 	if h.transport != nil {
 		h.transport.Close()
 	}
@@ -135,6 +169,11 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 }
 
 func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	_, release, err := adapter.AcquireRuntimeOperation(context.Background(), h.runtimeSource)
+	if err != nil {
+		return
+	}
+	defer release()
 	transportKeeper, isTransportKeeper := h.transport.(adapter.IdleConnectionKeeper)
 	if isTransportKeeper {
 		transportKeeper.SetKeepIdleConnections(keep)
@@ -145,6 +184,11 @@ func (h *Outbound) SetKeepIdleConnections(keep bool) {
 }
 
 func (h *Outbound) CloseIdleConnections() {
+	_, release, err := adapter.AcquireRuntimeOperation(context.Background(), h.runtimeSource)
+	if err != nil {
+		return
+	}
+	defer release()
 	transportKeeper, isTransportKeeper := h.transport.(adapter.IdleConnectionKeeper)
 	if isTransportKeeper {
 		transportKeeper.CloseIdleConnections()
@@ -158,16 +202,16 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
-	if h.transport != nil {
-		scope.Add(h.transport.Close)
-	}
-	if h.multiplexDialer != nil {
-		scope.Add(h.multiplexDialer.Close)
-	}
-	return nil
+	return h.registerRuntimeStart(scope)
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return outbound.DialRuntimeConn(ctx, h.runtimeSource, func(ctx context.Context) (net.Conn, error) {
+		return h.dialContext(ctx, network, destination)
+	})
+}
+
+func (h *Outbound) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if h.multiplexDialer == nil {
 		switch N.NetworkName(network) {
 		case N.NetworkTCP:
@@ -188,6 +232,12 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return outbound.ListenRuntimePacket(ctx, h.runtimeSource, func(ctx context.Context) (net.PacketConn, error) {
+		return h.listenPacket(ctx, destination)
+	})
+}
+
+func (h *Outbound) listenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if h.multiplexDialer == nil {
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 		return (*vmessDialer)(h).ListenPacket(ctx, destination)
@@ -199,11 +249,22 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 type vmessDialer Outbound
 
-func (h *vmessDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (h *vmessDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (result net.Conn, resultErr error) {
+	if name := N.NetworkName(network); name != N.NetworkTCP && name != N.NetworkUDP {
+		return nil, E.Extend(N.ErrUnknownNetwork, network)
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	var conn net.Conn
+	defer func() {
+		if resultErr == nil && result != nil && conn != nil {
+			result = outbound.PreserveRuntimeConnClose(result, conn)
+		}
+		if resultErr != nil && conn != nil {
+			resultErr = errors.Join(resultErr, outbound.CloseRuntimeCreation(ctx, h.runtimeSource, conn.Close))
+		}
+	}()
 	var err error
 	if h.transport != nil {
 		conn, err = h.transport.DialContext(ctx)
@@ -213,8 +274,12 @@ func (h *vmessDialer) DialContext(ctx context.Context, network string, destinati
 		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
 	}
 	if err != nil {
-		common.Close(conn)
 		return nil, err
+	}
+	if h.transport == nil {
+		// Capture direct TCP/TLS close at construction, before VMess hides it.
+		// Its fixed fence interrupts the parent before joining protocol methods.
+		conn, _ = outbound.WrapRuntimeOwnedConn(conn)
 	}
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
@@ -226,11 +291,22 @@ func (h *vmessDialer) DialContext(ctx context.Context, network string, destinati
 	}
 }
 
-func (h *vmessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+func (h *vmessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (result net.PacketConn, resultErr error) {
+	if h.packetAddr && destination.IsDomain() {
+		return nil, E.New("packetaddr: domain destination is not supported")
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	var conn net.Conn
+	defer func() {
+		if resultErr == nil && result != nil && conn != nil {
+			result = outbound.PreserveRuntimePacketConnClose(result, conn)
+		}
+		if resultErr != nil && conn != nil {
+			resultErr = errors.Join(resultErr, outbound.CloseRuntimeCreation(ctx, h.runtimeSource, conn.Close))
+		}
+	}()
 	var err error
 	if h.transport != nil {
 		conn, err = h.transport.DialContext(ctx)
@@ -241,6 +317,9 @@ func (h *vmessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if h.transport == nil {
+		conn, _ = outbound.WrapRuntimeOwnedConn(conn)
 	}
 	if h.packetAddr {
 		if destination.IsDomain() {

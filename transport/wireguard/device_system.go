@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/kernelports"
+	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -34,21 +35,25 @@ type systemDevice struct {
 	readSizes    []int
 	events       chan wgTun.Event
 	closeOnce    sync.Once
+	closeDone    chan struct{}
+	closeErr     error
 	inet4Address netip.Addr
 	inet6Address netip.Addr
+	releaseName  func()
 }
 
 func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName("wg")
-	}
+	var releaseName func()
+	options.Name, releaseName = tun.ReserveInterfaceName(options.Name, "wg")
 	inet4Address, inet6Address := deviceAddresses(options.Address)
 	return &systemDevice{
+		closeDone:    make(chan struct{}),
 		options:      options,
 		dialer:       options.CreateDialer(options.Name),
 		events:       make(chan wgTun.Event, 1),
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
+		releaseName:  releaseName,
 	}, nil
 }
 
@@ -89,10 +94,11 @@ func (w *systemDevice) Start() error {
 		Inet6Address: common.Filter(w.options.Address, func(it netip.Prefix) bool {
 			return it.Addr().Is6()
 		}),
-		MTU:            w.options.MTU,
-		GSO:            true,
-		InterfaceScope: true,
-		DNSMode:        tun.DNSModeDisabled,
+		MTU:                 w.options.MTU,
+		GSO:                 true,
+		InterfaceScope:      true,
+		EXP_ExclusiveDevice: w.options.ExclusiveDevice,
+		DNSMode:             tun.DNSModeDisabled,
 		Inet4RouteAddress: common.Filter(w.options.AllowedAddress, func(it netip.Prefix) bool {
 			return it.Addr().Is4()
 		}),
@@ -110,8 +116,17 @@ func (w *systemDevice) Start() error {
 		return err
 	}
 	err = tunInterface.Start()
+	if err == nil && w.options.ExclusiveDevice {
+		// A same-name handoff has a new ifindex. The bound dialer must
+		// observe it before the candidate starts accepting connections.
+		if updateErr := networkManager.UpdateInterfaces(); updateErr != nil {
+			err = E.Cause(updateErr, "refresh WireGuard interface")
+		}
+	}
 	if err != nil {
-		tunInterface.Close()
+		if closeErr := tunInterface.Close(); closeErr != nil {
+			return tls.NewRuntimeCleanupError(E.Errors(err, closeErr))
+		}
 		return err
 	}
 	ports, err := kernelports.New()
@@ -199,18 +214,22 @@ func (w *systemDevice) Events() <-chan wgTun.Event {
 }
 
 func (w *systemDevice) Close() error {
-	var err error
 	w.closeOnce.Do(func() {
+		w.closeErr = E.New("device shutdown did not complete")
+		defer close(w.closeDone)
 		close(w.events)
+		var closeErr error
 		if w.device != nil {
-			err = w.device.Close()
+			closeErr = w.device.Close()
 		}
 		ports := w.ports.Load()
 		if ports != nil {
-			err = E.Errors(err, ports.Close())
+			closeErr = E.Errors(closeErr, ports.Close())
 		}
+		w.closeErr = closeErr
+		w.releaseName()
 	})
-	return err
+	return w.closeErr
 }
 
 func (w *systemDevice) BatchSize() int {
@@ -218,4 +237,15 @@ func (w *systemDevice) BatchSize() int {
 		return w.batchDevice.BatchSize()
 	}
 	return 1
+}
+
+// A plain system device has no embedded TUN flow dispatcher. Its existing
+// synchronous Close result is observable; this does not certify native callbacks.
+func (w *systemDevice) WaitDetached(ctx context.Context) error {
+	select {
+	case <-w.closeDone:
+		return w.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

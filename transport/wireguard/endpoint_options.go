@@ -25,6 +25,7 @@ type EndpointOptions struct {
 
 	InterfaceFinder   control.InterfaceFinder
 	EgressPoolOptions tun.UDPEgressPoolOptions
+	ExclusiveDevice   bool
 	Dialer            N.Dialer
 	CreateDialer      func(interfaceName string) N.Dialer
 	Tag               string
@@ -33,9 +34,10 @@ type EndpointOptions struct {
 	Address           []netip.Prefix
 	PrivateKey        string
 	ListenPort        uint16
-	ResolvePeer       func(domain string) ([]netip.Addr, error)
+	ResolvePeer       func(context.Context, string) ([]netip.Addr, error)
 	Peers             []PeerOptions
 	Workers           int
+	StartSuspended    bool
 }
 
 type PeerOptions struct {

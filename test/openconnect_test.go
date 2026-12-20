@@ -215,9 +215,7 @@ func openConnectInstanceOptions(server string, certificateAuthorityPath string, 
 
 func requireOpenConnectEndpoint(t *testing.T, instance *box.Box) adapter.OpenConnectEndpoint {
 	t.Helper()
-	endpoint, loaded := instance.Endpoint().Get("openconnect-client")
-	require.True(t, loaded)
-	openConnectEndpoint, supported := endpoint.(adapter.OpenConnectEndpoint)
+	openConnectEndpoint, supported := requireEndpoint(t, instance, "openconnect-client").(adapter.OpenConnectEndpoint)
 	require.True(t, supported)
 	return openConnectEndpoint
 }

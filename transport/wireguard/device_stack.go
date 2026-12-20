@@ -18,12 +18,17 @@ import (
 var _ Device = (*stackDevice)(nil)
 
 type stackDevice struct {
-	stack        *tun.Go
+	stack        deviceIPStack
 	router       *peerRouter
+	suspended    bool
 	mtu          uint32
 	events       chan wgTun.Event
 	closed       chan struct{}
 	closeOnce    sync.Once
+	closeDone    chan struct{}
+	closeErr     error
+	stackClose   sync.Once
+	stackErr     error
 	inet4Address netip.Addr
 	inet6Address netip.Addr
 }
@@ -37,8 +42,10 @@ func newStackDevice(options DeviceOptions) (*stackDevice, error) {
 	}
 	inet4Address, inet6Address := deviceAddresses(options.Address)
 	return &stackDevice{
+		closeDone:    make(chan struct{}),
 		stack:        stack,
 		router:       router,
+		suspended:    options.StartSuspended,
 		mtu:          options.MTU,
 		events:       make(chan wgTun.Event, 1),
 		closed:       make(chan struct{}),
@@ -118,7 +125,10 @@ func (w *stackDevice) Start() error {
 	if err != nil {
 		return err
 	}
-	w.events <- wgTun.EventUp
+	// An on-demand stack leaves native WireGuard down until the first reference or flow.
+	if !w.suspended {
+		w.events <- wgTun.EventUp
+	}
 	return nil
 }
 
@@ -156,15 +166,29 @@ func (w *stackDevice) Events() <-chan wgTun.Event {
 }
 
 func (w *stackDevice) Close() error {
-	var err error
 	w.closeOnce.Do(func() {
+		w.closeErr = E.New("device shutdown did not complete")
+		defer close(w.closeDone)
 		close(w.events)
 		close(w.closed)
-		err = E.Errors(w.stack.Close(), w.router.close())
+		w.closeErr = E.Errors(w.closeStack(), w.router.close())
 	})
-	return err
+	return w.closeErr
+}
+
+func (w *stackDevice) closeStack() error {
+	w.stackClose.Do(func() {
+		w.stackErr = E.New("WireGuard stack shutdown did not complete")
+		w.stackErr = w.stack.Close()
+	})
+	return w.stackErr
 }
 
 func (w *stackDevice) BatchSize() int {
 	return 1
+}
+
+// Uses the actual embedded stack, never the UpstreamPort capability chain.
+func (w *stackDevice) WaitDetached(ctx context.Context) error {
+	return waitStackDetached(ctx, w.closeDone, &w.closeErr, w.stack)
 }

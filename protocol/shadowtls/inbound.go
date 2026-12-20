@@ -3,6 +3,7 @@ package shadowtls
 import (
 	"context"
 	"net"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -25,19 +26,37 @@ func RegisterInbound(registry *inbound.Registry) {
 }
 
 type Inbound struct {
+	runtime *inboundRuntime
 	inbound.Adapter
 	router     adapter.Router
 	logger     logger.ContextLogger
 	listener   *listener.Listener
-	service    *shadowtls.Service
+	service    inboundService
 	references []string
 }
+
+type inboundService interface {
+	NewConnection(context.Context, net.Conn, M.Socksaddr, M.Socksaddr, N.CloseHandlerFunc) error
+}
+
+var _ inboundService = (*shadowtls.Service)(nil)
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowTLSInboundOptions) (adapter.Inbound, error) {
 	inbound := &Inbound{
 		Adapter: inbound.NewAdapter(C.TypeShadowTLS, tag),
 		router:  router,
 		logger:  logger,
+	}
+
+	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, func() error { return inbound.closeRuntimeProtocol() })
+	defer finishRuntimeConstruction()
+	if runtimeErr != nil {
+		return nil, runtimeErr
+	}
+	inbound.runtime = runtime
+	if runtime != nil {
+		logger = runtime.wrapLogger(logger)
+		inbound.logger = logger
 	}
 
 	if options.Version == 0 {
@@ -58,7 +77,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 				}
 				handshakeForServerName[entry.Key] = shadowtls.HandshakeConfig{
 					Server: entry.Value.ServerOptions.Build(),
-					Dialer: handshakeDialer,
+					Dialer: runtimeHandshakeFor(inbound.runtime, handshakeDialer),
 				}
 			}
 		}
@@ -82,7 +101,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}),
 		Handshake: shadowtls.HandshakeConfig{
 			Server: options.Handshake.ServerOptions.Build(),
-			Dialer: handshakeDialer,
+			Dialer: runtimeHandshakeFor(inbound.runtime, handshakeDialer),
 		},
 		HandshakeForServerName: handshakeForServerName,
 		StrictMode:             options.StrictMode,
@@ -105,6 +124,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if h.runtime != nil {
+		return h.PrepareRuntime(stage, scope)
+	}
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -117,8 +139,28 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	err := h.service.NewConnection(adapter.WithContext(log.ContextWithNewID(ctx), &metadata), conn, metadata.Source, metadata.Destination, onClose)
-	N.CloseOnHandshakeFailure(conn, onClose, err)
+	if onClose != nil {
+		onClose = N.OnceClose(onClose)
+	}
+	ctx, release, err := h.runtime.enter(ctx)
+	if err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
+	defer release()
+	if h.runtime != nil {
+		carriers := &runtimeHandshakeCarriers{}
+		ctx = context.WithValue(ctx, runtimeHandshakeKey{}, carriers)
+		defer func() {
+			if closeErr := carriers.close(); closeErr != nil {
+				h.logger.ErrorContext(ctx, "handshake carrier cleanup incomplete: ", closeErr)
+			}
+		}()
+	}
+	handoff := new(inboundConnectionHandoff)
+	ctx = context.WithValue(ctx, inboundConnectionHandoffKey{}, handoff)
+	err = h.service.NewConnection(adapter.WithContext(log.ContextWithNewID(ctx), &metadata), conn, metadata.Source, metadata.Destination, onClose)
+	handoff.finish(conn, onClose, err)
 	if err != nil {
 		if E.IsClosedOrCanceled(err) {
 			h.logger.DebugContext(ctx, "connection closed: ", err)
@@ -130,7 +172,31 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 
 type inboundHandler Inbound
 
+type inboundConnectionHandoffKey struct{}
+
+// A successful service return can mean either asynchronous proxy handoff or
+// completed synchronous fallback. Only this connection's handler can transfer
+// terminal responsibility; a nil return alone cannot distinguish the two.
+type inboundConnectionHandoff struct{ transferred atomic.Bool }
+
+func (h *inboundConnectionHandoff) finish(conn net.Conn, onClose N.CloseHandlerFunc, err error) {
+	if err != nil || !h.transferred.Load() {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+	}
+}
+
 func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if handoff, ok := ctx.Value(inboundConnectionHandoffKey{}).(*inboundConnectionHandoff); ok {
+		// Even rejection below is terminal handling by this callback, rather
+		// than an unclaimed synchronous fallback in the outer service.
+		handoff.transferred.Store(true)
+	}
+	ctx, release, err := h.runtime.enter(ctx)
+	if err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
+	defer release()
 	var metadata adapter.InboundContext
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
@@ -149,5 +215,5 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 }
 
 func (h *Inbound) References() ([]string, []string) {
-	return h.references, nil
+	return append([]string(nil), h.references...), nil
 }

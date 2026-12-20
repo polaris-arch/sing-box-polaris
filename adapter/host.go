@@ -13,8 +13,26 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-func JudgeHostFlow(ctx context.Context, networkManager NetworkManager, logger log.ContextLogger, network uint8, source netip.AddrPort, destination netip.AddrPort) tun.FlowVerdict {
-	port := networkManager.HostPort()
+func JudgeHostFlow(ctx context.Context, router Router, networkManager NetworkManager, logger log.ContextLogger, network uint8, source netip.AddrPort, destination netip.AddrPort) tun.FlowVerdict {
+	if runtime, ok := router.(interface {
+		AcquireHostPort(context.Context) (tun.RoutedPort, RuntimeLease, error)
+	}); ok {
+		port, lease, err := runtime.AcquireHostPort(ctx)
+		if err != nil {
+			return tun.FlowVerdict{Action: tun.ActionDrop}
+		}
+		verdict := judgeHostPort(ctx, port, logger, network, source, destination)
+		if verdict.Action == tun.ActionFlow {
+			verdict.Ownership = RuntimeFlowOwnership(lease)
+		} else {
+			lease.Release()
+		}
+		return verdict
+	}
+	return judgeHostPort(ctx, networkManager.HostPort(), logger, network, source, destination)
+}
+
+func judgeHostPort(ctx context.Context, port tun.RoutedPort, logger log.ContextLogger, network uint8, source netip.AddrPort, destination netip.AddrPort) tun.FlowVerdict {
 	if port == nil {
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}

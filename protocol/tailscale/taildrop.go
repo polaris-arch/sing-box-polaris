@@ -126,6 +126,8 @@ func (f *taildropIncomingFile) Write(content []byte) (int, error) {
 }
 
 type taildropManager struct {
+	// Bound before publication; nil is reserved for standalone legacy tests.
+	directoryReady    func() bool
 	ctx               context.Context
 	logger            logger.ContextLogger
 	tag               string
@@ -133,6 +135,14 @@ type taildropManager struct {
 	platformInterface adapter.PlatformInterface
 
 	renameAccess sync.Mutex
+
+	// Admission and ioWG.Add are serialized with sealing by access.
+	ioWG      sync.WaitGroup
+	closeOnce sync.Once
+	drainDone chan struct{}
+	drainErr  error
+	cancelIO  context.CancelFunc
+	openFiles map[*taildropReadCloser]struct{}
 
 	totalReceived atomic.Int64
 	emptySince    atomic.Int64
@@ -148,7 +158,11 @@ type taildropManager struct {
 }
 
 func newTaildropManager(ctx context.Context, logger logger.ContextLogger, tag string, directory string, platformInterface adapter.PlatformInterface) *taildropManager {
+	ctx, cancelIO := context.WithCancel(ctx)
 	manager := &taildropManager{
+		drainDone:         make(chan struct{}),
+		cancelIO:          cancelIO,
+		openFiles:         make(map[*taildropReadCloser]struct{}),
 		ctx:               ctx,
 		logger:            logger,
 		tag:               tag,
@@ -170,17 +184,22 @@ func (m *taildropManager) readDirectory() ([]os.DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	return root.ReadDir(".")
+	defer m.closeFile(root)
+	return m.readDir(root)
 }
 
 func (m *taildropManager) start() {
+	if !m.beginIO() {
+		return
+	}
+	defer m.endIO()
+
 	root, err := filemanager.OpenRoot(m.ctx, m.directory)
 	if err != nil {
 		return
 	}
-	defer root.Close()
-	entries, err := root.ReadDir(".")
+	defer m.closeFile(root)
+	entries, err := m.readDir(root)
 	if err != nil {
 		return
 	}
@@ -211,27 +230,13 @@ func (m *taildropManager) start() {
 	}
 }
 
-func (m *taildropManager) close() {
-	m.access.Lock()
-	m.closed = true
-	for _, timer := range m.deleteTimers {
-		timer.Stop()
-	}
-	clear(m.deleteTimers)
-	watchers := make([]chan struct{}, 0, len(m.inboxWatchers)+len(m.fileWatchers))
-	for signal := range m.inboxWatchers {
-		watchers = append(watchers, signal)
-	}
-	for signal := range m.fileWatchers {
-		watchers = append(watchers, signal)
-	}
-	m.access.Unlock()
-	for _, signal := range watchers {
-		select {
-		case signal <- struct{}{}:
-		default:
-		}
-	}
+// close bounds the caller wait; a deadline is an explicit incomplete drain.
+// It is never proof that the whole directory can be retired.
+func (m *taildropManager) close() error {
+	m.seal()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return m.waitContext(ctx)
 }
 
 func (m *taildropManager) scheduleDelete(name string, delay time.Duration) {
@@ -246,9 +251,22 @@ func (m *taildropManager) scheduleDelete(name string, delay time.Duration) {
 	if _, exists := m.deleteTimers[name]; exists {
 		return
 	}
-	m.deleteTimers[name] = time.AfterFunc(delay, func() {
+	// Count the callback before publishing the timer. Stop and the callback
+	// divide ownership of Done according to Timer.Stop's result.
+	m.ioWG.Add(1)
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		defer m.endIO()
+		m.access.Lock()
+		if m.deleteTimers[name] != timer {
+			m.access.Unlock()
+			return
+		}
+		delete(m.deleteTimers, name)
+		m.access.Unlock()
 		m.deleteExpired(name)
 	})
+	m.deleteTimers[name] = timer
 }
 
 func (m *taildropManager) cancelDelete(name string) {
@@ -256,14 +274,20 @@ func (m *taildropManager) cancelDelete(name string) {
 	defer m.access.Unlock()
 	timer, exists := m.deleteTimers[name]
 	if exists {
-		timer.Stop()
+		if timer.Stop() {
+			m.endIO()
+		}
 		delete(m.deleteTimers, name)
 	}
 }
 
 func (m *taildropManager) deleteExpired(name string) {
+	if !m.beginIO() {
+		return
+	}
+	defer m.endIO()
+
 	m.access.Lock()
-	delete(m.deleteTimers, name)
 	closed := m.closed
 	var active bool
 	if nameAndSender, isPartial := strings.CutSuffix(name, taildropPartialSuffix); isPartial {
@@ -288,7 +312,7 @@ func (m *taildropManager) deleteExpired(name string) {
 		}
 		return
 	}
-	defer root.Close()
+	defer m.closeFile(root)
 	if baseName, isMarker := strings.CutSuffix(name, taildropDeletedSuffix); isMarker {
 		baseErr := root.Remove(baseName)
 		if baseErr != nil && !os.IsNotExist(baseErr) {
@@ -402,6 +426,11 @@ func nextFileName(name string) string {
 }
 
 func (m *taildropManager) putFile(senderID string, senderName string, baseName string, content io.Reader, offset int64, declaredLength int64, interrupt func()) error {
+	if !m.beginIO() {
+		return os.ErrClosed
+	}
+	defer m.endIO()
+
 	err := validateTaildropFileName(baseName)
 	if err != nil {
 		return err
@@ -422,6 +451,10 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 		copied:     offset,
 	}
 	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		return os.ErrClosed
+	}
 	if m.incoming[key] != nil {
 		m.access.Unlock()
 		return errTaildropFileExists
@@ -448,7 +481,7 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 		m.scheduleDelete(partialName, taildropDeleteDelay)
 		return E.Cause(err, "taildrop: open directory")
 	}
-	defer root.Close()
+	defer m.closeFile(root)
 	file, err := root.OpenFile(partialName, os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		m.scheduleDelete(partialName, taildropDeleteDelay)
@@ -482,7 +515,7 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 		}
 	}
 	if err != nil {
-		file.Close()
+		m.closeFile(file)
 		m.scheduleDelete(partialName, taildropDeleteDelay)
 		return err
 	}
@@ -495,7 +528,7 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 		err = E.New("taildrop: copied ", copied, " bytes, expected ", declaredLength)
 	}
 	if err != nil {
-		file.Close()
+		m.closeFile(file)
 		if errors.Is(err, errTaildropCanceled) {
 			removeErr := root.Remove(partialName)
 			if removeErr != nil && !os.IsNotExist(removeErr) {
@@ -506,7 +539,7 @@ func (m *taildropManager) putFile(senderID string, senderName string, baseName s
 		}
 		return err
 	}
-	err = file.Close()
+	err = m.closeFile(file)
 	if err != nil {
 		m.scheduleDelete(partialName, taildropDeleteDelay)
 		return E.Cause(err, "taildrop: close partial file")
@@ -548,7 +581,7 @@ func (m *taildropManager) renamePartial(root *filemanager.Root, partialName stri
 		if statErr != nil {
 			return "", E.Cause(statErr, "taildrop: stat received file")
 		}
-		identical, compareErr := filesIdentical(root, partialName, finalName, partialInfo.Size())
+		identical, compareErr := m.filesIdentical(root, partialName, finalName, partialInfo.Size())
 		if compareErr != nil {
 			return "", E.Cause(compareErr, "taildrop: compare received file")
 		}
@@ -564,7 +597,7 @@ func (m *taildropManager) renamePartial(root *filemanager.Root, partialName stri
 	return "", E.New("taildrop: too many rename attempts for ", baseName)
 }
 
-func filesIdentical(root *filemanager.Root, leftName string, rightName string, leftSize int64) (bool, error) {
+func (m *taildropManager) filesIdentical(root *filemanager.Root, leftName string, rightName string, leftSize int64) (bool, error) {
 	rightInfo, err := root.Stat(rightName)
 	if err != nil {
 		return false, err
@@ -572,24 +605,25 @@ func filesIdentical(root *filemanager.Root, leftName string, rightName string, l
 	if rightInfo.Size() != leftSize {
 		return false, nil
 	}
-	leftSum, err := fileChecksum(root, leftName)
+	leftSum, err := m.fileChecksum(root, leftName)
 	if err != nil {
 		return false, err
 	}
-	rightSum, err := fileChecksum(root, rightName)
+	rightSum, err := m.fileChecksum(root, rightName)
 	if err != nil {
 		return false, err
 	}
 	return leftSum == rightSum, nil
 }
 
-func fileChecksum(root *filemanager.Root, name string) ([sha256.Size]byte, error) {
-	var sum [sha256.Size]byte
+func (m *taildropManager) fileChecksum(root *filemanager.Root, name string) (sum [sha256.Size]byte, resultErr error) {
 	file, err := root.Open(name)
 	if err != nil {
 		return sum, err
 	}
-	defer file.Close()
+	defer func() {
+		resultErr = errors.Join(resultErr, m.closeFile(file))
+	}()
 	hash := sha256.New()
 	_, err = io.Copy(hash, file)
 	if err != nil {
@@ -651,6 +685,11 @@ func (m *taildropManager) cancelReceiving(senderID string, baseName string) {
 }
 
 func (m *taildropManager) inbox() *adapter.TaildropInbox {
+	if !m.beginIO() {
+		return &adapter.TaildropInbox{}
+	}
+	defer m.endIO()
+
 	inbox := &adapter.TaildropInbox{}
 	entries, err := m.readDirectory()
 	if err == nil {
@@ -730,6 +769,11 @@ func (m *taildropManager) inbox() *adapter.TaildropInbox {
 }
 
 func (m *taildropManager) waitingFileCount() int32 {
+	if !m.beginIO() {
+		return 0
+	}
+	defer m.endIO()
+
 	totalReceived := m.totalReceived.Load()
 	if totalReceived == m.emptySince.Load() {
 		return 0
@@ -775,6 +819,11 @@ func (m *taildropManager) unreadFileCount() int32 {
 }
 
 func (m *taildropManager) partialFileNames(senderID string) []string {
+	if !m.beginIO() {
+		return nil
+	}
+	defer m.endIO()
+
 	fileNames := make([]string, 0)
 	entries, err := m.readDirectory()
 	if err != nil {
@@ -790,6 +839,17 @@ func (m *taildropManager) partialFileNames(senderID string) []string {
 }
 
 func (m *taildropManager) openFile(baseName string) (io.ReadCloser, int64, error) {
+	if !m.beginIO() {
+		return nil, 0, os.ErrClosed
+	}
+	// Transfer this lease to the returned reader only on success.
+	transferred := false
+	defer func() {
+		if !transferred {
+			m.endIO()
+		}
+	}()
+
 	err := validateTaildropFileName(baseName)
 	if err != nil {
 		return nil, 0, err
@@ -798,7 +858,7 @@ func (m *taildropManager) openFile(baseName string) (io.ReadCloser, int64, error
 	if err != nil {
 		return nil, 0, err
 	}
-	defer root.Close()
+	defer m.closeFile(root)
 	_, markerErr := root.Stat(baseName + taildropDeletedSuffix)
 	if markerErr == nil {
 		return nil, 0, E.Extend(os.ErrNotExist, baseName)
@@ -809,13 +869,28 @@ func (m *taildropManager) openFile(baseName string) (io.ReadCloser, int64, error
 	}
 	information, err := file.Stat()
 	if err != nil {
-		file.Close()
+		m.closeFile(file)
 		return nil, 0, err
 	}
-	return file, information.Size(), nil
+	reader := &taildropReadCloser{file: file, manager: m}
+	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		m.closeFile(file)
+		return nil, 0, os.ErrClosed
+	}
+	m.openFiles[reader] = struct{}{}
+	transferred = true
+	m.access.Unlock()
+	return reader, information.Size(), nil
 }
 
 func (m *taildropManager) deleteFile(baseName string) error {
+	if !m.beginIO() {
+		return os.ErrClosed
+	}
+	defer m.endIO()
+
 	err := validateTaildropFileName(baseName)
 	if err != nil {
 		return err
@@ -824,7 +899,7 @@ func (m *taildropManager) deleteFile(baseName string) error {
 	if err != nil {
 		return E.Cause(err, "taildrop: delete received file")
 	}
-	defer root.Close()
+	defer m.closeFile(root)
 	var (
 		removeBackoff *backoff.Backoff
 		startedAt     = time.Now()
@@ -853,7 +928,9 @@ func (m *taildropManager) deleteFile(baseName string) error {
 		if markerErr != nil {
 			return E.Cause(err, "taildrop: delete received file")
 		}
-		marker.Close()
+		if closeErr := m.closeFile(marker); closeErr != nil {
+			return closeErr
+		}
 		m.scheduleDelete(baseName+taildropDeletedSuffix, taildropDeleteDelay)
 		break
 	}
@@ -872,6 +949,12 @@ type taildropBlockChecksum struct {
 }
 
 func (m *taildropManager) handlePeerRequest(handler ipnlocal.PeerAPIHandler, w http.ResponseWriter, r *http.Request) {
+	if !m.beginIO() {
+		http.Error(w, "taildrop closed", http.StatusServiceUnavailable)
+		return
+	}
+	defer m.endIO()
+
 	if handler.Peer().UnsignedPeerAPIOnly() ||
 		!(handler.IsSelfUntagged() || handler.PeerCaps().HasCapability(peercap.FileSharingSend)) {
 		http.Error(w, "Taildrop access denied", http.StatusForbidden)
@@ -970,6 +1053,12 @@ func (m *taildropManager) handlePeerRequest(handler ipnlocal.PeerAPIHandler, w h
 }
 
 func (m *taildropManager) writePartialChecksums(w http.ResponseWriter, senderID string, baseName string) {
+	if !m.beginIO() {
+		http.Error(w, "taildrop closed", http.StatusServiceUnavailable)
+		return
+	}
+	defer m.endIO()
+
 	if validateTaildropFileName(baseName) != nil {
 		http.Error(w, errTaildropInvalidFileName.Error(), http.StatusBadRequest)
 		return
@@ -978,7 +1067,7 @@ func (m *taildropManager) writePartialChecksums(w http.ResponseWriter, senderID 
 	root, err := filemanager.OpenRoot(m.ctx, m.directory)
 	if err == nil {
 		file, err = root.Open(baseName + "." + senderID + taildropPartialSuffix)
-		root.Close()
+		defer m.closeFile(root)
 	}
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -987,7 +1076,7 @@ func (m *taildropManager) writePartialChecksums(w http.ResponseWriter, senderID 
 		http.Error(w, "taildrop: open partial file", http.StatusInternalServerError)
 		return
 	}
-	defer file.Close()
+	defer m.closeFile(file)
 	encoder := json.NewEncoder(w)
 	block := make([]byte, taildropBlockSize)
 	for {
@@ -1015,6 +1104,15 @@ func (m *taildropManager) writePartialChecksums(w http.ResponseWriter, senderID 
 }
 
 func (t *Endpoint) SubscribeTaildropInbox(ctx context.Context, fn func(*adapter.TaildropInbox)) error {
+	if t.runtime != nil {
+		child, ctx, leave, err := t.runtimeOperation(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.SubscribeTaildropInbox(ctx, fn)
+	}
+
 	manager := t.taildrop
 	signal := make(chan struct{}, 1)
 	err := manager.watch(manager.inboxWatchers, signal)
@@ -1023,6 +1121,9 @@ func (t *Endpoint) SubscribeTaildropInbox(ctx context.Context, fn func(*adapter.
 	}
 	defer manager.unwatch(manager.inboxWatchers, signal)
 	for {
+		if manager.isClosed() {
+			return os.ErrClosed
+		}
 		fn(manager.inbox())
 		select {
 		case <-ctx.Done():
@@ -1036,19 +1137,65 @@ func (t *Endpoint) SubscribeTaildropInbox(ctx context.Context, fn func(*adapter.
 }
 
 func (t *Endpoint) MarkTaildropInboxRead() error {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.MarkTaildropInboxRead()
+	}
+
+	if !t.taildrop.beginIO() {
+		return os.ErrClosed
+	}
+	defer t.taildrop.endIO()
+
 	t.taildrop.markInboxRead()
 	return nil
 }
 
 func (t *Endpoint) OpenTaildropFile(fileName string) (io.ReadCloser, int64, error) {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer leave()
+		return child.OpenTaildropFile(fileName)
+	}
+
 	return t.taildrop.openFile(fileName)
 }
 
 func (t *Endpoint) DeleteTaildropFile(fileName string) error {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.DeleteTaildropFile(fileName)
+	}
+
 	return t.taildrop.deleteFile(fileName)
 }
 
 func (t *Endpoint) CancelTaildropReceiving(senderID string, fileName string) error {
+	if t.runtime != nil {
+		child, leave, err := t.runtimeChild(true)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		return child.CancelTaildropReceiving(senderID, fileName)
+	}
+
+	if !t.taildrop.beginIO() {
+		return os.ErrClosed
+	}
+	defer t.taildrop.endIO()
+
 	err := validateTaildropFileName(fileName)
 	if err != nil {
 		return err

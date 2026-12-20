@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
@@ -71,6 +72,21 @@ func startInstance(t *testing.T, options option.Options) *box.Box {
 		cancel()
 	})
 	return instance
+}
+
+// The runtime graph owns the endpoints of an instance that starts in it.
+func requireEndpoint(t *testing.T, instance *box.Box, tag string) adapter.Endpoint {
+	t.Helper()
+	manager := instance.Endpoint()
+	lease, _, connected, err := instance.AcquireRuntimeAPI()
+	require.NoError(t, err)
+	if connected {
+		t.Cleanup(lease.Release)
+		manager = lease.View().EndpointManager()
+	}
+	endpoint, loaded := manager.Get(tag)
+	require.True(t, loaded)
+	return endpoint
 }
 
 func testSuit(t *testing.T, clientPort uint16, testPort uint16) {

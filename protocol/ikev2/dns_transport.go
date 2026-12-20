@@ -10,18 +10,21 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/dns/transport/lifecycle"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-ikev2"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
 	mDNS "github.com/miekg/dns"
 )
 
 var (
+	_ adapter.IdleConnectionKeeper            = (*DNSTransport)(nil)
 	_ adapter.DNSTransportWithPreferredDomain = (*DNSTransport)(nil)
 	_ adapter.DNSTransportWithConfiguration   = (*DNSTransport)(nil)
 )
@@ -31,14 +34,16 @@ func RegisterDNSTransport(registry *dns.TransportRegistry) {
 }
 
 type DNSTransport struct {
+	dnsLifecycle lifecycle.EndpointResolvers
+	resource     adapter.RuntimeResourceSource
+
 	dns.TransportAdapter
-	ctx                    context.Context
 	logger                 logger.ContextLogger
 	endpointTag            string
 	acceptDefaultResolvers bool
 	acceptSearchDomain     bool
 	endpointManager        adapter.EndpointManager
-	endpoint               *ClientEndpoint
+	dialer                 N.Dialer
 	updateAccess           sync.Mutex
 	access                 sync.RWMutex
 	closed                 bool
@@ -53,18 +58,28 @@ func NewDNSTransport(ctx context.Context, logger log.ContextLogger, tag string, 
 	if options.Endpoint == "" {
 		return nil, E.New("missing endpoint tag")
 	}
-	return &DNSTransport{
+	t := &DNSTransport{
 		TransportAdapter:       dns.NewTransportAdapter(C.DNSTypeIKEv2, tag, nil),
-		ctx:                    ctx,
 		logger:                 logger,
 		endpointTag:            options.Endpoint,
 		acceptDefaultResolvers: options.AcceptDefaultResolvers,
 		acceptSearchDomain:     options.AcceptSearchDomain,
 		endpointManager:        service.FromContext[adapter.EndpointManager](ctx),
-	}, nil
+	}
+	t.resource, _ = adapter.RuntimeResourceSourceFromContext(ctx)
+	err := t.dnsLifecycle.Init(ctx, logger, t.snapshotResolvers, t.clearResolverSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	done, err := t.dnsLifecycle.ReserveStart(scope)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
@@ -76,25 +91,14 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if !isClientEndpoint {
 		return E.New("endpoint is not an IKEv2 client: ", t.endpointTag)
 	}
-	t.endpoint = clientEndpoint
-	scope.Add(func() error {
-		t.updateAccess.Lock()
-		t.access.Lock()
-		resolverScope := t.resolverScope
-		t.closed = true
-		t.resolvers = nil
-		t.defaultResolvers = nil
-		t.resolverScope = nil
-		t.serverAddresses = nil
-		t.domains = nil
-		t.access.Unlock()
-		t.updateAccess.Unlock()
-		if resolverScope != nil {
-			return resolverScope.Close()
-		}
-		return nil
-	})
-	err := clientEndpoint.installDNSTransport(t)
+	if t.resource != nil && clientEndpoint.RuntimeResourceID() != t.resource.ID() {
+		return E.New("endpoint DNS callback requires the same runtime resource cohort")
+	}
+	if clientEndpoint.RuntimeClient != nil {
+		t.dnsLifecycle.LinkProducer(clientEndpoint.LifetimeContext())
+	}
+	t.dialer = t.dnsLifecycle.SessionDialer(clientEndpoint, t.resource)
+	err = clientEndpoint.installDNSTransport(t)
 	if err != nil {
 		return err
 	}
@@ -106,6 +110,11 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 }
 
 func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfiguration) {
+	done, ok := t.dnsLifecycle.ReserveProducer()
+	if !ok {
+		return
+	}
+	defer done()
 	t.updateAccess.Lock()
 	defer t.updateAccess.Unlock()
 	t.access.RLock()
@@ -114,18 +123,26 @@ func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfigurati
 	if closed {
 		return
 	}
-	resolverScope := adapter.NewScope(t.ctx, t.logger)
+	err := t.dnsLifecycle.WaitReady()
+	if err != nil {
+		return
+	}
+	resolverScope, err := t.dnsLifecycle.NewScope()
+	if err != nil {
+		return
+	}
 	resolvers := make([]adapter.DNSTransport, 0, len(configuration.DNS))
 	for _, serverAddress := range configuration.DNS {
 		resolver := transport.NewUDPRaw(
 			t.logger,
 			dns.NewTransportAdapter(C.DNSTypeUDP, t.Tag()+"/"+serverAddress.String(), nil),
-			t.endpoint,
+			t.dialer,
 			M.SocksaddrFrom(serverAddress, 53),
 		)
-		err := resolver.Start(adapter.StartStateStart, resolverScope)
+		err = t.dnsLifecycle.StartResolver(resolver, resolverScope)
 		if err != nil {
-			t.logger.Error(E.Cause(E.Errors(err, resolverScope.Close()), "start DNS resolver"))
+			t.dnsLifecycle.Retire(resolverScope)
+			t.logger.Error(E.Cause(err, "start DNS resolver"))
 			return
 		}
 		resolvers = append(resolvers, resolver)
@@ -144,7 +161,7 @@ func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfigurati
 	t.domains = domains
 	t.access.Unlock()
 	if oldResolverScope != nil {
-		oldResolverScope.Close()
+		t.dnsLifecycle.Retire(oldResolverScope)
 	}
 	t.logger.Info("updated ", len(resolvers), " DNS servers and ", len(domains), " DNS domains")
 }
@@ -154,6 +171,11 @@ func (t *DNSTransport) References() ([]string, []string) {
 }
 
 func (t *DNSTransport) Reset() {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return
+	}
+	defer done()
 	t.access.RLock()
 	resolvers := t.resolvers
 	t.access.RUnlock()
@@ -163,18 +185,33 @@ func (t *DNSTransport) Reset() {
 }
 
 func (t *DNSTransport) ServerAddresses() []netip.Addr {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	t.access.RLock()
 	defer t.access.RUnlock()
 	return t.serverAddresses
 }
 
 func (t *DNSTransport) SearchDomains() []string {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	t.access.RLock()
 	defer t.access.RUnlock()
 	return t.domains
 }
 
 func (t *DNSTransport) PreferredDomain(domain string) bool {
+	_, done, err := t.dnsLifecycle.Operation(context.Background(), t.resource)
+	if err != nil {
+		return false
+	}
+	defer done()
 	canonicalDomain := mDNS.CanonicalName(domain)
 	t.access.RLock()
 	defer t.access.RUnlock()
@@ -188,9 +225,17 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	ctx, callback, release, err := t.dnsLifecycle.BeginExchange(ctx, t.resource, callback)
+	if err != nil {
+		callback(nil, err)
+		return
+	}
+	defer release()
 	var searchDomains []string
 	if t.acceptSearchDomain {
-		searchDomains = t.SearchDomains()
+		t.access.RLock()
+		searchDomains = t.domains
+		t.access.RUnlock()
 	}
 	transport.ExchangeWithSearchDomains(ctx, message, searchDomains, t.selectResolvers, callback)
 }
@@ -207,4 +252,31 @@ func (t *DNSTransport) selectResolvers(name string, expanded bool) []adapter.DNS
 		return t.defaultResolvers
 	}
 	return nil
+}
+
+func (t *DNSTransport) StopRuntimeProducers() { t.dnsLifecycle.StopRuntimeProducers() }
+
+func (t *DNSTransport) StopRuntimeOperations() { t.dnsLifecycle.StopRuntimeOperations() }
+
+func (t *DNSTransport) SetKeepIdleConnections(keep bool) {
+	t.dnsLifecycle.SetKeepIdleConnections(keep)
+}
+
+func (t *DNSTransport) CloseIdleConnections() { t.dnsLifecycle.CloseIdleConnections() }
+
+func (t *DNSTransport) snapshotResolvers() []adapter.DNSTransport {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.resolvers
+}
+
+func (t *DNSTransport) clearResolverSnapshot() {
+	t.access.Lock()
+	t.closed = true
+	t.resolvers = nil
+	t.defaultResolvers = nil
+	t.resolverScope = nil
+	t.serverAddresses = nil
+	t.domains = nil
+	t.access.Unlock()
 }

@@ -22,13 +22,22 @@ import (
 )
 
 type systemBinding struct {
+	interfaces      func() ([]netmon.Interface, error)
 	interfaceFinder control.InterfaceFinder
 	control         func(network, address string, conn syscall.RawConn) error
 	listenPacket    func(ctx context.Context, network, address string) (nettype.PacketConn, error)
 	defaultRoute    func() (netmon.DefaultRouteDetails, error)
+	packetListener  func(context.Context, string, string, netmon.PacketListenerFunc) (nettype.PacketConn, error)
 }
 
-func newSystemBinding(ctx context.Context, logger logger.ContextLogger) (systemBinding, error) {
+func newSystemBinding(ctx context.Context, logger logger.ContextLogger) (result systemBinding, resultErr error) {
+	defer func() {
+		if resultErr == nil {
+			if physical, ok := ctx.Value(runtimePhysicalEndpointKey{}).(*runtimeEndpointPhysical); ok {
+				result = physical.wrapSystemBinding(result)
+			}
+		}
+	}()
 	network := service.FromContext[adapter.NetworkManager](ctx)
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
 	var binding systemBinding
@@ -40,14 +49,14 @@ func newSystemBinding(ctx context.Context, logger logger.ContextLogger) (systemB
 	}
 	if interfaceMonitor := network.InterfaceMonitor(); interfaceMonitor != nil {
 		interfaceFinder := network.InterfaceFinder()
-		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		binding.interfaces = func() ([]netmon.Interface, error) {
 			return common.Map(interfaceFinder.Interfaces(), func(it control.Interface) netmon.Interface {
 				return netmon.Interface{
 					Interface: &net.Interface{
 						Index:        it.Index,
 						MTU:          it.MTU,
 						Name:         it.Name,
-						HardwareAddr: it.HardwareAddr,
+						HardwareAddr: append(net.HardwareAddr(nil), it.HardwareAddr...),
 						Flags:        it.Flags,
 					},
 					AltAddrs: common.Map(it.Addresses, func(it netip.Prefix) net.Addr {
@@ -58,7 +67,7 @@ func newSystemBinding(ctx context.Context, logger logger.ContextLogger) (systemB
 					}),
 				}
 			}), nil
-		})
+		}
 		binding.interfaceFinder = interfaceFinder
 		binding.defaultRoute = func() (netmon.DefaultRouteDetails, error) {
 			defaultInterface := interfaceMonitor.DefaultInterface()
@@ -125,7 +134,7 @@ func newSystemBinding(ctx context.Context, logger logger.ContextLogger) (systemB
 }
 
 func (b systemBinding) hooks(dialer N.Dialer) netmon.Hooks {
-	return netmon.Hooks{Dialer: dialer, Control: b.control, ListenPacket: b.listenPacket, DefaultRoute: b.defaultRoute}
+	return netmon.Hooks{Interfaces: b.interfaces, Dialer: dialer, Control: b.control, ListenPacket: b.listenPacket, DefaultRoute: b.defaultRoute, PacketListener: b.packetListener}
 }
 
 func (b systemBinding) watch(netMon *netmon.Monitor) (unwatch func()) {

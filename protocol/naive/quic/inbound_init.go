@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -22,6 +23,16 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/ntp"
 )
+
+func newQUICConfig() *quic.Config {
+	return &quic.Config{
+		MaxIncomingStreams: 1 << 60,
+		// Keep idle HTTP/3 connections open past quic-go's 30 seconds idle timeout.
+		KeepAlivePeriod:    10 * time.Second,
+		Allow0RTT:          true,
+		DisablePathManager: true,
+	}
+}
 
 func init() {
 	naive.ConfigureHTTP3ListenerFunc = func(ctx context.Context, logger logger.Logger, listener *listener.Listener, handler http.Handler, tlsConfig tls.ServerConfig, options option.NaiveInboundOptions) (io.Closer, error) {
@@ -68,11 +79,7 @@ func init() {
 			return nil, E.New("unknown quic congestion control: ", options.QUICCongestionControl)
 		}
 
-		quicListener, err := qtls.ListenEarly(udpConn, tlsConfig, &quic.Config{
-			MaxIncomingStreams: 1 << 60,
-			Allow0RTT:          true,
-			DisablePathManager: true,
-		}, qtls.ListenOptions{})
+		quicListener, err := qtls.ListenEarly(udpConn, tlsConfig, newQUICConfig(), qtls.ListenOptions{})
 		if err != nil {
 			udpConn.Close()
 			return nil, err
@@ -86,15 +93,28 @@ func init() {
 			},
 		}
 
+		done := make(chan struct{})
+		var closeErr error
 		go func() {
+			defer close(done)
 			sErr := h3Server.ServeListener(quicListener)
+			// No new connection handlers can enter after ServeListener returns.
+			closeErr = h3Server.Close()
 			udpConn.Close()
-			if sErr != nil && !E.IsClosedOrCanceled(sErr) {
+			if sErr != nil && !errors.Is(sErr, http.ErrServerClosed) && !E.IsClosedOrCanceled(sErr) {
 				logger.Error("http3 server closed: ", sErr)
 			}
 		}()
 
-		return quicListener, nil
+		return http3CloseFunc(func() error {
+			listenerErr := quicListener.Close()
+			<-done
+			return errors.Join(listenerErr, closeErr)
+		}), nil
 	}
 	naive.WrapError = qtls.WrapError
 }
+
+type http3CloseFunc func() error
+
+func (close http3CloseFunc) Close() error { return close() }

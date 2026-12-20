@@ -228,11 +228,84 @@ func TestIKEv2Status(t *testing.T) {
 	require.Equal(t, "127.0.0.1", status.TunnelInfo.Server)
 	require.Equal(t, string(ikev2.TransportUDPEncapsulation), status.TunnelInfo.Transport)
 	require.Equal(t, clientOptions.NATTraversalPort, status.TunnelInfo.RemoteAddress.Port())
+	require.Equal(t, netip.MustParseAddr("127.0.0.1"), status.TunnelInfo.LocalAddress.Addr())
+	require.NotZero(t, status.TunnelInfo.LocalAddress.Port())
 	require.Len(t, status.TunnelInfo.IPv4, 1)
 	require.True(t, ikev2ServerPrefix[0].Contains(status.TunnelInfo.IPv4[0].Addr()))
 	require.Equal(t, serverOptions.DNS, badoption.Listable[netip.Addr](status.TunnelInfo.DNS))
 	require.NotZero(t, status.TunnelInfo.MTU)
 	require.False(t, status.TunnelInfo.ConnectedSince.IsZero())
+}
+
+func TestIKEv2Detour(t *testing.T) {
+	_, certificatePath, keyPath := createSelfSignedCertificate(t, "example.org")
+	for _, testCase := range []struct {
+		name     string
+		inbound  option.Inbound
+		outbound option.Outbound
+	}{
+		{
+			name: "shadowsocks",
+			inbound: option.Inbound{Type: C.TypeShadowsocks, Options: &option.ShadowsocksInboundOptions{
+				Method:   "aes-128-gcm",
+				Password: "password",
+			}},
+			outbound: option.Outbound{Type: C.TypeShadowsocks, Options: &option.ShadowsocksOutboundOptions{
+				Method:   "aes-128-gcm",
+				Password: "password",
+			}},
+		},
+		{
+			name: "trojan",
+			inbound: option.Inbound{Type: C.TypeTrojan, Options: &option.TrojanInboundOptions{
+				Users: []option.TrojanUser{{Name: "sekai", Password: "password"}},
+				InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{TLS: &option.InboundTLSOptions{
+					Enabled:         true,
+					ServerName:      "example.org",
+					CertificatePath: certificatePath,
+					KeyPath:         keyPath,
+				}},
+			}},
+			outbound: option.Outbound{Type: C.TypeTrojan, Options: &option.TrojanOutboundOptions{
+				Password: "password",
+				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{
+					Enabled:         true,
+					ServerName:      "example.org",
+					CertificatePath: certificatePath,
+				}},
+			}},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			proxyAddress := option.ListenOptions{
+				Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+				ListenPort: reserveOpenVPNTCPPort(t),
+			}
+			testCase.inbound.Options.(option.ListenOptionsWrapper).ReplaceListenOptions(proxyAddress)
+			testCase.outbound.Options.(option.ServerOptionsWrapper).ReplaceServerOptions(option.ServerOptions{
+				Server:     "127.0.0.1",
+				ServerPort: proxyAddress.ListenPort,
+			})
+			testCase.outbound.Tag = "proxy"
+			startInstance(t, option.Options{Inbounds: []option.Inbound{testCase.inbound}})
+			serverOptions := option.IKEv2ServerEndpointOptions{
+				LocalID:      ikev2ServerID,
+				PreSharedKey: ikev2PreSharedKey,
+			}
+			clientOptions := option.IKEv2ClientEndpointOptions{
+				PreSharedKey:  ikev2PreSharedKey,
+				DialerOptions: option.DialerOptions{Detour: "proxy"},
+			}
+			setIKEv2Transport(t, &serverOptions, &clientOptions, netip.MustParseAddr("127.0.0.1"), "127.0.0.1")
+			startInstance(t, ikev2InstanceOptions(C.TypeIKEv2Server, &serverOptions, reserveOpenVPNTCPPort(t)))
+			proxyPort := reserveOpenVPNTCPPort(t)
+			clientInstanceOptions := ikev2InstanceOptions(C.TypeIKEv2Client, &clientOptions, proxyPort)
+			clientInstanceOptions.Outbounds = append(clientInstanceOptions.Outbounds, testCase.outbound)
+			startInstance(t, clientInstanceOptions)
+			waitForOpenVPNClientReady(t, proxyPort, reserveOpenVPNEchoPort(t), ikev2ServerAddress)
+		})
+	}
 }
 
 func TestIKEv2CertificateStore(t *testing.T) {
@@ -447,9 +520,7 @@ func setIKEv2Transport(t *testing.T, serverOptions *option.IKEv2ServerEndpointOp
 
 func requireIKEv2Endpoint(t *testing.T, instance *box.Box, tag string) adapter.IKEv2Endpoint {
 	t.Helper()
-	endpoint, loaded := instance.Endpoint().Get(tag)
-	require.True(t, loaded)
-	ikev2Endpoint, supported := endpoint.(adapter.IKEv2Endpoint)
+	ikev2Endpoint, supported := requireEndpoint(t, instance, tag).(adapter.IKEv2Endpoint)
 	require.True(t, supported)
 	return ikev2Endpoint
 }

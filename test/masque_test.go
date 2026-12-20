@@ -250,7 +250,11 @@ func TestMASQUEHTTP2ConnectMode(t *testing.T) {
 				Address:                 []netip.Prefix{address},
 				OnDemand:                true,
 			}, reserveOpenVPNTCPPort(t), ""))
-			endpoint, loaded := instance.Endpoint().Get("masque")
+			lease, _, connected, err := instance.AcquireRuntimeAPI()
+			require.NoError(t, err)
+			require.True(t, connected)
+			defer lease.Release()
+			endpoint, loaded := lease.View().EndpointManager().Get("masque")
 			require.True(t, loaded)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()

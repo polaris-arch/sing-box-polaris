@@ -15,9 +15,13 @@ import (
 	"testing"
 	"time"
 
+	box "github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
 )
@@ -35,7 +39,12 @@ func TestWireGuardEndpointDataPlane(t *testing.T) {
 			require.NoError(test, portReservation.Close())
 			serverAddresses := []netip.Prefix{netip.MustParsePrefix("198.18.17.1/32"), netip.MustParsePrefix("fd17::1/128")}
 			clientAddresses := []netip.Prefix{netip.MustParsePrefix("198.18.17.2/32"), netip.MustParsePrefix("fd17::2/128")}
-			instance := startInstance(test, option.Options{
+			routedAddress := netip.MustParsePrefix("198.18.17.3/32")
+			allowedAddresses := serverAddresses
+			if !system {
+				allowedAddresses = append(allowedAddresses, routedAddress)
+			}
+			options := option.Options{
 				Endpoints: []option.Endpoint{
 					{
 						Type: C.TypeWireGuard,
@@ -59,18 +68,116 @@ func TestWireGuardEndpointDataPlane(t *testing.T) {
 							Peers: []option.WireGuardPeer{{
 								Address: "127.0.0.1", Port: serverPort,
 								PublicKey:  base64.StdEncoding.EncodeToString(serverKey.PublicKey().Bytes()),
-								AllowedIPs: serverAddresses,
+								AllowedIPs: allowedAddresses,
 							}},
 						},
 					},
 				},
 				Outbounds: []option.Outbound{{Type: C.TypeDirect, Tag: "direct", Options: &option.DirectOutboundOptions{}}},
 				Route:     &option.RouteOptions{Final: "direct"},
-			})
-			endpoint, loaded := instance.Endpoint().Get("client")
+			}
+			if !system {
+				// The peer can already have exited when the receiver shuts down.
+				// Give each endpoint its own runtime, as in that deployment.
+				receiverOptions := options
+				receiverOptions.Endpoints = options.Endpoints[:1]
+				routedPrefix := badoption.Prefixable(routedAddress)
+				receiverOptions.Route = &option.RouteOptions{
+					Final: "direct",
+					Rules: []option.Rule{{
+						Type: C.RuleTypeDefault,
+						DefaultOptions: option.DefaultRule{
+							RawDefaultRule: option.RawDefaultRule{IPCIDR: []*badoption.Prefixable{&routedPrefix}},
+							RuleAction: option.RuleAction{
+								Action: C.RuleActionTypeRoute,
+								RouteOptions: option.RouteActionOptions{
+									Outbound:                     "direct",
+									RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{OverrideAddress: "127.0.0.1"},
+								},
+							},
+						},
+					}},
+				}
+				options.Endpoints = options.Endpoints[1:]
+				receiver := startInstance(test, receiverOptions)
+				receiverLease, _, ready, err := receiver.AcquireRuntimeAPI()
+				require.NoError(test, err)
+				require.True(test, ready)
+				receiverLease.Release()
+				test.Cleanup(func() {
+					started := time.Now()
+					err := receiver.Close()
+					elapsed := time.Since(started)
+					test.Logf("final WireGuard receiver shutdown: %s (%v)", elapsed, err)
+					require.NoError(test, err)
+					require.Less(test, elapsed, 3*time.Second)
+				})
+			}
+			instance := startInstance(test, options)
+			manager := instance.Endpoint()
+			lease, _, connected, err := instance.AcquireRuntimeAPI()
+			require.NoError(test, err)
+			if connected {
+				test.Cleanup(lease.Release)
+				manager = lease.View().EndpointManager()
+			}
+			endpoint, loaded := manager.Get("client")
 			require.True(test, loaded)
+			if system {
+				require.True(test, connected, "the system endpoint must start in the runtime graph")
+				const actor = "wireguard-test"
+				status, err := instance.GetRuntimeConfigStatus(actor, "", "")
+				require.NoError(test, err)
+				candidate := options
+				candidate.Route = &option.RouteOptions{
+					Final: "direct",
+					Rules: []option.Rule{{
+						Type: C.RuleTypeDefault,
+						DefaultOptions: option.DefaultRule{
+							RawDefaultRule: option.RawDefaultRule{Domain: []string{"unrelated.invalid"}},
+							RuleAction: option.RuleAction{
+								Action:       C.RuleActionTypeRoute,
+								RouteOptions: option.RouteActionOptions{Outbound: "direct"},
+							},
+						},
+					}},
+				}
+				content, err := json.MarshalContext(globalCtx, candidate)
+				require.NoError(test, err)
+				plan, err := instance.PlanRuntimeConfig(test.Context(), actor, status.Active, content)
+				require.NoError(test, err)
+				require.True(test, plan.Applicable, "%+v", plan.Errors)
+				result, err := instance.ApplyRuntimeConfig(test.Context(), actor, box.RuntimeConfigApply{
+					ContractVersion: plan.ContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID,
+					Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+				})
+				require.NoError(test, err)
+				require.Equal(test, status.Active.Incarnation, result.Active.Incarnation)
+				require.Equal(test, status.Active.Revision+1, result.Active.Revision, "%+v", result.Errors)
+				active, _, ready, err := instance.AcquireRuntimeAPI()
+				require.NoError(test, err)
+				require.True(test, ready)
+				defer active.Release()
+				retained, found := active.View().EndpointManager().Get("client")
+				require.True(test, found)
+				require.Same(test, endpoint, retained)
+
+				candidate.Endpoints = candidate.Endpoints[:1]
+				content, err = json.MarshalContext(globalCtx, candidate)
+				require.NoError(test, err)
+				plan, err = instance.PlanRuntimeConfig(test.Context(), actor, result.Active, content)
+				require.NoError(test, err)
+				require.False(test, plan.Applicable)
+				require.Len(test, plan.Errors, 1)
+				require.Equal(test, "RESTART_REQUIRED", plan.Errors[0].Code)
+				require.Equal(test, "endpoints.client", plan.Errors[0].Path)
+			}
 			for index, address := range serverAddresses {
-				for _, network := range []string{"tcp", "udp", "packet"} {
+				networks := []string{"tcp", "udp", "packet"}
+				if !system && index == 0 {
+					networks = append(networks, "routed-tcp")
+				}
+				for _, network := range networks {
 					test.Run(fmt.Sprintf("ipv6=%v/%s", address.Addr().Is6(), network), func(subtest *testing.T) {
 						subtest.Parallel()
 						loopback := netip.MustParseAddr("127.0.0.1")
@@ -79,16 +186,22 @@ func TestWireGuardEndpointDataPlane(t *testing.T) {
 						}
 						ctx, cancel := context.WithTimeout(subtest.Context(), 3*time.Second)
 						defer cancel()
-						if network == "tcp" {
+						if network == "tcp" || network == "routed-tcp" {
 							listener, listenErr := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(netip.AddrPortFrom(loopback, 0)))
 							require.NoError(subtest, listenErr)
 							defer listener.Close()
 							listener.SetDeadline(time.Now().Add(3 * time.Second))
-							destination := M.SocksaddrFrom(address.Addr(), uint16(listener.Addr().(*net.TCPAddr).Port))
+							destinationAddress := address.Addr()
+							if network == "routed-tcp" {
+								// Exercise the normal routing verdict instead of the local
+								// endpoint-address path, which has no flow owner here.
+								destinationAddress = routedAddress.Addr()
+							}
+							destination := M.SocksaddrFrom(destinationAddress, uint16(listener.Addr().(*net.TCPAddr).Port))
 							client, dialErr := endpoint.DialContext(ctx, "tcp", destination)
 							require.NoError(subtest, dialErr)
 							defer client.Close()
-							server, acceptErr := listener.Accept()
+							server, acceptErr := listener.AcceptTCP()
 							require.NoError(subtest, acceptErr)
 							defer server.Close()
 							client.SetDeadline(time.Now().Add(3 * time.Second))
@@ -105,6 +218,15 @@ func TestWireGuardEndpointDataPlane(t *testing.T) {
 								require.NoError(subtest, readErr)
 								require.Equal(subtest, payload, received)
 								require.NoError(subtest, <-result)
+							}
+							if network == "routed-tcp" {
+								// Complete both FINs while the peer can still receive them.
+								require.NoError(subtest, server.CloseWrite())
+								_, readErr := client.Read(make([]byte, 1))
+								require.ErrorIs(subtest, readErr, io.EOF)
+								require.NoError(subtest, N.CloseWrite(client))
+								_, readErr = server.Read(make([]byte, 1))
+								require.ErrorIs(subtest, readErr, io.EOF)
 							}
 							return
 						}

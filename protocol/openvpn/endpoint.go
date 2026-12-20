@@ -105,7 +105,7 @@ func (e *endpointBase) judgeFlow(ctx context.Context, endpoint adapter.Endpoint,
 			if e.system {
 				return tun.FlowVerdict{Action: tun.ActionAccept}
 			}
-			return adapter.JudgeHostFlow(ctx, e.network, e.logger, network, source, destination)
+			return adapter.JudgeHostFlow(ctx, e.router, e.network, e.logger, network, source, destination)
 		}
 	}
 	return adapter.JudgeFlow(e.router, adapter.InboundContext{Inbound: endpoint.Tag(), InboundType: endpoint.Type()}, network, source, destination, firstPacket)
@@ -136,16 +136,23 @@ func openVPNClientRemoteIsDomain(options option.OpenVPNClientEndpointOptions) bo
 	return false
 }
 
-func materialSource(name string, inlineValues []string, path string) (ovpn.Material, error) {
-	material := ovpn.Material{Path: path}
+func materialPath(ctx context.Context, path string) string {
+	if C.IsWindows && path != "" {
+		return adapter.ConfigurationDirectoryPath(ctx, path)
+	}
+	return path
+}
+
+func materialSource(ctx context.Context, name string, inlineValues []string, path string) (ovpn.Material, error) {
+	material := ovpn.Material{Path: materialPath(ctx, path)}
 	if len(inlineValues) > 0 {
 		material.Content = []byte(strings.Join(inlineValues, "\n"))
 	}
 	return material, material.Validate(name)
 }
 
-func requiredMaterialSource(name string, inlineValues []string, path string) (ovpn.Material, error) {
-	material, err := materialSource(name, inlineValues, path)
+func requiredMaterialSource(ctx context.Context, name string, inlineValues []string, path string) (ovpn.Material, error) {
+	material, err := materialSource(ctx, name, inlineValues, path)
 	if err != nil {
 		return ovpn.Material{}, err
 	}
@@ -155,12 +162,17 @@ func requiredMaterialSource(name string, inlineValues []string, path string) (ov
 	return material, nil
 }
 
-func configurationFromClientEvent(event ovpn.TunnelConfigurationEvent, logger log.ContextLogger) ovpntransport.Configuration {
+// A configured MTU takes precedence over a pushed tun-mtu: users lower it to
+// work around path MTU problems the server cannot see.
+func configurationFromClientEvent(event ovpn.TunnelConfigurationEvent, configuredMTU uint32, logger log.ContextLogger) ovpntransport.Configuration {
 	configuration := event.Configuration
 	var addresses []netip.Prefix
 	addresses = append(addresses, configuration.LocalIPv4...)
 	addresses = append(addresses, configuration.LocalIPv6...)
-	mtu := configuration.TunMTU
+	mtu := configuredMTU
+	if mtu == 0 {
+		mtu = configuration.TunMTU
+	}
 	if mtu == 0 {
 		mtu = ovpntransport.DefaultMTU
 	}
