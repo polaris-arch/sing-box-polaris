@@ -24,4 +24,7 @@ jobs:
   push:
     branches:
     - polaris-main
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**/*.md'
   workflow_dispatch: null

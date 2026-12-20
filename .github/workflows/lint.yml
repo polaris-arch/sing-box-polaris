@@ -91,5 +91,8 @@ jobs:
   pull_request:
     branches:
     - polaris-main
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**/*.md'
 permissions:
   contents: read

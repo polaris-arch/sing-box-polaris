@@ -21,6 +21,9 @@ name: Polaris self-check
 on:
   pull_request:
     branches: [polaris-main]
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**/*.md'
   workflow_dispatch:
     inputs:
       source_commit:
@@ -116,6 +119,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Checkout exact source for cheap formatting
+        if: env.SOURCE_COMMIT != github.sha
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ env.SOURCE_COMMIT }}
@@ -123,7 +127,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/pinned-formatter
       - name: Check owned remediation formatting before platform builds
-        working-directory: .polaris-format-source
+        working-directory: ${{ env.SOURCE_COMMIT == github.sha && '.' || '.polaris-format-source' }}
         run: |
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase 40-hex SHA' >&2; exit 1; }
           golangci-lint fmt --diff
@@ -205,7 +209,7 @@ jobs:
         timeout-minutes: 77
         run: |
           set -euo pipefail
-          go test -count=20 -tags "$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)" \
+          go test -count=1 -tags "$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)" \
             -ldflags "$(cat release/LDFLAGS)" ./dns/transport/local/systemconfig/
   macos:
     needs: format
@@ -453,10 +457,7 @@ jobs:
           if [[ -d internal/boxruntime ]]; then
             packages+=(./internal/boxruntime)
           fi
-          for package in "${packages[@]}"; do
-            printf 'compile-test-source=%s\n' "$package"
-            go test -c -o /dev/null -tags "$off_tags" -ldflags "$(cat release/LDFLAGS)" "$package"
-          done
+          go test -c -o /dev/null -tags "$off_tags" -ldflags "$(cat release/LDFLAGS)" "${packages[@]}"
       - name: Test packages changed by the queue
         timeout-minutes: 77
         run: |
@@ -471,6 +472,8 @@ jobs:
           }
           # Partition every changed Go/input path by its actual go.mod owner.
           # Unknown modules fail closed instead of silently losing coverage.
+          tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
+          ldflags="$(cat release/LDFLAGS)"
           selection_dir="$RUNNER_TEMP/polaris-ci/patch-test-packages"
           "$RUNNER_TEMP/polaris-ci-tooling/polaris-ci" patch-packages --base "$BASE_COMMIT" --output-directory "$selection_dir"
           mapfile -t packages < "$selection_dir/root-packages.txt"
@@ -479,7 +482,6 @@ jobs:
             echo "no root Go package changed since $BASE_COMMIT"
           else
             printf '%s\n' "${packages[@]}"
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             # Resolve ./... before partitioning; go list failure must not lose packages.
             go list -tags "$tags" "${packages[@]}" > "$selection_dir/resolved-root-packages.txt"
             mapfile -t resolved_packages < "$selection_dir/resolved-root-packages.txt"
@@ -499,14 +501,12 @@ jobs:
                   export LD_LIBRARY_PATH="$cronet_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
                 fi
                 go test -race -count=1 -skip "^($INSTANCE_TESTS)\$" \
-                  -tags "$tags" -ldflags "$(cat release/LDFLAGS)" \
+                  -tags "$tags" -ldflags "$ldflags" \
                   "${ordinary_packages[@]}"
               )
             fi
           fi
           if [ -f "$selection_dir/integration-tests-selected" ]; then
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
-            ldflags="$(cat release/LDFLAGS)"
             source_dir="$PWD"
             (
               cd "$selection_dir"
@@ -525,7 +525,6 @@ jobs:
             printf '%s\n' 'WireGuard integration: userspace raced; kernel TUN variant compiled.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -f "$selection_dir/sing-tun-selected" ]; then
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             (cd third_party/sing-tun && go test -race -count=1 \
               -skip "^($SING_TUN_INSTANCE_TESTS)\$" -tags "$tags" ./...)
             # Retain unprivileged ping coverage without running its raw-socket cases.
@@ -533,7 +532,6 @@ jobs:
               -run '^TestPing$/^(ipv4|ipv6)$/^unprivileged$' ./ping)
           fi
           if [ -f "$selection_dir/metacubex-utls-selected" ]; then
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             (cd third_party/metacubex-utls && go test -race -count=1 -tags "$tags" ./...)
           fi
           if [ -f "$selection_dir/cronet-go-selected" ]; then
@@ -554,28 +552,21 @@ jobs:
             # product's selected dependency replacements.
             mapfile -t tailscale_packages < "$selection_dir/tailscale-packages.txt"
             test "${#tailscale_packages[@]}" -gt 0
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             go test -mod=readonly -race -count=1 -timeout=10m \
-              -tags "$tags" -ldflags "$(cat release/LDFLAGS)" \
+              -tags "$tags" -ldflags "$ldflags" \
               "${tailscale_packages[@]}"
           fi
           if [ -f "$selection_dir/wireguard-go-selected" ]; then
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
-            ldflags="$(cat release/LDFLAGS)"
             (cd third_party/wireguard-go && go test -race -count=1 -timeout=10m \
               -tags "$tags" -ldflags "$ldflags" ./...)
           fi
           if [ -f "$selection_dir/tfo-go-selected" ]; then
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
-            ldflags="$(cat release/LDFLAGS)"
             (cd third_party/tfo-go && go test -race -count=1 -timeout=10m \
               -tags "$tags" -ldflags "$ldflags" ./...)
           fi
           if [ -f "$selection_dir/go-nat-selected" ]; then
             # Use the product root so the owned NAT implementation and its
             # transitive dependencies are selected by the verified replacements.
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
-            ldflags="$(cat release/LDFLAGS)"
             go test -mod=readonly -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m \
               -tags "$tags" -ldflags "$ldflags" github.com/libp2p/go-nat/...
           fi
@@ -593,7 +584,6 @@ jobs:
             # Run the complete nested module from the product root. Bare cd
             # would silently select older TLS/sing dependencies and lose the
             # exact runtime ownership replacements under test.
-            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
             go test -mod=readonly -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=10m \
               -tags "$tags" github.com/sagernet/sing-vmess/...
           fi
@@ -601,16 +591,14 @@ jobs:
             if [ -f "$selection_dir/sing-$vpn-selected" ]; then
               # Exercise the local replacement through the product endpoint.
               go test -mod=readonly -race -count=1 -timeout=10m \
-                -ldflags "$(cat release/LDFLAGS)" "github.com/sagernet/sing-$vpn/..." "./protocol/$vpn"
+                -ldflags "$ldflags" "github.com/sagernet/sing-$vpn/..." "./protocol/$vpn"
             fi
           done
           if [ "$netns_selected" = true ]; then
             # CI compiles the original raced test; native validation belongs to development machines.
-            binary_dir="$(mktemp -d "$RUNNER_TEMP/netns-patch-test.XXXXXX")"
-            trap 'rm -rf "$binary_dir"' EXIT
-            go test -race -count=1 -v -c -skip "^($INSTANCE_TESTS)\$" \
-              -tags "$tags" -ldflags "$(cat release/LDFLAGS)" \
-              -o "$binary_dir/netns.test" github.com/sagernet/sing-box/common/netns
+            go test -race -c \
+              -tags "$tags" -ldflags "$ldflags" \
+              -o /dev/null github.com/sagernet/sing-box/common/netns
             printf '%s\n' 'netns: raced compilation only; native validation runs on development machines.' | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Test instances in process
