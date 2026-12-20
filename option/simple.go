@@ -7,7 +7,6 @@ import (
 	"github.com/sagernet/sing-box/schema"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/json"
-	"github.com/sagernet/sing/common/json/badjson"
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
@@ -46,7 +45,9 @@ func (o HTTPInboundOptions) Versions() []int {
 }
 
 func (o HTTPInboundOptions) MarshalJSON() ([]byte, error) {
-	return badjson.MarshallObjects(_HTTPInboundOptions(o), httpVersionsVariant(o.Versions(), o.HTTP2Options, o.HTTP3Options))
+	versions := o.Versions()
+	variant := httpVersionsVariant(versions, o.HTTP2Options, o.HTTP3Options)
+	return marshalHTTPVariant(_HTTPInboundOptions(o), variant, versions)
 }
 
 func (o *HTTPInboundOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {
@@ -97,7 +98,8 @@ type _HTTPOutboundOptions struct {
 type HTTPOutboundOptions _HTTPOutboundOptions
 
 func (o HTTPOutboundOptions) MarshalJSON() ([]byte, error) {
-	return badjson.MarshallObjects(_HTTPOutboundOptions(o), httpVersionVariant(o.Version, o.HTTP2Options, o.HTTP3Options))
+	variant := httpVersionVariant(o.Version, o.HTTP2Options, o.HTTP3Options)
+	return marshalHTTPVariant(_HTTPOutboundOptions(o), variant, o.Version)
 }
 
 func (o *HTTPOutboundOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {

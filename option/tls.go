@@ -40,6 +40,13 @@ type InboundTLSOptions struct {
 	Reality *InboundRealityOptions `json:"reality,omitempty"`
 }
 
+// HasLegacyACME reports a legacy configuration that runtime planning must reject.
+// Keep this compatibility inspection beside the deprecated input definition;
+// it does not construct or enable the retired ACME implementation.
+func (o *InboundTLSOptions) HasLegacyACME() bool {
+	return o != nil && o.ACME != nil
+}
+
 type ClientAuthType tls.ClientAuthType
 
 func (t ClientAuthType) MarshalJSON() ([]byte, error) {
@@ -248,7 +255,7 @@ type OutboundECHOptions struct {
 
 type OutboundUTLSOptions struct {
 	Enabled     bool   `json:"enabled,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty" enum:"chrome_psk,chrome_psk_shuffle,chrome_padding_psk_shuffle,chrome_pq,chrome_pq_psk,chrome,firefox,edge,safari,360,qq,ios,android,random,randomized"`
+	Fingerprint string `json:"fingerprint,omitempty" enum:"chrome_psk,chrome_psk_shuffle,chrome_padding_psk_shuffle,chrome_pq,chrome_pq_psk,chrome,chrome_155,chrome_133,firefox,firefox_148,firefox_120,edge,safari,safari_26_3,safari_16_0,360,qq,ios,android,random,randomized"`
 }
 
 type OutboundRealityOptions struct {

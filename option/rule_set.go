@@ -18,13 +18,25 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
+// RuleSetResourceLimits sets per-load admission limits. Zero fields retain
+// bounded defaults; explicit larger values support trusted larger datasets.
+// These are not a total-process memory or execution-time guarantee.
+type RuleSetResourceLimits struct {
+	InputBytes   int64  `json:"input_bytes,omitempty"`
+	DecodedBytes int64  `json:"decoded_bytes,omitempty"`
+	Rules        uint64 `json:"rules,omitempty"`
+	Entries      uint64 `json:"entries,omitempty"`
+	StringBytes  uint64 `json:"string_bytes,omitempty"`
+}
+
 type _RuleSet struct {
-	Type          string                     `json:"type,omitempty" enum:"inline,local,remote"`
-	Tag           badoption.Listable[string] `json:"tag"`
-	Format        string                     `json:"format,omitempty" enum:"source,binary"`
-	InlineOptions PlainRuleSet               `json:"-"`
-	LocalOptions  LocalRuleSet               `json:"-"`
-	RemoteOptions RemoteRuleSet              `json:"-"`
+	ResourceLimits *RuleSetResourceLimits     `json:"resource_limits,omitempty"`
+	Type           string                     `json:"type,omitempty" enum:"inline,local,remote"`
+	Tag            badoption.Listable[string] `json:"tag"`
+	Format         string                     `json:"format,omitempty" enum:"source,binary"`
+	InlineOptions  PlainRuleSet               `json:"-"`
+	LocalOptions   LocalRuleSet               `json:"-"`
+	RemoteOptions  RemoteRuleSet              `json:"-"`
 }
 
 type RuleSet _RuleSet
@@ -36,7 +48,7 @@ func (r RuleSet) MarshalJSON() ([]byte, error) {
 		case C.RuleSetTypeLocal:
 			defaultFormat = ruleSetDefaultFormat(r.LocalOptions.Path)
 		case C.RuleSetTypeRemote:
-			defaultFormat = ruleSetDefaultFormat(r.RemoteOptions.URL)
+			defaultFormat = ruleSetRemoteDefaultFormat(r.RemoteOptions.URL)
 		}
 		if r.Format == defaultFormat {
 			r.Format = ""
@@ -46,7 +58,12 @@ func (r RuleSet) MarshalJSON() ([]byte, error) {
 	switch r.Type {
 	case "", C.RuleSetTypeInline:
 		r.Type = ""
-		v = r.InlineOptions
+		// Keep nonempty arrays even if every rule is invalid/empty. Resource
+		// fingerprints must not equate those rules with a valid empty set.
+		return json.Marshal(struct {
+			_RuleSet
+			PlainRuleSet
+		}{_RuleSet: _RuleSet(r), PlainRuleSet: r.InlineOptions})
 	case C.RuleSetTypeLocal:
 		v = r.LocalOptions
 	case C.RuleSetTypeRemote:
@@ -69,7 +86,6 @@ func (r *RuleSet) UnmarshalJSON(bytes []byte) error {
 	switch r.Type {
 	case "", C.RuleSetTypeInline:
 		r.Type = C.RuleSetTypeInline
-		v = &r.InlineOptions
 	case C.RuleSetTypeLocal:
 		v = &r.LocalOptions
 	case C.RuleSetTypeRemote:
@@ -77,7 +93,18 @@ func (r *RuleSet) UnmarshalJSON(bytes []byte) error {
 	default:
 		return E.New("unknown rule-set type: " + r.Type)
 	}
-	err = badjson.UnmarshallExcluded(bytes, (*_RuleSet)(r), v)
+	if r.Type == C.RuleSetTypeInline {
+		// Do not round-trip rule arrays through JSONObject: it removes arrays
+		// containing only empty objects before per-rule validation can run.
+		var wire struct {
+			_RuleSet
+			PlainRuleSet
+		}
+		err = json.UnmarshalDisallowUnknownFields(bytes, &wire)
+		r.InlineOptions = wire.PlainRuleSet
+	} else {
+		err = badjson.UnmarshallExcluded(bytes, (*_RuleSet)(r), v)
+	}
 	if err != nil {
 		return err
 	}
@@ -87,7 +114,7 @@ func (r *RuleSet) UnmarshalJSON(bytes []byte) error {
 			case C.RuleSetTypeLocal:
 				r.Format = ruleSetDefaultFormat(r.LocalOptions.Path)
 			case C.RuleSetTypeRemote:
-				r.Format = ruleSetDefaultFormat(r.RemoteOptions.URL)
+				r.Format = ruleSetRemoteDefaultFormat(r.RemoteOptions.URL)
 			}
 		}
 		switch r.Format {
@@ -120,10 +147,10 @@ func (r *RuleSet) UnmarshalJSON(bytes []byte) error {
 	return nil
 }
 
+// ruleSetDefaultFormat infers the format from a local filesystem path. Local
+// paths are not URLs: url.Parse reads "C:\x\rules.json" as scheme "c" with an
+// opaque body and an empty path.
 func ruleSetDefaultFormat(path string) string {
-	if pathURL, err := url.Parse(path); err == nil {
-		path = pathURL.Path
-	}
 	switch filepath.Ext(path) {
 	case ".json":
 		return C.RuleSetFormatSource
@@ -132,6 +159,13 @@ func ruleSetDefaultFormat(path string) string {
 	default:
 		return ""
 	}
+}
+
+func ruleSetRemoteDefaultFormat(rawURL string) string {
+	if pathURL, err := url.Parse(rawURL); err == nil {
+		rawURL = pathURL.Path
+	}
+	return ruleSetDefaultFormat(rawURL)
 }
 
 func (r RuleSet) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
@@ -184,6 +218,12 @@ type RemoteRuleSet struct {
 	UpdateInterval badoption.Duration `json:"update_interval,omitempty"`
 	// Deprecated: use http_client instead
 	DownloadDetour string `json:"download_detour,omitempty" reference:"outbound" schema:"omit"`
+}
+
+// HasLegacyDownloadDetour reports legacy routing input before runtime source
+// preparation. Callers reject it rather than silently ignoring its semantics.
+func (o RemoteRuleSet) HasLegacyDownloadDetour() bool {
+	return o.DownloadDetour != ""
 }
 
 type _HeadlessRule struct {
@@ -323,19 +363,24 @@ func (r *PlainRuleSetCompat) UnmarshalJSON(bytes []byte) error {
 	if err != nil {
 		return err
 	}
-	var v any
 	switch r.Version {
 	case C.RuleSetVersion1, C.RuleSetVersion2, C.RuleSetVersion3, C.RuleSetVersion4, C.RuleSetVersion5:
-		v = &r.Options
 	case 0:
 		return E.New("missing rule-set version")
 	default:
 		return E.New("unknown rule-set version: ", r.Version)
 	}
-	err = badjson.UnmarshallExcluded(bytes, (*_PlainRuleSetCompat)(r), v)
+	// Preserve every declared rule, including an empty object or condition.
+	// The headless factory must reject it; it is not an empty rule-set.
+	var wire struct {
+		_PlainRuleSetCompat
+		PlainRuleSet
+	}
+	err = json.UnmarshalDisallowUnknownFields(bytes, &wire)
 	if err != nil {
 		return err
 	}
+	r.Options = wire.PlainRuleSet
 	r.RawMessage = bytes
 	return nil
 }

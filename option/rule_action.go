@@ -94,6 +94,7 @@ type _DNSRuleAction struct {
 	Race                bool                         `json:"race,omitempty"`
 	RouteOptions        DNSRouteActionOptions        `json:"-"`
 	EvaluateOptions     DNSEvaluateActionOptions     `json:"-"`
+	RespondOptions      DNSRespondActionOptions      `json:"-"`
 	RouteOptionsOptions DNSRouteOptionsActionOptions `json:"-"`
 	RejectOptions       RejectActionOptions          `json:"-"`
 	PredefinedOptions   DNSRouteActionPredefined     `json:"-"`
@@ -113,7 +114,7 @@ func (r DNSRuleAction) MarshalJSON() ([]byte, error) {
 	case C.RuleActionTypeEvaluate:
 		v = r.EvaluateOptions
 	case C.RuleActionTypeRespond:
-		v = nil
+		v = r.RespondOptions
 	case C.RuleActionTypeRouteOptions:
 		v = r.RouteOptionsOptions
 	case C.RuleActionTypeReject:
@@ -139,7 +140,7 @@ func (r *DNSRuleAction) UnmarshalJSONContext(ctx context.Context, data []byte) e
 	case C.RuleActionTypeEvaluate:
 		v = &r.EvaluateOptions
 	case C.RuleActionTypeRespond:
-		v = nil
+		v = &r.RespondOptions
 	case C.RuleActionTypeRouteOptions:
 		v = &r.RouteOptionsOptions
 	case C.RuleActionTypeReject:
@@ -230,6 +231,11 @@ type DNSRouteActionOptions struct {
 	AbstractDNSRouteActionOptions
 }
 
+type DNSRespondActionOptions struct {
+	Mode          string    `json:"mode,omitempty" enum:"immediate,defer,fallback"`
+	FallbackRcode *DNSRCode `json:"fallback_rcode,omitempty"`
+}
+
 type DNSEvaluateActionOptions struct {
 	Server      string `json:"server,omitempty" reference:"dns_server"`
 	Tag         string `json:"tag,omitempty"`
@@ -310,10 +316,11 @@ type RouteActionResolve struct {
 }
 
 type DNSRouteActionPredefined struct {
-	Rcode  *DNSRCode                            `json:"rcode,omitempty"`
-	Answer badoption.Listable[DNSRecordOptions] `json:"answer,omitempty"`
-	Ns     badoption.Listable[DNSRecordOptions] `json:"ns,omitempty"`
-	Extra  badoption.Listable[DNSRecordOptions] `json:"extra,omitempty"`
+	NeighborServer string                               `json:"neighbor_server,omitempty" reference:"dns_server"`
+	Rcode          *DNSRCode                            `json:"rcode,omitempty"`
+	Answer         badoption.Listable[DNSRecordOptions] `json:"answer,omitempty"`
+	Ns             badoption.Listable[DNSRecordOptions] `json:"ns,omitempty"`
+	Extra          badoption.Listable[DNSRecordOptions] `json:"extra,omitempty"`
 }
 
 type actionVariant struct {
@@ -386,7 +393,7 @@ func dnsActionUnion(builder schema.Builder) (*schema.Node, error) {
 	return actionUnion(builder, []actionVariant{
 		{action: C.RuleActionTypeRoute, actionOptional: true, structType: reflect.TypeFor[DNSRouteActionOptions](), build: raceProperty},
 		{action: C.RuleActionTypeEvaluate, structType: reflect.TypeFor[DNSEvaluateActionOptions](), build: raceProperty},
-		{action: C.RuleActionTypeRespond, build: raceProperty},
+		{action: C.RuleActionTypeRespond, structType: reflect.TypeFor[DNSRespondActionOptions](), build: raceProperty},
 		{action: C.RuleActionTypeRouteOptions, structType: reflect.TypeFor[DNSRouteOptionsActionOptions](), build: raceProperty},
 		{action: C.RuleActionTypeReject, build: rejectWithRace},
 		{action: C.RuleActionTypePredefined, structType: reflect.TypeFor[DNSRouteActionPredefined](), build: raceProperty},

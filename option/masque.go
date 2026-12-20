@@ -36,7 +36,7 @@ type _MASQUEClientEndpointOptions struct {
 	HTTP2ConnectMode        string                           `json:"http2_connect_mode,omitempty" enum:"extended,plain"`
 	CapsuleIncludeContextID *bool                            `json:"capsule_include_context_id,omitempty"`
 	Address                 badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	AdvertiseRoutes         []netip.Prefix                   `json:"advertise_routes,omitempty"`
+	AdvertiseRoutes         badoption.Listable[netip.Prefix] `json:"advertise_routes,omitempty"`
 	UDPTimeout              badoption.Duration               `json:"udp_timeout,omitempty"`
 	OnDemand                bool                             `json:"on_demand,omitempty"`
 	HTTP2Options            HTTP2Options                     `json:"-"`
@@ -53,7 +53,11 @@ func (o MASQUEClientEndpointOptions) ResolvedVersion() int {
 }
 
 func (o MASQUEClientEndpointOptions) MarshalJSON() ([]byte, error) {
-	return badjson.MarshallObjects(_MASQUEClientEndpointOptions(o), httpVersionVariant(o.ResolvedVersion(), o.HTTP2Options, o.HTTP3Options))
+	variant := httpVersionVariant(o.ResolvedVersion(), o.HTTP2Options, o.HTTP3Options)
+	if variant == nil {
+		return json.Marshal(_MASQUEClientEndpointOptions(o))
+	}
+	return badjson.MarshallObjects(_MASQUEClientEndpointOptions(o), variant)
 }
 
 func (o *MASQUEClientEndpointOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {
@@ -85,7 +89,7 @@ type _MASQUEServerEndpointOptions struct {
 	InboundTLSOptionsContainer
 	Path            string                           `json:"path,omitempty"`
 	Address         badoption.Listable[netip.Prefix] `json:"address"`
-	AdvertiseRoutes []netip.Prefix                   `json:"advertise_routes,omitempty"`
+	AdvertiseRoutes badoption.Listable[netip.Prefix] `json:"advertise_routes,omitempty"`
 	HTTP2Options    HTTP2Options                     `json:"-"`
 	HTTP3Options    QUICOptions                      `json:"-"`
 }
@@ -100,7 +104,11 @@ func (o MASQUEServerEndpointOptions) Versions() []int {
 }
 
 func (o MASQUEServerEndpointOptions) MarshalJSON() ([]byte, error) {
-	return badjson.MarshallObjects(_MASQUEServerEndpointOptions(o), httpVersionsVariant(o.Versions(), o.HTTP2Options, o.HTTP3Options))
+	variant := httpVersionsVariant(o.Versions(), o.HTTP2Options, o.HTTP3Options)
+	if variant == nil {
+		return json.Marshal(_MASQUEServerEndpointOptions(o))
+	}
+	return badjson.MarshallObjects(_MASQUEServerEndpointOptions(o), variant)
 }
 
 func (o *MASQUEServerEndpointOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {

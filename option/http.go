@@ -2,6 +2,7 @@ package option
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
 
@@ -68,7 +69,7 @@ func (o HTTPClientOptions) MarshalJSON() ([]byte, error) {
 	if o.Tag != "" {
 		return json.Marshal(o.Tag)
 	}
-	return badjson.MarshallObjects(_HTTPClientOptions(o), httpClientVariant(_HTTPClientOptions(o)))
+	return marshalHTTPClientOptions(_HTTPClientOptions(o))
 }
 
 func (o *HTTPClientOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {
@@ -91,7 +92,7 @@ func (o *HTTPClientOptions) UnmarshalJSONContext(ctx context.Context, content []
 }
 
 func (h HTTPClient) MarshalJSON() ([]byte, error) {
-	return badjson.MarshallObjects(_HTTPClientOptions(h), httpClientVariant(_HTTPClientOptions(h)))
+	return marshalHTTPClientOptions(_HTTPClientOptions(h))
 }
 
 func (h *HTTPClient) UnmarshalJSONContext(ctx context.Context, content []byte) error {
@@ -137,20 +138,25 @@ func unmarshalHTTPVersionsOptions(ctx context.Context, content []byte, baseStruc
 }
 
 func httpVersionsVariant(versions []int, http2Options HTTP2Options, http3Options QUICOptions) any {
+	for _, version := range versions {
+		if version < 1 || version > 3 {
+			return nil
+		}
+	}
 	switch {
 	case slices.Contains(versions, 3):
 		return http3Options
 	case slices.Contains(versions, 2):
 		return http2Options
 	default:
-		return nil
+		return struct{}{}
 	}
 }
 
 func httpVersionVariant(version int, http2Options HTTP2Options, http3Options QUICOptions) any {
 	switch version {
 	case 1:
-		return nil
+		return struct{}{}
 	case 0, 2:
 		return http2Options
 	case 3:
@@ -160,8 +166,16 @@ func httpVersionVariant(version int, http2Options HTTP2Options, http3Options QUI
 	}
 }
 
-func httpClientVariant(options _HTTPClientOptions) any {
-	return httpVersionVariant(options.Version, options.HTTP2Options, options.HTTP3Options)
+func marshalHTTPClientOptions(options _HTTPClientOptions) ([]byte, error) {
+	variant := httpVersionVariant(options.Version, options.HTTP2Options, options.HTTP3Options)
+	return marshalHTTPVariant(options, variant, options.Version)
+}
+
+func marshalHTTPVariant(base, variant, version any) ([]byte, error) {
+	if variant == nil {
+		return nil, fmt.Errorf("unknown HTTP version: %v", version)
+	}
+	return badjson.MarshallObjects(base, variant)
 }
 
 func describeHTTPClientObject(builder schema.Builder) (*schema.Node, error) {

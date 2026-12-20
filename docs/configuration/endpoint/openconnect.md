@@ -456,11 +456,9 @@ Positive values below `2s` are treated as `2s`. The value must not be negative.
 
 ### reconnect_timeout
 
-Maximum accumulated backoff time after failed reconnect attempts.
+Maximum accumulated backoff time after an established tunnel disconnects.
 
-`300s` is used by default.
-
-The value must not be negative.
+By default, or when set to `0s`, temporary failures are retried with backoff until the tunnel reconnects. Set a positive value to bound these retries.
 
 ### trojan_interval
 
