@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -52,13 +53,28 @@ func (t *multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
 	}
 }
 
+type runtimePortFlowTracker struct {
+	tun.FlowTracker
+	ctx      context.Context
+	outbound adapter.Outbound
+}
+
+func (t *runtimePortFlowTracker) AttachFlow(handle tun.FlowHandle) {
+	t.FlowTracker.AttachFlow(handle)
+	// The same tracker can attach to a fallback socket before it is routed.
+	if port, ok := t.outbound.(tun.Port); ok && tun.FlowHasRetainedPort(handle, port) {
+		anchorRuntimeFlow(t.ctx, t.outbound)
+	}
+}
+
 type flowInterrupter struct {
 	groups   []adapter.OutboundGroup
+	network  string
 	removers []func()
 	closed   bool
 }
 
-func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
+func newFlowInterrupter(chain []adapter.Outbound, network string) *flowInterrupter {
 	groups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.OutboundGroup, bool) {
 		group, isGroup := it.(adapter.OutboundGroup)
 		return group, isGroup
@@ -66,7 +82,7 @@ func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
 	if len(groups) == 0 {
 		return nil
 	}
-	return &flowInterrupter{groups: groups}
+	return &flowInterrupter{groups: groups, network: network}
 }
 
 type flowCloser struct {
@@ -84,7 +100,7 @@ func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
 	}
 	closer := flowCloser{handle}
 	for _, group := range t.groups {
-		t.removers = append(t.removers, group.AttachConnection(closer))
+		t.removers = append(t.removers, adapter.AttachOutboundGroupConnection(group, t.network, closer))
 	}
 }
 

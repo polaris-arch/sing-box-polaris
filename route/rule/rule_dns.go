@@ -2,8 +2,11 @@ package rule
 
 import (
 	"context"
+	"net"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
@@ -18,6 +21,12 @@ import (
 func NewDNSRule(ctx context.Context, logger log.ContextLogger, options option.DNSRule, checkServer bool, legacyDNSMode bool) (adapter.DNSRule, error) {
 	switch options.Type {
 	case "", C.RuleTypeDefault:
+		if err := validateDNSPolicyRule(options.DefaultOptions); err != nil {
+			return nil, err
+		}
+		if !checkServer && options.DefaultOptions.ResolverPolicy != nil {
+			return nil, E.New("resolver_policy is only allowed on top-level default rules")
+		}
 		if !options.DefaultOptions.IsValid() {
 			return nil, E.New("missing conditions")
 		}
@@ -109,13 +118,26 @@ type DefaultDNSRule struct {
 
 func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options option.DefaultDNSRule, legacyDNSMode bool) (*DefaultDNSRule, error) {
 	rule := &DefaultDNSRule{
-		abstractDefaultRule: abstractDefaultRule{
-			invert: options.Invert,
-			action: NewDNSRuleAction(logger, options.DNSRuleAction),
-		},
-		matchResponse:    options.MatchResponse.IsEnabled(),
-		matchResponseTag: options.MatchResponse.ResponseTag(),
-		race:             options.Race,
+		androidPlatformOwner:  usesAndroidPlatformOwner(ctx),
+		processLookupDisabled: process.LookupDisabled(ctx),
+		invert:                options.Invert,
+		action:                NewDNSRuleAction(logger, options.DNSRuleAction),
+		matchResponse:         options.MatchResponse.IsEnabled(),
+		matchResponseTag:      options.MatchResponse.ResponseTag(),
+		race:                  options.Race,
+	}
+	if options.ResolverPolicy != nil {
+		item := &dnsResolverPolicyItem{policy: *options.ResolverPolicy}
+		rule.items = append(rule.items, item)
+		rule.allItems = append(rule.allItems, item)
+	}
+	if options.ResponseClass != "" {
+		item, err := NewDNSResponseClassItem(options.ResponseClass, options.ResponseRejectIPCIDR)
+		if err != nil {
+			return nil, err
+		}
+		rule.items = append(rule.items, item)
+		rule.allItems = append(rule.allItems, item)
 	}
 	if len(options.Inbound) > 0 {
 		item := NewInboundRule(options.Inbound)
@@ -338,11 +360,10 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 		rule.allItems = append(rule.allItems, item)
 	}
 	if len(options.WIFISSID) > 0 {
-		item := NewWIFISSIDItem(networkManager, options.WIFISSID)
+		item := NewWIFISSIDItem(networkManager, options.WIFISSID).withBSSIDs(options.WIFIBSSID)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
-	}
-	if len(options.WIFIBSSID) > 0 {
+	} else if len(options.WIFIBSSID) > 0 {
 		item := NewWIFIBSSIDItem(networkManager, options.WIFIBSSID)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
@@ -407,7 +428,55 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 		rule.ruleSetItem = item
 		rule.allItems = append(rule.allItems, item)
 	}
+	rule.markNetworkCanary(options)
 	return rule, nil
+}
+
+// Bind evidence to the exact App probe domain even when the rule walker
+// checks an environment item after the domain item missed.
+func (r *DefaultDNSRule) markNetworkCanary(options option.DefaultDNSRule) {
+	action, predefined := r.action.(*RuleActionPredefined)
+	if !predefined || r.invert || r.matchResponse || len(options.Inbound) != 1 ||
+		options.Inbound[0] != C.NetworkCanaryInbound || len(options.Domain) != 1 || len(options.DomainSuffix) != 0 ||
+		len(action.Ns) != 0 || len(action.Extra) != 0 {
+		return
+	}
+	probe, reserved := strings.CutSuffix(options.Domain[0], C.NetworkCanaryDomainSuffix)
+	if !reserved || len(probe) < 2 || probe[0] != 'p' ||
+		strings.IndexFunc(probe[1:], func(c rune) bool { return c < '0' || c > '9' }) >= 0 {
+		return
+	}
+	wifiProbe := len(options.QueryType) == 1 && uint16(options.QueryType[0]) == dns.TypeA
+	switch {
+	case action.Rcode == dns.RcodeServerFailure && wifiProbe && len(r.allItems) == 3 && len(action.Answer) == 0:
+		action.NetworkCanarySSIDFallback = true
+	case action.Rcode == dns.RcodeNameError && len(r.allItems) == 2 && len(action.Answer) == 0:
+		action.NetworkCanaryFallback = true
+	case action.Rcode == dns.RcodeSuccess && len(action.Answer) == 1 && (len(r.allItems) == 3 || wifiProbe && len(r.allItems) == 4):
+		response, ok := action.Answer[0].(*dns.A)
+		domain := options.Domain[0]
+		if !ok || response.Hdr.Name != dns.Fqdn(domain) || response.Hdr.Class != dns.ClassINET ||
+			!response.A.Equal(net.IPv4(127, 0, 0, 1)) {
+			return
+		}
+		if len(r.allItems) == 4 {
+			if item, ok := r.allItems[3].(*WIFISSIDItem); ok && item.bssid == nil && len(item.ssidMap) != 0 {
+				item.canaryDomain = domain
+			}
+			return
+		}
+		const systemDNSTag = "dns-local"
+		switch item := r.allItems[2].(type) {
+		case *DNSServerAddressItem:
+			if len(item.transportTags) == 1 && item.transportTags[0] == systemDNSTag {
+				item.canaryDomain = domain
+			}
+		case *DNSSearchDomainItem:
+			if len(item.transportTags) == 1 && item.transportTags[0] == systemDNSTag {
+				item.canaryDomain = domain
+			}
+		}
+	}
 }
 
 func (r *DefaultDNSRule) Action() adapter.RuleAction {
@@ -505,12 +574,10 @@ func (r *LogicalDNSRule) Race() bool {
 
 func NewLogicalDNSRule(ctx context.Context, logger log.ContextLogger, options option.LogicalDNSRule, legacyDNSMode bool) (*LogicalDNSRule, error) {
 	r := &LogicalDNSRule{
-		abstractLogicalRule: abstractLogicalRule{
-			rules:  make([]adapter.HeadlessRule, len(options.Rules)),
-			invert: options.Invert,
-			action: NewDNSRuleAction(logger, options.DNSRuleAction),
-		},
-		race: options.Race,
+		rules:  make([]adapter.HeadlessRule, len(options.Rules)),
+		invert: options.Invert,
+		action: NewDNSRuleAction(logger, options.DNSRuleAction),
+		race:   options.Race,
 	}
 	switch options.Mode {
 	case C.LogicalTypeAnd:

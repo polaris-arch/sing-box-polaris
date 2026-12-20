@@ -1,19 +1,23 @@
 package rule
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/sagernet/fswatch"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/json"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service/filemanager"
@@ -24,28 +28,33 @@ import (
 var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
 type LocalRuleSet struct {
-	ctx        context.Context
-	logger     logger.Logger
-	tag        string
-	content    atomic.Pointer[ruleSetContent]
-	fileFormat string
-	path       string
-	access     sync.Mutex
-	callbacks  list.List[adapter.RuleSetUpdateCallback]
-	refs       atomic.Int32
+	resourceLimits *option.RuleSetResourceLimits
+	ctx            context.Context
+	logger         logger.Logger
+	tag            string
+	ruleSetPublication
+	fileFormat      string
+	watcher         *fswatch.Watcher
+	lifecycleAccess sync.Mutex
+	refs            atomic.Int32
 }
 
 func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
-	ruleSet := &LocalRuleSet{
-		ctx:        ctx,
-		logger:     logger,
-		tag:        tag,
-		fileFormat: options.Format,
+	if _, err := ruleSetLimits(options.ResourceLimits); err != nil {
+		return nil, err
 	}
+	ruleSet := &LocalRuleSet{
+		ctx:            ctx,
+		logger:         logger,
+		tag:            tag,
+		fileFormat:     options.Format,
+		resourceLimits: options.ResourceLimits,
+	}
+	ruleSet.watcherState = "not-started"
 	if options.Type == C.RuleSetTypeInline {
-		if len(options.InlineOptions.Rules) == 0 {
-			return nil, E.New("empty inline rule-set")
-		}
+		ruleSet.watcherState = "inline"
+		// Frozen local sources can be empty. Publish an empty, non-matching
+		// snapshot through the same validation path as any other rule-set.
 		err := ruleSet.reloadRules(options.InlineOptions.Rules)
 		if err != nil {
 			return nil, err
@@ -53,11 +62,23 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 	} else {
 		filePath := filemanager.BasePath(ctx, strings.ReplaceAll(options.LocalOptions.Path, C.RuleSetTagPlaceholder, tag))
 		filePath, _ = filepath.Abs(filePath)
-		ruleSet.path = filePath
-		err := ruleSet.reloadFile()
+		err := ruleSet.reloadFile(filePath)
 		if err != nil {
 			return nil, err
 		}
+		watcher, err := fswatch.NewWatcher(fswatch.Options{
+			Path: []string{filePath},
+			Callback: func(path string) {
+				uErr := ruleSet.reloadFile(path)
+				if uErr != nil {
+					logger.Error(E.Cause(uErr, "reload rule-set ", tag))
+				}
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		ruleSet.watcher = watcher
 	}
 	return ruleSet, nil
 }
@@ -67,48 +88,80 @@ func (s *LocalRuleSet) Name() string {
 }
 
 func (s *LocalRuleSet) String() string {
-	return s.content.Load().String()
+	return strings.Join(F.MapToString(s.loadSnapshot().rules), " ")
 }
 
 func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
+	s.access.RLock()
+	closed := s.closed
+	s.access.RUnlock()
+	if closed {
+		return E.New("rule-set is closed")
+	}
+	if s.watcher != nil {
+		err := s.watcher.Start()
+		s.access.Lock()
+		if err != nil {
+			s.watcherState = "failed"
+			s.lastError = err.Error()
+		} else {
+			s.watcherState = "watching"
+		}
+		s.access.Unlock()
+		if err != nil {
+			s.logger.Error(E.Cause(err, "watch rule-set file"))
+		}
+	}
 	return nil
 }
 
-func (s *LocalRuleSet) updateOnce() {
-	err := s.reloadFile()
-	if err != nil {
-		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
-	} else {
-		s.Cleanup()
-	}
-}
-
-func (s *LocalRuleSet) reloadFile() error {
+func (s *LocalRuleSet) reloadFile(path string) (result error) {
+	s.reloadAccess.Lock()
+	var callbacks []adapter.RuleSetUpdateCallback
+	defer func() {
+		s.recordError(result)
+		s.reloadAccess.Unlock()
+		if result == nil {
+			for _, callback := range callbacks {
+				callback(s)
+			}
+		}
+	}()
+	var digest string
 	var ruleSet option.PlainRuleSetCompat
+	limits, err := ruleSetLimits(s.resourceLimits)
+	if err != nil {
+		return err
+	}
 	switch s.fileFormat {
 	case C.RuleSetFormatSource, "":
-		content, err := filemanager.ReadFile(s.ctx, s.path)
+		content, err := readRuleSetFile(s.ctx, path, s.resourceLimits)
 		if err != nil {
 			return err
 		}
-		ruleSet, err = json.UnmarshalExtended[option.PlainRuleSetCompat](content)
+		sum := sha256.Sum256(content)
+		digest = hex.EncodeToString(sum[:])
+		ruleSet, err = srs.ReadSourceContextWithLimits(s.ctx, content, limits)
 		if err != nil {
 			return err
 		}
 	case C.RuleSetFormatBinary:
-		setFile, err := filemanager.Open(s.ctx, s.path)
+		content, err := readRuleSetFile(s.ctx, path, s.resourceLimits)
 		if err != nil {
 			return err
 		}
-		defer setFile.Close()
-		ruleSet, err = srs.Read(setFile, false)
+		sum := sha256.Sum256(content)
+		digest = hex.EncodeToString(sum[:])
+		ruleSet, err = srs.ReadContextWithLimits(s.ctx, bytes.NewReader(content), false, limits)
 		if err != nil {
 			return err
 		}
 	default:
 		return E.New("unknown rule-set format: ", s.fileFormat)
 	}
-	ruleSet, err := mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet)
+	ruleSet, err = mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet)
 	if err != nil {
 		return err
 	}
@@ -116,39 +169,46 @@ func (s *LocalRuleSet) reloadFile() error {
 	if err != nil {
 		return err
 	}
-	return s.reloadRules(plainRuleSet.Rules)
+	callbacks, result = s.prepareRules(plainRuleSet.Rules, digest)
+	return result
 }
 
 func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
+	s.reloadAccess.Lock()
+	callbacks, err := s.prepareRules(headlessRules, "")
+	s.recordError(err)
+	s.reloadAccess.Unlock()
+	if err == nil {
+		for _, callback := range callbacks {
+			callback(s)
+		}
+	}
+	return err
+}
+
+func (s *LocalRuleSet) prepareRules(headlessRules []option.HeadlessRule, digest string) ([]adapter.RuleSetUpdateCallback, error) {
 	rules := make([]adapter.HeadlessRule, len(headlessRules))
 	var err error
 	for i, ruleOptions := range headlessRules {
 		rules[i], err = NewHeadlessRule(s.ctx, ruleOptions)
 		if err != nil {
-			return E.Cause(err, "parse rule_set.rules.[", i, "]")
+			return nil, E.Cause(err, "parse rule_set.rules.[", i, "]")
 		}
 	}
 	metadata := buildRuleSetMetadata(headlessRules)
 	err = validateRuleSetMetadataUpdate(s.ctx, s.tag, metadata)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
-	s.access.Lock()
-	callbacks := s.callbacks.Array()
-	s.access.Unlock()
-	for _, callback := range callbacks {
-		callback(s)
-	}
-	return nil
+	return s.publish(rules, metadata, digest)
 }
 
 func (s *LocalRuleSet) Metadata() adapter.RuleSetMetadata {
-	return s.content.Load().metadata
+	return s.loadSnapshot().metadata
 }
 
 func (s *LocalRuleSet) ExtractIPSet() []*netipx.IPSet {
-	return common.FlatMap(s.content.Load().rules, extractIPSetFromRule)
+	return common.FlatMap(s.loadSnapshot().rules, extractIPSetFromRule)
 }
 
 func (s *LocalRuleSet) IncRef() {
@@ -163,7 +223,7 @@ func (s *LocalRuleSet) DecRef() {
 
 func (s *LocalRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.content.Store(&ruleSetContent{})
+		s.cleanupPublication()
 	}
 }
 
@@ -180,14 +240,16 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
-	s.content.Store(&ruleSetContent{})
-	return nil
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
+	s.closePublication()
+	return common.Close(common.PtrOrNil(s.watcher))
 }
 
 func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
-	return s.content.Load().Match(metadata)
+	return matchAnyHeadlessRule(s.loadSnapshot().rules, metadata)
 }
 
-func (s *LocalRuleSet) loadContent() *ruleSetContent {
-	return s.content.Load()
+func (s *LocalRuleSet) mergeableRule() *DefaultHeadlessRule {
+	return mergeableRuleIn(s.loadSnapshot().rules)
 }

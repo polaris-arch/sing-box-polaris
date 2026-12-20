@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"context"
 	"io"
 	"strings"
 
@@ -8,9 +9,13 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	F "github.com/sagernet/sing/common/format"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 type abstractDefaultRule struct {
+	androidPlatformOwner    bool
+	processLookupDisabled   bool
 	items                   []RuleItem
 	sourceAddressItems      []RuleItem
 	sourcePortItems         []RuleItem
@@ -55,10 +60,15 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 	if len(r.allItems) == 0 {
 		return true
 	}
+	if r.invert {
+		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
+		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
+	}
 	matched := r.matchInner(metadata)
 	if r.invert {
 		if !matched {
 			metadata.DeferredIPCIDRMatchGroups = 0
+			metadata.OwnerPredicateUnknown = false
 			return true
 		}
 		return metadata.DeferredIPCIDRMatchGroups != 0
@@ -68,10 +78,8 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 
 func (r *abstractDefaultRule) matchInner(metadata *adapter.InboundContext) bool {
 	groups := r.evaluateGroups(metadata)
-	for _, item := range r.items {
-		if !item.Match(metadata) {
-			return false
-		}
+	if !r.matchItems(metadata) {
+		return false
 	}
 	if r.ruleSetItem != nil {
 		return r.ruleSetItem.matchWithOuterGroups(metadata, groups)
@@ -81,12 +89,84 @@ func (r *abstractDefaultRule) matchInner(metadata *adapter.InboundContext) bool 
 
 func (r *abstractDefaultRule) evaluateForMerge(metadata *adapter.InboundContext) (ruleGroupMatch, bool) {
 	groups := r.evaluateGroups(metadata)
-	for _, item := range r.items {
-		if !item.Match(metadata) {
-			return ruleGroupMatch{}, false
-		}
+	if !r.matchItems(metadata) {
+		return ruleGroupMatch{}, false
 	}
 	return groups, true
+}
+
+func (r *abstractDefaultRule) matchItems(metadata *adapter.InboundContext) bool {
+	for _, item := range r.items {
+		unavailable := r.processLookupDisabled && isOwnerPredicate(item)
+		if !unavailable && item.Match(metadata) {
+			continue
+		}
+		// An unknown owner condition cannot establish its own negation.
+		if metadata.OwnerPredicateInverted && (unavailable || r.ownerDataMissing(item, metadata)) {
+			metadata.OwnerPredicateUnknown = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isOwnerPredicate(item RuleItem) bool {
+	switch item.(type) {
+	case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem, *PackageNameItem, *PackageNameRegexItem, *UserIdItem, *UserItem:
+		return true
+	default:
+		return false
+	}
+}
+
+func usesAndroidPlatformOwner(ctx context.Context) bool {
+	if !C.IsAndroid {
+		return false
+	}
+	platform := service.FromContext[adapter.PlatformInterface](ctx)
+	return platform != nil && platform.UsePlatformConnectionOwnerFinder()
+}
+
+func (r *abstractDefaultRule) ownerDataMissing(item RuleItem, metadata *adapter.InboundContext) bool {
+	owner := metadata.ProcessInfo
+	if !C.IsIos && !C.IsAndroid {
+		// A failed local lookup or a UID alone says nothing about the executable.
+		// Preserve normal inversion for forwarded traffic without a local lookup.
+		localUDP := C.IsLinux && metadata.Network == N.NetworkUDP && metadata.ProcessLookupLevel != adapter.ProcessLookupNone
+		switch item.(type) {
+		case *ProcessItem, *ProcessPathItem, *ProcessPathRegexItem:
+			return metadata.ProcessLookupLevel != adapter.ProcessLookupNone && (owner == nil || len(owner.ProcessPaths) == 0)
+		// A local Linux UDP lookup can fail or return no common UID.
+		case *UserIdItem:
+			return localUDP && (owner == nil || owner.UserId == -1)
+		case *UserItem:
+			return localUDP && (owner == nil || owner.UserName == "")
+		}
+		return false
+	}
+	if C.IsAndroid && !r.androidPlatformOwner {
+		return false
+	}
+	switch matcher := item.(type) {
+	case *ProcessItem, *ProcessPathRegexItem:
+		return owner == nil || len(owner.ProcessPaths) == 0
+	case *PackageNameItem, *PackageNameRegexItem:
+		return owner == nil || len(owner.PackageNames) == 0
+	case *UserIdItem:
+		return owner == nil || owner.UserId == -1
+	case *UserItem:
+		return owner == nil || owner.UserName == ""
+	case *ProcessPathItem:
+		if owner == nil {
+			return true
+		}
+		// Android also accepts exact package names as path aliases. After a
+		// miss, each candidate needs evidence from its own source.
+		return matcher.hasFilePath && len(owner.ProcessPaths) == 0 ||
+			matcher.hasPackageAlias && len(owner.PackageNames) == 0
+	}
+	return false
 }
 
 func (r *abstractDefaultRule) destinationIPCIDRMatchesSource(metadata *adapter.InboundContext) bool {
@@ -196,46 +276,37 @@ func (r *abstractLogicalRule) Close() error {
 }
 
 func (r *abstractLogicalRule) Match(metadata *adapter.InboundContext) bool {
-	var (
-		matched        bool
-		deferredGroups uint8
-	)
+	if r.invert {
+		metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted
+		defer func() { metadata.OwnerPredicateInverted = !metadata.OwnerPredicateInverted }()
+	}
+	var result ruleMatchResult
 	snapshot := snapshotRuleMatch(metadata)
 	if r.mode == C.LogicalTypeAnd {
-		matched = true
+		result.matched = true
 		for _, rule := range r.rules {
 			metadata.ResetRuleCache()
 			if !rule.Match(metadata) {
-				matched = false
-				deferredGroups = 0
+				result.matched = false
 				break
 			}
-			deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+			result.deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+			result.ownerUnknown = result.ownerUnknown || metadata.OwnerPredicateUnknown
 		}
 	} else {
 		for _, rule := range r.rules {
 			metadata.ResetRuleCache()
-			if rule.Match(metadata) {
-				matched = true
-				if metadata.DeferredIPCIDRMatchGroups == 0 {
-					deferredGroups = 0
-					break
-				}
-				deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+			if rule.Match(metadata) && result.addAlternative(metadata, metadata.DeferredIPCIDRMatchGroups) {
+				break
 			}
 		}
 	}
 	snapshot.restore(metadata)
-	if matched {
-		metadata.DeferredIPCIDRMatchGroups |= deferredGroups
-	}
+	result.apply(metadata)
 	if r.invert {
-		if !matched {
-			return true
-		}
-		return deferredGroups != 0
+		return !result.matched || result.deferredGroups != 0
 	}
-	return matched
+	return result.matched
 }
 
 func (r *abstractLogicalRule) Action() adapter.RuleAction {

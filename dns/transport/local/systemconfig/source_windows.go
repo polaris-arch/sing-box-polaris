@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/dns/transport/lifecycle"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
@@ -22,12 +23,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// DNS-only changes do not necessarily trigger an interface update. Bound the
+// cached configuration lifetime without resetting active network connections.
+const configRefreshInterval = time.Second
+
 type Source struct {
+	work             lifecycle.Work
+	closeOnce        sync.Once
 	interfaceMonitor tun.DefaultInterfaceMonitor
 	access           sync.Mutex
 	updateCallback   *list.Element[tun.DefaultInterfaceUpdateCallback]
-	stale            bool
 	lastChecked      time.Time
+	stale            bool
 	config           *Config
 }
 
@@ -42,15 +49,23 @@ func NewSource(ctx context.Context) *Source {
 }
 
 func (s *Source) Configuration() *Config {
+	return s.configuration(time.Now(), s.readConfig)
+}
+
+func (s *Source) configuration(now time.Time, readConfig func() *Config) *Config {
+	done, ok := s.work.Reserve()
+	if !ok {
+		return &Config{}
+	}
+	defer done()
 	s.access.Lock()
 	defer s.access.Unlock()
-	now := time.Now()
-	if s.config != nil && !s.stale && s.updateCallback != nil && s.lastChecked.After(now.Add(-5*time.Second)) {
+	if s.config != nil && !s.stale && s.updateCallback != nil && now.Sub(s.lastChecked) < configRefreshInterval {
 		return s.config
 	}
 	s.stale = false
 	s.lastChecked = now
-	config := s.readConfig()
+	config := readConfig()
 	if s.config != nil && config.Equal(s.config) {
 		return s.config
 	}
@@ -59,30 +74,45 @@ func (s *Source) Configuration() *Config {
 }
 
 func (s *Source) interfaceUpdated(defaultInterface *control.Interface, flags int) {
+	done, ok := s.work.Reserve()
+	if !ok {
+		return
+	}
+	defer done()
 	s.access.Lock()
 	s.stale = true
 	s.access.Unlock()
 }
 
 func (s *Source) Reset() {
+	done, ok := s.work.Reserve()
+	if !ok {
+		return
+	}
+	defer done()
 	s.access.Lock()
 	s.stale = true
 	s.access.Unlock()
 }
 
 func (s *Source) Close() error {
-	s.access.Lock()
-	updateCallback := s.updateCallback
-	s.updateCallback = nil
-	s.access.Unlock()
-	if updateCallback != nil {
-		s.interfaceMonitor.UnregisterCallback(updateCallback)
-	}
+	s.closeOnce.Do(func() {
+		s.work.Seal()
+		s.access.Lock()
+		updateCallback := s.updateCallback
+		s.updateCallback = nil
+		s.access.Unlock()
+		if updateCallback != nil {
+			s.interfaceMonitor.UnregisterCallback(updateCallback)
+		}
+		s.work.Wait()
+	})
 	return nil
 }
 
 func (s *Source) readConfig() *Config {
 	config := &Config{
+		Ndots:    1,
 		Timeout:  5 * time.Second,
 		Attempts: 2,
 	}

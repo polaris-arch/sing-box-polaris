@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -22,14 +23,56 @@ import (
 
 func TestTCPTransportRetriesReadErrorOnReusedConn(t *testing.T) {
 	t.Parallel()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	testTCPTransportRetriesReadErrorOnReusedConn(t, nil, nil, false)
+}
+
+func TestTCPTransportPreservesReadErrorWhenRetryBlockedByForegroundReserve(t *testing.T) {
+	t.Parallel()
+	retryErr := errors.Join(adapter.ErrOutboundForegroundSlot, adapter.ErrOutboundForegroundSlot)
+	for _, test := range []struct {
+		name        string
+		writeErr    error
+		cancelWrite bool
+	}{
+		{name: "successful write"},
+		{name: "failed write", writeErr: io.ErrShortWrite},
+		{name: "caller canceled", cancelWrite: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testTCPTransportRetriesReadErrorOnReusedConn(t, retryErr, test.writeErr, test.cancelWrite)
+			})
+		})
 	}
-	defer listener.Close()
+}
+
+func testTCPTransportRetriesReadErrorOnReusedConn(t *testing.T, retryErr, finalWriteErr error, cancelWrite bool) {
+	t.Helper()
+	var accept func() (net.Conn, error)
+	var dial func(context.Context) (net.Conn, error)
+	if retryErr == nil {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		accept = listener.Accept
+		dial = func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+		}
+	} else {
+		// net.Pipe preserves the real DNS frames while allowing synctest to
+		// distinguish an unresolved write from a callback that would run first.
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		accept = func() (net.Conn, error) { return server, nil }
+		dial = func(context.Context) (net.Conn, error) { return client, nil }
+	}
 	serverDone := make(chan error, 1)
+	finishWrite := make(chan struct{})
 	go func() {
-		firstConn, acceptErr := listener.Accept()
+		firstConn, acceptErr := accept()
 		if acceptErr != nil {
 			serverDone <- acceptErr
 			return
@@ -54,7 +97,11 @@ func TestTCPTransportRetriesReadErrorOnReusedConn(t *testing.T) {
 			serverDone <- readErr
 			return
 		}
-		secondConn, acceptErr := listener.Accept()
+		if retryErr != nil {
+			serverDone <- nil
+			return
+		}
+		secondConn, acceptErr := accept()
 		if acceptErr != nil {
 			serverDone <- acceptErr
 			return
@@ -70,12 +117,21 @@ func TestTCPTransportRetriesReadErrorOnReusedConn(t *testing.T) {
 		serverDone <- WriteMessage(secondConn, secondRequest.Id, secondResponse)
 	}()
 
+	var dials atomic.Int32
 	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
 		dial: func(ctx context.Context) (net.Conn, error) {
-			return net.Dial("tcp", listener.Addr().String())
+			if dials.Add(1) > 1 && retryErr != nil {
+				return nil, retryErr
+			}
+			return dial(ctx)
 		},
 		write: func(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
-			return WriteMessage(conn, queryId, message)
+			writeErr := WriteMessage(conn, queryId, message)
+			if retryErr != nil && writeErr == nil && message.Question[0].Qtype == mDNS.TypeAAAA {
+				<-finishWrite
+				return finalWriteErr
+			}
+			return writeErr
 		},
 		readNext: func(conn net.Conn) (*mDNS.Msg, error) {
 			return ReadMessage(conn)
@@ -87,7 +143,7 @@ func TestTCPTransportRetriesReadErrorOnReusedConn(t *testing.T) {
 	firstMessage := new(mDNS.Msg)
 	firstMessage.SetQuestion("first.example.com.", mDNS.TypeA)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	_, err = multiplexer.Exchange(ctx, firstMessage)
+	_, err := multiplexer.Exchange(ctx, firstMessage)
 	cancel()
 	if err != nil {
 		t.Fatal("first query failed: ", err)
@@ -96,10 +152,54 @@ func TestTCPTransportRetriesReadErrorOnReusedConn(t *testing.T) {
 	secondMessage := new(mDNS.Msg)
 	secondMessage.SetQuestion("second.example.com.", mDNS.TypeAAAA)
 	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
-	_, err = multiplexer.Exchange(ctx, secondMessage)
+	result := make(chan error, 1)
+	multiplexer.ExchangeAsync(ctx, secondMessage, func(_ *mDNS.Msg, err error) { result <- err })
+	if retryErr != nil {
+		synctest.Wait()
+		dialCount := dials.Load()
+		premature := len(result) != 0
+		if cancelWrite {
+			cancel()
+			synctest.Wait()
+		}
+		abandoned := !cancelWrite || len(result) == 1
+		close(finishWrite)
+		if dialCount != 2 || premature || !abandoned {
+			t.Fatalf("while original write was unresolved: dials=%d, premature=%v, canceled callback delivered=%v", dialCount, premature, abandoned)
+		}
+	}
+	err = <-result
 	cancel()
-	if err != nil {
+	if retryErr != nil {
+		switch {
+		case cancelWrite:
+			if err != context.Canceled {
+				t.Fatalf("cancellation did not take precedence: %v", err)
+			}
+		case finalWriteErr != nil:
+			if !adapter.IsOutboundForegroundSlot(err) {
+				t.Fatalf("failed write inherited the shared read error: %v", err)
+			}
+		case !errors.Is(err, io.EOF), !errors.Is(err, adapter.ErrOutboundForegroundSlot), adapter.IsOutboundForegroundSlot(err):
+			t.Fatalf("read error hidden by retry refusal: %v", err)
+		}
+	} else if err != nil {
 		t.Fatal("second query failed: ", err)
+	}
+	if actual := dials.Load(); actual != 2 {
+		t.Fatalf("dials for a successful query and one retry = %d, want 2", actual)
+	}
+	if retryErr != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err = multiplexer.Exchange(ctx, secondMessage)
+		cancel()
+		if err != retryErr {
+			t.Fatalf("cold request inherited the previous read error: %v", err)
+		}
+		synctest.Wait()
+		if len(result) != 0 {
+			t.Fatal("retried query invoked its callback more than once")
+		}
 	}
 	select {
 	case err = <-serverDone:

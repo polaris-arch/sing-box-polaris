@@ -17,6 +17,7 @@ import (
 var _ RuleItem = (*DNSServerAddressItem)(nil)
 
 type DNSServerAddressItem struct {
+	canaryDomain    string
 	ctx             context.Context
 	transportTags   []string
 	serverAddresses [][]netip.Prefix
@@ -61,7 +62,16 @@ func (r *DNSServerAddressItem) Start() error {
 func (r *DNSServerAddressItem) Match(metadata *adapter.InboundContext) bool {
 	for i, transport := range r.transports {
 		prefixes := r.serverAddresses[i]
-		if !slices.ContainsFunc(transport.ServerAddresses(), func(address netip.Addr) bool {
+		var addresses []netip.Addr
+		canary, ok := transport.(interface{ CanaryServerAddresses() ([]netip.Addr, bool) })
+		if ok && r.canaryDomain != "" && metadata.NetworkCanary && metadata.Domain == r.canaryDomain {
+			var unconfirmed bool
+			addresses, unconfirmed = canary.CanaryServerAddresses()
+			metadata.NetworkCanaryDNSUnconfirmed = metadata.NetworkCanaryDNSUnconfirmed || unconfirmed
+		} else {
+			addresses = transport.ServerAddresses()
+		}
+		if !slices.ContainsFunc(addresses, func(address netip.Addr) bool {
 			unwrappedAddress := address.Unmap().WithZone("")
 			return slices.ContainsFunc(prefixes, func(prefix netip.Prefix) bool {
 				return prefix.Contains(unwrappedAddress)

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
@@ -17,7 +18,16 @@ func NewHeadlessRule(ctx context.Context, options option.HeadlessRule) (adapter.
 		if !options.DefaultOptions.IsValid() {
 			return nil, E.New("missing conditions")
 		}
-		return NewDefaultHeadlessRule(ctx, options.DefaultOptions)
+		rule, err := NewDefaultHeadlessRule(ctx, options.DefaultOptions)
+		if err != nil {
+			return nil, err
+		}
+		// Explicit empty slices can pass IsValid's comparison with nil fields.
+		// An empty container is valid; a condition-free rule would match all.
+		if len(rule.allItems) == 0 {
+			return nil, E.New("missing conditions")
+		}
+		return rule, nil
 	case C.RuleTypeLogical:
 		if !options.LogicalOptions.IsValid() {
 			return nil, E.New("missing conditions")
@@ -38,7 +48,9 @@ func NewDefaultHeadlessRule(ctx context.Context, options option.DefaultHeadlessR
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	rule := &DefaultHeadlessRule{
 		abstractDefaultRule{
-			invert: options.Invert,
+			androidPlatformOwner:  usesAndroidPlatformOwner(ctx),
+			processLookupDisabled: process.LookupDisabled(ctx),
+			invert:                options.Invert,
 		},
 	}
 	if len(options.QueryType) > 0 {
@@ -174,11 +186,10 @@ func NewDefaultHeadlessRule(ctx context.Context, options option.DefaultHeadlessR
 			rule.allItems = append(rule.allItems, item)
 		}
 		if len(options.WIFISSID) > 0 {
-			item := NewWIFISSIDItem(networkManager, options.WIFISSID)
+			item := NewWIFISSIDItem(networkManager, options.WIFISSID).withBSSIDs(options.WIFIBSSID)
 			rule.items = append(rule.items, item)
 			rule.allItems = append(rule.allItems, item)
-		}
-		if len(options.WIFIBSSID) > 0 {
+		} else if len(options.WIFIBSSID) > 0 {
 			item := NewWIFIBSSIDItem(networkManager, options.WIFIBSSID)
 			rule.items = append(rule.items, item)
 			rule.allItems = append(rule.allItems, item)

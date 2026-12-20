@@ -18,6 +18,7 @@ import (
 var _ RuleItem = (*DNSSearchDomainItem)(nil)
 
 type DNSSearchDomainItem struct {
+	canaryDomain  string
 	ctx           context.Context
 	transportTags []string
 	searchDomains [][]string
@@ -58,7 +59,16 @@ func (r *DNSSearchDomainItem) Start() error {
 func (r *DNSSearchDomainItem) Match(metadata *adapter.InboundContext) bool {
 	for i, transport := range r.transports {
 		domains := r.searchDomains[i]
-		if !slices.ContainsFunc(transport.SearchDomains(), func(searchDomain string) bool {
+		var search []string
+		canary, ok := transport.(interface{ CanarySearchDomains() ([]string, bool) })
+		if ok && r.canaryDomain != "" && metadata.NetworkCanary && metadata.Domain == r.canaryDomain {
+			var unconfirmed bool
+			search, unconfirmed = canary.CanarySearchDomains()
+			metadata.NetworkCanaryDNSUnconfirmed = metadata.NetworkCanaryDNSUnconfirmed || unconfirmed
+		} else {
+			search = transport.SearchDomains()
+		}
+		if !slices.ContainsFunc(search, func(searchDomain string) bool {
 			return slices.Contains(domains, mDNS.CanonicalName(searchDomain))
 		}) {
 			return false

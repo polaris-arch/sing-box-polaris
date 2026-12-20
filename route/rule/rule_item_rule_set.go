@@ -60,7 +60,12 @@ func (r *RuleSetItem) Close() error {
 
 func (r *RuleSetItem) Match(metadata *adapter.InboundContext) bool {
 	snapshot := snapshotRuleMatch(metadata)
-	for _, ruleSet := range r.setList {
+	for i, ruleSet := range r.setList {
+		if metadata.RuleSetRouter != nil {
+			if current, loaded := metadata.RuleSetRouter.RuleSet(r.tagList[i]); loaded {
+				ruleSet = current
+			}
+		}
 		r.prepareNestedMatch(metadata)
 		if ruleSet.Match(metadata) {
 			snapshot.restore(metadata)
@@ -73,50 +78,54 @@ func (r *RuleSetItem) Match(metadata *adapter.InboundContext) bool {
 
 func (r *RuleSetItem) matchWithOuterGroups(metadata *adapter.InboundContext, outerGroups ruleGroupMatch) bool {
 	outerDone := outerGroups.done()
-	var (
-		matched        bool
-		deferredGroups uint8
-	)
+	var result ruleMatchResult
 	snapshot := snapshotRuleMatch(metadata)
-	for _, ruleSet := range r.setList {
+	for i, ruleSet := range r.setList {
+		if metadata.RuleSetRouter != nil {
+			if current, loaded := metadata.RuleSetRouter.RuleSet(r.tagList[i]); loaded {
+				ruleSet = current
+			}
+		}
 		r.prepareNestedMatch(metadata)
-		var rule adapter.HeadlessRule = ruleSet
-		if provider, isProvider := ruleSet.(ruleSetContentProvider); isProvider {
-			content := provider.loadContent()
-			branch := content.mergeableRule()
+		var pinned *ruleSetSnapshot
+		if provider, ok := ruleSet.(ruleSetSnapshotProvider); ok {
+			pinned = provider.loadSnapshot()
+		}
+		var branch *DefaultHeadlessRule
+		if pinned != nil {
+			branch = mergeableRuleIn(pinned.rules)
+		} else if provider, ok := ruleSet.(mergeableRuleProvider); ok {
+			branch = provider.mergeableRule()
+		}
+		{
 			if branch != nil {
 				branchGroups, branchMatched := branch.evaluateForMerge(metadata)
 				if branchMatched {
 					merged := outerGroups.mergeWith(branchGroups)
 					if merged.done() {
 						branchDeferredGroups := metadata.DeferredIPCIDRMatchGroups &^ uint8(merged.satisfied)
-						if branchDeferredGroups == 0 {
+						if result.addAlternative(metadata, branchDeferredGroups) {
 							snapshot.restore(metadata)
 							metadata.DeferredIPCIDRMatchGroups &^= uint8(merged.satisfied)
-							return true
+							return result.apply(metadata)
 						}
-						matched = true
-						deferredGroups |= branchDeferredGroups
 					}
 				}
 				continue
 			}
-			rule = content
 		}
-		if outerDone && rule.Match(metadata) {
-			if metadata.DeferredIPCIDRMatchGroups == 0 {
-				snapshot.restore(metadata)
-				return true
+		fallbackMatch := func() bool {
+			if pinned != nil {
+				return matchAnyHeadlessRule(pinned.rules, metadata)
 			}
-			matched = true
-			deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+			return ruleSet.Match(metadata)
+		}
+		if outerDone && fallbackMatch() && result.addAlternative(metadata, metadata.DeferredIPCIDRMatchGroups) {
+			break
 		}
 	}
 	snapshot.restore(metadata)
-	if matched {
-		metadata.DeferredIPCIDRMatchGroups |= deferredGroups
-	}
-	return matched
+	return result.apply(metadata)
 }
 
 func (r *RuleSetItem) prepareNestedMatch(metadata *adapter.InboundContext) {
@@ -125,52 +134,32 @@ func (r *RuleSetItem) prepareNestedMatch(metadata *adapter.InboundContext) {
 	metadata.IPCIDRAcceptEmpty = r.ipCidrAcceptEmpty
 }
 
-type ruleSetContentProvider interface {
-	loadContent() *ruleSetContent
+type mergeableRuleProvider interface {
+	mergeableRule() *DefaultHeadlessRule
 }
 
-type ruleSetContent struct {
-	rules    []adapter.HeadlessRule
-	metadata adapter.RuleSetMetadata
-}
-
-func (c *ruleSetContent) mergeableRule() *DefaultHeadlessRule {
-	if len(c.rules) != 1 {
+func mergeableRuleIn(rules []adapter.HeadlessRule) *DefaultHeadlessRule {
+	if len(rules) != 1 {
 		return nil
 	}
-	rule, isDefault := c.rules[0].(*DefaultHeadlessRule)
+	rule, isDefault := rules[0].(*DefaultHeadlessRule)
 	if !isDefault || rule.invert || rule.ruleSetItem != nil {
 		return nil
 	}
 	return rule
 }
 
-func (c *ruleSetContent) Match(metadata *adapter.InboundContext) bool {
-	var (
-		matched        bool
-		deferredGroups uint8
-	)
+func matchAnyHeadlessRule(rules []adapter.HeadlessRule, metadata *adapter.InboundContext) bool {
+	var result ruleMatchResult
 	snapshot := snapshotRuleMatch(metadata)
-	for _, rule := range c.rules {
+	for _, rule := range rules {
 		metadata.ResetRuleMatchCache()
-		if rule.Match(metadata) {
-			if metadata.DeferredIPCIDRMatchGroups == 0 {
-				snapshot.restore(metadata)
-				return true
-			}
-			matched = true
-			deferredGroups |= metadata.DeferredIPCIDRMatchGroups
+		if rule.Match(metadata) && result.addAlternative(metadata, metadata.DeferredIPCIDRMatchGroups) {
+			break
 		}
 	}
 	snapshot.restore(metadata)
-	if matched {
-		metadata.DeferredIPCIDRMatchGroups |= deferredGroups
-	}
-	return matched
-}
-
-func (c *ruleSetContent) String() string {
-	return strings.Join(F.MapToString(c.rules), " ")
+	return result.apply(metadata)
 }
 
 func (r *RuleSetItem) ContainsDestinationIPCIDRRule() bool {

@@ -3,10 +3,10 @@ package cachefile
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/bbolt"
@@ -33,6 +33,7 @@ var (
 		string(bucketRuleSet),
 		string(bucketRDRC),
 		string(bucketDNSCache),
+		string(bucketOpenConnectHOTP),
 	}
 
 	cacheIDDefault = []byte("default")
@@ -40,37 +41,42 @@ var (
 	databaseOptions = bbolt.Options{
 		Timeout:        time.Second,
 		NoFreelistSync: true,
+		OpenFile: func(name string, flag int, perm os.FileMode) (*os.File, error) {
+			return os.OpenFile(name, flag|noFollow, perm)
+		},
 	}
 )
 
 var _ adapter.CacheFile = (*CacheFile)(nil)
 
 type CacheFile struct {
-	ctx               context.Context
-	logger            logger.Logger
-	path              string
-	cacheID           []byte
-	cacheIDText       string
-	storeFakeIP       bool
-	storeRDRC         bool
-	storeDNS          bool
-	disableExpire     bool
-	rdrcTimeout       time.Duration
-	optimisticTimeout time.Duration
-	bufferSize        int
-	flushInterval     time.Duration
-	DB                *bbolt.DB
-	dbAccess          sync.RWMutex
-	fakeIPAccess      sync.RWMutex
-	fakeIPDomain      map[netip.Addr]string
-	fakeIPAddress4    map[string]netip.Addr
-	fakeIPAddress6    map[string]netip.Addr
-	pendingAccess     sync.RWMutex
-	pending           *pendingWrites
-	writing           *pendingWrites
-	flushAccess       sync.Mutex
-	flushTimer        *time.Timer
-	flushSignal       chan struct{}
+	runtimeClients         sync.Mutex
+	runtimeClientsClosing  bool
+	runtimeClientsReserved bool
+	runtimeClientRefs      sync.WaitGroup
+	cleanupWorkers         sync.WaitGroup
+	ctx                    context.Context
+	logger                 logger.Logger
+	path                   string
+	cacheID                []byte
+	cacheIDText            string
+	storeFakeIP            bool
+	storeRDRC              bool
+	storeDNS               bool
+	disableExpire          bool
+	rdrcTimeout            time.Duration
+	optimisticTimeout      time.Duration
+	bufferSize             int
+	flushInterval          time.Duration
+	DB                     *bbolt.DB
+	dbAccess               sync.RWMutex
+	runtimeStrict          atomic.Bool // a retained runtime DNS view permanently disables destructive legacy reset
+	pendingAccess          sync.RWMutex
+	pending                *pendingWrites
+	writing                *pendingWrites
+	flushAccess            sync.Mutex
+	flushTimer             *time.Timer
+	flushSignal            chan struct{}
 }
 
 type saveCacheKey struct {
@@ -113,23 +119,20 @@ func New(ctx context.Context, logger logger.Logger, options option.CacheFileOpti
 	flushTimer := time.NewTimer(time.Hour)
 	flushTimer.Stop()
 	return &CacheFile{
-		ctx:            ctx,
-		logger:         logger,
-		path:           filemanager.BasePath(ctx, path),
-		cacheID:        cacheIDBytes,
-		cacheIDText:    options.CacheID,
-		storeFakeIP:    options.StoreFakeIP,
-		storeRDRC:      storeRDRC,
-		storeDNS:       options.StoreDNS,
-		rdrcTimeout:    rdrcTimeout,
-		bufferSize:     bufferSize,
-		flushInterval:  time.Duration(options.FlushInterval),
-		fakeIPDomain:   make(map[netip.Addr]string),
-		fakeIPAddress4: make(map[string]netip.Addr),
-		fakeIPAddress6: make(map[string]netip.Addr),
-		pending:        newPendingWrites(),
-		flushTimer:     flushTimer,
-		flushSignal:    make(chan struct{}, 1),
+		ctx:           ctx,
+		logger:        logger,
+		path:          filemanager.BasePath(ctx, path),
+		cacheID:       cacheIDBytes,
+		cacheIDText:   options.CacheID,
+		storeFakeIP:   options.StoreFakeIP,
+		storeRDRC:     storeRDRC,
+		storeDNS:      options.StoreDNS,
+		rdrcTimeout:   rdrcTimeout,
+		bufferSize:    bufferSize,
+		flushInterval: time.Duration(options.FlushInterval),
+		pending:       newPendingWrites(),
+		flushTimer:    flushTimer,
+		flushSignal:   make(chan struct{}, 1),
 	}
 }
 
@@ -161,11 +164,7 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 			return err
 		}
 		scope.Add(func() error {
-			db := c.database()
-			if db == nil {
-				return nil
-			}
-			return db.Close()
+			return c.closeRuntimeDatabase()
 		})
 		scope.Add(func() error {
 			c.flushTimer.Stop()
@@ -175,6 +174,7 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 		var flushGroup sync.WaitGroup
 		scope.Add(func() error {
 			flushGroup.Wait()
+			c.cleanupWorkers.Wait()
 			return nil
 		})
 		flushGroup.Go(func() {
@@ -188,26 +188,43 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 
 func (c *CacheFile) startCacheCleanup(ctx context.Context) {
 	if c.storeDNS {
-		c.clearRDRC()
+		// A retained HOT view owns its namespace; initial setup must not
+		// destructively clear another graph's persistent entries.
+		c.runtimeClients.Lock()
+		runtimeViews := c.runtimeClientsReserved
+		c.runtimeClients.Unlock()
+		if !runtimeViews {
+			c.clearRDRC()
+		}
 		c.cleanupDNSCache()
 		interval := c.optimisticTimeout / 2
 		if interval <= 0 {
 			interval = time.Hour
 		}
-		go c.loopCacheCleanup(ctx, interval, c.cleanupDNSCache)
+		c.cleanupWorkers.Add(1)
+		go c.runCacheCleanup(ctx, interval, c.cleanupDNSCache)
 	} else if c.storeRDRC {
 		c.cleanupRDRC()
 		interval := c.rdrcTimeout / 2
 		if interval <= 0 {
 			interval = time.Hour
 		}
-		go c.loopCacheCleanup(ctx, interval, c.cleanupRDRC)
+		c.cleanupWorkers.Add(1)
+		go c.runCacheCleanup(ctx, interval, c.cleanupRDRC)
 	}
+}
+
+// runCacheCleanup keeps the reservation and deferred completion on the worker
+// stack, including panic unwinding. WaitGroup.Go deliberately does not mark a
+// panicking worker done, so it cannot preserve this cleanup contract.
+func (c *CacheFile) runCacheCleanup(ctx context.Context, interval time.Duration, cleanup func()) {
+	defer c.cleanupWorkers.Done()
+	c.loopCacheCleanup(ctx, interval, cleanup)
 }
 
 func (c *CacheFile) start() error {
 	const fileMode = 0o666
-	cacheFile, err := filemanager.OpenFile(c.ctx, c.path, os.O_RDWR|os.O_CREATE, fileMode)
+	cacheFile, err := filemanager.OpenFile(c.ctx, c.path, os.O_RDWR|os.O_CREATE|noFollow, fileMode)
 	if err != nil {
 		return err
 	}
@@ -215,22 +232,28 @@ func (c *CacheFile) start() error {
 	var db *bbolt.DB
 	for range 10 {
 		db, err = bbolt.Open(c.path, fileMode, &databaseOptions)
-		if err == nil {
-			err = checkDatabase(db)
-			if err == nil {
-				break
+		if err != nil {
+			if errors.Is(err, bboltErrors.ErrTimeout) {
+				continue
 			}
-			db.Close()
-		} else if errors.Is(err, bboltErrors.ErrTimeout) {
-			continue
-		} else if !E.IsMulti(err, bboltErrors.ErrInvalid, bboltErrors.ErrChecksum, bboltErrors.ErrVersionMismatch) {
+			if E.IsMulti(err, bboltErrors.ErrInvalid, bboltErrors.ErrChecksum, bboltErrors.ErrVersionMismatch) {
+				rmErr := filemanager.Remove(c.ctx, c.path)
+				if rmErr != nil {
+					return err
+				}
+			}
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		err = checkDatabase(db)
+		if err == nil {
+			break
+		}
 		c.logger.Error("database corrupted: ", err, ": resetting")
+		db.Close()
 		rmErr := filemanager.Remove(c.ctx, c.path)
 		if rmErr != nil {
-			return E.Errors(err, E.Cause(rmErr, "reset database"))
+			return err
 		}
 	}
 	if err != nil {
@@ -264,11 +287,6 @@ func (c *CacheFile) start() error {
 		db.Close()
 		return err
 	}
-	err = c.loadFakeIP(db)
-	if err != nil {
-		db.Close()
-		return err
-	}
 	c.DB = db
 	return nil
 }
@@ -293,9 +311,6 @@ func (c *CacheFile) database() *bbolt.DB {
 
 func (c *CacheFile) view(fn func(tx *bbolt.Tx) error) (err error) {
 	db := c.database()
-	if db == nil {
-		return bboltErrors.ErrDatabaseNotOpen
-	}
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -308,9 +323,6 @@ func (c *CacheFile) view(fn func(tx *bbolt.Tx) error) (err error) {
 
 func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
 	db := c.database()
-	if db == nil {
-		return bboltErrors.ErrDatabaseNotOpen
-	}
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -328,9 +340,6 @@ func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
 
 func (c *CacheFile) update(fn func(tx *bbolt.Tx) error) (err error) {
 	db := c.database()
-	if db == nil {
-		return bboltErrors.ErrDatabaseNotOpen
-	}
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -341,33 +350,42 @@ func (c *CacheFile) update(fn func(tx *bbolt.Tx) error) (err error) {
 	return db.Update(fn)
 }
 
+// runtimeUpdate never resets or replaces a database retained by runtime views.
+func (c *CacheFile) runtimeUpdate(fn func(*bbolt.Tx) error) (err error) {
+	c.dbAccess.RLock()
+	defer c.dbAccess.RUnlock()
+	if c.DB == nil {
+		return errors.New("cache database is not open")
+	}
+	if c.DB.NoSync {
+		return errors.New("cache database does not provide synchronous transactions")
+	}
+	defer func() {
+		if value := recover(); value != nil {
+			err = E.New("cache durable transaction panic: ", value)
+		}
+	}()
+	return c.DB.Update(fn)
+}
+
 func (c *CacheFile) resetDB(failedDB *bbolt.DB, reason any) {
 	c.dbAccess.Lock()
 	defer c.dbAccess.Unlock()
 	if c.DB != failedDB {
 		return
 	}
+	if c.runtimeStrict.Load() {
+		c.logger.Error("database corrupted; retained for runtime DNS views: ", reason)
+		return
+	}
 	c.logger.Error("database corrupted: ", reason, ": resetting")
-	c.fakeIPAccess.Lock()
-	clear(c.fakeIPDomain)
-	clear(c.fakeIPAddress4)
-	clear(c.fakeIPAddress6)
-	c.fakeIPAccess.Unlock()
 	failedDB.Close()
-	err := filemanager.Remove(c.ctx, c.path)
-	if err != nil {
-		c.logger.Error(E.Cause(err, "reset database"))
-		c.DB = nil
-		return
-	}
+	filemanager.Remove(c.ctx, c.path)
 	db, err := bbolt.Open(c.path, 0o666, &databaseOptions)
-	if err != nil {
-		c.logger.Error(E.Cause(err, "reset database"))
-		c.DB = nil
-		return
+	if err == nil {
+		_ = filemanager.Chown(c.ctx, c.path)
+		c.DB = db
 	}
-	_ = filemanager.Chown(c.ctx, c.path)
-	c.DB = db
 }
 
 func (c *CacheFile) StoreFakeIP() bool {
@@ -485,7 +503,7 @@ func (c *CacheFile) StoreGroupExpand(group string, isExpand bool) error {
 	})
 }
 
-func (c *CacheFile) LoadRuleSet(tag string) *adapter.SavedBinary {
+func (c *CacheFile) LoadRuleSet(tag string, maxContentBytes int64) *adapter.SavedBinary {
 	var savedSet adapter.SavedBinary
 	err := c.view(func(t *bbolt.Tx) error {
 		bucket := c.bucket(t, bucketRuleSet)
@@ -496,7 +514,7 @@ func (c *CacheFile) LoadRuleSet(tag string) *adapter.SavedBinary {
 		if len(setBinary) == 0 {
 			return os.ErrInvalid
 		}
-		return savedSet.UnmarshalBinary(setBinary)
+		return savedSet.UnmarshalBinaryWithContentLimit(setBinary, maxContentBytes)
 	})
 	if err != nil {
 		return nil

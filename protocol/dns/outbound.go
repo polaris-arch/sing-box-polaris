@@ -51,7 +51,8 @@ func (d *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata ad
 		d.logger.ErrorContext(ctx, err)
 		return
 	}
-	err = NewDNSConnection(ctx, d.router, conn, metadata)
+	ctx, queryRouter := adapter.RuntimeDNSCarrierContext(ctx, d.router)
+	err = NewDNSConnection(ctx, queryRouter, conn, metadata)
 	conn.Close()
 	if onClose != nil {
 		onClose(err)
@@ -66,7 +67,8 @@ func (d *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, m
 		d.logger.ErrorContext(ctx, err)
 		return
 	}
-	err = NewDNSPacketConnection(ctx, d.router, conn, nil, metadata)
+	ctx, queryRouter := adapter.RuntimeDNSCarrierContext(ctx, d.router)
+	err = NewDNSPacketConnection(ctx, queryRouter, conn, nil, metadata)
 	conn.Close()
 	if onClose != nil {
 		onClose(err)

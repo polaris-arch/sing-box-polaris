@@ -18,6 +18,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/dns/transport/lifecycle"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
@@ -28,7 +29,6 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/task"
 	"github.com/sagernet/sing/service"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
@@ -48,19 +48,36 @@ var (
 var errInterfaceIsCellular = E.New("interface is cellular")
 
 type Transport struct {
+	work              lifecycle.Work
+	producers         lifecycle.Work
+	runtimeResource   adapter.RuntimeResourceSource
+	operationCtx      context.Context
+	operationCancel   context.CancelFunc
+	producerCtx       context.Context
+	producerCancel    context.CancelFunc
+	runtimeOnce       sync.Once
+	startOnce         sync.Once
+	startErr          error
+	closeOnce         sync.Once
+	closeErr          error
+	constructionOwned bool
+	serverScopes      lifecycle.Scopes
+	idleAccess        sync.Mutex
+	idleDisabled      bool
+	discoveryErrors   discoverySocketErrors
+	unregister        func()
+
 	dns.TransportAdapter
 	ctx               context.Context
-	startedCtx        atomic.Pointer[context.Context]
 	dialer            N.Dialer
 	logger            logger.ContextLogger
 	networkManager    adapter.NetworkManager
 	platformInterface adapter.PlatformInterface
 	interfaceName     string
-	bindInterface     atomic.Pointer[control.Interface]
-	updateAccess      sync.Mutex
-	updateCancel      context.CancelFunc
+	refresh           lifecycle.CoalescedRefresh
 	refreshAccess     sync.Mutex
 	savedState        atomic.Pointer[transportState]
+	bindInterface     atomic.Pointer[control.Interface]
 	attempts          int
 	optional          bool
 }
@@ -79,7 +96,7 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 	if err != nil {
 		return nil, err
 	}
-	return &Transport{
+	t := &Transport{
 		TransportAdapter:  dns.NewTransportAdapterWithLocalOptions(C.DNSTypeDHCP, tag, options.LocalDNSServerOptions),
 		ctx:               ctx,
 		dialer:            transportDialer,
@@ -88,7 +105,13 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
 		interfaceName:     options.Interface,
 		attempts:          2,
-	}, nil
+	}
+	t.initRuntime()
+	t.constructionOwned, err = lifecycle.ConstructionCleanup(ctx, t.close)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 func NewRawTransport(transportAdapter dns.TransportAdapter, ctx context.Context, dialer N.Dialer, logger log.ContextLogger) *Transport {
@@ -105,89 +128,88 @@ func NewRawTransport(transportAdapter dns.TransportAdapter, ctx context.Context,
 }
 
 func (t *Transport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	t.initRuntime()
+	t.startOnce.Do(func() {
+		if !t.constructionOwned {
+			_, t.startErr = lifecycle.ConstructionCleanup(adapter.ContextWithConstructionScope(context.Background(), scope), t.close)
+		}
+	})
+	if t.startErr != nil {
+		return t.startErr
+	}
+	done, ok := t.work.Reserve()
+	if !ok {
+		return lifecycle.ErrStopped
+	}
+	defer done()
+	if scope.Context().Err() != nil {
+		return scope.Context().Err()
+	}
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	startedCtx := scope.Context()
-	t.startedCtx.Store(&startedCtx)
-	scope.Add(t.close)
 	if t.interfaceName == "" {
 		interfaceMonitor := t.networkManager.InterfaceMonitor()
 		if interfaceMonitor == nil {
 			return E.New("missing monitor for auto DHCP, set route.auto_detect_interface")
 		}
 		interfaceCallback := interfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, flags int) {
-			t.interfaceUpdated(startedCtx)
+			t.interfaceUpdated(t.producerCtx)
 		})
-		scope.Add(func() error {
-			interfaceMonitor.UnregisterCallback(interfaceCallback)
-			return nil
-		})
+		t.unregister = func() { interfaceMonitor.UnregisterCallback(interfaceCallback) }
 	} else {
 		interfaceFinder := t.networkManager.InterfaceFinder()
-		if bindInterface, err := interfaceFinder.ByName(t.interfaceName); err == nil && bindInterface.Flags&net.FlagUp != 0 {
-			t.bindInterface.Store(bindInterface)
+		if bound, err := interfaceFinder.ByName(t.interfaceName); err == nil && bound.Flags&net.FlagUp != 0 {
+			t.bindInterface.Store(bound)
 		}
-		interfaceCallback := interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {
-			t.notifyBindInterfaceUpdate(startedCtx, interfaces)
-		})
-		scope.Add(func() error {
-			interfaceFinder.UnregisterInterfaceUpdateCallback(interfaceCallback)
-			return nil
-		})
+		callback := interfaceFinder.RegisterInterfaceUpdateCallback(t.notifyBindInterfaceUpdate)
+		t.unregister = func() { interfaceFinder.UnregisterInterfaceUpdateCallback(callback) }
 	}
-	go func() {
-		err := t.fetch(startedCtx)
-		if err != nil && startedCtx.Err() == nil {
+	t.producers.Go(func() {
+		err := t.fetch(t.producerCtx)
+		if err != nil {
 			if errors.Is(err, errInterfaceIsCellular) && t.optional {
 				t.logger.Debug(E.Cause(errInterfaceIsCellular, "dhcp: fetch DNS servers"))
 			} else {
 				t.logger.Error(E.Cause(err, "dhcp: fetch DNS servers"))
 			}
 		}
-	}()
-	return nil
-}
-
-func (t *Transport) close() error {
-	t.updateAccess.Lock()
-	updateCancel := t.updateCancel
-	t.updateCancel = nil
-	t.updateAccess.Unlock()
-	if updateCancel != nil {
-		updateCancel()
+	})
+	if t.work.Sealed() {
+		return lifecycle.ErrStopped
 	}
-	t.refreshAccess.Lock()
-	defer t.refreshAccess.Unlock()
-	state := t.savedState.Swap(nil)
-	if state != nil && state.serverScope != nil {
-		return state.serverScope.Close()
-	}
-	return nil
-}
-
-func (t *Transport) lifecycleContext() context.Context {
-	if startedCtx := t.startedCtx.Load(); startedCtx != nil {
-		return *startedCtx
-	}
-	return nil
+	return scope.Context().Err()
 }
 
 func (t *Transport) Reset() {
-	state := t.savedState.Load()
-	if state != nil && state.lastError == nil {
-		for _, serverTransport := range state.serverTransports {
-			serverTransport.Reset()
-		}
-		if time.Since(state.updatedAt) >= C.DHCPTTL {
-			t.startRefresh()
-		}
+	t.initRuntime()
+	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
+	if err != nil {
 		return
 	}
-	t.startRefreshForce()
+	defer done()
+	t.refreshAccess.Lock()
+	defer t.refreshAccess.Unlock()
+	state := t.savedState.Load()
+	if state == nil {
+		return
+	}
+	t.storeState(&transportState{
+		search:  state.search,
+		servers: state.servers,
+	})
+	if state.serverScope != nil {
+		t.serverScopes.Retire(state.serverScope)
+	}
 }
 
 func (t *Transport) ServerAddresses() []netip.Addr {
+	t.initRuntime()
+	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	state := t.loadState()
 	if state == nil {
 		return nil
@@ -198,16 +220,28 @@ func (t *Transport) ServerAddresses() []netip.Addr {
 }
 
 func (t *Transport) SearchDomains() []string {
+	t.initRuntime()
+	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	state := t.loadState()
 	if state == nil {
 		return nil
 	}
-	return state.search
+	return append([]string(nil), state.search...)
 }
 
 func (t *Transport) Environment() []string {
+	t.initRuntime()
+	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	state := t.savedState.Load()
-	if state == nil || state.lastError != nil {
+	if state == nil {
 		return nil
 	}
 	environment := make([]string, 0, len(state.servers)+len(state.search))
@@ -233,8 +267,31 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 }
 
 func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	t.initRuntime()
+	ctx, releaseCall, err := t.work.Operation(ctx, t.runtimeResource)
+	if err != nil {
+		callback(nil, err)
+		return
+	}
+	defer releaseCall()
+	ctx, releaseCallback, err := t.work.Operation(ctx, t.runtimeResource)
+	if err != nil {
+		callback(nil, err)
+		return
+	}
+	ctx, unlink := lifecycle.LinkCancellation(ctx, t.operationCtx)
+	originalCallback := callback
+	var called atomic.Bool
+	callback = func(response *mDNS.Msg, err error) {
+		if !called.CompareAndSwap(false, true) {
+			return
+		}
+		defer releaseCallback()
+		defer unlink()
+		originalCallback(response, err)
+	}
 	state := t.savedState.Load()
-	if state == nil || len(state.serverTransports) == 0 {
+	if state == nil || state.lastError != nil || len(state.serverTransports) == 0 {
 		go t.exchangeCold(ctx, message, callback)
 		return
 	}
@@ -245,11 +302,7 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 }
 
 func (t *Transport) exchangeCold(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	fetchCtx := t.lifecycleContext()
-	if fetchCtx == nil {
-		fetchCtx = ctx
-	}
-	err := t.fetch(fetchCtx)
+	err := t.fetch(ctx)
 	if err != nil {
 		callback(nil, E.Cause(err, "dhcp: fetch DNS servers"))
 		return
@@ -263,30 +316,26 @@ func (t *Transport) exchangeCold(ctx context.Context, message *mDNS.Msg, callbac
 }
 
 func (t *Transport) Fetch() []M.Socksaddr {
+	t.initRuntime()
+	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	state := t.loadState()
 	if state == nil {
 		return nil
 	}
-	return state.servers
-}
-
-func shouldRefresh(state *transportState) bool {
-	if state == nil {
-		return true
-	}
-	if state.lastError != nil {
-		return time.Since(state.updatedAt) >= C.DHCPTimeout
-	}
-	return time.Since(state.updatedAt) >= C.DHCPTTL
+	return append([]M.Socksaddr(nil), state.servers...)
 }
 
 func (t *Transport) loadState() *transportState {
 	state := t.savedState.Load()
-	if shouldRefresh(state) {
-		t.startRefresh()
-	}
 	if state == nil || state.lastError != nil {
 		return nil
+	}
+	if time.Since(state.updatedAt) >= C.DHCPTTL {
+		t.startRefresh()
 	}
 	return state
 }
@@ -318,34 +367,21 @@ func (t *Transport) fetch(ctx context.Context) error {
 }
 
 func (t *Transport) startRefresh() {
-	t.startRefresh0(false)
-}
-
-func (t *Transport) startRefreshForce() {
-	t.startRefresh0(true)
-}
-
-func (t *Transport) startRefresh0(force bool) {
-	ctx := t.lifecycleContext()
-	if ctx == nil || ctx.Err() != nil {
+	state := t.savedState.Load()
+	if state != nil && time.Since(state.updatedAt) < C.DHCPTTL {
 		return
 	}
-	if !t.refreshAccess.TryLock() {
-		return
-	}
-	go func() {
-		defer t.refreshAccess.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		state := t.savedState.Load()
-		if !force && !shouldRefresh(state) {
-			return
-		}
-		if force && state != nil && state.lastError == nil && time.Since(state.updatedAt) < C.DHCPTTL {
-			return
-		}
+	t.requestRefresh()
+}
+
+func (t *Transport) requestRefresh() {
+	t.refresh.Request(&t.producers, t.producerCtx, 0, t.serverScopes.WaitReady, func(ctx context.Context) bool {
+		t.refreshAccess.Lock()
 		err := t.updateServersLocked(ctx)
+		t.refreshAccess.Unlock()
+		if errors.Is(err, lifecycle.ErrSocketCohortBusy) {
+			return true
+		}
 		if err != nil && ctx.Err() == nil {
 			if errors.Is(err, errInterfaceIsCellular) && t.optional {
 				t.logger.Debug(E.Cause(err, "dhcp: refresh DNS servers"))
@@ -353,7 +389,8 @@ func (t *Transport) startRefresh0(force bool) {
 				t.logger.Error(E.Cause(err, "dhcp: refresh DNS servers"))
 			}
 		}
-	}()
+		return false
+	})
 }
 
 func (t *Transport) fetchInterface() (*control.Interface, error) {
@@ -390,6 +427,9 @@ func (t *Transport) fetchInterface() (*control.Interface, error) {
 }
 
 func (t *Transport) updateServersLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	iface, err := t.fetchInterface()
 	if err != nil {
 		t.storeFailureLocked(err)
@@ -401,6 +441,10 @@ func (t *Transport) updateServersLocked(ctx context.Context) error {
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
+			return err
+		}
+		if errors.Is(err, lifecycle.ErrSocketCohortBusy) {
+			t.requestRefresh()
 			return err
 		}
 		t.storeFailureLocked(err)
@@ -416,62 +460,41 @@ func (t *Transport) updateServersLocked(ctx context.Context) error {
 }
 
 func (t *Transport) storeFailureLocked(err error) {
-	previousState := t.savedState.Swap(&transportState{
+	newState := &transportState{
 		updatedAt: time.Now(),
 		lastError: err,
-	})
-	if previousState != nil && previousState.serverScope != nil {
-		previousState.serverScope.Close()
+	}
+	previousState := t.savedState.Load()
+	if previousState != nil {
+		newState.search = previousState.search
+		newState.servers = previousState.servers
+		newState.serverTransports = previousState.serverTransports
+		newState.serverScope = previousState.serverScope
+	}
+	t.storeState(newState)
+}
+
+func (t *Transport) notifyBindInterfaceUpdate(interfaces []control.Interface) {
+	var next *control.Interface
+	for _, candidate := range interfaces {
+		if candidate.Name == t.interfaceName && candidate.Flags&net.FlagUp != 0 {
+			next = &candidate
+			break
+		}
+	}
+	if tun.InterfaceChanged(t.bindInterface.Swap(next), next) {
+		t.requestRefresh()
 	}
 }
 
-func (t *Transport) notifyBindInterfaceUpdate(ctx context.Context, interfaces []control.Interface) {
-	var bindInterface *control.Interface
-	bindInterfaceIndex := slices.IndexFunc(interfaces, func(it control.Interface) bool {
-		return it.Name == t.interfaceName && it.Flags&net.FlagUp != 0
-	})
-	if bindInterfaceIndex != -1 {
-		bindInterface = &interfaces[bindInterfaceIndex]
-	}
-	t.updateAccess.Lock()
-	changed := tun.InterfaceChanged(t.bindInterface.Load(), bindInterface)
-	if changed {
-		t.bindInterface.Store(bindInterface)
-	}
-	t.updateAccess.Unlock()
-	if changed && ctx.Err() == nil {
-		t.interfaceUpdated(ctx)
-	}
+func (t *Transport) interfaceUpdated(context.Context) {
+	// The worker reads the latest interface after any prior cohort retires;
+	// copied monitor callbacks cannot restart a sealed producer.
+	t.requestRefresh()
 }
 
-func (t *Transport) interfaceUpdated(ctx context.Context) {
-	updateContext, updateCancel := context.WithCancel(ctx)
-	t.updateAccess.Lock()
-	previousCancel := t.updateCancel
-	t.updateCancel = updateCancel
-	t.updateAccess.Unlock()
-	if previousCancel != nil {
-		previousCancel()
-	}
-	go func() {
-		defer updateCancel()
-		t.refreshAccess.Lock()
-		previousState := t.savedState.Swap(nil)
-		if previousState != nil && previousState.serverScope != nil {
-			previousState.serverScope.Close()
-		}
-		err := t.updateServersLocked(updateContext)
-		t.refreshAccess.Unlock()
-		if err == nil || updateContext.Err() != nil {
-			return
-		}
-		if errors.Is(err, errInterfaceIsCellular) && t.optional {
-			t.logger.Debug(E.Cause(errInterfaceIsCellular, "dhcp: update DNS servers"))
-		} else {
-			t.logger.Error("dhcp: update DNS servers: ", err)
-		}
-	}()
-}
+// listenDiscoveryPacket is replaced by completion-barrier tests.
+var listenDiscoveryPacket = (*net.ListenConfig).ListenPacket
 
 func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface) error {
 	var listener net.ListenConfig
@@ -486,7 +509,7 @@ func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface)
 		err        error
 	)
 	for range 5 {
-		packetConn, err = listener.ListenPacket(ctx, "udp4", listenAddr)
+		packetConn, err = listenDiscoveryPacket(&listener, ctx, "udp4", listenAddr)
 		if err == nil || !errors.Is(err, syscall.EADDRINUSE) {
 			break
 		}
@@ -499,7 +522,15 @@ func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface)
 	if err != nil {
 		return err
 	}
+	packetConn = &ownedDiscoveryPacket{PacketConn: packetConn, errors: &t.discoveryErrors}
 	defer packetConn.Close()
+	closeDone := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, func() { defer close(closeDone); _ = packetConn.Close() })
+	defer func() {
+		if !stopClose() {
+			<-closeDone
+		}
+	}()
 
 	discovery, err := dhcpv4.NewDiscovery(iface.HardwareAddr, dhcpv4.WithBroadcast(true), dhcpv4.WithRequestedOptions(
 		dhcpv4.OptionDomainName,
@@ -515,14 +546,7 @@ func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface)
 		return err
 	}
 
-	var group task.Group
-	group.Append0(func(groupCtx context.Context) error {
-		return t.fetchServersResponse(ctx, iface, packetConn, discovery.TransactionID)
-	})
-	group.Cleanup(func() {
-		packetConn.Close()
-	})
-	return group.Run(ctx)
+	return t.fetchServersResponse(ctx, iface, packetConn, discovery.TransactionID)
 }
 
 func (t *Transport) fetchServersResponse(ctx context.Context, iface *control.Interface, packetConn net.PacketConn, transactionID dhcpv4.TransactionID) error {
@@ -555,16 +579,19 @@ func (t *Transport) fetchServersResponse(ctx context.Context, iface *control.Int
 			continue
 		}
 
-		return t.recreateServersLocked(ctx, iface, dhcpPacket)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return t.recreateServersLocked(iface, dhcpPacket)
 	}
 }
 
-func (t *Transport) recreateServersLocked(ctx context.Context, iface *control.Interface, dhcpPacket *dhcpv4.DHCPv4) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
+func (t *Transport) recreateServersLocked(iface *control.Interface, dhcpPacket *dhcpv4.DHCPv4) error {
 	previousState := t.savedState.Load()
 	newState := &transportState{updatedAt: time.Now()}
+	if previousState != nil {
+		newState.search = previousState.search
+	}
 	searchList := dhcpPacket.DomainSearch()
 	if searchList != nil && len(searchList.Labels) > 0 {
 		newState.search = common.Filter(common.Map(searchList.Labels, mDNS.Fqdn), func(it string) bool {
@@ -586,28 +613,67 @@ func (t *Transport) recreateServersLocked(ctx context.Context, iface *control.In
 	if serversUnchanged && previousState.serverTransports != nil {
 		newState.serverTransports = previousState.serverTransports
 		newState.serverScope = previousState.serverScope
-		t.savedState.Store(newState)
+		t.storeState(newState)
 		return nil
 	}
-	scopeCtx := t.lifecycleContext()
-	if scopeCtx == nil {
-		scopeCtx = ctx
+	serverScope, err := t.serverScopes.New(t.operationCtx, t.logger)
+	if err != nil {
+		return err
 	}
-	serverScope := adapter.NewScope(scopeCtx, t.logger)
 	serverTransports := make([]adapter.DNSTransport, 0, len(newState.servers))
 	for _, serverAddr := range newState.servers {
 		serverTransport := transport.NewUDPRaw(t.logger, dns.NewTransportAdapter(C.DNSTypeUDP, "", nil), t.dialer, serverAddr)
 		err := serverTransport.Start(adapter.StartStateStart, serverScope)
 		if err != nil {
-			return E.Errors(E.Cause(err, "initialize transport for ", serverAddr), serverScope.Close())
+			t.serverScopes.Retire(serverScope)
+			return E.Cause(err, "initialize transport for ", serverAddr)
 		}
 		serverTransports = append(serverTransports, serverTransport)
 	}
 	newState.serverTransports = serverTransports
 	newState.serverScope = serverScope
-	t.savedState.Store(newState)
+	t.storeState(newState)
 	if previousState != nil && previousState.serverScope != nil {
-		previousState.serverScope.Close()
+		t.serverScopes.Retire(previousState.serverScope)
 	}
 	return nil
+}
+
+func (t *Transport) initRuntime() {
+	t.runtimeOnce.Do(func() {
+		ctx := t.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		t.runtimeResource, _ = adapter.RuntimeResourceSourceFromContext(ctx)
+		t.operationCtx, t.operationCancel = context.WithCancel(ctx)
+		t.producerCtx, t.producerCancel = context.WithCancel(t.operationCtx)
+	})
+}
+
+func (t *Transport) StopRuntimeProducers() {
+	t.initRuntime()
+	t.producers.Seal()
+	t.producerCancel()
+}
+
+func (t *Transport) StopRuntimeOperations() {
+	t.initRuntime()
+	t.work.Seal()
+	t.operationCancel()
+	t.StopRuntimeProducers()
+}
+
+func (t *Transport) close() error {
+	t.closeOnce.Do(func() {
+		t.StopRuntimeOperations()
+		t.work.Wait() // includes Start, cold discovery and final user callbacks
+		if t.unregister != nil {
+			t.unregister()
+		}
+		t.producers.Wait() // copied monitor callbacks cannot admit after Seal
+		t.savedState.Store(nil)
+		t.closeErr = errors.Join(t.serverScopes.Close(), t.discoveryErrors.result())
+	})
+	return t.closeErr
 }

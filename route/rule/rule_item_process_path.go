@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 
@@ -10,9 +11,15 @@ import (
 
 var _ RuleItem = (*ProcessPathItem)(nil)
 
+// Android application IDs have multiple ASCII identifier segments; the
+// framework also owns the single-segment package "android".
+var androidPackageAlias = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`)
+
 type ProcessPathItem struct {
-	processes  []string
-	processMap map[string]bool
+	processes       []string
+	processMap      map[string]bool
+	hasFilePath     bool
+	hasPackageAlias bool
 }
 
 func NewProcessPathItem(processNameList []string) *ProcessPathItem {
@@ -22,6 +29,13 @@ func NewProcessPathItem(processNameList []string) *ProcessPathItem {
 	}
 	for _, processName := range processNameList {
 		rule.processMap[processName] = true
+		if C.IsAndroid {
+			if processName == "android" || androidPackageAlias.MatchString(processName) {
+				rule.hasPackageAlias = true
+			} else {
+				rule.hasFilePath = true
+			}
+		}
 	}
 	return rule
 }

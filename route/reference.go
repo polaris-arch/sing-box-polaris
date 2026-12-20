@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"slices"
+	"strconv"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -29,37 +30,11 @@ type ReferenceManager struct {
 	pauseManager           pause.Manager
 	devicePaused           atomic.Bool
 	keepIdle               map[any]bool
-	unreferencedTransports map[string]bool
+	unreferencedTransports map[any]bool
 }
 
 func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options option.Options) *ReferenceManager {
-	var (
-		staticOutbounds  []string
-		staticTransports []string
-	)
-	if options.NTP != nil && options.NTP.Enabled {
-		staticOutbounds = append(staticOutbounds, options.NTP.Detour)
-		staticTransports = append(staticTransports, domainResolverServer(options.NTP.DialerOptions))
-	}
-	domainResolvers := make(map[string]string)
-	for _, outboundOptions := range options.Outbounds {
-		dialerOptionsWrapper, isDialerOptionsWrapper := outboundOptions.Options.(option.DialerOptionsWrapper)
-		if isDialerOptionsWrapper {
-			domainResolvers[outboundOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
-		}
-	}
-	for _, endpointOptions := range options.Endpoints {
-		dialerOptionsWrapper, isDialerOptionsWrapper := endpointOptions.Options.(option.DialerOptionsWrapper)
-		if isDialerOptionsWrapper {
-			domainResolvers[endpointOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
-		}
-	}
-	for _, inboundOptions := range options.Inbounds {
-		hysteria2Options, isHysteria2 := inboundOptions.Options.(*option.Hysteria2InboundOptions)
-		if isHysteria2 && hysteria2Options.Realm != nil && hysteria2Options.Realm.STUNDomainResolver != nil {
-			staticTransports = append(staticTransports, hysteria2Options.Realm.STUNDomainResolver.Server)
-		}
-	}
+	staticOutbounds, staticTransports, domainResolvers := referenceRoots(options)
 	var (
 		rules    []option.Rule
 		dnsRules []option.DNSRule
@@ -80,6 +55,41 @@ func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options 
 		domainResolvers:  domainResolvers,
 		pauseManager:     service.FromContext[pause.Manager](ctx),
 	}
+}
+
+func referenceRoots(options option.Options) (staticOutbounds, staticTransports []string, domainResolvers map[string]string) {
+	if options.NTP != nil && options.NTP.Enabled {
+		staticOutbounds = append(staticOutbounds, options.NTP.Detour)
+		staticTransports = append(staticTransports, domainResolverServer(options.NTP.DialerOptions))
+	}
+	domainResolvers = make(map[string]string)
+	for i, outboundOptions := range options.Outbounds {
+		dialerOptionsWrapper, isDialerOptionsWrapper := outboundOptions.Options.(option.DialerOptionsWrapper)
+		if isDialerOptionsWrapper {
+			tag := outboundOptions.Tag
+			if tag == "" {
+				tag = strconv.Itoa(i)
+			}
+			domainResolvers[tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
+		}
+	}
+	for i, endpointOptions := range options.Endpoints {
+		dialerOptionsWrapper, isDialerOptionsWrapper := endpointOptions.Options.(option.DialerOptionsWrapper)
+		if isDialerOptionsWrapper {
+			tag := endpointOptions.Tag
+			if tag == "" {
+				tag = strconv.Itoa(i)
+			}
+			domainResolvers[tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
+		}
+	}
+	for _, inboundOptions := range options.Inbounds {
+		hysteria2Options, isHysteria2 := inboundOptions.Options.(*option.Hysteria2InboundOptions)
+		if isHysteria2 && hysteria2Options.Realm != nil && hysteria2Options.Realm.STUNDomainResolver != nil {
+			staticTransports = append(staticTransports, hysteria2Options.Realm.STUNDomainResolver.Server)
+		}
+	}
+	return
 }
 
 func domainResolverServer(dialerOptions option.DialerOptions) string {
@@ -157,18 +167,60 @@ func (m *ReferenceManager) update() {
 	transportManager := service.FromContext[adapter.DNSTransportManager](m.ctx)
 	networkManager := service.FromContext[adapter.NetworkManager](m.ctx)
 	httpClientManager := service.FromContext[adapter.HTTPClientManager](m.ctx)
-	certificateProviderManager := service.FromContext[adapter.CertificateProviderManager](m.ctx)
 
-	transportQueue := slices.Clone(m.staticTransports)
-	outboundQueue := slices.Clone(m.staticOutbounds)
-	if !collectDNSRuleReferences(m.dnsRules, mode, &outboundQueue, &transportQueue) {
+	var certificateProviders []adapter.CertificateProviderService
+	if certificates := service.FromContext[adapter.CertificateProviderManager](m.ctx); certificates != nil {
+		certificateProviders = certificates.CertificateProviders()
+	}
+	m.updateInventory(referenceInventory{
+		rules: m.rules, dnsRules: m.dnsRules,
+		staticOutbounds: m.staticOutbounds, staticTransports: m.staticTransports,
+		domainResolvers: m.domainResolvers, certificateProviders: certificateProviders,
+		mode: mode, devicePaused: m.devicePaused.Load(),
+		outbounds: outboundManager, endpoints: endpointManager,
+		inbounds: inboundManager, services: serviceManager,
+		transports: transportManager, network: networkManager,
+		httpClient: httpClientManager, allowReset: true,
+	})
+}
+
+// All objects in a connected inventory belong to one retained current graph.
+// Only the runtime observer invokes this path for connected graphs, after its
+// publication fence admits the complete census and all resulting idle effects.
+type referenceInventory struct {
+	rules                []option.Rule
+	dnsRules             []option.DNSRule
+	staticOutbounds      []string
+	staticTransports     []string
+	domainResolvers      map[string]string
+	certificateProviders []adapter.CertificateProviderService
+	mode                 string
+	devicePaused         bool
+	outbounds            adapter.OutboundManager
+	endpoints            adapter.EndpointManager
+	inbounds             adapter.InboundManager
+	services             adapter.ServiceManager
+	transports           adapter.DNSTransportManager
+	network              adapter.NetworkManager
+	httpClient           adapter.HTTPClientManager
+	allowReset           bool
+}
+
+func (m *ReferenceManager) updateInventory(inventory referenceInventory) {
+	outboundManager, endpointManager := inventory.outbounds, inventory.endpoints
+	inboundManager, serviceManager := inventory.inbounds, inventory.services
+	transportManager, networkManager := inventory.transports, inventory.network
+	httpClientManager, mode := inventory.httpClient, inventory.mode
+	transportQueue := slices.Clone(inventory.staticTransports)
+	outboundQueue := slices.Clone(inventory.staticOutbounds)
+	if !collectDNSRuleReferences(inventory.dnsRules, mode, &outboundQueue, &transportQueue) {
 		defaultTransport := transportManager.Default()
 		if defaultTransport != nil {
 			transportQueue = append(transportQueue, defaultTransport.Tag())
 		}
 	}
 	transportQueue = append(transportQueue, networkManager.DefaultOptions().DomainResolver)
-	if !collectRuleReferences(m.rules, mode, &outboundQueue, &transportQueue) {
+	if !collectRuleReferences(inventory.rules, mode, &outboundQueue, &transportQueue) {
 		defaultOutbound := outboundManager.Default()
 		if defaultOutbound != nil {
 			outboundQueue = append(outboundQueue, defaultOutbound.Tag())
@@ -183,23 +235,22 @@ func (m *ReferenceManager) update() {
 		}
 		outboundQueue = append(outboundQueue, endpoint.Tag())
 	}
-	referrers := []any{httpClientManager}
-	for _, inbound := range inboundManager.Inbounds() {
-		referrers = append(referrers, inbound)
-	}
-	for _, boxService := range serviceManager.Services() {
-		referrers = append(referrers, boxService)
-	}
-	for _, certificateProvider := range certificateProviderManager.CertificateProviders() {
-		referrers = append(referrers, certificateProvider)
-	}
-	for _, referrer := range referrers {
-		referrer, isReferrer := referrer.(adapter.Referrer)
-		if isReferrer {
-			outbounds, dnsServers := referrer.References()
+	appendReferences := func(object any) {
+		if referrer, ok := object.(adapter.Referrer); ok {
+			outbounds, servers := referrer.References()
 			outboundQueue = append(outboundQueue, outbounds...)
-			transportQueue = append(transportQueue, dnsServers...)
+			transportQueue = append(transportQueue, servers...)
 		}
+	}
+	appendReferences(httpClientManager)
+	for _, inbound := range inboundManager.Inbounds() {
+		appendReferences(inbound)
+	}
+	for _, service := range serviceManager.Services() {
+		appendReferences(service)
+	}
+	for _, provider := range inventory.certificateProviders {
+		appendReferences(provider)
 	}
 
 	referencedTransports := make(map[string]bool)
@@ -217,12 +268,7 @@ func (m *ReferenceManager) update() {
 			}
 			referencedTransports[tag] = true
 			transportQueue = append(transportQueue, transport.Dependencies()...)
-			transportReferrer, isTransportReferrer := transport.(adapter.Referrer)
-			if isTransportReferrer {
-				outbounds, dnsServers := transportReferrer.References()
-				outboundQueue = append(outboundQueue, outbounds...)
-				transportQueue = append(transportQueue, dnsServers...)
-			}
+			appendReferences(transport)
 			continue
 		}
 		tag := outboundQueue[0]
@@ -235,7 +281,7 @@ func (m *ReferenceManager) update() {
 			continue
 		}
 		referencedOutbounds[tag] = true
-		transportQueue = append(transportQueue, m.domainResolvers[tag])
+		transportQueue = append(transportQueue, inventory.domainResolvers[tag])
 		outboundReferrer, isOutboundReferrer := outbound.(adapter.Referrer)
 		if isOutboundReferrer {
 			outbounds, dnsServers := outboundReferrer.References()
@@ -246,14 +292,15 @@ func (m *ReferenceManager) update() {
 		}
 	}
 
-	devicePaused := m.devicePaused.Load()
+	devicePaused := inventory.devicePaused
 	keepIdle := make(map[any]bool)
+	// A shared client stays alive while any of its members keeps idle connections.
 	for _, outbound := range outboundManager.Outbounds() {
 		keeper, isKeeper := outbound.(adapter.IdleConnectionKeeper)
 		if !isKeeper {
 			continue
 		}
-		m.applyKeepIdle(keepIdle, idleTarget{
+		target := idleTarget{
 			value:    outbound,
 			keeper:   keeper,
 			kind:     "outbound/",
@@ -261,7 +308,8 @@ func (m *ReferenceManager) update() {
 			typeName: outbound.Type(),
 			tag:      outbound.Tag(),
 			keep:     referencedOutbounds[outbound.Tag()],
-		})
+		}
+		m.applyKeepIdle(keepIdle, target)
 	}
 	for _, endpoint := range onDemandEndpoints {
 		m.applyKeepIdle(keepIdle, idleTarget{
@@ -275,7 +323,7 @@ func (m *ReferenceManager) update() {
 			devicePaused: devicePaused,
 		})
 	}
-	unreferencedTransports := make(map[string]bool)
+	unreferencedTransports := make(map[any]bool)
 	for _, transport := range transportManager.Transports() {
 		tag := transport.Tag()
 		referenced := referencedTransports[tag]
@@ -295,8 +343,8 @@ func (m *ReferenceManager) update() {
 		if referenced {
 			continue
 		}
-		unreferencedTransports[tag] = true
-		if m.unreferencedTransports != nil && !m.unreferencedTransports[tag] {
+		unreferencedTransports[transport] = true
+		if inventory.allowReset && m.unreferencedTransports != nil && !m.unreferencedTransports[transport] {
 			m.logger.Debug("dns/", transport.Type(), "[", tag, "] is unreferenced, resetting")
 			transport.Reset()
 		}
@@ -324,10 +372,6 @@ func (m *ReferenceManager) applyKeepIdle(keepIdle map[any]bool, target idleTarge
 	keepIdle[target.value] = target.keep
 	previous, tracked := m.keepIdle[target.value]
 	if tracked && previous == target.keep {
-		_, isOnDemandEndpoint := target.value.(adapter.OnDemandEndpoint)
-		if !target.keep && isOnDemandEndpoint {
-			target.keeper.SetKeepIdleConnections(false)
-		}
 		return
 	}
 	if !target.keep {
@@ -343,16 +387,33 @@ func (m *ReferenceManager) applyKeepIdle(keepIdle map[any]bool, target idleTarge
 func (m *ReferenceManager) CloseIdleConnections() {
 	outboundManager := service.FromContext[adapter.OutboundManager](m.ctx)
 	transportManager := service.FromContext[adapter.DNSTransportManager](m.ctx)
-	for _, outbound := range outboundManager.Outbounds() {
-		keeper, isKeeper := outbound.(adapter.IdleConnectionKeeper)
-		if isKeeper {
-			keeper.CloseIdleConnections()
-		}
-	}
+	closeOutboundIdleConnections(outboundManager.Outbounds())
 	for _, transport := range transportManager.Transports() {
 		keeper, isKeeper := transport.(adapter.IdleConnectionKeeper)
 		if isKeeper {
 			keeper.CloseIdleConnections()
 		}
+	}
+}
+
+func closeOutboundIdleConnections(outbounds []adapter.Outbound) {
+	var seen map[adapter.RuntimeResourceID]bool
+	for _, outbound := range outbounds {
+		keeper, ok := outbound.(adapter.IdleConnectionKeeper)
+		if !ok {
+			continue
+		}
+		if member, ok := outbound.(adapter.RuntimeSharedConnectionOwner); ok {
+			if owner, shared := member.RuntimeSharedConnectionOwner(); shared {
+				if seen == nil {
+					seen = make(map[adapter.RuntimeResourceID]bool)
+				}
+				if seen[owner] {
+					continue
+				}
+				seen[owner] = true
+			}
+		}
+		keeper.CloseIdleConnections()
 	}
 }

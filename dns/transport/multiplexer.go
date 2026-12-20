@@ -3,12 +3,20 @@ package transport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -38,6 +46,7 @@ func monotonicNow() int64 {
 }
 
 type queryMultiplexerOptions struct {
+	context        context.Context
 	dial           func(ctx context.Context) (net.Conn, error)
 	write          func(conn net.Conn, message *mDNS.Msg, queryId uint16) error
 	readNext       func(conn net.Conn) (*mDNS.Msg, error)
@@ -50,9 +59,18 @@ type queryMultiplexer struct {
 	options    queryMultiplexerOptions
 	connection *ConnPool[*multiplexConn]
 
-	queryAccess sync.Mutex
-	queryId     uint16
-	queries     map[uint16]*pendingQuery
+	queryAccess   sync.Mutex
+	queryId       uint16
+	queries       map[uint16]*pendingQuery
+	workers       sync.WaitGroup
+	workSealed    bool // guarded by queryAccess
+	workerCtx     context.Context
+	workerCancel  context.CancelFunc
+	stopOnce      sync.Once
+	closeDone     chan struct{}
+	closeErr      error
+	cleanupAccess sync.Mutex
+	cleanupErr    error
 
 	reuseState     atomic.Int32
 	demoteFailures atomic.Int32
@@ -61,6 +79,9 @@ type queryMultiplexer struct {
 	probeAccess   sync.Mutex
 	probeEpoch    uint32
 	lastProbeTime time.Time
+	probeStopped  bool
+	probeCtx      context.Context
+	probeCancel   context.CancelFunc
 }
 
 type multiplexConn struct {
@@ -134,12 +155,69 @@ type pendingQuery struct {
 	stopContext func() bool
 	stopConn    func() bool
 	retryCtx    context.Context
+
+	writeAccess    sync.Mutex
+	writing        bool
+	writeSucceeded bool
+	writeDone      chan struct{}
+}
+
+func (p *pendingQuery) matches(pending *pendingQuery) bool {
+	return p == pending
+}
+
+func (p *pendingQuery) beginWrite(connCtx context.Context) bool {
+	p.writeAccess.Lock()
+	defer p.writeAccess.Unlock()
+	if connCtx.Err() != nil {
+		return false
+	}
+	p.writing = true
+	return true
+}
+
+func (p *pendingQuery) finishWrite(succeeded bool) {
+	p.writeAccess.Lock()
+	defer p.writeAccess.Unlock()
+	p.writing = false
+	p.writeSucceeded = succeeded
+	if p.writeDone != nil {
+		close(p.writeDone)
+	}
+}
+
+func (p *pendingQuery) awaitWriteSuccess() bool {
+	p.writeAccess.Lock()
+	if !p.writing {
+		succeeded := p.writeSucceeded
+		p.writeAccess.Unlock()
+		return succeeded
+	}
+	// Only the retry completion can wait for the original write.
+	done := make(chan struct{})
+	p.writeDone = done
+	p.writeAccess.Unlock()
+	select {
+	case <-done:
+		return p.writeSucceeded
+	case <-p.retryCtx.Done():
+		return false
+	}
 }
 
 func newQueryMultiplexer(options queryMultiplexerOptions) *queryMultiplexer {
+	parent := options.context
+	if parent == nil {
+		parent = context.Background()
+	}
+	workerCtx, workerCancel := context.WithCancel(parent)
+	probeCtx, probeCancel := context.WithCancel(urltest.ContextWithBackgroundProbe(workerCtx))
 	multiplexer := &queryMultiplexer{
-		options: options,
-		queries: make(map[uint16]*pendingQuery),
+		workerCtx: workerCtx, workerCancel: workerCancel,
+		probeCtx: probeCtx, probeCancel: probeCancel,
+		closeDone: make(chan struct{}),
+		options:   options,
+		queries:   make(map[uint16]*pendingQuery),
 		connection: NewConnPool(ConnPoolOptions[*multiplexConn]{
 			Mode: ConnPoolSingle,
 			IsAlive: func(conn *multiplexConn) bool {
@@ -150,8 +228,42 @@ func newQueryMultiplexer(options queryMultiplexerOptions) *queryMultiplexer {
 			},
 		}),
 	}
+	dial := multiplexer.options.dial
+	multiplexer.options.dial = func(ctx context.Context) (net.Conn, error) {
+		conn, err := dial(ctx)
+		if conn != nil {
+			conn = multiplexer.trackClose(conn)
+		}
+		if runtimeDNSCleanupIncomplete(err) {
+			multiplexer.recordCleanup(err)
+		}
+		return conn, err
+	}
 	multiplexer.keepIdle.Store(true)
 	return multiplexer
+}
+
+func (m *queryMultiplexer) initializeDetour(transportDialer N.Dialer, network string, trackSelection bool) error {
+	detour, ok := common.Cast[*dialer.DetourDialer](transportDialer)
+	if !ok {
+		return nil
+	}
+	bound, err := detour.Dialer()
+	if err != nil {
+		return err
+	}
+	if selector, ok := bound.(*group.Selector); ok && trackSelection && !selector.EphemeralPoolProbe() {
+		var previous []group.SelectionStep
+		m.connection.sharedSelectionChanged = func() bool {
+			current := group.SelectionPath(selector, network)
+			if slices.Equal(previous, current) {
+				return false
+			}
+			previous = current
+			return true
+		}
+	}
+	return nil
 }
 
 func (m *queryMultiplexer) SetKeepIdleConnections(keep bool) {
@@ -170,7 +282,102 @@ func (m *queryMultiplexer) closeIdleConnection() {
 }
 
 func (m *queryMultiplexer) Close() error {
-	return m.connection.Close()
+	m.Stop()
+	<-m.closeDone
+	return m.closeErr
+}
+
+// Stop is a nonjoining request, safe from an owned callback. Actual cleanup
+// runs separately and joins socket/dial/callback/worker completion exactly once.
+func (m *queryMultiplexer) Stop() {
+	m.stopOnce.Do(func() {
+		m.queryAccess.Lock()
+		m.workSealed = true
+		m.queryAccess.Unlock()
+		m.StopProbes()
+		m.workerCancel()
+		go func() {
+			// Stop moved cleanup off the caller stack, so preserve the owner
+			// boundary's panic-to-sticky-error behavior on this worker too.
+			// A failed close is uncertainty, never successful worker drain.
+			defer func() {
+				if value := recover(); value != nil {
+					m.closeErr = fmt.Errorf("DNS multiplexer close panic: %v", value)
+				}
+				close(m.closeDone)
+			}()
+			m.closeErr = m.connection.Close()
+			m.workers.Wait()
+			m.cleanupAccess.Lock()
+			m.closeErr = errors.Join(m.closeErr, m.cleanupErr)
+			m.cleanupAccess.Unlock()
+		}()
+	})
+}
+
+func (m *queryMultiplexer) StopProbes() {
+	m.probeAccess.Lock()
+	m.probeStopped = true
+	m.probeAccess.Unlock()
+	m.probeCancel()
+}
+
+func (m *queryMultiplexer) reserveWorker() bool {
+	m.queryAccess.Lock()
+	defer m.queryAccess.Unlock()
+	if m.workSealed {
+		return false
+	}
+	m.workers.Add(1)
+	return true
+}
+
+func (m *queryMultiplexer) goWorker(work func()) bool {
+	if !m.reserveWorker() {
+		return false
+	}
+	go func() { defer m.workers.Done(); work() }()
+	return true
+}
+
+// Callbacks reserve before AfterFunc registration. A false stop result is not
+// completion: only the actual callback discharges that already-owned slot.
+func (m *queryMultiplexer) afterFuncLocked(ctx context.Context, callback func()) (func() bool, bool) {
+	if m.workSealed {
+		return nil, false
+	}
+	m.workers.Add(1)
+	stop := context.AfterFunc(ctx, func() { defer m.workers.Done(); callback() })
+	var once sync.Once
+	var stopped bool
+	return func() bool {
+		once.Do(func() {
+			stopped = stop()
+			if stopped {
+				m.workers.Done()
+			}
+		})
+		return stopped
+	}, true
+}
+
+func (m *queryMultiplexer) afterFunc(ctx context.Context, callback func()) (func() bool, bool) {
+	m.queryAccess.Lock()
+	defer m.queryAccess.Unlock()
+	return m.afterFuncLocked(ctx, callback)
+}
+
+func (m *queryMultiplexer) linkWorkerContext(ctx context.Context) (context.Context, func(), bool) {
+	bound, cancel := context.WithCancel(ctx)
+	stop, ok := m.afterFunc(m.workerCtx, cancel)
+	if !ok {
+		cancel()
+		return nil, nil, false
+	}
+	if m.workerCtx.Err() != nil {
+		cancel()
+	}
+	return bound, func() { stop(); cancel() }, true
 }
 
 func (m *queryMultiplexer) Reset() {
@@ -201,16 +408,49 @@ func (m *queryMultiplexer) Exchange(ctx context.Context, message *mDNS.Msg) (*mD
 }
 
 func (m *queryMultiplexer) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	m.dispatch(ctx, message, callback, true)
+	if !m.reserveWorker() {
+		callback(nil, net.ErrClosed)
+		return
+	}
+	defer m.workers.Done() // invocation stack, even for a synchronous callback
+	ctx, releaseContext, ok := m.linkWorkerContext(ctx)
+	if !ok {
+		callback(nil, net.ErrClosed)
+		return
+	}
+	if !m.reserveWorker() {
+		releaseContext()
+		callback(nil, net.ErrClosed)
+		return
+	}
+	var called atomic.Bool
+	finish := func(response *mDNS.Msg, err error) {
+		if !called.CompareAndSwap(false, true) {
+			return
+		}
+		defer m.workers.Done()
+		defer releaseContext()
+		callback(response, err)
+	}
+	m.dispatch(ctx, message, finish, true)
 }
 
 func (m *queryMultiplexer) dispatch(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) {
-	if m.options.probeReuse && m.reuseState.Load() != reuseStateSupported {
-		m.maybeStartProbe(ctx, message)
-		go m.exchangeSingle(ctx, message, callback)
+	if !m.reserveWorker() {
+		callback(nil, net.ErrClosed)
 		return
 	}
-	go m.exchangeAsync(ctx, message, callback, retryReadError)
+	defer m.workers.Done()
+	if m.options.probeReuse && m.reuseState.Load() != reuseStateSupported {
+		m.maybeStartProbe(ctx, message)
+		if !m.goWorker(func() { m.exchangeSingle(ctx, message, callback) }) {
+			callback(nil, net.ErrClosed)
+		}
+		return
+	}
+	if !m.goWorker(func() { m.exchangeAsync(ctx, message, callback, retryReadError) }) {
+		callback(nil, net.ErrClosed)
+	}
 }
 
 func (m *queryMultiplexer) writeSingle(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
@@ -252,9 +492,11 @@ func (m *queryMultiplexer) exchangeSingle(ctx context.Context, message *mDNS.Msg
 		return
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() {
-		conn.Close()
-	})
+	stop, admitted := m.afterFunc(ctx, func() { conn.Close() })
+	if !admitted {
+		callback(nil, net.ErrClosed)
+		return
+	}
 	defer stop()
 	err = m.writeSingle(conn, message, message.Id)
 	if err != nil {
@@ -292,7 +534,7 @@ func (m *queryMultiplexer) maybeStartProbe(ctx context.Context, message *mDNS.Ms
 		return
 	}
 	m.probeAccess.Lock()
-	if m.reuseState.Load() == reuseStateProbing {
+	if m.probeStopped || m.reuseState.Load() == reuseStateProbing {
 		m.probeAccess.Unlock()
 		return
 	}
@@ -300,11 +542,18 @@ func (m *queryMultiplexer) maybeStartProbe(ctx context.Context, message *mDNS.Ms
 		m.probeAccess.Unlock()
 		return
 	}
+	// Reserve under the producer gate before publication. StopProbes cannot
+	// acknowledge retirement while an unreserved probe is still being queued.
+	if !m.reserveWorker() {
+		m.probeAccess.Unlock()
+		return
+	}
 	m.reuseState.Store(reuseStateProbing)
 	m.lastProbeTime = time.Now()
 	epoch := m.probeEpoch
+	questionName := message.Question[0].Name
 	m.probeAccess.Unlock()
-	go m.runReuseProbe(context.WithoutCancel(ctx), message.Question[0].Name, epoch)
+	go func() { defer m.workers.Done(); m.runReuseProbe(m.probeCtx, questionName, epoch) }()
 }
 
 func (m *queryMultiplexer) runReuseProbe(ctx context.Context, questionName string, epoch uint32) {
@@ -333,9 +582,10 @@ func (m *queryMultiplexer) executeReuseProbe(ctx context.Context, questionName s
 		return false, true
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(probeCtx, func() {
-		conn.Close()
-	})
+	stop, admitted := m.afterFunc(probeCtx, func() { conn.Close() })
+	if !admitted {
+		return false, false
+	}
 	defer stop()
 	queryA := new(mDNS.Msg)
 	queryA.SetQuestion(questionName, mDNS.TypeA)
@@ -407,9 +657,13 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			return
 		}
 		if created {
-			go m.recvLoop(conn)
+			if !m.goWorker(func() { m.recvLoop(conn) }) {
+				m.connection.Invalidate(conn, net.ErrClosed)
+				callback(nil, net.ErrClosed)
+				return
+			}
 		}
-		queryId, err := m.register(ctx, connCtx, conn, message, callback, retryReadError && m.options.retryReadError && !created)
+		queryId, pending, err := m.register(ctx, connCtx, conn, message, callback, retryReadError && m.options.retryReadError && !created)
 		if err != nil {
 			m.connection.Release(conn, true)
 			m.closeIdleConnection()
@@ -419,13 +673,16 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 		conn.writeAccess.Lock()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			conn.writeAccess.Unlock()
-			pending := m.take(queryId)
-			if pending != nil {
+			if m.take(queryId, pending.matches) != nil {
 				m.connection.Release(conn, true)
 				m.closeIdleConnection()
 				callback(nil, ctxErr)
 			}
 			return
+		}
+		if pending.retryCtx != nil && !pending.beginWrite(connCtx) {
+			conn.writeAccess.Unlock()
+			return // The connection callback already owns completion.
 		}
 		deadline, _ := ctx.Deadline()
 		conn.SetWriteDeadline(deadline)
@@ -441,6 +698,9 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			writeCancelAccess.Unlock()
 		})
 		writeErr := m.writePooled(conn, message, queryId)
+		if pending.retryCtx != nil {
+			pending.finishWrite(writeErr == nil)
+		}
 		if !stopWrite() {
 			writeCancelAccess.Lock()
 			writeDone = true
@@ -452,7 +712,7 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			conn.refreshDeadline()
 			return
 		}
-		pending := m.take(queryId)
+		pending = m.take(queryId, pending.matches)
 		m.connection.Invalidate(conn, writeErr)
 		if pending == nil {
 			return
@@ -482,9 +742,12 @@ func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error)
 	return mConn, nil
 }
 
-func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) (uint16, error) {
+func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) (uint16, *pendingQuery, error) {
 	m.queryAccess.Lock()
 	defer m.queryAccess.Unlock()
+	if m.workSealed {
+		return 0, nil, net.ErrClosed
+	}
 	start := m.queryId
 	for {
 		m.queryId++
@@ -492,7 +755,7 @@ func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context
 			break
 		}
 		if m.queryId == start {
-			return 0, E.New("no available query ID")
+			return 0, nil, E.New("no available query ID")
 		}
 	}
 	queryId := m.queryId
@@ -507,33 +770,51 @@ func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context
 	}
 	conn.inFlight.Add(1)
 	m.queries[queryId] = pending
-	pending.stopContext = context.AfterFunc(ctx, func() {
-		m.completeContextDone(queryId, ctx)
+	pending.stopContext, _ = m.afterFuncLocked(ctx, func() {
+		m.completeContextDone(queryId, pending, ctx)
 	})
-	pending.stopConn = context.AfterFunc(connCtx, func() {
-		m.completeConnDone(queryId, connCtx)
+	pending.stopConn, _ = m.afterFuncLocked(connCtx, func() {
+		m.completeConnDone(queryId, pending, connCtx)
 	})
-	return queryId, nil
+	return queryId, pending, nil
 }
 
-func (m *queryMultiplexer) completeConnDone(queryId uint16, connCtx context.Context) {
-	pending := m.take(queryId)
-	if pending == nil {
+func (m *queryMultiplexer) completeConnDone(queryId uint16, pending *pendingQuery, connCtx context.Context) {
+	if m.take(queryId, pending.matches) == nil {
 		return
 	}
 	connErr := context.Cause(connCtx)
 	_, readFailed := connErr.(*queryMultiplexerReadError)
 	if pending.retryCtx != nil && readFailed {
-		m.dispatch(pending.retryCtx, pending.message, pending.callback, false)
+		callback := pending.callback
+		// The reader is shared. Only attribute its failure to this query
+		// after the query's own write has succeeded.
+		if !errors.Is(connErr, net.ErrClosed) &&
+			!errors.Is(connErr, context.Canceled) && !errors.Is(connErr, context.DeadlineExceeded) &&
+			!adapter.IsOutboundCapacity(connErr) {
+			deliver := callback
+			callback = func(response *mDNS.Msg, err error) {
+				if adapter.IsOutboundForegroundSlot(err) {
+					succeeded := pending.awaitWriteSuccess()
+					if ctxErr := pending.retryCtx.Err(); ctxErr != nil {
+						err = ctxErr
+					} else if succeeded {
+						err = errors.Join(connErr, err)
+					}
+				}
+				deliver(response, err)
+			}
+		}
+		m.dispatch(pending.retryCtx, pending.message, callback, false)
 		return
 	}
 	pending.callback(nil, connErr)
 }
 
-func (m *queryMultiplexer) take(queryId uint16) *pendingQuery {
+func (m *queryMultiplexer) take(queryId uint16, owns func(*pendingQuery) bool) *pendingQuery {
 	m.queryAccess.Lock()
-	pending, loaded := m.queries[queryId]
-	if !loaded {
+	pending := m.queries[queryId]
+	if pending == nil || !owns(pending) {
 		m.queryAccess.Unlock()
 		return nil
 	}
@@ -545,24 +826,21 @@ func (m *queryMultiplexer) take(queryId uint16) *pendingQuery {
 	return pending
 }
 
-func (m *queryMultiplexer) complete(queryId uint16, response *mDNS.Msg, err error, releaseConn bool) {
-	pending := m.take(queryId)
+func (m *queryMultiplexer) completeResponse(conn *multiplexConn, response *mDNS.Msg) {
+	pending := m.take(response.Id, func(pending *pendingQuery) bool {
+		return pending.conn == conn
+	})
 	if pending == nil {
 		return
 	}
-	if releaseConn {
-		m.connection.Release(pending.conn, true)
-	}
-	if response != nil {
-		response.Id = pending.message.Id
-	}
-	pending.callback(response, err)
+	m.connection.Release(conn, true)
+	response.Id = pending.message.Id
+	pending.callback(response, nil)
 	m.closeIdleConnection()
 }
 
-func (m *queryMultiplexer) completeContextDone(queryId uint16, ctx context.Context) {
-	pending := m.take(queryId)
-	if pending == nil {
+func (m *queryMultiplexer) completeContextDone(queryId uint16, pending *pendingQuery, ctx context.Context) {
+	if m.take(queryId, pending.matches) == nil {
 		return
 	}
 	err := ctx.Err()
@@ -604,6 +882,6 @@ func (m *queryMultiplexer) recvLoop(conn *multiplexConn) {
 		if message == nil {
 			continue
 		}
-		m.complete(message.Id, message, nil, true)
+		m.completeResponse(conn, message)
 	}
 }

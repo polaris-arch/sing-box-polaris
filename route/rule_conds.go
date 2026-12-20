@@ -1,6 +1,7 @@
 package route
 
 import (
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 )
@@ -51,6 +52,16 @@ func isProcessOwnerDNSRule(rule option.DefaultDNSRule) bool {
 
 func isProcessPathDNSRule(rule option.DefaultDNSRule) bool {
 	return len(rule.ProcessName) > 0 || len(rule.ProcessPath) > 0 || len(rule.ProcessPathRegex) > 0
+}
+
+func configuredProcessFindLevel(options option.RouteOptions, dnsOptions option.DNSOptions) process.FindLevel {
+	if options.FindProcess || hasRule(options.Rules, isProcessPathRule) || hasDNSRule(dnsOptions.Rules, isProcessPathDNSRule) {
+		return process.FindLevelPath
+	}
+	if hasRule(options.Rules, isProcessOwnerRule) || hasDNSRule(dnsOptions.Rules, isProcessOwnerDNSRule) {
+		return process.FindLevelOwner
+	}
+	return process.FindLevelNone
 }
 
 func isNeighborRule(rule option.DefaultRule) bool {

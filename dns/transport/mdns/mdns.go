@@ -2,15 +2,18 @@ package mdns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport/lifecycle"
 	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -64,6 +67,16 @@ var (
 )
 
 type Transport struct {
+	socketErrors      packetSocketErrors
+	work              lifecycle.Work
+	runtimeResource   adapter.RuntimeResourceSource
+	operationCtx      context.Context
+	operationCancel   context.CancelFunc
+	constructionOwned bool
+	startOnce         sync.Once
+	startErr          error
+	closeOnce         sync.Once
+	closeErr          error
 	dns.TransportAdapter
 	ctx            context.Context
 	logger         logger.ContextLogger
@@ -72,19 +85,35 @@ type Transport struct {
 	configSource   *systemconfig.Source
 }
 
+// closeConfigSource is replaced by tests.
+var closeConfigSource = (*systemconfig.Source).Close
+
 func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, options option.MDNSDNSServerOptions) (adapter.DNSTransport, error) {
-	return &Transport{
+	configSource := systemconfig.NewSource(ctx)
+	resource, _ := adapter.RuntimeResourceSourceFromContext(ctx)
+	operationCtx, operationCancel := context.WithCancel(ctx)
+	t := &Transport{
+		runtimeResource: resource, operationCtx: operationCtx, operationCancel: operationCancel,
 		TransportAdapter: dns.NewTransportAdapterWithLocalOptions(C.DNSTypeMDNS, tag, options.LocalDNSServerOptions),
 		ctx:              ctx,
 		logger:           logger,
 		networkManager:   service.FromContext[adapter.NetworkManager](ctx),
 		interfaceNames:   options.Interface,
-		configSource:     systemconfig.NewSource(ctx),
-	}, nil
+		configSource:     configSource,
+	}
+	var err error
+	t.constructionOwned, err = lifecycle.ConstructionCleanup(ctx, t.close)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 func NewRawTransport(transportAdapter dns.TransportAdapter, ctx context.Context, logger log.ContextLogger) *Transport {
+	resource, _ := adapter.RuntimeResourceSourceFromContext(ctx)
+	operationCtx, operationCancel := context.WithCancel(ctx)
 	return &Transport{
+		runtimeResource: resource, operationCtx: operationCtx, operationCancel: operationCancel,
 		TransportAdapter: transportAdapter,
 		ctx:              ctx,
 		logger:           logger,
@@ -93,13 +122,48 @@ func NewRawTransport(transportAdapter dns.TransportAdapter, ctx context.Context,
 }
 
 func (t *Transport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage == adapter.StartStateInitialize && t.configSource != nil {
-		scope.Add(t.configSource.Close)
+	t.startOnce.Do(func() {
+		if !t.constructionOwned {
+			_, t.startErr = lifecycle.ConstructionCleanup(adapter.ContextWithConstructionScope(context.Background(), scope), t.close)
+		}
+	})
+	if t.startErr != nil {
+		return t.startErr
 	}
-	return nil
+	done, ok := t.work.Reserve()
+	if !ok {
+		return lifecycle.ErrStopped
+	}
+	defer done()
+	if scope.Context().Err() != nil {
+		return scope.Context().Err()
+	}
+	if t.work.Sealed() {
+		return lifecycle.ErrStopped
+	}
+	return scope.Context().Err()
+}
+
+func (t *Transport) StopRuntimeProducers()  {}
+func (t *Transport) StopRuntimeOperations() { t.work.Seal(); t.operationCancel() }
+func (t *Transport) close() error {
+	t.closeOnce.Do(func() {
+		t.StopRuntimeOperations()
+		t.work.Wait()
+		if t.configSource != nil {
+			t.closeErr = lifecycle.Uncertain("mDNS configuration source", closeConfigSource(t.configSource))
+		}
+		t.closeErr = E.Errors(t.closeErr, t.socketErrors.result())
+	})
+	return t.closeErr
 }
 
 func (t *Transport) Reset() {
+	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
+	if err != nil {
+		return
+	}
+	defer done()
 	if t.configSource != nil {
 		t.configSource.Reset()
 	}
@@ -110,6 +174,11 @@ func (t *Transport) PreferredDomain(domain string) bool {
 }
 
 func (t *Transport) Environment() []string {
+	_, done, err := t.work.Operation(context.Background(), t.runtimeResource)
+	if err != nil {
+		return nil
+	}
+	defer done()
 	if t.configSource == nil {
 		return nil
 	}
@@ -117,6 +186,17 @@ func (t *Transport) Environment() []string {
 }
 
 func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	ctx, done, err := t.work.Operation(ctx, t.runtimeResource)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return t.exchange(ctx, message)
+}
+
+func (t *Transport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	ctx, unlink := lifecycle.LinkCancellation(ctx, t.operationCtx)
+	defer unlink()
 	targets, err := t.queryTargets()
 	if err != nil {
 		return nil, E.Cause(err, "mdns: prepare interfaces")
@@ -129,23 +209,28 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 	exchangeCtx, cancel := context.WithTimeout(ctx, mdnsTimeout)
 	defer cancel()
 	results := make(chan exchangeResult, len(targets))
+	var group sync.WaitGroup
 	for _, target := range targets {
-		go func() {
+		group.Add(1)
+		go func(target queryTarget) {
+			defer group.Done()
 			response, err := t.exchangeTarget(exchangeCtx, target, rawMessage, message.Question[0])
-			results <- exchangeResult{
-				response: response,
-				err:      err,
+			if err != nil || response != nil {
+				results <- exchangeResult{response: response, err: err}
 			}
-		}()
+		}(target)
 	}
+	// A cancelled context is a request to close the sockets. Every actual socket
+	// reader and close callback is joined before the operation reservation ends.
+	group.Wait()
+	close(results)
 	response := newResponse(message)
 	seenRecords := make(map[string]bool)
 	var (
 		exchangeErr      error
 		completedTargets int
 	)
-	for range targets {
-		result := <-results
+	for result := range results {
 		if result.err != nil {
 			exchangeErr = E.Errors(exchangeErr, result.err)
 			t.logger.TraceContext(ctx, result.err)
@@ -160,16 +245,19 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if completedTargets == 0 {
+	if completedTargets == 0 && exchangeErr != nil {
 		return nil, exchangeErr
 	}
 	return response, nil
 }
 
 func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	go func() {
-		callback(t.Exchange(ctx, message))
-	}()
+	ctx, done, err := t.work.Operation(ctx, t.runtimeResource)
+	if err != nil {
+		callback(nil, err)
+		return
+	}
+	go func() { defer done(); callback(t.exchange(ctx, message)) }()
 }
 
 type exchangeResult struct {
@@ -182,20 +270,32 @@ type queryTarget struct {
 	family string
 }
 
+// listenTargetPacket is replaced by completion-barrier tests.
+var listenTargetPacket = (*Transport).listenPacket
+
 func (t *Transport) exchangeTarget(ctx context.Context, target queryTarget, rawMessage []byte, question mDNS.Question) (*mDNS.Msg, error) {
-	packetConn, destination, err := t.listenPacket(ctx, target)
+	packetConn, destination, err := listenTargetPacket(t, ctx, target)
 	if err != nil {
 		return nil, err
 	}
+	packetConn = &ownedPacketConn{PacketConn: packetConn, errors: &t.socketErrors}
 	defer packetConn.Close()
-	stopRead := context.AfterFunc(ctx, func() {
-		packetConn.SetReadDeadline(time.Now())
-	})
-	defer stopRead()
+	closeDone := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, func() { defer close(closeDone); _ = packetConn.Close() })
+	defer func() {
+		if !stopClose() {
+			<-closeDone
+		}
+	}()
 
 	_, err = packetConn.WriteTo(rawMessage, destination)
 	if err != nil {
 		return nil, E.Cause(err, "mdns: write request on ", target.iface.Name, " ", target.family)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if err = packetConn.SetReadDeadline(deadline); err != nil {
+			return nil, E.Cause(err, "mdns: set deadline on ", target.iface.Name, " ", target.family)
+		}
 	}
 	response := newResponseFromQuestion(question)
 	seenRecords := make(map[string]bool)
@@ -204,7 +304,7 @@ func (t *Transport) exchangeTarget(ctx context.Context, target queryTarget, rawM
 	for {
 		n, source, readErr := packetConn.ReadFrom(buffer)
 		if readErr != nil {
-			if E.IsTimeout(readErr) {
+			if E.IsTimeout(readErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return response, nil
 			}
 			return nil, E.Cause(readErr, "mdns: read response on ", target.iface.Name, " ", target.family)
@@ -239,7 +339,7 @@ func (t *Transport) listenPacket(ctx context.Context, target queryTarget) (net.P
 		ipv4Conn := ipv4.NewPacketConn(packetConn)
 		err = ipv4Conn.SetMulticastInterface(&netInterface)
 		if err != nil {
-			packetConn.Close()
+			t.closeSetupPacket(packetConn)
 			return nil, nil, E.Cause(err, "mdns: set multicast interface on ", target.iface.Name, " udp4")
 		}
 		_ = ipv4Conn.SetMulticastTTL(255)
@@ -252,7 +352,7 @@ func (t *Transport) listenPacket(ctx context.Context, target queryTarget) (net.P
 		ipv6Conn := ipv6.NewPacketConn(packetConn)
 		err = ipv6Conn.SetMulticastInterface(&netInterface)
 		if err != nil {
-			packetConn.Close()
+			t.closeSetupPacket(packetConn)
 			return nil, nil, E.Cause(err, "mdns: set multicast interface on ", target.iface.Name, " udp6")
 		}
 		_ = ipv6Conn.SetMulticastHopLimit(255)
@@ -364,12 +464,10 @@ func newResponse(message *mDNS.Msg) *mDNS.Msg {
 func newResponseFromQuestion(question mDNS.Question) *mDNS.Msg {
 	stripQuestionClass(&question)
 	return &mDNS.Msg{
-		MsgHdr: mDNS.MsgHdr{
-			Response:      true,
-			Authoritative: true,
-			Rcode:         mDNS.RcodeSuccess,
-		},
-		Question: []mDNS.Question{question},
+		Response:      true,
+		Authoritative: true,
+		Rcode:         mDNS.RcodeSuccess,
+		Question:      []mDNS.Question{question},
 	}
 }
 

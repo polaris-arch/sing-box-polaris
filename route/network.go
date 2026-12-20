@@ -4,17 +4,18 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/netip"
 	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/settings"
 	"github.com/sagernet/sing-box/common/taskmonitor"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
@@ -34,6 +35,9 @@ import (
 var _ adapter.NetworkManager = (*NetworkManager)(nil)
 
 type NetworkManager struct {
+	runtimeWIFIProvider     RuntimeWIFIProvider
+	runtimeInventory        RuntimeNetworkInventory
+	urlTestHistory          *urltest.HistoryStorage
 	ctx                     context.Context
 	logger                  logger.ContextLogger
 	router                  adapter.Router
@@ -56,12 +60,22 @@ type NetworkManager struct {
 	inbound                 adapter.InboundManager
 	outbound                adapter.OutboundManager
 	needWIFIState           bool
+	wifiMonitorStarted      atomic.Bool
 	wifiMonitor             settings.WIFIMonitor
 	wifiState               adapter.WIFIState
 	networkEnvironment      uint64
+	environmentGateway      string
+	environmentGatewayMAC   string
+	wifiReadAccess          sync.Mutex
+	wifiReadClosed          bool
+	wifiObservedAt          time.Time
+	wifiObservationEpoch    uint64
 	stateAccess             sync.RWMutex
 	environmentUpdateAccess sync.Mutex
 	environmentUpdateTimer  *time.Timer
+	interfaceRefreshAccess  sync.Mutex
+	interfaceReadSeq        atomic.Uint64
+	interfacePublishedSeq   uint64 // under interfaceRefreshAccess
 	startedCtx              context.Context
 	interfaceUpdateAccess   sync.Mutex
 	interfaceUpdateCancel   context.CancelFunc
@@ -73,53 +87,24 @@ type NetworkManager struct {
 }
 
 func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options option.RouteOptions, dnsOptions option.DNSOptions) (*NetworkManager, error) {
-	defaultDomainResolver := common.PtrValueOrDefault(options.DefaultDomainResolver)
-	if options.AutoDetectInterface && !(C.IsLinux || C.IsDarwin || C.IsWindows) {
-		return nil, E.New("`auto_detect_interface` is only supported on Linux, Windows and macOS")
-	} else if options.OverrideAndroidVPN && !C.IsAndroid {
-		return nil, E.New("`override_android_vpn` is only supported on Android")
-	} else if options.DefaultInterface != "" && !(C.IsLinux || C.IsDarwin || C.IsWindows) {
-		return nil, E.New("`default_interface` is only supported on Linux, Windows and macOS")
-	} else if options.DefaultMark != 0 && !C.IsLinux {
-		return nil, E.New("`default_mark` is only supported on linux")
+	defaultOptions, err := BuildNetworkOptions(options)
+	if err != nil {
+		return nil, err
 	}
 	nm := &NetworkManager{
+		urlTestHistory:      service.PtrFromContext[urltest.HistoryStorage](ctx),
 		ctx:                 ctx,
 		logger:              logger,
 		interfaceFinder:     control.NewDefaultInterfaceFinder(),
 		autoDetectInterface: options.AutoDetectInterface,
-		defaultOptions: adapter.NetworkOptions{
-			BindInterface:  options.DefaultInterface,
-			RoutingMark:    uint32(options.DefaultMark),
-			DomainResolver: defaultDomainResolver.Server,
-			DomainResolveOptions: adapter.DNSQueryOptions{
-				Strategy:               C.DomainStrategy(defaultDomainResolver.Strategy),
-				Timeout:                time.Duration(defaultDomainResolver.Timeout),
-				DisableCache:           defaultDomainResolver.DisableCache,
-				DisableOptimisticCache: defaultDomainResolver.DisableOptimisticCache,
-				RewriteTTL:             defaultDomainResolver.RewriteTTL,
-				ClientSubnet:           defaultDomainResolver.ClientSubnet.Build(netip.Prefix{}),
-			},
-			NetworkStrategy:     (*C.NetworkStrategy)(options.DefaultNetworkStrategy),
-			NetworkType:         common.Map(options.DefaultNetworkType, option.InterfaceType.Build),
-			FallbackNetworkType: common.Map(options.DefaultFallbackNetworkType, option.InterfaceType.Build),
-			FallbackDelay:       time.Duration(options.DefaultFallbackDelay),
-		},
-		pauseManager:      service.FromContext[pause.Manager](ctx),
-		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
-		connectionManager: service.FromContext[adapter.ConnectionManager](ctx),
-		endpoint:          service.FromContext[adapter.EndpointManager](ctx),
-		inbound:           service.FromContext[adapter.InboundManager](ctx),
-		outbound:          service.FromContext[adapter.OutboundManager](ctx),
-		needWIFIState:     hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
-	}
-	if options.DefaultNetworkStrategy != nil {
-		if options.DefaultInterface != "" {
-			return nil, E.New("`default_network_strategy` is conflict with `default_interface`")
-		}
-		if !options.AutoDetectInterface {
-			return nil, E.New("`auto_detect_interface` is required by `default_network_strategy`")
-		}
+		defaultOptions:      defaultOptions,
+		pauseManager:        service.FromContext[pause.Manager](ctx),
+		platformInterface:   service.FromContext[adapter.PlatformInterface](ctx),
+		connectionManager:   service.FromContext[adapter.ConnectionManager](ctx),
+		endpoint:            service.FromContext[adapter.EndpointManager](ctx),
+		inbound:             service.FromContext[adapter.InboundManager](ctx),
+		outbound:            service.FromContext[adapter.OutboundManager](ctx),
+		needWIFIState:       hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
 	}
 	usePlatformDefaultInterfaceMonitor := nm.platformInterface != nil && nm.platformInterface.UsePlatformDefaultInterfaceMonitor()
 	enforceInterfaceMonitor := options.AutoDetectInterface
@@ -218,19 +203,37 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		}
 	case adapter.StartStatePostStart:
 		if r.needWIFIState && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
-			wifiMonitor, err := settings.NewWIFIMonitor(r.onWIFIStateChanged)
+			wifiMonitor, err := settings.NewWIFIMonitor(r.UpdateWIFIState)
 			if err != nil {
 				if err != os.ErrInvalid {
 					r.logger.Warn(E.Cause(err, "create WIFI monitor"))
 				}
-			} else {
-				r.wifiMonitor = wifiMonitor
-				scope.Add(wifiMonitor.Close)
-				err = r.wifiMonitor.Start()
-				if err != nil {
-					r.logger.Warn(E.Cause(err, "start WIFI monitor"))
+				if C.IsLinux && !C.IsAndroid || C.IsWindows || C.IsDarwin && !C.IsIos {
+					wifiMonitor = &runtimeSettingsWIFIReader{open: settings.NewWIFIMonitor}
 				}
 			}
+			if wifiMonitor != nil {
+				r.wifiReadAccess.Lock()
+				r.wifiMonitor = wifiMonitor
+				r.wifiReadAccess.Unlock()
+				scope.Add(func() error {
+					r.wifiReadAccess.Lock()
+					r.wifiReadClosed = true
+					r.wifiReadAccess.Unlock()
+					return wifiMonitor.Close()
+				})
+			}
+			if err == nil {
+				err = wifiMonitor.Start()
+				if err != nil {
+					r.logger.Warn(E.Cause(err, "start WIFI monitor"))
+				} else {
+					r.wifiMonitorStarted.Store(true)
+				}
+			}
+		}
+		if r.needWIFIState {
+			r.runtimeUpdateStableWIFI(scope.Context())
 		}
 		scope.Add(func() error {
 			r.resetRunAccess.Lock()
@@ -279,13 +282,34 @@ func (r *NetworkManager) InterfaceFinder() control.InterfaceFinder {
 }
 
 func (r *NetworkManager) UpdateInterfaces() error {
-	defer r.postUpdateNetworkEnvironment()
+	return r.UpdateInterfacesIfCurrent(nil)
+}
+
+func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error {
+	var superseded bool
+	defer func() {
+		if !superseded && (isCurrent == nil || isCurrent()) {
+			r.postUpdateNetworkEnvironment()
+		}
+	}()
 	if r.platformInterface == nil || !r.platformInterface.UsePlatformNetworkInterfaces() {
+		if isCurrent != nil && !isCurrent() {
+			return nil
+		}
 		return r.interfaceFinder.Update()
 	} else {
+		seq := r.interfaceReadSeq.Add(1)
 		interfaces, err := r.platformInterface.NetworkInterfaces()
 		if err != nil {
 			return err
+		}
+		// Platform reads may reenter the monitor. Order the commits, not the reads:
+		// e.g. an endpoint starting up can overlap a newer default network change.
+		r.interfaceRefreshAccess.Lock()
+		defer r.interfaceRefreshAccess.Unlock()
+		superseded = seq < r.interfacePublishedSeq
+		if superseded || (isCurrent != nil && !isCurrent()) {
+			return nil
 		}
 		if C.IsDarwin {
 			err = r.interfaceFinder.Update()
@@ -308,6 +332,7 @@ func (r *NetworkManager) UpdateInterfaces() error {
 			return it.Flags&net.FlagUp != 0
 		})
 		r.networkInterfaces.Store(newInterfaces)
+		r.interfacePublishedSeq = seq
 		if len(newInterfaces) > 0 && !slices.EqualFunc(oldInterfaces, newInterfaces, func(oldInterface adapter.NetworkInterface, newInterface adapter.NetworkInterface) bool {
 			return oldInterface.Interface.Index == newInterface.Interface.Index &&
 				oldInterface.Interface.Name == newInterface.Interface.Name &&
@@ -398,7 +423,7 @@ func (r *NetworkManager) ProtectFunc() control.Func {
 }
 
 func (r *NetworkManager) DefaultOptions() adapter.NetworkOptions {
-	return r.defaultOptions
+	return cloneNetworkOptions(r.defaultOptions)
 }
 
 func (r *NetworkManager) RegisterAutoRedirectOutputMark(mark uint32) error {
@@ -460,42 +485,106 @@ func (r *NetworkManager) PackageManager() tun.PackageManager {
 }
 
 func (r *NetworkManager) NeedWIFIState() bool {
+	if r.runtimeWIFIProvider != nil {
+		if _, need, connected := r.runtimeWIFIProvider.RuntimeWIFIState(); connected {
+			return need
+		}
+	}
 	return r.needWIFIState
 }
 
 func (r *NetworkManager) WIFIState() adapter.WIFIState {
-	r.stateAccess.RLock()
-	defer r.stateAccess.RUnlock()
-	return r.wifiState
+	if r.runtimeWIFIProvider != nil {
+		if state, _, connected := r.runtimeWIFIProvider.RuntimeWIFIState(); connected {
+			return state
+		}
+	}
+	return r.runtimeStableWIFIState()
 }
 
-func (r *NetworkManager) onWIFIStateChanged(state adapter.WIFIState) {
-	state.BSSID = adapter.NormalizeWIFIBSSID(state.BSSID)
-	r.stateAccess.Lock()
-	if state != r.wifiState {
-		r.wifiState = state
-		r.stateAccess.Unlock()
-		r.postUpdateNetworkEnvironment()
-		if state.SSID != "" {
-			r.logger.Info("WIFI state changed: SSID=", state.SSID, ", BSSID=", state.BSSID)
-		} else {
-			r.logger.Info("WIFI disconnected")
-		}
-	} else {
-		r.stateAccess.Unlock()
+func (r *NetworkManager) runtimeStableWIFIState() adapter.WIFIState {
+	state, observedAt := r.wifiSnapshot()
+	needsFreshness := C.IsDarwin || C.IsWindows || C.IsLinux && !C.IsAndroid && !state.SSIDComplete
+	if !r.needWIFIState || wifiObservationFresh(observedAt, needsFreshness) {
+		return state
 	}
+	// A newly active graph needs a first observation even with a reliable
+	// event source. Location permission, iOS same-interface roams and
+	// unmanaged Linux adapters can also change without an observed event.
+	if !r.wifiReadAccess.TryLock() {
+		return adapter.WIFIState{}
+	}
+	defer r.wifiReadAccess.Unlock()
+	state, observedAt = r.wifiSnapshot()
+	if wifiObservationFresh(observedAt, needsFreshness) {
+		return state
+	}
+	return r.readStableWIFI(r.ctx)
+}
+
+func wifiObservationFresh(observedAt time.Time, expiring bool) bool {
+	return !observedAt.IsZero() && (!expiring || time.Since(observedAt) < wifiRefreshInterval)
+}
+
+func (r *NetworkManager) wifiSnapshot() (adapter.WIFIState, time.Time) {
+	r.stateAccess.RLock()
+	defer r.stateAccess.RUnlock()
+	return r.wifiState, r.wifiObservedAt
+}
+
+func (r *NetworkManager) clearStableWIFI() {
+	r.stateAccess.Lock()
+	r.wifiState, r.wifiObservedAt = adapter.WIFIState{}, time.Time{}
+	r.wifiObservationEpoch++
+	r.stateAccess.Unlock()
 }
 
 func (r *NetworkManager) UpdateWIFIState(ctx context.Context) {
+	if r.runtimeWIFIProvider != nil && r.runtimeWIFIProvider.RuntimeUpdateWIFIState(ctx) {
+		return
+	}
+	r.runtimeUpdateStableWIFI(ctx)
+}
+
+func (r *NetworkManager) runtimeUpdateStableWIFI(ctx context.Context) {
+	if !r.needWIFIState {
+		return
+	}
+	r.wifiReadAccess.Lock()
+	defer r.wifiReadAccess.Unlock()
+	r.readStableWIFI(ctx)
+}
+
+func (r *NetworkManager) readStableWIFI(ctx context.Context) adapter.WIFIState {
+	if r.wifiReadClosed || ctx.Err() != nil {
+		return adapter.WIFIState{}
+	}
+	r.stateAccess.RLock()
+	epoch := r.wifiObservationEpoch
+	r.stateAccess.RUnlock()
 	var state adapter.WIFIState
 	if r.wifiMonitor != nil {
 		state = r.wifiMonitor.ReadWIFIState(ctx)
 	} else if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
 		state = r.platformInterface.ReadWIFIState(ctx)
-	} else {
-		return
 	}
-	r.onWIFIStateChanged(state)
+	if ctx.Err() != nil {
+		return adapter.WIFIState{}
+	}
+	state.BSSID = adapter.NormalizeWIFIBSSID(state.BSSID)
+	r.stateAccess.Lock()
+	if epoch != r.wifiObservationEpoch {
+		r.stateAccess.Unlock()
+		return adapter.WIFIState{}
+	}
+	changed := !state.Equal(r.wifiState)
+	r.wifiState, r.wifiObservedAt = state, time.Now()
+	r.stateAccess.Unlock()
+	if changed {
+		r.postUpdateNetworkEnvironment()
+		r.logger.Info("WIFI state changed")
+	}
+	return state
 }
 
 func (r *NetworkManager) ResetNetwork(ctx context.Context) {
@@ -510,13 +599,25 @@ func (r *NetworkManager) ResetNetwork(ctx context.Context) {
 		}
 	}
 
-	for _, inbound := range r.inbound.Inbounds() {
-		listener, isListener := inbound.(adapter.InterfaceUpdateListener)
-		if isListener {
-			listener.InterfaceUpdated(ctx)
+	r.visitActiveInbounds(func(inbounds adapter.InboundManager) {
+		for _, inbound := range inbounds.Inbounds() {
+			if listener, ok := inbound.(adapter.InterfaceUpdateListener); ok {
+				listener.InterfaceUpdated(ctx)
+			}
 		}
-	}
+	})
 
+	if r.runtimeInventory != nil {
+		r.runtimeInventory.VisitRuntimeNetwork(ctx, func(bound context.Context, outbound adapter.Outbound, router adapter.Router) {
+			if listener, ok := outbound.(adapter.InterfaceUpdateListener); ok {
+				listener.InterfaceUpdated(bound)
+			}
+			if router != nil {
+				router.ResetNetwork()
+			}
+		})
+		return
+	}
 	for _, outbound := range r.outbound.Outbounds() {
 		listener, isListener := outbound.(adapter.InterfaceUpdateListener)
 		if isListener {
@@ -534,16 +635,33 @@ func (r *NetworkManager) FlushSystemDNSCache() {
 	if !started {
 		return
 	}
-	for _, inbound := range r.inbound.Inbounds() {
-		flusher, isFlusher := inbound.(adapter.SystemDNSCacheFlusher)
-		if isFlusher {
-			flusher.FlushSystemDNSCache()
+	r.visitActiveInbounds(func(inbounds adapter.InboundManager) {
+		for _, inbound := range inbounds.Inbounds() {
+			if flusher, ok := inbound.(adapter.SystemDNSCacheFlusher); ok {
+				flusher.FlushSystemDNSCache()
+			}
 		}
+	})
+}
+
+func (r *NetworkManager) visitActiveInbounds(visit func(adapter.InboundManager)) {
+	if r.runtimeInventory != nil {
+		r.runtimeInventory.VisitActiveInbounds(visit)
+	} else {
+		visit(r.inbound)
 	}
 }
 
 func (r *NetworkManager) ReleaseMemory(ctx context.Context) {
 	r.ResetNetwork(ctx)
+	if r.runtimeInventory != nil {
+		r.runtimeInventory.VisitRuntimeNetwork(ctx, func(_ context.Context, outbound adapter.Outbound, _ adapter.Router) {
+			if keeper, ok := outbound.(adapter.IdleConnectionKeeper); ok {
+				keeper.CloseIdleConnections()
+			}
+		})
+		return
+	}
 	for _, outbound := range r.outbound.Outbounds() {
 		keeper, isKeeper := outbound.(adapter.IdleConnectionKeeper)
 		if isKeeper {
@@ -552,13 +670,16 @@ func (r *NetworkManager) ReleaseMemory(ctx context.Context) {
 	}
 }
 
-func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, _ int) {
+func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, flags int) {
+	// DNS servers alone leave routes and connections valid; resolvers that read
+	// them follow through their own callbacks. A system DNS takeover lands here
+	// right after each TUN start and would otherwise drop every connection.
+	if flags&tun.FlagDNSServersUpdate != 0 {
+		return
+	}
 	r.interfaceUpdateAccess.Lock()
 	defer r.interfaceUpdateAccess.Unlock()
-	r.networkResetPending = true
-	if r.startedCtx != nil {
-		r.dispatchInterfaceUpdateLocked()
-	}
+	r.interfaceChangedLocked()
 }
 
 func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interface) {
@@ -575,7 +696,18 @@ func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interfac
 		return
 	}
 	r.bindInterface.Store(bindInterface)
+	r.interfaceChangedLocked()
+}
+
+func (r *NetworkManager) interfaceChangedLocked() {
 	r.networkResetPending = true
+	// Invalidate before any early offline/not-started return. Only this transition
+	// owner advances history; ResetNetwork has unrelated callers.
+	r.urlTestHistory.AdvanceNetworkEpoch()
+	if r.interfaceUpdateCancel != nil {
+		r.interfaceUpdateCancel()
+		r.interfaceUpdateCancel = nil
+	}
 	if r.startedCtx != nil {
 		r.dispatchInterfaceUpdateLocked()
 	}
@@ -593,16 +725,12 @@ func (r *NetworkManager) dispatchInterfaceUpdateLocked() {
 		r.logger.Error("missing default interface")
 		return
 	}
-	r.pauseManager.NetworkWake()
-	if r.interfaceUpdateCancel != nil {
-		r.interfaceUpdateCancel()
-	}
 	updateContext, updateCancel := context.WithCancel(r.startedCtx)
 	r.interfaceUpdateCancel = updateCancel
-	go r.updateInterface(updateContext, defaultInterface)
+	go r.updateInterface(updateContext, defaultInterface, r.urlTestHistory.Epoch())
 }
 
-func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *control.Interface) {
+func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *control.Interface, epoch *urltest.HistoryEpoch) {
 	r.resetRunAccess.Lock()
 	defer r.resetRunAccess.Unlock()
 	if ctx.Err() != nil {
@@ -622,16 +750,16 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
 		networkInterface := common.Find(r.networkInterfaces.Load(), func(it adapter.NetworkInterface) bool {
 			return it.Interface.Index == defaultInterface.Index
 		})
-		if networkInterface.Name == "" {
-			// race
-			return
-		}
-		options = append(options, F.ToString("type ", networkInterface.Type))
-		if networkInterface.Expensive {
-			options = append(options, "expensive")
-		}
-		if networkInterface.Constrained {
-			options = append(options, "constrained")
+		// Platform metadata can lag the monitor. Prepare using the existing
+		// DefaultNetworkInterface fallback, without inventing metadata.
+		if networkInterface.Name != "" {
+			options = append(options, F.ToString("type ", networkInterface.Type))
+			if networkInterface.Expensive {
+				options = append(options, "expensive")
+			}
+			if networkInterface.Constrained {
+				options = append(options, "constrained")
+			}
 		}
 	}
 	r.logger.Info("updated default interface ", defaultInterface.Name, ", ", strings.Join(options, ", "))
@@ -641,7 +769,18 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
 	}
 	r.updateNetworkEnvironment()
 	r.interfaceUpdateAccess.Lock()
-	resetNetwork := ctx.Err() == nil && r.networkResetPending
+	if ctx.Err() != nil {
+		r.interfaceUpdateAccess.Unlock()
+		return
+	}
+	// Readiness follows environment preparation. Holding the interface guard
+	// through Wake prevents an old update waking a newer offline transition.
+	if r.urlTestHistory != nil && !r.urlTestHistory.MarkReady(epoch) {
+		r.interfaceUpdateAccess.Unlock()
+		return
+	}
+	r.pauseManager.NetworkWake()
+	resetNetwork := r.networkResetPending
 	if resetNetwork {
 		r.networkResetPending = false
 	}
@@ -695,4 +834,8 @@ func (r *NetworkManager) cancelPowerUpdate() {
 
 func (r *NetworkManager) OnPackagesUpdated(packages int, sharedUsers int) {
 	r.logger.Info("updated packages list: ", packages, " packages, ", sharedUsers, " shared users")
+}
+
+func (r *NetworkManager) runtimeStableWIFIAvailable() bool {
+	return r.needWIFIState && (r.wifiMonitorStarted.Load() || r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor())
 }

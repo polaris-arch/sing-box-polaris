@@ -1,14 +1,33 @@
 package local
 
 import (
+	"context"
+	"net/netip"
 	"strings"
 
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	mDNS "github.com/miekg/dns"
 )
+
+var _ adapter.DNSTransportWithNeighborLookup = (*Transport)(nil)
+
+// LookupNeighbor reads only the existing neighbor view. This optional lookup
+// has no hosts, multicast, or upstream fallback.
+func (t *Transport) LookupNeighbor(ctx context.Context, domain string) []netip.Addr {
+	ctx, release, err := t.work.Operation(ctx, t.runtimeResource)
+	if err != nil {
+		return nil
+	}
+	defer release()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return t.preferredResolver.neighborAddresses(mDNS.CanonicalName(domain))
+}
 
 func buildNeighborMatchers(domains []string) ([]string, error) {
 	if len(domains) == 0 {
@@ -25,33 +44,30 @@ func buildNeighborMatchers(domains []string) ([]string, error) {
 }
 
 func (r *PreferredDomainResolver) lookupNeighbor(message *mDNS.Msg) *mDNS.Msg {
-	if r.neighborResolver == nil {
-		return nil
-	}
 	question := message.Question[0]
 	if question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA {
 		return nil
 	}
-	host := extractNeighborHost(mDNS.CanonicalName(question.Name), r.neighborSuffixes)
-	if host == "" {
-		return nil
-	}
-	addresses := r.neighborResolver.LookupAddresses(host)
+	addresses := r.neighborAddresses(mDNS.CanonicalName(question.Name))
 	if len(addresses) == 0 {
 		return nil
 	}
 	return dns.FixedResponse(message.Id, question, addresses, C.DefaultDNSTTL)
 }
 
-func (r *PreferredDomainResolver) hasNeighborHost(domain string) bool {
-	if r.neighborResolver == nil {
-		return false
+func (r *PreferredDomainResolver) neighborAddresses(domain string) []netip.Addr {
+	if r.neighborResolver == nil || len(r.neighborSuffixes) == 0 {
+		return nil
 	}
 	host := extractNeighborHost(domain, r.neighborSuffixes)
 	if host == "" {
-		return false
+		return nil
 	}
-	return len(r.neighborResolver.LookupAddresses(host)) > 0
+	return r.neighborResolver.LookupAddresses(host)
+}
+
+func (r *PreferredDomainResolver) hasNeighborHost(domain string) bool {
+	return len(r.neighborAddresses(domain)) > 0
 }
 
 func extractNeighborHost(canonical string, suffixes []string) string {

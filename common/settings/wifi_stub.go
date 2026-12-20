@@ -1,4 +1,4 @@
-//go:build !linux && !windows
+//go:build !linux && !windows && (!darwin || ios || !cgo)
 
 //nolint:unused
 package settings
@@ -12,7 +12,7 @@ import (
 
 type stubWIFIMonitor struct{}
 
-func NewWIFIMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
+func NewWIFIMonitor(callback func(context.Context)) (WIFIMonitor, error) {
 	return nil, os.ErrInvalid
 }
 

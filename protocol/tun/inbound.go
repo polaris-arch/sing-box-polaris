@@ -36,7 +36,17 @@ func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TunInboundOptions](registry, C.TypeTun, NewInbound)
 }
 
+// ReservesLinuxRuntimeFlow enables GSO on the managed TUN before its first mesh
+// endpoint joins, so later edits can retain the original interface and flows.
+func ReservesLinuxRuntimeFlow(tag string, options *option.TunInboundOptions) bool {
+	return C.IsLinux && !C.IsAndroid && tag == "tun-in" &&
+		options.InterfaceName == "polaris-tun0" && options.NetNs == ""
+}
+
 type Inbound struct {
+	runtime                 *runtimeTunState
+	runtimePhysical         *runtimeTunPhysical
+	coldNative              *runtimeTunState
 	tag                     string
 	ctx                     context.Context
 	router                  adapter.Router
@@ -51,6 +61,7 @@ type Inbound struct {
 	stack                   string
 	tunIf                   tun.Tun
 	tunStack                tun.Stack
+	stackShutdown           *stackShutdown
 	platformInterface       adapter.PlatformInterface
 	usePlatformInterface    bool
 	platformOptions         option.TunPlatformOptions
@@ -58,6 +69,13 @@ type Inbound struct {
 	usePlatformAutoRedirect bool
 	disableNFTables         bool
 	autoRedirect            tun.AutoRedirect
+	autoRedirectClose       func() error
+	natHoldAccess           sync.Mutex
+	natHold                 func() error
+	natHoldUsers            int
+	natHoldRoutes           []func() error
+	conntrackHold           func() error
+	keepsDevice             bool
 	routeRuleSet            []adapter.RuleSet
 	routeExcludeRuleSet     []adapter.RuleSet
 	routeAddressSetAccess   sync.RWMutex
@@ -117,7 +135,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.NetNs != "" && !C.IsLinux {
 		return nil, E.New("`netns` is only supported on Linux")
 	}
-	if len(options.LoopbackAddress) > 0 && platformInterface != nil && platformInterface.UnderAppStore() {
+	if distribution, ok := platformInterface.(interface{ UnderAppStore() bool }); len(options.LoopbackAddress) > 0 && ok && distribution.UnderAppStore() {
 		return nil, E.New("`loopback_address` is not available in App Store builds")
 	}
 	tunMTU := options.MTU
@@ -138,6 +156,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		case "", "go", "gvisor":
 			enableGSO = tunMTU < 49152
 		}
+	}
+	managedLinuxTun := ReservesLinuxRuntimeFlow(tag, &options)
+	if platformInterface == nil && adapter.IsRuntimePreparation(ctx) && managedLinuxTun {
+		enableGSO = true
 	}
 	if options.MultiQueue {
 		if !C.IsLinux || usePlatformInterface {
@@ -218,6 +240,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			MultiQueue:                            options.MultiQueue,
 			Inet4Address:                          inet4Address,
 			Inet6Address:                          inet6Address,
+			LinuxResolvedExternal:                 options.LinuxResolvedExternal,
+			PreserveHostForwarding:                managedLinuxTun,
 			DNSMode:                               options.DNSMode,
 			DNSAddress:                            options.DNSAddress,
 			AutoRoute:                             options.AutoRoute,
@@ -257,6 +281,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		platformInterface:    platformInterface,
 		usePlatformInterface: usePlatformInterface,
 		platformOptions:      common.PtrValueOrDefault(options.Platform),
+		keepsDevice:          runtimeKeepsDevice(options),
 	}
 	for _, routeAddressSet := range options.RouteAddressSet {
 		ruleSet, loaded := router.RuleSet(routeAddressSet)
@@ -272,6 +297,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		inbound.routeExcludeRuleSet = append(inbound.routeExcludeRuleSet, ruleSet)
 	}
+	disableNFTables, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
+	inbound.disableNFTables = parseErr == nil && disableNFTables
 	if options.AutoRedirect {
 		if !options.AutoRoute {
 			return nil, E.New("`auto_route` is required by `auto_redirect`")
@@ -279,14 +306,20 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if !C.IsLinux {
 			return nil, E.New("`auto_redirect` is only supported on Linux")
 		}
-		disableNFTables, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
 		inbound.enableAutoRedirect = true
 		inbound.usePlatformAutoRedirect = platformInterface != nil && platformInterface.UsePlatformAutoRedirect()
-		inbound.disableNFTables = parseErr == nil && disableNFTables
 		inbound.tunOptions.AutoRedirectMarkMode = true
 		if !inbound.usePlatformAutoRedirect && options.NetNs == "" {
 			err = networkManager.RegisterAutoRedirectOutputMark(inbound.tunOptions.AutoRedirectOutputMarkOrDefault())
 			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if adapter.IsRuntimePreparation(ctx) {
+		physical, _ := ctx.Value(runtimePhysicalTunKey{}).(bool)
+		if !physical {
+			if err := inbound.initializeRuntimeTun(options); err != nil {
 				return nil, err
 			}
 		}
@@ -335,6 +368,9 @@ func (t *Inbound) Tag() string {
 }
 
 func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if t.runtime != nil {
+		return t.PrepareRuntime(stage, scope)
+	}
 	switch stage {
 	case adapter.StartStateInitialize:
 		if t.tunOptions.DNSModeOrDefault() != tun.DNSModeDisabled && len(t.tunOptions.DNSAddress) == 0 {
@@ -383,30 +419,8 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		var err error
 		if t.enableAutoRedirect {
-			if t.usePlatformAutoRedirect {
-				t.autoRedirect, err = newPlatformAutoRedirect(t)
-			} else {
-				var routeAddressSetCallback func() ([]netip.Prefix, []netip.Prefix, error)
-				if len(t.routeRuleSet) > 0 || len(t.routeExcludeRuleSet) > 0 {
-					routeAddressSetCallback = func() ([]netip.Prefix, []netip.Prefix, error) {
-						include, exclude := t.routeAddressSetPrefixes()
-						return include, exclude, nil
-					}
-				}
-				t.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
-					TunOptions:      &t.tunOptions,
-					Context:         t.ctx,
-					Handler:         (*autoRedirectHandler)(t),
-					Logger:          t.logger,
-					NetworkMonitor:  t.networkManager.NetworkMonitor(),
-					InterfaceFinder: t.networkManager.InterfaceFinder(),
-					TableName:       "sing-box",
-					DisableNFTables: t.disableNFTables,
-					RouteAddressSet: routeAddressSetCallback,
-				})
-			}
-			if err != nil {
-				return E.Cause(err, "initialize auto-redirect")
+			if err = t.newAutoRedirect(scope); err != nil {
+				return err
 			}
 		}
 		var (
@@ -420,6 +434,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					t.logger.Warn("route_address_set: no destination IP CIDR rules found in rule-set: ", routeRuleSet.Name())
 				}
 				routeRuleSet.IncRef()
+				scope.Add(func() error { routeRuleSet.DecRef(); return nil })
 				routeAddressSet = append(routeAddressSet, ipSets...)
 			}
 			for _, routeExcludeRuleSet := range t.routeExcludeRuleSet {
@@ -428,6 +443,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					t.logger.Warn("route_exclude_address_set: no destination IP CIDR rules found in rule-set: ", routeExcludeRuleSet.Name())
 				}
 				routeExcludeRuleSet.IncRef()
+				scope.Add(func() error { routeExcludeRuleSet.DecRef(); return nil })
 				routeExcludeAddressSet = append(routeExcludeAddressSet, ipSets...)
 			}
 			if t.autoRedirect != nil {
@@ -448,7 +464,6 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 			}
 		}
-		var tunInterface tun.Tun
 		monitor := taskmonitor.New(t.logger, C.StartTimeout)
 		tunOptions := t.tunOptions
 		if t.autoRedirect == nil {
@@ -478,17 +493,24 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			tunOptions.Inet6RouteExcludeAddress = nil
 		}
 		monitor.Start("open interface")
-		if t.usePlatformInterface {
-			tunInterface, err = t.platformInterface.OpenInterface(&tunOptions, t.platformOptions)
-		} else {
-			tunInterface, err = tun.New(tunOptions)
-		}
+		tunInterface, err := t.openInterface(&tunOptions, scope)
 		monitor.Finish()
 		t.tunOptions.Name = tunOptions.Name
 		if err != nil {
 			return E.Cause(err, "configure tun interface")
 		}
-		scope.Add(tunInterface.Close)
+		nativeLinux := C.IsLinux && !C.IsAndroid && !t.usePlatformInterface && tunOptions.NetNs == ""
+		if nativeLinux {
+			// Process rules need the new local addresses before the first TUN packet.
+			if err := t.networkManager.InterfaceFinder().Update(); err != nil {
+				return E.Cause(err, "refresh TUN interface addresses")
+			}
+			if t.runtimePhysical != nil && tunOptions.AutoRoute {
+				t.runtimePhysical.firstPublication = make(chan struct{})
+				t.runtimePhysical.queueReady.Store(&t.runtimePhysical.firstPublication)
+				t.tunOptions.AutoRedirectReady = &t.runtimePhysical.queueReady
+			}
+		}
 		t.logger.Trace("creating stack")
 		t.tunIf = tunInterface
 		if t.platformInterface != nil {
@@ -506,6 +528,8 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if oomKiller != nil {
 			memoryPressure = oomKiller.MemoryPressure
 		}
+		multicast, supported := t.networkManager.InterfaceMonitor().(tun.MulticastInterfaceMonitor)
+		forwardMulticast := nativeLinux && supported && tunOptions.AutoRoute && t.networkManager.AutoDetectInterface() && (t.stack == "" || t.stack == "go")
 		tunStack, err := tun.NewStack(t.stack, tun.StackOptions{
 			Context:                t.ctx,
 			Tun:                    tunInterface,
@@ -518,6 +542,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			Handler:                t,
 			Logger:                 t.logger,
 			ForwarderBindInterface: C.IsDarwin,
+			ForwardMulticast:       forwardMulticast,
 			InterfaceFinder:        t.networkManager.InterfaceFinder(),
 			IncludeAllNetworks:     includeAllNetworks,
 			MemoryPressure:         memoryPressure,
@@ -525,7 +550,11 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
-		scope.Add(tunStack.Close)
+		if forwardMulticast {
+			scope.Add(multicast.RegisterMulticastInterface(tunOptions.Name))
+		}
+		t.stackShutdown = newStackShutdown(tunStack)
+		scope.Add(t.stackShutdown.Close)
 		t.tunStack = tunStack
 		t.logger.Info("started at ", t.tunOptions.Name)
 	case adapter.StartStatePostStart:
@@ -537,16 +566,25 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return E.Cause(err, "starting tun stack")
 		}
 		monitor.Start("starting tun interface")
-		err = t.tunIf.Start()
+		if starter, ok := t.tunIf.(interface{ StartContext(context.Context) error }); ok {
+			err = starter.StartContext(scope.Context())
+		} else {
+			err = t.tunIf.Start()
+		}
 		monitor.Finish()
 		if err != nil {
 			return E.Cause(err, "starting TUN interface")
 		}
-		if routedPort, isRoutedPort := t.tunStack.(tun.RoutedPort); isRoutedPort {
+		if routedPort, isRoutedPort := t.tunStack.(tun.RoutedPort); isRoutedPort && t.runtimePhysical == nil {
 			t.networkManager.RegisterHostPort(routedPort)
 		}
+		// Route-only handovers take and release the hold on this device.
+		scope.Add(t.releaseConntrackHold)
+		if t.tracksForwardedFlows() {
+			t.holdConntrack()
+		}
 		if t.autoRedirect != nil {
-			scope.Add(t.autoRedirect.Close)
+			scope.Add(func() error { return t.autoRedirectClose() })
 			monitor.Start("initialize auto-redirect")
 			err = t.autoRedirect.Start()
 			monitor.Finish()
@@ -554,8 +592,258 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return E.Cause(err, "auto-redirect")
 			}
 		}
+		if t.coldNative != nil {
+			t.coldNative.nativeReceipt.Publish()
+		}
 	}
 	return nil
+}
+
+func (t *Inbound) newAutoRedirect(scope *adapter.Scope) error {
+	var err error
+	if t.usePlatformAutoRedirect {
+		t.autoRedirect, err = newPlatformAutoRedirect(t)
+	} else {
+		var routeAddressSetCallback func() ([]netip.Prefix, []netip.Prefix, error)
+		if len(t.routeRuleSet) > 0 || len(t.routeExcludeRuleSet) > 0 {
+			routeAddressSetCallback = func() ([]netip.Prefix, []netip.Prefix, error) {
+				include, exclude := t.routeAddressSetPrefixes()
+				return include, exclude, nil
+			}
+		}
+		t.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
+			TunOptions:      &t.tunOptions,
+			Context:         t.ctx,
+			Handler:         (*autoRedirectHandler)(t),
+			Logger:          t.logger,
+			NetworkMonitor:  t.networkManager.NetworkMonitor(),
+			InterfaceFinder: t.networkManager.InterfaceFinder(),
+			TableName:       "sing-box",
+			DisableNFTables: t.disableNFTables,
+			RouteAddressSet: routeAddressSetCallback,
+		})
+	}
+	if err != nil {
+		return E.Cause(err, "initialize auto-redirect")
+	}
+	if t.autoRedirectClose == nil {
+		// One device cleanup closes whichever auto-redirect a route-only
+		// handover left live, and the NAT hold a handover may leave.
+		scope.Add(func() error { return E.Errors(t.autoRedirectClose(), t.releaseNATHold()) })
+	}
+	redirect := t.autoRedirect
+	var closeOnce sync.Once
+	var closeErr error
+	t.autoRedirectClose = func() error {
+		closeOnce.Do(func() { closeErr = E.New("auto-redirect cleanup did not complete"); closeErr = redirect.Close() })
+		return closeErr
+	}
+	return nil
+}
+
+// applyRuntimeRoutes moves the running device to source's routing policy:
+// routes, rules, auto-redirect and its exclusion filter. The interface, its
+// addresses and stack stay in place.
+func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope, transaction *RuntimeSetTransaction) error {
+	closeAutoRedirect := func() error {
+		// Local redirected flows survive while their NAT and redirect routes do:
+		// hold them until the last flow the closing redirect server keeps ends.
+		// Platform auto-redirect keeps none and resets them.
+		if keeper, ok := t.autoRedirect.(interface{ KeepLocalConnections(func()) func() error }); ok {
+			if releaseRoutes := keeper.KeepLocalConnections(t.unholdNAT); releaseRoutes != nil {
+				if err := t.holdNAT(releaseRoutes); err != nil {
+					keeper.KeepLocalConnections(nil)
+					t.logger.Warn("hold auto-redirect NAT, local connections will be reset: ", err)
+				}
+			}
+		}
+		// Closing an unpublished candidate during compensation is not a
+		// reset of the previously active redirect.
+		if source == transaction.next[0] {
+			if observer, ok := t.autoRedirect.(interface{ OnRedirectReset(func()) }); ok {
+				reset := transaction.sessionsReset
+				observer.OnRedirectReset(func() { reset.Store(true) })
+			} else {
+				// A platform redirect invalidates the entire session context.
+				transaction.sessionsReset.Store(true)
+			}
+		}
+		t.autoRedirect = nil
+		if err := t.autoRedirectClose(); err != nil {
+			// The failed cleanup stays device cleanup debt; compensation
+			// rebuilds the previous auto-redirect on a new instance.
+			scope.Add(t.autoRedirectClose)
+			return err
+		}
+		return nil
+	}
+	// Established forwarded flows keep the verdict of their first packet: the
+	// new auto-redirect resets those of the devices it reclassifies.
+	var redirected *tun.Options
+	if t.enableAutoRedirect {
+		previous := t.tunOptions
+		redirected = &previous
+	}
+	// Conntrack keeps tracking forwarded flows across the handover: the hold
+	// starts before the auto-redirect it replaces closes and ends after the one
+	// replacing it starts.
+	if source.tracksForwardedFlows() {
+		t.holdConntrack()
+	}
+	keep := t.autoRedirect != nil && t.keepsAutoRedirect(source)
+	if t.autoRedirect != nil && !keep {
+		if err := closeAutoRedirect(); err != nil {
+			return err
+		}
+	}
+	options := t.tunOptions
+	options.AutoRedirectMarkMode = source.tunOptions.AutoRedirectMarkMode
+	options.StrictRoute = source.tunOptions.StrictRoute
+	options.IncludeInterface = source.tunOptions.IncludeInterface
+	options.IncludeMACAddress = source.tunOptions.IncludeMACAddress
+	options.ExcludeMACAddress = source.tunOptions.ExcludeMACAddress
+	options.Inet4RouteExcludeAddress = source.tunOptions.Inet4RouteExcludeAddress
+	options.Inet6RouteExcludeAddress = source.tunOptions.Inet6RouteExcludeAddress
+	if err := t.tunIf.UpdateRouteOptions(options); err != nil {
+		return err
+	}
+	t.tunOptions = options
+	t.enableAutoRedirect, t.usePlatformAutoRedirect, t.disableNFTables = source.enableAutoRedirect, source.usePlatformAutoRedirect, source.disableNFTables
+	if !t.enableAutoRedirect {
+		return nil
+	}
+	t.storeRouteAddressSet(nil, nil)
+	if keep {
+		// Rules that fail are not current: a rejected transaction leaves the
+		// previous ones, while a table that fails to assemble stops the
+		// nftables owner and takes them with its socket. The previous options
+		// stay, so compensation resets no device. Rules replaced before a
+		// failure are current, and compensation resets the devices they
+		// reclassified.
+		replaced, err := t.autoRedirect.(interface{ ReplaceRules() (bool, error) }).ReplaceRules()
+		if err != nil {
+			if !replaced {
+				t.tunOptions = *redirected
+			}
+			return err
+		}
+		if !replaced {
+			if err := closeAutoRedirect(); err != nil {
+				return err
+			}
+		}
+	}
+	if t.autoRedirect == nil {
+		if err := t.newAutoRedirect(scope); err != nil {
+			return err
+		}
+		if err := t.autoRedirect.Start(); err != nil {
+			return err
+		}
+	}
+	if err := t.releaseConntrackHold(); err != nil {
+		t.logger.Warn("release forwarded flow tracking: ", err)
+	}
+	if resetter, ok := t.autoRedirect.(interface {
+		ResetReclassified(*tun.Options, tun.Stack) bool
+	}); ok && resetter.ResetReclassified(redirected, t.tunStack) {
+		transaction.sessionsReset.Store(true)
+	}
+	return nil
+}
+
+// keepsAutoRedirect reports whether moving from t's routing policy to
+// source's keeps the running auto-redirect: its redirect server and routes
+// stay, and only its rules are replaced.
+func (t *Inbound) keepsAutoRedirect(source *Inbound) bool {
+	return t.enableAutoRedirect && source.enableAutoRedirect && !t.usePlatformAutoRedirect && !source.usePlatformAutoRedirect &&
+		t.disableNFTables == source.disableNFTables && t.tunOptions.AutoRedirectMarkMode == source.tunOptions.AutoRedirectMarkMode
+}
+
+// tracksForwardedFlows reports whether t routes LAN devices without
+// auto-redirect on a device that route-only changes keep, where a change to an
+// nftables auto-redirect resets the devices it reclassifies by their tracked
+// flows.
+func (t *Inbound) tracksForwardedFlows() bool {
+	return t.keepsDevice && !t.usePlatformInterface && t.tunOptions.AutoRoute && t.tunOptions.NetNs == "" && !t.enableAutoRedirect && !t.disableNFTables
+}
+
+var holdConntrackHooks = tun.HoldConntrack
+
+// holdConntrack keeps conntrack tracking forwarded flows until
+// releaseConntrackHold. The device routes without it, so a failure is only
+// logged.
+func (t *Inbound) holdConntrack() {
+	if t.conntrackHold != nil {
+		return
+	}
+	release, err := holdConntrackHooks("sing-box-conntrack")
+	if err != nil {
+		t.logger.Warn("track forwarded flows: ", err)
+		return
+	}
+	t.conntrackHold = release
+}
+
+func (t *Inbound) releaseConntrackHold() error {
+	if t.conntrackHold == nil {
+		return nil
+	}
+	err := t.conntrackHold()
+	t.conntrackHold = nil
+	return err
+}
+
+var holdNATHooks = tun.HoldNATHooks
+
+// holdNAT adds a closed redirect server that keeps local flows and the release
+// of its redirect routes, taking the hold for the first one.
+func (t *Inbound) holdNAT(releaseRoutes func() error) error {
+	t.natHoldAccess.Lock()
+	defer t.natHoldAccess.Unlock()
+	if t.natHold == nil {
+		release, err := holdNATHooks("sing-box-hold")
+		if err != nil {
+			return err
+		}
+		t.natHold = release
+	}
+	t.natHoldUsers++
+	t.natHoldRoutes = append(t.natHoldRoutes, releaseRoutes)
+	return nil
+}
+
+// unholdNAT runs after the last flow kept by a closed redirect server ends.
+func (t *Inbound) unholdNAT() {
+	t.natHoldAccess.Lock()
+	defer t.natHoldAccess.Unlock()
+	if t.natHold == nil {
+		return // released with the device
+	}
+	t.natHoldUsers--
+	if t.natHoldUsers == 0 {
+		if err := t.releaseNATHoldLocked(); err != nil {
+			t.logger.Warn("release auto-redirect NAT hold: ", err)
+		}
+	}
+}
+
+func (t *Inbound) releaseNATHold() error {
+	t.natHoldAccess.Lock()
+	defer t.natHoldAccess.Unlock()
+	if t.natHold == nil {
+		return nil
+	}
+	return t.releaseNATHoldLocked()
+}
+
+func (t *Inbound) releaseNATHoldLocked() error {
+	err := t.natHold()
+	for _, release := range t.natHoldRoutes {
+		err = E.Errors(err, release())
+	}
+	t.natHold, t.natHoldUsers, t.natHoldRoutes = nil, 0, nil
+	return err
 }
 
 func (t *Inbound) storeRouteAddressSet(routeAddressSet []*netipx.IPSet, routeExcludeAddressSet []*netipx.IPSet) {
@@ -566,6 +854,13 @@ func (t *Inbound) storeRouteAddressSet(routeAddressSet []*netipx.IPSet, routeExc
 }
 
 func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.callbacks.Acquire()
+		if err != nil {
+			return
+		}
+		defer leave()
+	}
 	routeAddressSet := common.FlatMap(t.routeRuleSet, adapter.RuleSet.ExtractIPSet)
 	routeExcludeAddressSet := common.FlatMap(t.routeExcludeRuleSet, adapter.RuleSet.ExtractIPSet)
 	t.storeRouteAddressSet(routeAddressSet, routeExcludeAddressSet)
@@ -584,19 +879,44 @@ func (t *Inbound) routeAddressSetPrefixes() (include []netip.Prefix, exclude []n
 }
 
 func (t *Inbound) InterfaceUpdated(ctx context.Context) {
-	tunStack := t.tunStack
-	if tunStack != nil {
-		tunStack.ResetNetwork()
+	if t.runtime != nil {
+		if physical := t.activeRuntimePhysical(); physical != nil && physical.inbound != nil {
+			physical.inbound.InterfaceUpdated(ctx)
+		}
+		return
+	}
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			return
+		}
+		defer leave()
+	}
+	if t.tunStack != nil {
+		t.tunStack.ResetNetwork()
 	}
 }
 
 func (t *Inbound) FlushSystemDNSCache() {
+	if t.runtime != nil {
+		if physical := t.activeRuntimePhysical(); physical != nil && physical.inbound != nil {
+			physical.inbound.FlushSystemDNSCache()
+		}
+		return
+	}
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			return
+		}
+		defer leave()
+	}
 	linuxTUN, isLinuxTUN := t.tunIf.(tun.LinuxTUN)
 	if !isLinuxTUN {
 		return
 	}
 	serviceManager := service.FromContext[adapter.ServiceManager](t.ctx)
-	if slices.ContainsFunc(serviceManager.Services(), func(it adapter.Service) bool {
+	if serviceManager != nil && slices.ContainsFunc(serviceManager.Services(), func(it adapter.Service) bool {
 		return it.Type() == C.TypeResolved
 	}) {
 		return
@@ -604,7 +924,35 @@ func (t *Inbound) FlushSystemDNSCache() {
 	linuxTUN.FlushDNSCache()
 }
 
+// A closed admission gate drops this packet only. The next packet on the
+// same flow must be judged again, including SYN retries after publication.
+var expiredTunView = func() <-chan struct{} {
+	changed := make(chan struct{})
+	close(changed)
+	return changed
+}()
+
 func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	// Linux installs routes during staging. Keep the first packet in its
+	// reader until publication, without holding a callback lease.
+	if p := t.runtimePhysical; p != nil && p.firstPublication != nil && !p.gate.Load() {
+		select {
+		case <-p.firstPublication:
+		case <-t.ctx.Done():
+			return tun.FlowVerdict{Action: tun.ActionDrop, ViewChanged: expiredTunView}
+		}
+	}
+	return t.judgeFlow(network, source, destination, firstPacket)
+}
+
+func (t *Inbound) judgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			return tun.FlowVerdict{Action: tun.ActionDrop, ViewChanged: expiredTunView}
+		}
+		defer leave()
+	}
 	if slices.Contains(t.dnsHijackAddress, destination.Addr()) {
 		if network == uint8(header.UDPProtocolNumber) {
 			return tun.FlowVerdict{Action: tun.ActionHijackDNS}
@@ -615,7 +963,20 @@ func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination ne
 }
 
 func (t *Inbound) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
-	ctx := log.ContextWithNewID(t.ctx)
+	t.NewDNSPacketEx(t.ctx, payload, source, destination, writer)
+}
+
+// NewDNSPacketEx forwards the borrowed packet admission synchronously.
+// HijackDNSPacket owns the fork before asynchronous DNS work is published.
+func (t *Inbound) NewDNSPacketEx(ctx context.Context, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			return
+		}
+		defer leave()
+	}
+	ctx = log.ContextWithNewID(ctx)
 	var metadata adapter.InboundContext
 	metadata.Inbound = t.tag
 	metadata.InboundType = C.TypeTun
@@ -628,6 +989,14 @@ func (t *Inbound) NewDNSPacket(payload []byte, source M.Socksaddr, destination M
 }
 
 func (t *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
+		defer leave()
+	}
 	ctx = log.ContextWithNewID(ctx)
 	var metadata adapter.InboundContext
 	metadata.Inbound = t.tag
@@ -647,6 +1016,14 @@ func (t *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 }
 
 func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
+		defer leave()
+	}
 	ctx = log.ContextWithNewID(ctx)
 	var metadata adapter.InboundContext
 	metadata.Inbound = t.tag
@@ -668,10 +1045,19 @@ func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 type autoRedirectHandler Inbound
 
 func (t *autoRedirectHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return (*Inbound)(t).JudgeFlow(network, source, destination, firstPacket)
+	// The queue waits on its own cancelable lifetime before calling us.
+	return (*Inbound)(t).judgeFlow(network, source, destination, firstPacket)
 }
 
 func (t *autoRedirectHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if t.runtimePhysical != nil {
+		leave, err := t.runtimePhysical.admit()
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
+		defer leave()
+	}
 	ctx = log.ContextWithNewID(ctx)
 	var metadata adapter.InboundContext
 	metadata.Inbound = t.tag
@@ -699,3 +1085,5 @@ func (t *autoRedirectHandler) NewDNSPacket(payload []byte, source M.Socksaddr, d
 }
 
 var _ tun.AutoRedirectHandler = (*autoRedirectHandler)(nil)
+
+var _ tun.DNSPacketHandlerEx = (*Inbound)(nil)

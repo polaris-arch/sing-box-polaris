@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/dns/transport/lifecycle"
 	M "github.com/sagernet/sing/common/metadata"
 
 	mDNS "github.com/miekg/dns"
@@ -30,6 +31,8 @@ var resolvedListenAddresses = []netip.Addr{
 }
 
 type Source struct {
+	work         lifecycle.Work
+	closeOnce    sync.Once
 	updateAccess sync.Mutex
 	lastChecked  time.Time
 	current      atomic.Pointer[resolvConfig]
@@ -48,6 +51,11 @@ func NewSource(_ context.Context) *Source {
 }
 
 func (s *Source) Configuration() *Config {
+	done, ok := s.work.Reserve()
+	if !ok {
+		return &Config{}
+	}
+	defer done()
 	s.tryUpdate()
 	return s.current.Load().config
 }
@@ -82,17 +90,24 @@ func (s *Source) tryUpdate() {
 }
 
 func (s *Source) Reset() {
+	done, ok := s.work.Reserve()
+	if !ok {
+		return
+	}
+	defer done()
 	s.updateAccess.Lock()
 	s.lastChecked = time.Time{}
 	s.updateAccess.Unlock()
 }
 
 func (s *Source) Close() error {
+	s.closeOnce.Do(func() { s.work.Seal(); s.work.Wait() })
 	return nil
 }
 
 func readResolvConfig(path string) *resolvConfig {
 	config := &Config{
+		Ndots:    1,
 		Timeout:  5 * time.Second,
 		Attempts: 2,
 	}
@@ -154,6 +169,11 @@ func readResolvConfig(path string) *resolvConfig {
 					value, parseErr := strconv.Atoi(option[len("attempts:"):])
 					if parseErr == nil {
 						config.Attempts = max(value, 1)
+					}
+				case strings.HasPrefix(option, "ndots:"):
+					value, parseErr := strconv.Atoi(option[len("ndots:"):])
+					if parseErr == nil {
+						config.Ndots = min(max(value, 0), 15)
 					}
 				case option == "rotate":
 					config.Rotate = true

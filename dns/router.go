@@ -6,8 +6,10 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -21,9 +23,9 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
+	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/common/task"
 	"github.com/sagernet/sing/contrab/freelru"
 	"github.com/sagernet/sing/contrab/maphash"
 	"github.com/sagernet/sing/service"
@@ -39,11 +41,14 @@ var (
 
 type Router struct {
 	ctx                   context.Context
+	runtimeResource       adapter.RuntimeResourceSource
+	admission             adapter.RuntimeAdmission
 	logger                logger.ContextLogger
 	transport             adapter.DNSTransportManager
 	outbound              adapter.OutboundManager
 	powerManager          *powerreport.Manager
 	client                adapter.DNSClient
+	declaredRules         []option.DNSRule // Visible to dialers before rule-set registration.
 	rawRules              []option.DNSRule
 	rules                 []adapter.DNSRule
 	defaultDomainStrategy C.DomainStrategy
@@ -54,19 +59,34 @@ type Router struct {
 	rulesAccess           sync.RWMutex
 	started               bool
 	closing               bool
+	policyConfigIdentity  string
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions) (*Router, error) {
+	return newRouter(ctx, logFactory, options, nil)
+}
+
+func newRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions, explicitDependencies *RouterClientDependencies) (*Router, error) {
+	runtimeResource, _ := adapter.RuntimeResourceSourceFromContext(ctx)
 	router := &Router{
+		runtimeResource:       runtimeResource,
 		ctx:                   ctx,
 		logger:                logFactory.NewLogger("dns"),
 		transport:             service.FromContext[adapter.DNSTransportManager](ctx),
 		outbound:              service.FromContext[adapter.OutboundManager](ctx),
 		powerManager:          service.FromContext[*powerreport.Manager](ctx),
-		rawRules:              make([]option.DNSRule, 0, len(options.Rules)),
+		declaredRules:         slices.Clone(options.Rules),
 		rules:                 make([]adapter.DNSRule, 0, len(options.Rules)),
 		defaultDomainStrategy: C.DomainStrategy(options.Strategy),
 	}
+	encodedPolicyConfig, err := json.Marshal(struct {
+		Servers               []option.DNSServerOptions
+		DefaultDomainStrategy C.DomainStrategy
+	}{options.Servers, router.defaultDomainStrategy})
+	if err != nil {
+		return nil, err
+	}
+	router.policyConfigIdentity = string(encodedPolicyConfig)
 	if options.DNSClientOptions.IndependentCache {
 		deprecated.Report(ctx, deprecated.OptionIndependentDNSCache)
 	}
@@ -84,15 +104,10 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 			optimisticTimeout = 3 * 24 * time.Hour
 		}
 	}
-	router.client = NewClient(ClientOptions{
-		Context:           ctx,
-		Timeout:           time.Duration(options.DNSClientOptions.Timeout),
-		DisableCache:      options.DNSClientOptions.DisableCache,
-		DisableExpire:     options.DNSClientOptions.DisableExpire,
-		OptimisticTimeout: optimisticTimeout,
-		CacheCapacity:     options.DNSClientOptions.CacheCapacity,
-		ClientSubnet:      options.DNSClientOptions.ClientSubnet.Build(netip.Prefix{}),
-		RDRC: func() adapter.RDRCStore {
+	var rdrcProvider func() adapter.RDRCStore
+	var dnsCacheProvider func() adapter.DNSCacheStore
+	if explicitDependencies == nil {
+		rdrcProvider = func() adapter.RDRCStore {
 			cacheFile := service.FromContext[adapter.CacheFile](ctx)
 			if cacheFile == nil {
 				return nil
@@ -101,8 +116,8 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 				return nil
 			}
 			return cacheFile
-		},
-		DNSCache: func() adapter.DNSCacheStore {
+		}
+		dnsCacheProvider = func() adapter.DNSCacheStore {
 			cacheFile := service.FromContext[adapter.CacheFile](ctx)
 			if cacheFile == nil {
 				return nil
@@ -113,8 +128,29 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 			cacheFile.SetDisableExpire(options.DNSClientOptions.DisableExpire)
 			cacheFile.SetOptimisticTimeout(optimisticTimeout)
 			return cacheFile
-		},
-		Logger: router.logger,
+		}
+	} else {
+		// Bind store values, never an ambient registry lookup. Nil means private
+		// memory DNS cache / disabled RDRC, including when CacheFile exists.
+		if store := explicitDependencies.RDRC; store != nil {
+			rdrcProvider = func() adapter.RDRCStore { return store }
+		}
+		if store := explicitDependencies.DNSCache; store != nil {
+			dnsCacheProvider = func() adapter.DNSCacheStore { return store }
+		}
+		router.admission = explicitDependencies.Admission
+	}
+	router.client = NewClient(ClientOptions{
+		Context:           ctx,
+		Timeout:           time.Duration(options.DNSClientOptions.Timeout),
+		DisableCache:      options.DNSClientOptions.DisableCache,
+		DisableExpire:     options.DNSClientOptions.DisableExpire,
+		OptimisticTimeout: optimisticTimeout,
+		CacheCapacity:     options.DNSClientOptions.CacheCapacity,
+		ClientSubnet:      options.DNSClientOptions.ClientSubnet.Build(netip.Prefix{}),
+		RDRC:              rdrcProvider,
+		DNSCache:          dnsCacheProvider,
+		Logger:            router.logger,
 	})
 	if options.ReverseMapping {
 		router.dnsReverseMapping = common.Must1(freelru.New[netip.Addr, string](1024, maphash.NewHasher[netip.Addr]().Hash32, true))
@@ -128,6 +164,10 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 }
 
 func (r *Router) Initialize(rules []option.DNSRule) error {
+	if r.declaredRules != nil {
+		r.rawRules = r.declaredRules
+		r.declaredRules = nil
+	}
 	r.rawRules = append(r.rawRules[:0], rules...)
 	newRules, _, _, err := r.buildRules(false)
 	if err != nil {
@@ -181,6 +221,9 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleModeFlags, error) {
+	if err := r.validateDNSPolicies(); err != nil {
+		return nil, false, dnsRuleModeFlags{}, err
+	}
 	for i, ruleOptions := range r.rawRules {
 		err := R.ValidateNoNestedDNSRuleActions(ruleOptions)
 		if err != nil {
@@ -188,13 +231,13 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
 		}
 	}
 	router := service.FromContext[adapter.Router](r.ctx)
-	legacyDNSMode, modeFlags, err := resolveLegacyDNSMode(router, r.rawRules, nil)
+	legacyDNSMode, modeFlags, err := resolveLegacyDNSMode(router, unscopedDNSRules(r.rawRules), nil)
 	if err != nil {
 		return nil, false, dnsRuleModeFlags{}, err
 	}
 	if !legacyDNSMode {
 		var validationWarnings []string
-		validationWarnings, err = validateLegacyDNSModeDisabledRules(router, r.rawRules, nil)
+		validationWarnings, err = validateLegacyDNSModeDisabledRules(router, unscopedDNSRules(r.rawRules), nil)
 		if err != nil {
 			return nil, false, dnsRuleModeFlags{}, err
 		}
@@ -209,7 +252,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
 	newRules := make([]adapter.DNSRule, 0, len(r.rawRules))
 	for i, ruleOptions := range r.rawRules {
 		var dnsRule adapter.DNSRule
-		dnsRule, err = R.NewDNSRule(r.ctx, r.logger, ruleOptions, true, legacyDNSMode)
+		dnsRule, err = R.NewDNSRule(r.ctx, r.logger, ruleOptions, true, legacyDNSMode && dnsPolicyID(ruleOptions) == "")
 		if err != nil {
 			closeRules(newRules)
 			return nil, false, dnsRuleModeFlags{}, E.Cause(err, "parse dns rule[", i, "]")
@@ -254,23 +297,23 @@ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.Rule
 		return nil
 	}
 	if !started {
-		candidateLegacyDNSMode, _, err := resolveLegacyDNSMode(router, r.rawRules, overrides)
+		candidateLegacyDNSMode, _, err := resolveLegacyDNSMode(router, unscopedDNSRules(r.rawRules), overrides)
 		if err != nil {
 			return err
 		}
 		if !candidateLegacyDNSMode {
-			_, err = validateLegacyDNSModeDisabledRules(router, r.rawRules, overrides)
+			_, err = validateLegacyDNSModeDisabledRules(router, unscopedDNSRules(r.rawRules), overrides)
 			return err
 		}
 		return nil
 	}
-	candidateLegacyDNSMode, flags, err := resolveLegacyDNSMode(router, r.rawRules, overrides)
+	candidateLegacyDNSMode, flags, err := resolveLegacyDNSMode(router, unscopedDNSRules(r.rawRules), overrides)
 	if err != nil {
 		return err
 	}
 	if legacyDNSMode {
 		if !candidateLegacyDNSMode && flags.disabled {
-			_, err = validateLegacyDNSModeDisabledRules(router, r.rawRules, overrides)
+			_, err = validateLegacyDNSModeDisabledRules(router, unscopedDNSRules(r.rawRules), overrides)
 			if err != nil {
 				return err
 			}
@@ -281,7 +324,7 @@ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.Rule
 	if candidateLegacyDNSMode {
 		return E.New(deprecated.OptionLegacyDNSAddressFilter.MessageWithLink())
 	}
-	_, err = validateLegacyDNSModeDisabledRules(router, r.rawRules, overrides)
+	_, err = validateLegacyDNSModeDisabledRules(router, unscopedDNSRules(r.rawRules), overrides)
 	return err
 }
 
@@ -302,6 +345,13 @@ func (r *Router) matchDNS(ctx context.Context, rules []adapter.DNSRule, allowFak
 		metadata.ResetRuleCache()
 		metadata.DestinationAddressMatchFromResponse = false
 		if currentRule.LegacyPreMatch(metadata) {
+			// Only a route can recheck a provisional match against the response.
+			// A missing owner cannot justify taking an immediate action.
+			if metadata.OwnerPredicateUnknown && metadata.DeferredIPCIDRMatchGroups != 0 {
+				if _, route := currentRule.Action().(*R.RuleActionDNSRoute); !route {
+					continue
+				}
+			}
 			if ruleDescription := currentRule.String(); ruleDescription != "" {
 				r.logger.DebugContext(ctx, "match[", currentRuleIndex, "] ", currentRule, " => ", currentRule.Action())
 			} else {
@@ -309,7 +359,7 @@ func (r *Router) matchDNS(ctx context.Context, rules []adapter.DNSRule, allowFak
 			}
 			switch action := currentRule.Action().(type) {
 			case *R.RuleActionDNSRoute:
-				transport, loaded := r.transport.Transport(action.Server)
+				transport, loaded := r.transports(ctx).Transport(action.Server)
 				if !loaded {
 					r.logger.ErrorContext(ctx, "transport not found: ", action.Server)
 					continue
@@ -367,7 +417,7 @@ func (r *Router) matchDNS(ctx context.Context, rules []adapter.DNSRule, allowFak
 			}
 		}
 	}
-	transport := r.transport.Default()
+	transport := r.transports(ctx).Default()
 	return transport, nil, -1
 }
 
@@ -405,8 +455,8 @@ const (
 	dnsRouteStatusResolved
 )
 
-func (r *Router) resolveDNSRoute(server string, routeOptions R.RuleActionDNSRouteOptions, allowFakeIP bool, options *adapter.DNSQueryOptions) (adapter.DNSTransport, dnsRouteStatus) {
-	transport, loaded := r.transport.Transport(server)
+func (r *Router) resolveDNSRoute(ctx context.Context, server string, routeOptions R.RuleActionDNSRouteOptions, allowFakeIP bool, options *adapter.DNSQueryOptions) (adapter.DNSTransport, dnsRouteStatus) {
+	transport, loaded := r.transports(ctx).Transport(server)
 	if !loaded {
 		return nil, dnsRouteStatusMissing
 	}
@@ -451,6 +501,10 @@ type dnsRuleWalkState struct {
 	terminalFuture   *dnsEvaluatedFuture
 	terminalIndex    int
 	wake             chan struct{}
+	policy           bool
+	completion       atomic.Uint64
+	publication      sync.Mutex
+	deferred         *dnsEvaluatedFuture
 }
 
 func (s *dnsRuleWalkState) anonymousResponse() *mDNS.Msg {
@@ -461,14 +515,16 @@ func (s *dnsRuleWalkState) anonymousResponse() *mDNS.Msg {
 }
 
 type dnsEvaluatedFuture struct {
-	tag       string
-	terminal  bool
-	transport adapter.DNSTransport
-	cancel    context.CancelFunc
-	done      chan struct{}
-	response  *mDNS.Msg
-	err       error
-	settled   bool
+	tag         string
+	terminal    bool
+	transport   adapter.DNSTransport
+	cancel      context.CancelFunc
+	done        chan struct{}
+	response    *mDNS.Msg
+	err         error
+	settled     bool
+	sequence    uint64
+	completedAt time.Time
 }
 
 func (f *dnsEvaluatedFuture) resolved() bool {
@@ -521,10 +577,26 @@ func (r *Router) launchDNSEvaluate(ctx context.Context, state *dnsRuleWalkState,
 		done:      make(chan struct{}),
 	}
 	state.futures = append(state.futures, future)
+	if state.policy && (ctx.Err() != nil || dnsPolicyDeadlineExpired(ctx)) {
+		future.err = context.DeadlineExceeded
+		if ctx.Err() != nil {
+			future.err = ctx.Err()
+		}
+		close(future.done)
+		return future
+	}
 	r.client.ExchangeAsync(exchangeCtx, transport, message, r.finalizeExchangeOptions(options), nil, func(response *mDNS.Msg, err error) {
+		if state.policy {
+			state.publication.Lock()
+		}
 		future.response = response
 		future.err = err
+		future.completedAt = time.Now()
+		future.sequence = state.completion.Add(1)
 		close(future.done)
+		if state.policy {
+			state.publication.Unlock()
+		}
 		select {
 		case wake <- struct{}{}:
 		default:
@@ -564,11 +636,9 @@ func cancelDNSFutures(state *dnsRuleWalkState) {
 
 func dnsRefusedResponse(message *mDNS.Msg) *mDNS.Msg {
 	return &mDNS.Msg{
-		MsgHdr: mDNS.MsgHdr{
-			Id:       message.Id,
-			Rcode:    mDNS.RcodeRefused,
-			Response: true,
-		},
+		Id:       message.Id,
+		Rcode:    mDNS.RcodeRefused,
+		Response: true,
 		Question: []mDNS.Question{message.Question[0]},
 	}
 }
@@ -586,6 +656,9 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 		panic("no context")
 	}
 	for ; state.ruleIndex < len(rules); state.ruleIndex++ {
+		if state.policy && (ctx.Err() != nil || dnsPolicyDeadlineExpired(ctx)) {
+			return r.finishDNSPolicyDeadline(ctx, rules, message, state), nil
+		}
 		currentRule := rules[state.ruleIndex]
 		hasBindings := len(currentRule.MatchResponseTags()) > 0 || currentRule.MatchResponseAnonymous()
 		if hasBindings {
@@ -647,6 +720,10 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 			if awaitFuture != nil {
 				return exchangeWithRulesResult{}, &dnsWalkSuspension{await: awaitFuture}
 			}
+			// A callback may publish after the first settlement scan but
+			// before readiness is checked. All bound futures are now done;
+			// install their responses before matching this non-racing rule.
+			r.settleDNSFutures(ctx, message, state)
 		}
 		metadata.ResetRuleCache()
 		metadata.DNSResponse = state.anonymousResponse()
@@ -659,11 +736,17 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 			state.lastLoggedIndex = state.ruleIndex
 			r.logRuleMatch(ctx, state.ruleIndex, currentRule)
 		}
+		if state.policy && (ctx.Err() != nil || dnsPolicyDeadlineExpired(ctx)) {
+			// Matching and logging can outlive the top-of-iteration check.
+			// Reuse deadline arbitration: retain pre-cutoff publications but
+			// never admit a late response or begin another action after cutoff.
+			return r.finishDNSPolicyDeadline(ctx, rules, message, state), nil
+		}
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionDNSRouteOptions:
 			r.applyDNSRouteOptions(&state.effectiveOptions, *action)
 		case *R.RuleActionEvaluate:
-			transport, loaded := r.transport.Transport(action.Server)
+			transport, loaded := r.transports(ctx).Transport(action.Server)
 			if !loaded {
 				r.logger.ErrorContext(ctx, "transport not found: ", action.Server)
 				if action.Tag == "" {
@@ -686,6 +769,12 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 				state.namedFutures[action.Tag] = future
 			}
 		case *R.RuleActionRespond:
+			if action.Mode == "fallback" {
+				if len(state.armedRules) > 0 {
+					return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
+				}
+				return dnsPolicyFallback(message, state), nil
+			}
 			if len(state.armedRules) > 0 {
 				return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
 			}
@@ -718,7 +807,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 			}, nil
 		case *R.RuleActionDNSRoute:
 			queryOptions := state.effectiveOptions
-			transport, status := r.resolveDNSRoute(action.Server, action.RuleActionDNSRouteOptions, allowFakeIP, &queryOptions)
+			transport, status := r.resolveDNSRoute(ctx, action.Server, action.RuleActionDNSRouteOptions, allowFakeIP, &queryOptions)
 			switch status {
 			case dnsRouteStatusMissing:
 				r.logger.ErrorContext(ctx, "transport not found: ", action.Server)
@@ -760,18 +849,18 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 				return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
 			}
 			return exchangeWithRulesResult{
-				response: action.Response(message),
+				response: r.predefinedDNSResponse(ctx, action, message, metadata),
 			}, nil
 		}
 	}
 	if len(state.armedRules) > 0 {
 		return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
 	}
-	return exchangeWithRulesResult{}, &dnsWalkSuspension{pending: &dnsPendingExchange{transport: r.transport.Default(), options: state.effectiveOptions}}
+	return exchangeWithRulesResult{}, &dnsWalkSuspension{pending: &dnsPendingExchange{transport: r.transports(ctx).Default(), options: state.effectiveOptions}}
 }
 
 func (r *Router) exchangeWithRules(ctx context.Context, rules []adapter.DNSRule, message *mDNS.Msg, options adapter.DNSQueryOptions, allowFakeIP bool) exchangeWithRulesResult {
-	state := dnsRuleWalkState{effectiveOptions: options, lastLoggedIndex: -1}
+	state := dnsRuleWalkState{effectiveOptions: options, lastLoggedIndex: -1, policy: options.Policy != ""}
 	result, suspension := r.walkDNSRules(ctx, rules, message, &state, allowFakeIP)
 	if suspension == nil {
 		cancelDNSFutures(&state)
@@ -799,6 +888,9 @@ func (r *Router) resumeExchangeWithRules(ctx context.Context, rules []adapter.DN
 				select {
 				case <-state.wake:
 				case <-ctx.Done():
+					if state.policy {
+						return r.finishDNSPolicyDeadline(ctx, rules, message, state)
+					}
 					return exchangeWithRulesResult{err: ctx.Err()}
 				}
 				continue
@@ -814,8 +906,41 @@ func (r *Router) resumeExchangeWithRules(ctx context.Context, rules []adapter.DN
 
 func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, state *dnsRuleWalkState, allowFakeIP bool) (exchangeWithRulesResult, *dnsPendingExchange, bool) {
 	metadata := adapter.ContextFrom(ctx)
+	var policyReady map[*dnsArmedRule]uint64
+	if state.policy {
+		// A single publication boundary covers metadata settlement and the
+		// ready snapshot. No earlier published completion can be skipped just
+		// because the preceding unlocked settlement scan visited it too early.
+		state.publication.Lock()
+		r.settleDNSFutures(ctx, message, state)
+		order := make(map[*dnsArmedRule]uint64, len(state.armedRules))
+		policyReady = order
+		for _, armed := range state.armedRules {
+			future := policyArmedFuture(state, armed)
+			order[armed] = ^uint64(0)
+			if future == nil {
+				order[armed] = 0
+			} // A-only candidates have no AAAA future.
+			if future != nil && future.settled && policyFutureInBudget(ctx, future) {
+				order[armed] = future.sequence
+			}
+		}
+		sort.SliceStable(state.armedRules, func(i, j int) bool { return order[state.armedRules[i]] < order[state.armedRules[j]] })
+		state.publication.Unlock()
+	}
 	for index := 0; index < len(state.armedRules); {
 		armed := state.armedRules[index]
+		if state.policy && policyReady[armed] == ^uint64(0) {
+			index++
+			continue
+		}
+		if state.policy {
+			future := policyArmedFuture(state, armed)
+			if future != nil && future.resolved() && !policyFutureInBudget(ctx, future) {
+				state.armedRules = append(state.armedRules[:index], state.armedRules[index+1:]...)
+				continue
+			}
+		}
 		ready := true
 		for _, future := range armed.futures {
 			if !future.resolved() {
@@ -826,6 +951,11 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 		if !ready {
 			index++
 			continue
+		}
+		if !state.policy {
+			// Ordinary racing rules have no policy publication snapshot.
+			// A newly ready binding must also be present in match metadata.
+			r.settleDNSFutures(ctx, message, state)
 		}
 		state.armedRules = append(state.armedRules[:index], state.armedRules[index+1:]...)
 		metadata.ResetRuleCache()
@@ -846,6 +976,13 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 		r.logRuleMatch(ctx, armed.ruleIndex, armed.rule)
 		switch action := armed.rule.Action().(type) {
 		case *R.RuleActionRespond:
+			if action.Mode == "defer" {
+				future := policyArmedFuture(state, armed)
+				if future != nil && future.view() != nil && (state.deferred == nil || future.sequence < state.deferred.sequence) {
+					state.deferred = future
+				}
+				continue
+			}
 			var (
 				response  *mDNS.Msg
 				transport adapter.DNSTransport
@@ -871,7 +1008,7 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 			}, nil, true
 		case *R.RuleActionDNSRoute:
 			queryOptions := armed.options
-			transport, status := r.resolveDNSRoute(action.Server, action.RuleActionDNSRouteOptions, allowFakeIP, &queryOptions)
+			transport, status := r.resolveDNSRoute(ctx, action.Server, action.RuleActionDNSRouteOptions, allowFakeIP, &queryOptions)
 			switch status {
 			case dnsRouteStatusMissing:
 				r.logger.ErrorContext(ctx, "transport not found: ", action.Server)
@@ -895,7 +1032,7 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 			}
 		case *R.RuleActionPredefined:
 			return exchangeWithRulesResult{
-				response: action.Response(message),
+				response: r.predefinedDNSResponse(ctx, action, message, nil),
 			}, nil, true
 		}
 	}
@@ -921,6 +1058,9 @@ func (r *Router) finishPendingExchange(ctx context.Context, message *mDNS.Msg, s
 		}
 	}
 	response, err := r.client.Exchange(adapter.OverrideContext(ctx), pending.transport, message, r.finalizeExchangeOptions(pending.options), nil)
+	if completionErr := dnsPolicyCompletionError(ctx, time.Now()); completionErr != nil {
+		return exchangeWithRulesResult{transport: pending.transport, err: completionErr}
+	}
 	return exchangeWithRulesResult{
 		response:  response,
 		transport: pending.transport,
@@ -966,6 +1106,9 @@ func (r *Router) resolveLookupStrategy(options adapter.DNSQueryOptions) C.Domain
 func withLookupQueryMetadata(ctx context.Context, qType uint16) context.Context {
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.QueryType = qType
+	metadata.NetworkCanary = false
+	metadata.NetworkCanaryDNSUnconfirmed = false
+	metadata.NetworkCanarySSIDConfirmed = false
 	metadata.QueryClientSubnet = netip.Prefix{}
 	metadata.QueryDNSSEC = false
 	metadata.IPVersion = 0
@@ -1005,22 +1148,9 @@ func (r *Router) lookupWithRules(ctx context.Context, rules []adapter.DNSRule, d
 	if strategy == C.DomainStrategyIPv6Only {
 		return r.lookupWithRulesType(ctx, rules, domain, mDNS.TypeAAAA, lookupOptions)
 	}
-	var (
-		response4 []netip.Addr
-		response6 []netip.Addr
-	)
-	var group task.Group
-	group.Append("exchange4", func(ctx context.Context) error {
-		result, err := r.lookupWithRulesType(ctx, rules, domain, mDNS.TypeA, lookupOptions)
-		response4 = result
-		return err
+	response4, response6, err := runRuntimeLookupPair(ctx, r.runtimeResource, func(workerCtx context.Context, qType uint16) ([]netip.Addr, error) {
+		return r.lookupWithRulesType(workerCtx, rules, domain, qType, lookupOptions)
 	})
-	group.Append("exchange6", func(ctx context.Context) error {
-		result, err := r.lookupWithRulesType(ctx, rules, domain, mDNS.TypeAAAA, lookupOptions)
-		response6 = result
-		return err
-	})
-	err := group.Run(ctx)
 	if len(response4) == 0 && len(response6) == 0 {
 		return nil, err
 	}
@@ -1029,9 +1159,7 @@ func (r *Router) lookupWithRules(ctx context.Context, rules []adapter.DNSRule, d
 
 func (r *Router) lookupWithRulesType(ctx context.Context, rules []adapter.DNSRule, domain string, qType uint16, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
 	request := &mDNS.Msg{
-		MsgHdr: mDNS.MsgHdr{
-			RecursionDesired: true,
-		},
+		RecursionDesired: true,
 		Question: []mDNS.Question{{
 			Name:   mDNS.Fqdn(domain),
 			Qtype:  qType,
@@ -1072,25 +1200,21 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 	if len(message.Question) != 1 {
 		r.logger.WarnContext(ctx, "bad question size: ", len(message.Question))
 		return nil, &mDNS.Msg{
-			MsgHdr: mDNS.MsgHdr{
-				Id:       message.Id,
-				Response: true,
-				Rcode:    mDNS.RcodeFormatError,
-			},
+			Id:       message.Id,
+			Response: true,
+			Rcode:    mDNS.RcodeFormatError,
 			Question: message.Question,
 		}, nil
 	}
 	if isResolverDiscoveryQuery(message.Question[0]) {
 		r.logger.DebugContext(ctx, "rejected resolver discovery query ", FormatQuestion(message.Question[0].String()))
 		return nil, &mDNS.Msg{
-			MsgHdr: mDNS.MsgHdr{
-				Id:                 message.Id,
-				Response:           true,
-				RecursionDesired:   message.RecursionDesired,
-				RecursionAvailable: true,
-				Rcode:              mDNS.RcodeSuccess,
-			},
-			Question: message.Question,
+			Id:                 message.Id,
+			Response:           true,
+			RecursionDesired:   message.RecursionDesired,
+			RecursionAvailable: true,
+			Rcode:              mDNS.RcodeSuccess,
+			Question:           message.Question,
 		}, nil
 	}
 	r.rulesAccess.RLock()
@@ -1098,13 +1222,18 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 		r.rulesAccess.RUnlock()
 		return nil, nil, E.New("dns router closed")
 	}
-	rules := r.rules
+	rules := r.ordinaryDNSRules()
 	legacyDNSMode := r.legacyDNSMode
 	r.rulesAccess.RUnlock()
 	r.logger.DebugContext(ctx, "exchange ", FormatQuestion(message.Question[0].String()))
 	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.DNSResolverPolicy = ""
+	metadata.RuleSetRouter = r.ruleSetRouter(ctx)
 	metadata.Destination = M.Socksaddr{}
 	metadata.QueryType = message.Question[0].Qtype
+	metadata.NetworkCanary = metadata.NetworkCanary && metadata.QueryType == mDNS.TypeA && message.Question[0].Qclass == mDNS.ClassINET
+	metadata.NetworkCanaryDNSUnconfirmed = false
+	metadata.NetworkCanarySSIDConfirmed = false
 	metadata.DNSResponse = nil
 	metadata.NamedDNSResponses = nil
 	metadata.DestinationAddressMatchFromResponse = false
@@ -1212,6 +1341,44 @@ func echPublicName(record *mDNS.HTTPS) string {
 	return ""
 }
 
+func (r *Router) lookupPredefinedNeighbor(ctx context.Context, server string, domain string) []netip.Addr {
+	if server == "" {
+		return nil
+	}
+	transport, _ := r.transports(ctx).Transport(server)
+	neighbor, ok := transport.(adapter.DNSTransportWithNeighborLookup)
+	if !ok {
+		return nil
+	}
+	return neighbor.LookupNeighbor(ctx, domain)
+}
+
+func (r *Router) predefinedDNSResponse(ctx context.Context, action *R.RuleActionPredefined, message *mDNS.Msg, metadata *adapter.InboundContext) *mDNS.Msg {
+	question := message.Question[0]
+	if question.Qclass == mDNS.ClassINET && (question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA) {
+		addresses := r.lookupPredefinedNeighbor(ctx, action.NeighborServer, question.Name)
+		if len(addresses) > 0 {
+			// Each query observes the current local snapshot. A different
+			// address family must not replace the original fallback.
+			response := FixedResponse(message.Id, question, addresses, 0)
+			if len(response.Answer) > 0 {
+				return response
+			}
+		}
+	}
+	response := action.Response(message)
+	if metadata == nil {
+		return response
+	}
+	if action.NetworkCanaryFallback && metadata.NetworkCanaryDNSUnconfirmed {
+		response.Rcode = mDNS.RcodeServerFailure
+	}
+	if action.NetworkCanarySSIDFallback && metadata.NetworkCanary && metadata.NetworkCanarySSIDConfirmed {
+		response.Rcode = mDNS.RcodeNameError
+	}
+	return response
+}
+
 func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeContext, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, adapter.DNSTransport, error) {
 	var (
 		transport adapter.DNSTransport
@@ -1229,18 +1396,16 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 				switch action.Method {
 				case C.RuleActionRejectMethodDefault:
 					return &mDNS.Msg{
-						MsgHdr: mDNS.MsgHdr{
-							Id:       message.Id,
-							Rcode:    mDNS.RcodeRefused,
-							Response: true,
-						},
+						Id:       message.Id,
+						Rcode:    mDNS.RcodeRefused,
+						Response: true,
 						Question: []mDNS.Question{message.Question[0]},
 					}, nil, nil
 				case C.RuleActionRejectMethodDrop:
 					return nil, nil, R.ErrDrop
 				}
 			case *R.RuleActionPredefined:
-				return action.Response(message), nil, nil
+				return r.predefinedDNSResponse(ctx, action, message, exchangeCtx.metadata), nil, nil
 			}
 		}
 		responseCheck := addressLimitResponseCheck(rule, exchangeCtx.metadata)
@@ -1267,6 +1432,15 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 }
 
 func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, error) {
+	ctx = context.WithValue(ctx, fakeIPRouterAdmissionKey{}, true)
+	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx)
+	if runtimeErr != nil {
+		return nil, runtimeErr
+	}
+	defer releaseRuntime()
+	if options.Policy != "" {
+		return r.exchangePolicy(ctx, message, options)
+	}
 	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message)
 	if exchangeCtx == nil {
 		return earlyResponse, err
@@ -1291,6 +1465,11 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	if err != nil {
 		return nil, err
 	}
+	if transport != nil && transport.Type() == C.DNSTypeFakeIP {
+		if err := protectFinalFakeIPAnswer(r.ctx, ctx, transport, response); err != nil {
+			return nil, err
+		}
+	}
 	if !options.DisableReverseMapping {
 		r.recordReverseMapping(message, response, transport)
 	}
@@ -1298,6 +1477,25 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 }
 
 func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions, callback func(response *mDNS.Msg, err error)) {
+	ctx = context.WithValue(ctx, fakeIPRouterAdmissionKey{}, true)
+	ctx, releaseCall, runtimeErr := r.acquireRuntimeOperation(ctx)
+	if runtimeErr != nil {
+		callback(nil, runtimeErr)
+		return
+	}
+	defer releaseCall()
+	ctx, releaseCallback, runtimeErr := adapter.AcquireRuntimeOperation(ctx, r.runtimeResource)
+	if runtimeErr != nil {
+		callback(nil, runtimeErr)
+		return
+	}
+	originalCallback := callback
+	callback = func(response *mDNS.Msg, err error) { defer releaseCallback(); originalCallback(response, err) }
+
+	if options.Policy != "" {
+		go func() { callback(r.exchangePolicy(ctx, message, options)) }()
+		return
+	}
 	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message)
 	if exchangeCtx == nil {
 		callback(earlyResponse, err)
@@ -1307,27 +1505,30 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 	if options.Transport != nil {
 		transport := options.Transport
 		r.client.ExchangeAsync(ctx, transport, message, r.finalizeExchangeOptions(options), nil, func(response *mDNS.Msg, exchangeErr error) {
-			r.finishExchangeAsync(message, options, transport, response, exchangeErr, callback)
+			r.finishExchangeAsync(ctx, message, options, transport, response, exchangeErr, callback)
 		})
 	} else if !exchangeCtx.legacyDNSMode {
 		r.exchangeWithRulesAsync(ctx, exchangeCtx.rules, message, options, true, func(result exchangeWithRulesResult) {
-			if result.err != nil && result.rejectAction == nil {
-				r.logger.ErrorContext(ctx, E.Cause(result.err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
-			}
-			r.finishExchangeAsync(message, options, result.transport, result.response, result.err, callback)
+			r.finishExchangeAsync(ctx, message, options, result.transport, result.response, result.err, callback)
 		})
 	} else {
 		go func() {
 			response, transport, exchangeErr := r.exchangeLegacy(ctx, exchangeCtx, message, options)
-			r.finishExchangeAsync(message, options, transport, response, exchangeErr, callback)
+			r.finishExchangeAsync(ctx, message, options, transport, response, exchangeErr, callback)
 		}()
 	}
 }
 
-func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQueryOptions, transport adapter.DNSTransport, response *mDNS.Msg, err error, callback func(response *mDNS.Msg, err error)) {
+func (r *Router) finishExchangeAsync(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions, transport adapter.DNSTransport, response *mDNS.Msg, err error, callback func(response *mDNS.Msg, err error)) {
 	if err != nil {
 		callback(nil, err)
 		return
+	}
+	if transport != nil && transport.Type() == C.DNSTypeFakeIP {
+		if protectionErr := protectFinalFakeIPAnswer(r.ctx, ctx, transport, response); protectionErr != nil {
+			callback(nil, protectionErr)
+			return
+		}
 	}
 	if !options.DisableReverseMapping {
 		r.recordReverseMapping(message, response, transport)
@@ -1336,12 +1537,34 @@ func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQuery
 }
 
 func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx)
+	if runtimeErr != nil {
+		return nil, runtimeErr
+	}
+	defer releaseRuntime()
+	if options.Policy != "" {
+		return r.lookupPolicy(ctx, domain, options)
+	}
+	if options.UseRules {
+		if options.Transport != nil {
+			return nil, E.New("rules lookup cannot specify a DNS transport")
+		}
+		timeout := options.Timeout
+		if timeout == 0 {
+			timeout = C.DNSTimeout
+		}
+		// All A/AAAA queries, evaluate actions and fallback layers share this
+		// deadline. Per-action timeouts may shorten it but cannot extend it.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	r.rulesAccess.RLock()
 	if r.closing {
 		r.rulesAccess.RUnlock()
 		return nil, E.New("dns router closed")
 	}
-	rules := r.rules
+	rules := r.ordinaryDNSRules()
 	legacyDNSMode := r.legacyDNSMode
 	r.rulesAccess.RUnlock()
 	var (
@@ -1371,6 +1594,8 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 	}
 	r.logger.DebugContext(ctx, "lookup domain ", domain)
 	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.DNSResolverPolicy = ""
+	metadata.RuleSetRouter = r.ruleSetRouter(ctx)
 	metadata.Destination = M.Socksaddr{}
 	metadata.Domain = FqdnToDomain(domain)
 	metadata.DNSResponse = nil
@@ -1401,6 +1626,22 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 					return nil, &R.RejectedError{Cause: action.Error(ctx)}
 				case *R.RuleActionPredefined:
 					responseAddrs = nil
+					addresses := r.lookupPredefinedNeighbor(dnsCtx, action.NeighborServer, domain)
+					if len(addresses) > 0 {
+						strategy := r.resolveLookupStrategy(dnsOptions)
+						switch strategy {
+						case C.DomainStrategyIPv4Only:
+							responseAddrs = filterAddressesByQueryType(addresses, mDNS.TypeA)
+						case C.DomainStrategyIPv6Only:
+							responseAddrs = filterAddressesByQueryType(addresses, mDNS.TypeAAAA)
+						default:
+							responseAddrs = sortAddresses(filterAddressesByQueryType(addresses, mDNS.TypeA), filterAddressesByQueryType(addresses, mDNS.TypeAAAA), strategy)
+						}
+						if len(responseAddrs) > 0 {
+							err = nil
+							goto response
+						}
+					}
 					if action.Rcode != mDNS.RcodeSuccess {
 						err = RcodeError(action.Rcode)
 					} else {
@@ -1465,7 +1706,9 @@ func (r *Router) ClearCache() {
 	if r.platformInterface != nil {
 		r.platformInterface.ClearDNSCache()
 	}
-	service.FromContext[adapter.NetworkManager](r.ctx).FlushSystemDNSCache()
+	if manager := service.FromContext[adapter.NetworkManager](r.ctx); manager != nil {
+		manager.FlushSystemDNSCache()
+	}
 	if r.dnsReverseMapping != nil {
 		r.dnsReverseMapping.Purge()
 	}
@@ -1496,6 +1739,52 @@ func (r *Router) ResetNetwork() {
 	}
 }
 
+// transports is the admitted view's manager while this router serves that view.
+// A retired router keeps its constructor manager rather than mixing graphs.
+func (r *Router) transports(ctx context.Context) adapter.DNSTransportManager {
+	if lease, loaded := adapter.RuntimeLeaseFromContext(ctx); loaded && lease.View().DNSRouter() == adapter.DNSRouter(r) {
+		return lease.View().DNSTransportManager()
+	}
+	return r.transport
+}
+
+// ruleSetRouter is the admitted view's route leaf under the same condition, so
+// late-bound rule sets (not dependencies of this router) match in that view.
+// Otherwise rule items use their captured sets. For a retired router those
+// late-bound sets may be closed and then intentionally match nothing.
+func (r *Router) ruleSetRouter(ctx context.Context) adapter.Router {
+	if lease, loaded := adapter.RuntimeLeaseFromContext(ctx); loaded && lease.View().DNSRouter() == adapter.DNSRouter(r) {
+		return lease.View().Router()
+	}
+	return nil
+}
+
+// acquireRuntimeOperation first admits current for a caller without a graph,
+// so late-bound transports resolve in the generation this router serves.
+func (r *Router) acquireRuntimeOperation(ctx context.Context) (context.Context, func(), error) {
+	if previous, loaded := adapter.RuntimeLeaseFromContext(ctx); loaded {
+		if previous.View().DNSRouter() == adapter.DNSRouter(r) {
+			// Transport and rule-set selection can reach beyond this router's
+			// captured resources. Pin the admitted view for the whole query.
+			full, err := adapter.ForkRuntimeView(previous)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer full.Release()
+			ctx = adapter.ContextWithRuntimeLease(ctx, full)
+		}
+	} else if r.admission != nil {
+		if current, err := r.admission.Acquire(); err == nil {
+			// The operation forks its own continuation before this one is released.
+			defer current.Release()
+			if current.View().DNSRouter() == adapter.DNSRouter(r) {
+				ctx = adapter.ContextWithRuntimeLease(ctx, current)
+			}
+		}
+	}
+	return adapter.AcquireRuntimeOperation(ctx, r.runtimeResource)
+}
+
 func defaultRuleNeedsLegacyDNSModeFromAddressFilter(rule option.DefaultDNSRule) bool {
 	if rule.RuleSetIPCIDRAcceptEmpty { //nolint:staticcheck
 		return true
@@ -1504,7 +1793,7 @@ func defaultRuleNeedsLegacyDNSModeFromAddressFilter(rule option.DefaultDNSRule) 
 }
 
 func hasResponseMatchFields(rule option.DefaultDNSRule) bool {
-	return rule.ResponseRcode != nil ||
+	return rule.ResponseClass != "" || rule.ResponseRcode != nil ||
 		len(rule.ResponseAnswer) > 0 ||
 		len(rule.ResponseNs) > 0 ||
 		len(rule.ResponseExtra) > 0
@@ -1690,6 +1979,9 @@ func validateLegacyDNSModeDisabledRules(router adapter.Router, rules []option.DN
 }
 
 func validateRuleActionServers(rules []option.DNSRule, transportManager adapter.DNSTransportManager) error {
+	if transportManager == nil {
+		return nil
+	}
 	for i, rule := range rules {
 		server := dnsRuleActionServer(rule)
 		if server == "" {
@@ -1701,6 +1993,11 @@ func validateRuleActionServers(rules []option.DNSRule, transportManager adapter.
 		}
 		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate && transport.Type() == C.DNSTypeFakeIP {
 			return E.New("dns rule[", i, "]: evaluate action cannot use fakeip server: ", server)
+		}
+		if dnsRuleActionType(rule) == C.RuleActionTypePredefined {
+			if _, ok := transport.(adapter.DNSTransportWithNeighborLookup); !ok {
+				return E.New("dns rule[", i, "]: server has no local neighbor lookup: ", server)
+			}
 		}
 	}
 	return nil
@@ -1762,7 +2059,7 @@ func validateLegacyDNSModeDisabledDefaultRule(router adapter.Router, rule option
 			use.needsAnonymous = true
 		}
 	}
-	if rule.Action == C.RuleActionTypeRespond && rule.MatchResponse.ResponseTag() == "" {
+	if rule.Action == C.RuleActionTypeRespond && rule.RespondOptions.Mode != "fallback" && rule.MatchResponse.ResponseTag() == "" {
 		use.needsAnonymous = true
 	}
 	return use, nil
@@ -1815,19 +2112,20 @@ func dnsRuleActionType(rule option.DNSRule) string {
 }
 
 func dnsRuleActionServer(rule option.DNSRule) string {
+	var action option.DNSRuleAction
 	switch rule.Type {
 	case "", C.RuleTypeDefault:
-		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate {
-			return rule.DefaultOptions.EvaluateOptions.Server
-		}
-		return rule.DefaultOptions.RouteOptions.Server
+		action = rule.DefaultOptions.DNSRuleAction
 	case C.RuleTypeLogical:
-		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate {
-			return rule.LogicalOptions.EvaluateOptions.Server
-		}
-		return rule.LogicalOptions.RouteOptions.Server
+		action = rule.LogicalOptions.DNSRuleAction
+	}
+	switch action.Action {
+	case C.RuleActionTypeEvaluate:
+		return action.EvaluateOptions.Server
+	case C.RuleActionTypePredefined:
+		return action.PredefinedOptions.NeighborServer
 	default:
-		return ""
+		return action.RouteOptions.Server
 	}
 }
 
@@ -1868,4 +2166,19 @@ func dnsRuleRace(rule option.DNSRule) bool {
 	default:
 		return false
 	}
+}
+
+// StopRuntimeProducers seals refresh roots without joining from a callback.
+// Foreign-lineage calls are covered by the receiving resource, not this Wait.
+func (r *Router) StopRuntimeProducers() {
+	if client, ok := r.client.(*Client); ok {
+		client.stopBackgroundRefreshes()
+	}
+}
+
+func (r *Router) WaitRuntimeProducers(ctx context.Context) error {
+	if client, ok := r.client.(*Client); ok {
+		return client.waitBackgroundRefreshes(ctx)
+	}
+	return nil
 }

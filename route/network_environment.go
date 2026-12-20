@@ -1,6 +1,7 @@
 package route
 
 import (
+	"encoding/binary"
 	"hash/fnv"
 	"net/netip"
 	"slices"
@@ -12,9 +13,14 @@ import (
 )
 
 func (r *NetworkManager) NetworkEnvironment() uint64 {
+	return r.networkEnvironmentFor(r.WIFIState())
+}
+
+func (r *NetworkManager) networkEnvironmentFor(wifi adapter.WIFIState) uint64 {
 	r.stateAccess.RLock()
-	defer r.stateAccess.RUnlock()
-	return r.networkEnvironment
+	gateway, gatewayMAC := r.environmentGateway, r.environmentGatewayMAC
+	r.stateAccess.RUnlock()
+	return networkEnvironmentHash(gateway, gatewayMAC, wifi)
 }
 
 func (r *NetworkManager) postUpdateNetworkEnvironment() {
@@ -28,6 +34,7 @@ func (r *NetworkManager) postUpdateNetworkEnvironment() {
 }
 
 func (r *NetworkManager) updateNetworkEnvironment() {
+	wifi := r.WIFIState()
 	r.environmentUpdateAccess.Lock()
 	defer r.environmentUpdateAccess.Unlock()
 	if r.environmentUpdateTimer != nil {
@@ -37,11 +44,7 @@ func (r *NetworkManager) updateNetworkEnvironment() {
 	if r.interfaceMonitor != nil {
 		defaultInterface = r.DefaultNetworkInterface()
 	}
-	var (
-		gatewayStrings  []string
-		hardwareStrings []string
-		wifiSSID        string
-	)
+	var gateway, gatewayMAC string
 	if defaultInterface != nil {
 		gateways := defaultInterface.Gateways
 		if len(gateways) == 0 {
@@ -49,50 +52,64 @@ func (r *NetworkManager) updateNetworkEnvironment() {
 		}
 		gateways = common.Uniq(gateways)
 		slices.SortFunc(gateways, netip.Addr.Compare)
-		gatewayStrings = common.Map(gateways, netip.Addr.String)
-		wifiState := r.WIFIState()
-		if wifiState.SSID != "" {
-			wifiSSID = wifiState.SSID
-		} else if len(gateways) > 0 {
+		if len(gateways) > 0 {
+			gateway = "gateway " + formatEnvironmentValues(common.Map(gateways, netip.Addr.String))
+		}
+		if len(gateways) > 0 && !wifi.HasSSID() {
 			hardwareAddresses := systemNeighborHardwareAddresses(defaultInterface.Interface.Index, gateways)
+			var hardwareStrings []string
 			for _, gateway := range gateways {
 				hardwareAddress := hardwareAddresses[gateway]
 				if len(hardwareAddress) > 0 {
 					hardwareStrings = append(hardwareStrings, hardwareAddress.String())
 				}
 			}
+			if len(hardwareStrings) > 0 {
+				gatewayMAC = "gateway_mac " + formatEnvironmentValues(hardwareStrings)
+			}
 		}
 	}
-	var options []string
-	if len(gatewayStrings) > 0 {
-		options = append(options, "gateway "+formatEnvironmentValues(gatewayStrings))
-	}
-	if wifiSSID != "" {
-		options = append(options, "ssid "+wifiSSID)
-	}
-	if len(hardwareStrings) > 0 {
-		options = append(options, "gateway_mac "+formatEnvironmentValues(hardwareStrings))
-	}
-	var environmentHash uint64
-	if len(options) > 0 {
-		digest := fnv.New64a()
-		for _, option := range options {
-			digest.Write([]byte(option))
-			digest.Write([]byte{0})
-		}
-		environmentHash = digest.Sum64()
-	}
+	environmentHash := networkEnvironmentHash(gateway, gatewayMAC, wifi)
 	r.stateAccess.Lock()
 	changed := environmentHash != r.networkEnvironment
 	r.networkEnvironment = environmentHash
+	r.environmentGateway, r.environmentGatewayMAC = gateway, gatewayMAC
 	r.stateAccess.Unlock()
-	if !changed {
-		return
+	if changed {
+		r.logger.Info("updated network environment")
+		r.FlushSystemDNSCache()
 	}
-	if len(options) > 0 {
-		r.logger.Info("updated network environment: ", strings.Join(options, ", "))
+}
+
+func networkEnvironmentHash(gateway, gatewayMAC string, wifi adapter.WIFIState) uint64 {
+	if gateway == "" && gatewayMAC == "" && !wifi.HasSSID() {
+		return 0
 	}
-	r.FlushSystemDNSCache()
+	digest := fnv.New64a()
+	write := func(value string) {
+		digest.Write([]byte(value))
+		digest.Write([]byte{0})
+	}
+	if gateway != "" {
+		write(gateway)
+	}
+	if wifi.SSID != "" {
+		// Keep the previous cache key for one legacy association.
+		write("ssid " + wifi.SSID)
+	}
+	for ssid := range wifi.SSIDs() {
+		if ssid != wifi.SSID {
+			var length [8]byte
+			binary.BigEndian.PutUint64(length[:], uint64(len(ssid)))
+			digest.Write([]byte("ssid+"))
+			digest.Write(length[:])
+			digest.Write([]byte(ssid))
+		}
+	}
+	if !wifi.HasSSID() && gatewayMAC != "" {
+		write(gatewayMAC)
+	}
+	return digest.Sum64()
 }
 
 func formatEnvironmentValues(values []string) string {

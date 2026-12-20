@@ -8,6 +8,8 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
+	C "github.com/sagernet/sing-box/constant"
+	N "github.com/sagernet/sing/common/network"
 )
 
 type processCacheKey struct {
@@ -37,12 +39,17 @@ func (r *Router) findProcessInfoCached(ctx context.Context, network string, sour
 	return result, err
 }
 
-func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext) {
-	if r.processSearcher == nil || metadata.ProcessInfo != nil {
-		return
-	}
-	level := r.findProcessLevel()
-	if level == process.FindLevelNone || !r.isLocalSource(metadata.Source.Addr) {
+// Native searchers can recheck socket ownership independently of the transport tuple.
+func (r *Router) recheckSocketOwner(fresh bool) bool {
+	s, ok := r.processSearcher.(interface{ RecheckSocketOwner(bool) bool })
+	return ok && s.RecheckSocketOwner(fresh)
+}
+
+func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext, dnsQuery bool) {
+	level := r.findProcessLevel(dnsQuery)
+	if r.processSearcher == nil || level <= metadata.ProcessLookupLevel ||
+		metadata.ProcessInfo != nil && metadata.ProcessLookupLevel == process.FindLevelNone ||
+		!r.isLocalSource(metadata.Source.Addr) {
 		return
 	}
 	var originDestination netip.AddrPort
@@ -51,7 +58,22 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	} else if metadata.Destination.IsIP() {
 		originDestination = metadata.Destination.AddrPort()
 	}
-	processInfo, err := r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
+	var processInfo *adapter.ConnectionOwner
+	var err error
+	// A SOCKS association can change hands between targets without changing
+	// the client/relay tuple. On macOS check current holders at admission,
+	// just as for a new query on an existing DNS carrier.
+	fresh := dnsQuery || C.IsDarwin && metadata.Network == N.NetworkUDP &&
+		(metadata.InboundType == C.TypeSOCKS || metadata.InboundType == C.TypeMixed)
+	if (fresh || metadata.Network == N.NetworkUDP) && r.recheckSocketOwner(fresh) {
+		if fresh {
+			ctx = process.ContextWithFreshSocketPaths(ctx)
+		}
+		processInfo, err = process.FindProcessInfo(r.processSearcher, ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
+	} else {
+		processInfo, err = r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
+	}
+	metadata.ProcessLookupLevel = level
 	if err != nil {
 		r.logger.InfoContext(ctx, "failed to search process: ", err)
 		return
@@ -60,23 +82,23 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	if len(processInfo.ProcessPaths) > 0 {
 		processPath := strings.Join(processInfo.ProcessPaths, ", ")
 		if processInfo.UserName != "" {
-			r.logger.InfoContext(ctx, "found process path: ", processPath, ", user: ", processInfo.UserName)
+			r.logger.DebugContext(ctx, "found process path: ", processPath, ", user: ", processInfo.UserName)
 		} else if processInfo.UserId != -1 {
-			r.logger.InfoContext(ctx, "found process path: ", processPath, ", user id: ", processInfo.UserId)
+			r.logger.DebugContext(ctx, "found process path: ", processPath, ", user id: ", processInfo.UserId)
 		} else {
-			r.logger.InfoContext(ctx, "found process path: ", processPath)
+			r.logger.DebugContext(ctx, "found process path: ", processPath)
 		}
 		return
 	}
 	if len(processInfo.PackageNames) > 0 {
-		r.logger.InfoContext(ctx, "found package name: ", strings.Join(processInfo.PackageNames, ", "))
+		r.logger.DebugContext(ctx, "found package name: ", strings.Join(processInfo.PackageNames, ", "))
 		return
 	}
 	if processInfo.UserId != -1 {
 		if processInfo.UserName != "" {
-			r.logger.InfoContext(ctx, "found user: ", processInfo.UserName)
+			r.logger.DebugContext(ctx, "found user: ", processInfo.UserName)
 		} else {
-			r.logger.InfoContext(ctx, "found user id: ", processInfo.UserId)
+			r.logger.DebugContext(ctx, "found user id: ", processInfo.UserId)
 		}
 	}
 }

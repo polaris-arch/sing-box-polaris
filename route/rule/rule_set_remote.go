@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"io"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,7 +19,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/json"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
@@ -43,17 +43,18 @@ type RemoteRuleSet struct {
 	options        option.RuleSet
 	updateInterval time.Duration
 	httpClient     *http.Client
-	content        atomic.Pointer[ruleSetContent]
-	lastUpdated    time.Time
-	lastEtag       string
-	cacheFile      adapter.CacheFile
-	pauseManager   pause.Manager
-	access         sync.Mutex
-	callbacks      list.List[adapter.RuleSetUpdateCallback]
-	refs           atomic.Int32
+	ruleSetPublication
+	lastUpdated  time.Time
+	lastEtag     string
+	cacheFile    adapter.CacheFile
+	pauseManager pause.Manager
+	refs         atomic.Int32
 }
 
 func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, options option.RuleSet) (*RemoteRuleSet, error) {
+	if _, err := ruleSetLimits(options.ResourceLimits); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	var updateInterval time.Duration
 	if options.RemoteOptions.UpdateInterval > 0 {
@@ -67,7 +68,8 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		initialPath, _ = filepath.Abs(initialPath)
 	}
 	url := strings.ReplaceAll(options.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag)
-	ruleSet := &RemoteRuleSet{
+	return &RemoteRuleSet{
+		watcherState:   "remote",
 		ctx:            ctx,
 		cancel:         cancel,
 		outbound:       service.FromContext[adapter.OutboundManager](ctx),
@@ -79,9 +81,7 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		options:        options,
 		updateInterval: updateInterval,
 		pauseManager:   service.FromContext[pause.Manager](ctx),
-	}
-	ruleSet.content.Store(&ruleSetContent{})
-	return ruleSet, nil
+	}, nil
 }
 
 func (s *RemoteRuleSet) Name() string {
@@ -89,24 +89,28 @@ func (s *RemoteRuleSet) Name() string {
 }
 
 func (s *RemoteRuleSet) String() string {
-	return s.content.Load().String()
+	return strings.Join(F.MapToString(s.loadSnapshot().rules), " ")
 }
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
+	limits, err := ruleSetLimits(s.options.ResourceLimits)
+	if err != nil {
+		return err
+	}
 	s.cacheFile = service.FromContext[adapter.CacheFile](s.ctx)
 	transport, err := s.resolveTransport()
 	if err != nil {
 		return E.Cause(err, "create rule-set http client")
 	}
 	startContext.Register(transport)
-	s.httpClient = &http.Client{Transport: transport}
+	s.httpClient = &http.Client{Transport: transport, Timeout: C.RuleSetDownloadTimeout}
 	if s.cacheFile != nil {
-		savedSet := s.cacheFile.LoadRuleSet(s.tag)
+		savedSet := s.cacheFile.LoadRuleSet(s.tag, limits.InputBytes)
 		if savedSet != nil {
 			if len(savedSet.URLHash) > 0 && !bytes.Equal(savedSet.URLHash, s.urlHash[:]) {
 				s.logger.Info("cached rule-set was downloaded from another URL, will refetch")
 			} else {
-				err = s.loadBytes(savedSet.Content)
+				err = s.loadBytesContext(ctx, savedSet.Content)
 				if err != nil {
 					s.logger.Warn(E.Cause(err, "restore cached rule-set, will refetch"))
 				} else {
@@ -119,9 +123,9 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 	var loadedFromInitialPath bool
 	if s.lastUpdated.IsZero() && s.initialPath != "" {
 		var content []byte
-		content, err = filemanager.ReadFile(s.ctx, s.initialPath)
+		content, err = readRuleSetFile(s.ctx, s.initialPath, s.options.ResourceLimits)
 		if err == nil {
-			err = s.loadBytes(content)
+			err = s.loadBytesContext(ctx, content)
 		}
 		if err != nil {
 			s.logger.Warn(E.Cause(err, "load initial rule-set from ", s.initialPath))
@@ -139,11 +143,11 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 }
 
 func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
-	return s.content.Load().metadata
+	return s.loadSnapshot().metadata
 }
 
 func (s *RemoteRuleSet) ExtractIPSet() []*netipx.IPSet {
-	return common.FlatMap(s.content.Load().rules, extractIPSetFromRule)
+	return common.FlatMap(s.loadSnapshot().rules, extractIPSetFromRule)
 }
 
 func (s *RemoteRuleSet) IncRef() {
@@ -158,7 +162,7 @@ func (s *RemoteRuleSet) DecRef() {
 
 func (s *RemoteRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.content.Store(&ruleSetContent{})
+		s.cleanupPublication()
 	}
 }
 
@@ -174,19 +178,40 @@ func (s *RemoteRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSet
 	s.callbacks.Remove(element)
 }
 
-func (s *RemoteRuleSet) loadBytes(content []byte) error {
+func (s *RemoteRuleSet) loadBytesContext(ctx context.Context, content []byte) (result error) {
+	s.reloadAccess.Lock()
+	var callbacks []adapter.RuleSetUpdateCallback
+	defer func() {
+		s.recordError(result)
+		s.reloadAccess.Unlock()
+		if result == nil {
+			for _, callback := range callbacks {
+				callback(s)
+			}
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	limits, limitsErr := ruleSetLimits(s.options.ResourceLimits)
+	if limitsErr != nil {
+		return limitsErr
+	}
+	if int64(len(content)) > limits.InputBytes {
+		return fmt.Errorf("%w: input bytes", srs.ErrResourceLimit)
+	}
 	var (
 		ruleSet option.PlainRuleSetCompat
 		err     error
 	)
 	switch s.options.Format {
 	case C.RuleSetFormatSource:
-		ruleSet, err = json.UnmarshalExtended[option.PlainRuleSetCompat](content)
+		ruleSet, err = srs.ReadSourceContextWithLimits(ctx, content, limits)
 		if err != nil {
 			return err
 		}
 	case C.RuleSetFormatBinary:
-		ruleSet, err = srs.Read(bytes.NewReader(content), false)
+		ruleSet, err = srs.ReadContextWithLimits(ctx, bytes.NewReader(content), false, limits)
 		if err != nil {
 			return err
 		}
@@ -203,6 +228,9 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	}
 	rules := make([]adapter.HeadlessRule, len(plainRuleSet.Rules))
 	for i, ruleOptions := range plainRuleSet.Rules {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rules[i], err = NewHeadlessRule(s.ctx, ruleOptions)
 		if err != nil {
 			return E.Cause(err, "parse rule_set.rules.[", i, "]")
@@ -213,26 +241,28 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
-	s.access.Lock()
-	callbacks := s.callbacks.Array()
-	s.access.Unlock()
-	for _, callback := range callbacks {
-		callback(s)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return nil
+	sum := sha256.Sum256(content)
+	callbacks, result = s.publishContext(ctx, rules, metadata, hex.EncodeToString(sum[:]))
+	return result
 }
 
 func (s *RemoteRuleSet) updateOnce() {
 	err := s.fetch(s.ctx, false)
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
-	} else {
-		s.Cleanup()
+	} else if s.refs.Load() == 0 {
+		s.cleanupPublication()
 	}
 }
 
 func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
+	limits, limitsErr := ruleSetLimits(s.options.ResourceLimits)
+	if limitsErr != nil {
+		return limitsErr
+	}
 	s.logger.Debug("updating rule-set ", s.tag, " from URL: ", s.url)
 	request, err := http.NewRequest("GET", s.url, nil)
 	if err != nil {
@@ -251,13 +281,20 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	defer response.Body.Close()
 	switch response.StatusCode {
 	case http.StatusOK:
+		if response.ContentLength > limits.InputBytes {
+			return fmt.Errorf("%w: input bytes", srs.ErrResourceLimit)
+		}
 	case http.StatusNotModified:
+		if s.lastEtag == "" {
+			return E.New("unexpected 304 response without a rule-set validator")
+		}
 		s.lastUpdated = time.Now()
 		if s.cacheFile != nil {
-			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag)
-			if savedRuleSet != nil {
+			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag, limits.InputBytes)
+			// A conditional response confirms the validator that was sent.
+			// A same-tag disk entry can still belong to another URL or version.
+			if savedRuleSet != nil && savedRuleSet.LastEtag == s.lastEtag && bytes.Equal(savedRuleSet.URLHash, s.urlHash[:]) {
 				savedRuleSet.LastUpdated = s.lastUpdated
-				savedRuleSet.URLHash = s.urlHash[:]
 				err = s.cacheFile.SaveRuleSet(s.tag, savedRuleSet)
 				if err != nil {
 					s.logger.Error("save rule-set updated time: ", err)
@@ -270,17 +307,17 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	default:
 		return E.New("unexpected status: ", response.Status)
 	}
-	content, err := io.ReadAll(response.Body)
+	content, err := srs.ReadContent(response.Body, limits.InputBytes)
 	if err != nil {
 		return err
 	}
-	err = s.loadBytes(content)
+	err = s.loadBytesContext(ctx, content)
 	if err != nil {
 		return err
 	}
-	eTagHeader := response.Header.Get("Etag")
-	if eTagHeader != "" {
-		s.lastEtag = eTagHeader
+	s.lastEtag = response.Header.Get("Etag")
+	if len(s.lastEtag) > http.DefaultMaxHeaderBytes {
+		s.lastEtag = ""
 	}
 	s.lastUpdated = time.Now()
 	if s.cacheFile != nil {
@@ -323,15 +360,30 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.content.Store(&ruleSetContent{})
+	s.closePublication()
 	s.cancel()
 	return nil
 }
 
 func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
-	return s.content.Load().Match(metadata)
+	return matchAnyHeadlessRule(s.loadSnapshot().rules, metadata)
 }
 
-func (s *RemoteRuleSet) loadContent() *ruleSetContent {
-	return s.content.Load()
+func (s *RemoteRuleSet) mergeableRule() *DefaultHeadlessRule {
+	return mergeableRuleIn(s.loadSnapshot().rules)
+}
+
+func readRuleSetFile(ctx context.Context, path string, configured *option.RuleSetResourceLimits) ([]byte, error) {
+	limits, err := ruleSetLimits(configured)
+	if err != nil {
+		return nil, err
+	}
+	return srs.ReadFile(ctx, path, limits.InputBytes)
+}
+
+func ruleSetLimits(configured *option.RuleSetResourceLimits) (srs.ReadLimits, error) {
+	if configured == nil {
+		return srs.DefaultReadLimits(), nil
+	}
+	return srs.ResolveReadLimits(*configured)
 }

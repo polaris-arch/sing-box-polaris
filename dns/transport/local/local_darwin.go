@@ -11,24 +11,104 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/dns"
 	dnsTransport "github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/dns/transport/lifecycle"
+	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
 	"github.com/sagernet/sing-box/dns/transport/mdns"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	mDNS "github.com/miekg/dns"
 )
 
+type darwinServiceState struct {
+	InterfaceName, PrimaryInterface, PrimaryService, DeviceName, Type, DomainName string
+	ServerAddresses, SearchDomains, SupplementalMatchDomains                      []string
+}
+
+// configd publishes merged default DNS without its interface identity. Require
+// both a unique physical service and evidence from that service for each field.
+func publishedDNS(records map[string]darwinServiceState, physicalName string) *systemconfig.Config {
+	var serviceID, name string
+	for _, family := range []string{"IPv4", "IPv6"} {
+		global, exists := records["State:/Network/Global/"+family]
+		if !exists {
+			continue
+		}
+		if global.PrimaryService == "" || global.PrimaryInterface == "" ||
+			serviceID != "" && (global.PrimaryService != serviceID || global.PrimaryInterface != name) {
+			return unknownRuleConfiguration
+		}
+		serviceID, name = global.PrimaryService, global.PrimaryInterface
+	}
+	if serviceID == "" || physicalName != "" && name != physicalName {
+		return unknownRuleConfiguration
+	}
+	state := "State:/Network/Service/" + serviceID + "/"
+	setup := "Setup:/Network/Service/" + serviceID + "/"
+	device := records[setup+"Interface"]
+	if device.DeviceName != name || (device.Type != "Ethernet" && device.Type != "IEEE80211") {
+		return unknownRuleConfiguration
+	}
+	active := false
+	for key, value := range records {
+		if !strings.HasPrefix(key, "State:/Network/Service/") || !strings.HasSuffix(key, "/IPv4") && !strings.HasSuffix(key, "/IPv6") {
+			continue
+		}
+		if strings.HasPrefix(key, state) {
+			if value.InterfaceName != name {
+				return unknownRuleConfiguration
+			}
+			active = true
+		} else if value.InterfaceName == name {
+			return unknownRuleConfiguration
+		}
+	}
+	if !active {
+		return unknownRuleConfiguration
+	}
+	global := records["State:/Network/Global/DNS"]
+	var servers, search []string
+	for _, service := range []darwinServiceState{records[state+"DNS"], records[setup+"DNS"]} {
+		if len(service.SupplementalMatchDomains) > 0 {
+			continue
+		}
+		if service.ServerAddresses != nil && slices.Equal(global.ServerAddresses, service.ServerAddresses) {
+			servers = global.ServerAddresses
+		}
+		domains := service.SearchDomains
+		if len(domains) == 0 && service.DomainName != "" {
+			domains = []string{service.DomainName}
+		}
+		if domains != nil && slices.Equal(global.SearchDomains, domains) {
+			search = global.SearchDomains
+		}
+	}
+	config := interfaceDNSConfig(servers, search, name)
+	// Only both explicit lists certify absence. Host snapshots that omit a
+	// field do not have this same publication evidence.
+	serversEmpty := servers != nil && len(servers) == 0
+	searchEmpty := search != nil && len(search) == 0 && global.DomainName == ""
+	if serversEmpty || searchEmpty {
+		if config == unknownRuleConfiguration {
+			config = new(systemconfig.Config)
+		}
+		config.RuleServersKnown = config.RuleServersKnown || serversEmpty
+		config.RuleSearchKnown = config.RuleSearchKnown || searchEmpty
+	}
+	return config
+}
+
 func (t *Transport) systemExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	question := message.Question[0]
 	var interfaceIndex uint32
-	if t.interfaceMonitor != nil && !mdns.IsLocalDomain(question.Name) {
-		defaultInterface := t.interfaceMonitor.DefaultInterface()
-		if defaultInterface != nil && !slices.Contains(t.interfaceMonitor.MyInterfaces(), defaultInterface.Name) {
-			interfaceIndex = uint32(defaultInterface.Index)
-		}
+	if !mdns.IsLocalDomain(question.Name) {
+		_, scope := t.systemInterface()
+		interfaceIndex = uint32(scope)
 	}
 	t.system.exchangeAsync(ctx, interfaceIndex, question.Name, question.Qtype, question.Qclass, func(response *mDNS.Msg, err error) {
 		if err != nil {
@@ -87,6 +167,14 @@ const (
 )
 
 type systemResolver struct {
+	socketErrors resolverSocketErrors
+	work         lifecycle.Work
+	stopCtx      context.Context
+	stopCancel   context.CancelFunc
+	closeOnce    sync.Once
+	closeDone    chan struct{}
+	closeErr     error
+
 	initOnce    sync.Once
 	connection  *dnsTransport.ConnPool[net.Conn]
 	queryAccess sync.Mutex
@@ -113,6 +201,8 @@ type systemCompletion struct {
 }
 
 func (r *systemResolver) init() {
+	r.stopCtx, r.stopCancel = context.WithCancel(context.Background())
+	r.closeDone = make(chan struct{})
 	r.queries = make(map[uint64]*systemPendingQuery)
 	r.connection = dnsTransport.NewConnPool(dnsTransport.ConnPoolOptions[net.Conn]{
 		Mode: dnsTransport.ConnPoolSingle,
@@ -125,18 +215,82 @@ func (r *systemResolver) init() {
 	})
 }
 
-func (r *systemResolver) close() {
+func (r *systemResolver) stop() {
 	r.initOnce.Do(r.init)
-	_ = r.connection.Close()
+	r.closeOnce.Do(func() {
+		r.work.Seal()
+		r.stopCancel()
+		go func() {
+			defer close(r.closeDone)
+			r.closeErr = lifecycle.CleanupResult("mDNSResponder", func() error {
+				err := lifecycle.Uncertain("mDNSResponder connection", r.connection.Close())
+				r.work.Wait()
+				return errors.Join(err, r.socketErrors.result())
+			})
+		}()
+	})
+}
+
+func (r *systemResolver) close() error {
+	r.stop()
+	<-r.closeDone
+	return r.closeErr
 }
 
 func (r *systemResolver) reset() {
 	r.initOnce.Do(r.init)
+	done, ok := r.work.Reserve()
+	if !ok {
+		return
+	}
+	defer done()
 	r.connection.Reset()
+}
+
+func (r *systemResolver) setKeepIdleConnections(keep bool) {
+	r.initOnce.Do(r.init)
+	done, ok := r.work.Reserve()
+	if !ok {
+		return
+	}
+	defer done()
+	r.connection.SetKeepIdleConnections(keep)
+}
+
+func (r *systemResolver) closeIdleConnections() {
+	r.initOnce.Do(r.init)
+	done, ok := r.work.Reserve()
+	if !ok {
+		return
+	}
+	defer done()
+	r.connection.CloseIdle()
 }
 
 func (r *systemResolver) exchangeAsync(ctx context.Context, interfaceIndex uint32, name string, qtype uint16, qclass uint16, callback func(response *mDNS.Msg, err error)) {
 	r.initOnce.Do(r.init)
+	callDone, ok := r.work.Reserve()
+	if !ok {
+		callback(nil, lifecycle.ErrStopped)
+		return
+	}
+	defer callDone()
+	callbackDone, ok := r.work.Reserve()
+	if !ok {
+		callback(nil, lifecycle.ErrStopped)
+		return
+	}
+	ctx, unlink := lifecycle.LinkCancellation(ctx, r.stopCtx)
+	originalCallback := callback
+	var called atomic.Bool
+	callback = func(response *mDNS.Msg, err error) {
+		if !called.CompareAndSwap(false, true) {
+			return
+		}
+		defer callbackDone()
+		defer unlink()
+		originalCallback(response, err)
+	}
 	for firstAttempt := true; ; firstAttempt = false {
 		conn, connCtx, created, err := r.connection.AcquireShared(ctx, r.dial)
 		if err != nil {
@@ -144,9 +298,18 @@ func (r *systemResolver) exchangeAsync(ctx context.Context, interfaceIndex uint3
 			return
 		}
 		if created {
-			go r.recvLoop(conn)
+			if !r.work.Go(func() { r.recvLoop(conn) }) {
+				r.connection.Invalidate(conn, lifecycle.ErrStopped)
+				callback(nil, lifecycle.ErrStopped)
+				return
+			}
 		}
-		queryId := r.register(ctx, connCtx, conn, name, qtype, qclass, callback)
+		queryId, registerErr := r.register(ctx, connCtx, conn, name, qtype, qclass, callback)
+		if registerErr != nil {
+			r.connection.Release(conn, false)
+			callback(nil, registerErr)
+			return
+		}
 		_, writeErr := conn.Write(buildQueryRequest(queryId, interfaceIndex, name, qtype, qclass))
 		if writeErr == nil {
 			return
@@ -171,11 +334,20 @@ func (r *systemResolver) dial(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, E.Cause(err, "connect mDNSResponder")
 	}
-	stopCancel := context.AfterFunc(ctx, func() {
-		conn.Close()
-	})
-	err = writeConnectionRequest(conn)
-	stopCancel()
+	return r.initializeConnection(ctx, conn)
+}
+
+func (r *systemResolver) initializeConnection(ctx context.Context, conn net.Conn) (net.Conn, error) {
+	conn = &resolverOwnedConn{Conn: conn, errors: &r.socketErrors}
+	closeDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() { defer close(closeDone); conn.Close() })
+	err := writeConnectionRequest(conn)
+	if !stopCancel() {
+		<-closeDone
+	}
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		conn.Close()
 		return nil, contextError(ctx, err)
@@ -200,9 +372,12 @@ func writeConnectionRequest(conn net.Conn) error {
 	return nil
 }
 
-func (r *systemResolver) register(ctx context.Context, connCtx context.Context, conn net.Conn, name string, qtype uint16, qclass uint16, callback func(response *mDNS.Msg, err error)) uint64 {
+func (r *systemResolver) register(ctx context.Context, connCtx context.Context, conn net.Conn, name string, qtype uint16, qclass uint16, callback func(response *mDNS.Msg, err error)) (uint64, error) {
 	r.queryAccess.Lock()
 	defer r.queryAccess.Unlock()
+	if r.queryId == ^uint64(0) {
+		return 0, E.New("mDNSResponder query identity exhausted")
+	}
 	r.queryId++
 	queryId := r.queryId
 	pending := &systemPendingQuery{
@@ -213,13 +388,20 @@ func (r *systemResolver) register(ctx context.Context, connCtx context.Context, 
 		callback: callback,
 	}
 	r.queries[queryId] = pending
-	pending.stopContext = context.AfterFunc(ctx, func() {
-		r.cancelQuery(queryId, ctx)
-	})
-	pending.stopConn = context.AfterFunc(connCtx, func() {
-		r.completeConnClosed(queryId, connCtx)
-	})
-	return queryId
+	stopContext, ok := r.work.AfterFunc(ctx, func() { r.cancelQuery(queryId, ctx) })
+	if !ok {
+		delete(r.queries, queryId)
+		return 0, lifecycle.ErrStopped
+	}
+	pending.stopContext = stopContext
+	stopConn, ok := r.work.AfterFunc(connCtx, func() { r.completeConnClosed(queryId, connCtx) })
+	if !ok {
+		delete(r.queries, queryId)
+		stopContext()
+		return 0, lifecycle.ErrStopped
+	}
+	pending.stopConn = stopConn
+	return queryId, nil
 }
 
 func (r *systemResolver) take(queryId uint64) *systemPendingQuery {

@@ -1,4 +1,5 @@
-//nolint:unused
+//go:build linux
+
 package settings
 
 import (
@@ -8,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,88 +21,124 @@ import (
 var wpaSocketCounter atomic.Uint64
 
 type wpaSupplicantMonitor struct {
-	socketPath  string
-	callback    func(adapter.WIFIState)
-	cancel      context.CancelFunc
-	monitorConn *net.UnixConn
-	connMutex   sync.Mutex
+	callback func(context.Context)
+	cancel   context.CancelFunc
+	sockets  []*net.UnixConn
+	workers  sync.WaitGroup
 }
 
-func newWpaSupplicantMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
-	socketDirs := []string{"/var/run/wpa_supplicant", "/run/wpa_supplicant"}
-	for _, socketDir := range socketDirs {
-		entries, err := os.ReadDir(socketDir)
+func wpaSocketPaths() []string {
+	var paths []string
+	var previousDir os.FileInfo
+	for _, dir := range []string{"/run/wpa_supplicant", "/var/run/wpa_supplicant"} {
+		info, err := os.Stat(dir)
+		if err != nil || (previousDir != nil && os.SameFile(info, previousDir)) {
+			continue
+		}
+		previousDir = info
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() || entry.Name() == "." || entry.Name() == ".." {
-				continue
+			path := filepath.Join(dir, entry.Name())
+			info, err := os.Stat(path)
+			if err == nil && info.Mode()&os.ModeSocket != 0 {
+				paths = append(paths, path)
 			}
-			socketPath := filepath.Join(socketDir, entry.Name())
-			id := wpaSocketCounter.Add(1)
-			localAddr := &net.UnixAddr{Name: fmt.Sprintf("@sing-box-wpa-%d-%d", os.Getpid(), id), Net: "unixgram"}
-			remoteAddr := &net.UnixAddr{Name: socketPath, Net: "unixgram"}
-			conn, err := net.DialUnix("unixgram", localAddr, remoteAddr)
-			if err != nil {
-				continue
-			}
-			conn.Close()
-			return &wpaSupplicantMonitor{socketPath: socketPath, callback: callback}, nil
 		}
 	}
-	return nil, os.ErrNotExist
+	return paths
+}
+
+func newWpaSupplicantMonitor(callback func(context.Context)) (WIFIMonitor, error) {
+	return &wpaSupplicantMonitor{callback: callback}, nil
+}
+
+func dialWPA(path string) (*net.UnixConn, error) {
+	id := wpaSocketCounter.Add(1)
+	local := &net.UnixAddr{Name: fmt.Sprintf("@sing-box-wpa-%d-%d", os.Getpid(), id), Net: "unixgram"}
+	remote := &net.UnixAddr{Name: path, Net: "unixgram"}
+	return net.DialUnix("unixgram", local, remote)
 }
 
 func (m *wpaSupplicantMonitor) ReadWIFIState(ctx context.Context) adapter.WIFIState {
-	id := wpaSocketCounter.Add(1)
-	localAddr := &net.UnixAddr{Name: fmt.Sprintf("@sing-box-wpa-%d-%d", os.Getpid(), id), Net: "unixgram"}
-	remoteAddr := &net.UnixAddr{Name: m.socketPath, Net: "unixgram"}
-	conn, err := net.DialUnix("unixgram", localAddr, remoteAddr)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var state adapter.WIFIState
+	for _, path := range wpaSocketPaths() {
+		ssid, bssid := m.readStatus(ctx, path)
+		addWIFIAssociation(&state, ssid, bssid)
+	}
+	return state
+}
+
+func (m *wpaSupplicantMonitor) readStatus(ctx context.Context, path string) (string, string) {
+	if ctx.Err() != nil {
+		return "", ""
+	}
+	conn, err := dialWPA(path)
 	if err != nil {
-		return adapter.WIFIState{}
+		return "", ""
 	}
 	defer conn.Close()
-
-	conn.SetDeadline(time.Now().Add(3 * time.Second))
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			conn.SetDeadline(time.Now())
-		case <-done:
-		}
-	}()
+	deadline, _ := ctx.Deadline()
+	conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+	defer stop()
 
 	status, err := m.sendCommand(conn, "STATUS")
 	if err != nil {
-		return adapter.WIFIState{}
+		return "", ""
 	}
 
 	var ssid, bssid string
-	var connected bool
+	var connected, station bool
 	scanner := bufio.NewScanner(strings.NewReader(status))
 	for scanner.Scan() {
 		line := scanner.Text()
 		if after, ok := strings.CutPrefix(line, "wpa_state="); ok {
-			state := after
-			connected = state == "COMPLETED"
+			connected = after == "COMPLETED"
+		} else if after, ok := strings.CutPrefix(line, "mode="); ok {
+			station = after == "station"
 		} else if after, ok := strings.CutPrefix(line, "ssid="); ok {
-			ssid = after
+			ssid = decodeWPASSID(after)
 		} else if after, ok := strings.CutPrefix(line, "bssid="); ok {
 			bssid = after
 		}
 	}
 
-	if !connected || ssid == "" {
-		return adapter.WIFIState{}
+	if !connected || !station || ssid == "" {
+		return "", ""
 	}
 
-	return adapter.WIFIState{
-		SSID:  ssid,
-		BSSID: strings.ToUpper(strings.ReplaceAll(bssid, ":", "")),
+	return ssid, strings.ToUpper(strings.ReplaceAll(bssid, ":", ""))
+}
+
+// STATUS reports the SSID as a printable escaped byte string.
+func decodeWPASSID(value string) string {
+	if !strings.Contains(value, "\\") {
+		return value
 	}
+	var ssid strings.Builder
+	for value != "" {
+		if rest, ok := strings.CutPrefix(value, `\e`); ok {
+			ssid.WriteByte(0x1b)
+			value = rest
+			continue
+		}
+		character, multibyte, rest, err := strconv.UnquoteChar(value, '"')
+		if err != nil {
+			return ""
+		}
+		if multibyte {
+			ssid.WriteRune(character)
+		} else {
+			ssid.WriteByte(byte(character))
+		}
+		value = rest
+	}
+	return ssid.String()
 }
 
 // sendCommand sends a command to wpa_supplicant and returns the response.
@@ -123,7 +161,7 @@ func (m *wpaSupplicantMonitor) sendCommand(conn *net.UnixConn, command string) (
 		return "", os.ErrInvalid
 	}
 
-	return strings.TrimSpace(response), nil
+	return response, nil
 }
 
 func (m *wpaSupplicantMonitor) Start() error {
@@ -132,92 +170,37 @@ func (m *wpaSupplicantMonitor) Start() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
-
-	state := m.ReadWIFIState(ctx)
-	go m.monitorEvents(ctx, state)
-	m.callback(state)
-
+	for _, path := range wpaSocketPaths() {
+		conn, err := dialWPA(path)
+		if err != nil {
+			continue
+		}
+		conn.SetDeadline(time.Now().Add(time.Second))
+		reply, err := m.sendCommand(conn, "ATTACH")
+		if err != nil || strings.TrimSpace(reply) != "OK" {
+			conn.Close()
+			continue
+		}
+		conn.SetDeadline(time.Time{})
+		m.sockets = append(m.sockets, conn)
+		m.workers.Add(1)
+		go m.monitorEvents(ctx, conn)
+	}
 	return nil
 }
 
-func (m *wpaSupplicantMonitor) monitorEvents(ctx context.Context, lastState adapter.WIFIState) {
-	var consecutiveErrors int
-	var debounceTimer *time.Timer
-	var debounceMutex sync.Mutex
-
-	localAddr := &net.UnixAddr{Name: fmt.Sprintf("@sing-box-wpa-mon-%d", os.Getpid()), Net: "unixgram"}
-	remoteAddr := &net.UnixAddr{Name: m.socketPath, Net: "unixgram"}
-	conn, err := net.DialUnix("unixgram", localAddr, remoteAddr)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-
-	m.connMutex.Lock()
-	m.monitorConn = conn
-	m.connMutex.Unlock()
-
-	// ATTACH/DETACH commands use os_strcmp() for exact matching in wpa_supplicant,
-	// so they must be sent without trailing newlines.
-	// See: https://w1.fi/cgit/hostap/tree/wpa_supplicant/ctrl_iface_unix.c
-	_, err = conn.Write([]byte("ATTACH"))
-	if err != nil {
-		return
-	}
-
+func (m *wpaSupplicantMonitor) monitorEvents(ctx context.Context, conn *net.UnixConn) {
+	defer m.workers.Done()
 	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil || !strings.HasPrefix(string(buf[:n]), "OK") {
-		return
-	}
-
 	for {
-		select {
-		case <-ctx.Done():
-			debounceMutex.Lock()
-			if debounceTimer != nil {
-				debounceTimer.Stop()
-			}
-			debounceMutex.Unlock()
-			conn.Write([]byte("DETACH"))
-			return
-		default:
-		}
-
-		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		n, err := conn.Read(buf)
-		if err != nil {
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-			consecutiveErrors++
-			if consecutiveErrors > 10 {
-				return
-			}
-			time.Sleep(time.Second)
-			continue
+		if err != nil || ctx.Err() != nil {
+			return
 		}
-		consecutiveErrors = 0
-
-		msg := string(buf[:n])
-		if strings.Contains(msg, "CTRL-EVENT-CONNECTED") || strings.Contains(msg, "CTRL-EVENT-DISCONNECTED") {
-			debounceMutex.Lock()
-			if debounceTimer != nil {
-				debounceTimer.Stop()
-			}
-			debounceTimer = time.AfterFunc(500*time.Millisecond, func() {
-				state := m.ReadWIFIState(ctx)
-				if state != lastState {
-					lastState = state
-					m.callback(state)
-				}
-			})
-			debounceMutex.Unlock()
+		message := string(buf[:n])
+		if strings.Contains(message, "CTRL-EVENT-CONNECTED") || strings.Contains(message, "CTRL-EVENT-DISCONNECTED") ||
+			strings.Contains(message, "CTRL-EVENT-TERMINATING") {
+			m.callback(ctx)
 		}
 	}
 }
@@ -226,10 +209,11 @@ func (m *wpaSupplicantMonitor) Close() error {
 	if m.cancel != nil {
 		m.cancel()
 	}
-	m.connMutex.Lock()
-	if m.monitorConn != nil {
-		m.monitorConn.Close()
+	for _, conn := range m.sockets {
+		conn.SetWriteDeadline(time.Now().Add(time.Second))
+		conn.Write([]byte("DETACH"))
+		conn.Close()
 	}
-	m.connMutex.Unlock()
+	m.workers.Wait()
 	return nil
 }

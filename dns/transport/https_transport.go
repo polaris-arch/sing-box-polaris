@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/common/httpclient"
@@ -21,101 +20,69 @@ type HTTPSTransportWrapper struct {
 	http2Transport *http.Transport
 	httpTransport  *http.Transport
 	fallback       *atomic.Bool
-	connAccess     sync.Mutex
-	connections    map[*httpsTrackedConn]struct{}
-	closed         bool
+	boundary       *httpclient.RuntimeTransportBoundary
 }
 
 func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback *atomic.Bool) *HTTPSTransportWrapper {
-	wrapper := &HTTPSTransportWrapper{
-		fallback:    fallback,
-		connections: make(map[*httpsTrackedConn]struct{}),
-	}
+	wrapper := &HTTPSTransportWrapper{fallback: fallback}
+	wrapper.boundary = httpclient.NewRuntimeTransportBoundary(func() error { wrapper.CloseIdleConnections(); return nil })
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
-		conn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
-		if err != nil {
-			return nil, err
-		}
-		return wrapper.trackConn(conn)
+		return dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 	}
 	wrapper.httpTransport = &http.Transport{
 		DialContext:    dial,
 		DialTLSContext: dial,
 	}
-	wrapper.http2Transport = httpclient.NewHTTP2Transport(nil, func(ctx context.Context, _, _ string) (net.Conn, error) {
+	wrapper.http2Transport = httpclient.NewHTTP2Transport(nil, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if fallback.Load() {
 			return nil, errFallback
 		}
-		conn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
+		conn, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
-		if tlsConn, isTLS := conn.(tls.Conn); isTLS && tlsConn.ConnectionState().NegotiatedProtocol != "h2" {
-			conn.Close()
+		if tlsConn, ok := conn.(tls.Conn); ok && tlsConn.ConnectionState().NegotiatedProtocol != "h2" {
+			if closeErr := tlsConn.Close(); closeErr != nil {
+				return nil, tls.NewRuntimeCleanupError(closeErr)
+			}
 			fallback.Store(true)
 			return nil, errFallback
 		}
-		return wrapper.trackConn(conn)
+		return conn, nil
 	})
+	wrapper.boundary.BindHTTP1(wrapper.httpTransport)
+	wrapper.boundary.BindHTTP1(wrapper.http2Transport)
 	return wrapper
 }
 
 func (h *HTTPSTransportWrapper) RoundTrip(request *http.Request) (*http.Response, error) {
-	if h.fallback.Load() {
-		return h.httpTransport.RoundTrip(request)
-	}
-	response, err := h.http2Transport.RoundTrip(request)
-	if errors.Is(err, errFallback) {
-		return h.httpTransport.RoundTrip(request)
-	}
-	return response, err
+	return h.boundary.RoundTrip(request, func(request *http.Request) (*http.Response, error) {
+		if h.fallback.Load() {
+			return h.httpTransport.RoundTrip(request)
+		}
+		response, err := h.http2Transport.RoundTrip(request)
+		if errors.Is(err, errFallback) {
+			retry := request.Clone(request.Context())
+			if request.GetBody != nil {
+				body, getErr := request.GetBody()
+				if getErr != nil {
+					return nil, getErr
+				}
+				retry.Body = body
+			}
+			return h.httpTransport.RoundTrip(retry)
+		}
+		return response, err
+	})
 }
 
-func (h *HTTPSTransportWrapper) trackConn(conn net.Conn) (net.Conn, error) {
-	trackedConn := &httpsTrackedConn{Conn: conn, wrapper: h}
-	h.connAccess.Lock()
-	if h.closed {
-		h.connAccess.Unlock()
-		conn.Close()
-		return nil, net.ErrClosed
-	}
-	h.connections[trackedConn] = struct{}{}
-	h.connAccess.Unlock()
-	return trackedConn, nil
-}
+// Close retains the historical void signature. Runtime owners use the typed
+// terminal method so a failed physical close cannot be mistaken for completion.
+func (h *HTTPSTransportWrapper) Close() { _ = h.RuntimeCloseAndWait() }
 
-func (h *HTTPSTransportWrapper) Close() {
-	h.connAccess.Lock()
-	if h.closed {
-		h.connAccess.Unlock()
-		return
-	}
-	h.closed = true
-	connections := make([]*httpsTrackedConn, 0, len(h.connections))
-	for trackedConn := range h.connections {
-		connections = append(connections, trackedConn)
-	}
-	h.connections = nil
-	h.connAccess.Unlock()
-	for _, trackedConn := range connections {
-		trackedConn.Conn.Close()
-	}
-	h.CloseIdleConnections()
-}
+func (h *HTTPSTransportWrapper) RuntimeCloseAndWait() error { return h.boundary.RuntimeCloseAndWait() }
 
 func (h *HTTPSTransportWrapper) CloseIdleConnections() {
 	h.http2Transport.CloseIdleConnections()
 	h.httpTransport.CloseIdleConnections()
-}
-
-type httpsTrackedConn struct {
-	net.Conn
-	wrapper *HTTPSTransportWrapper
-}
-
-func (c *httpsTrackedConn) Close() error {
-	c.wrapper.connAccess.Lock()
-	delete(c.wrapper.connections, c)
-	c.wrapper.connAccess.Unlock()
-	return c.Conn.Close()
 }

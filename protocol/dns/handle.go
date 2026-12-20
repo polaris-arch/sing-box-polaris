@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -10,7 +11,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/canceler"
@@ -23,41 +23,89 @@ import (
 
 func NewDNSConnection(ctx context.Context, router adapter.DNSRouter, conn net.Conn, metadata adapter.InboundContext) error {
 	metadata.Destination = M.Socksaddr{}
-	var writeAccess sync.Mutex
+	conn = NewDNSStreamConn(conn)
 	for {
 		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
-		var queryLength uint16
-		err := binary.Read(conn, binary.BigEndian, &queryLength)
-		if err != nil {
+		if err := HandleStreamDNSRequest(ctx, router, conn, metadata); err != nil {
 			return err
 		}
-		if queryLength == 0 {
-			return dns.RcodeFormatError
-		}
-		buffer := buf.NewSize(int(queryLength))
-		_, err = buffer.ReadFullFrom(conn, int(queryLength))
-		if err != nil {
-			buffer.Release()
-			return err
-		}
-		var message mDNS.Msg
-		err = message.Unpack(buffer.Bytes())
-		buffer.Release()
-		if err != nil {
-			return err
-		}
-		metadataInQuery := metadata
-		router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
-			if err != nil {
-				conn.Close()
-				return
-			}
-			go writeStreamResponse(conn, &writeAccess, response)
-		})
 	}
 }
 
-func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.Msg) {
+// NewDNSStreamConn serializes complete framed responses, including pipelined
+// asynchronous replies. Query ownership lasts until the entire Write returns.
+func NewDNSStreamConn(conn net.Conn) net.Conn {
+	if _, ok := conn.(*dnsStreamConn); ok {
+		return conn
+	}
+	return &dnsStreamConn{Conn: conn}
+}
+
+type dnsStreamConn struct {
+	net.Conn
+	writeAccess sync.Mutex
+}
+
+func (c *dnsStreamConn) Write(p []byte) (int, error) {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	total := 0
+	for len(p) > 0 {
+		n, err := c.Conn.Write(p)
+		total += n
+		p = p[n:]
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrNoProgress
+		}
+	}
+	return total, nil
+}
+
+func queryRouter(ctx context.Context, fallback adapter.DNSRouter) adapter.DNSRouter {
+	if ingress, ok := adapter.RuntimeDNSIngressFromContext(ctx); ok {
+		return ingress
+	}
+	return fallback
+}
+
+func HandleStreamDNSRequest(ctx context.Context, router adapter.DNSRouter, conn net.Conn, metadata adapter.InboundContext) error {
+	var queryLength uint16
+	err := binary.Read(conn, binary.BigEndian, &queryLength)
+	if err != nil {
+		return err
+	}
+	if queryLength == 0 {
+		return dns.RcodeFormatError
+	}
+	buffer := buf.NewSize(int(queryLength))
+	defer buffer.Release()
+	_, err = buffer.ReadFullFrom(conn, int(queryLength))
+	if err != nil {
+		return err
+	}
+	var message mDNS.Msg
+	err = message.Unpack(buffer.Bytes())
+	if err != nil {
+		return err
+	}
+	metadataInQuery := metadata
+	answers := &adapter.FakeIPAnswerBatch{}
+	queryContext := adapter.ContextWithFakeIPAnswerSink(ctx, answers)
+	exchangeDNSAnswer(adapter.WithContext(queryContext, &metadataInQuery), router, &message, adapter.DNSQueryOptions{}, answers, func(response *mDNS.Msg, err error) {
+		defer answers.Abort()
+		if err != nil {
+			conn.Close()
+			return
+		}
+		writeStreamResponse(conn, response, answers)
+	})
+	return nil
+}
+
+func writeStreamResponse(conn net.Conn, response *mDNS.Msg, answers *adapter.FakeIPAnswerBatch) {
 	responseLength := response.Len()
 	responseBuffer := buf.NewSize(3 + responseLength)
 	defer responseBuffer.Release()
@@ -68,11 +116,11 @@ func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.
 	if err != nil {
 		return
 	}
-	common.Must1(responseBuffer.Write(rawMessage))
+	responseBuffer.Truncate(len(rawMessage))
 	binary.BigEndian.PutUint16(responseBuffer.ExtendHeader(2), uint16(len(rawMessage)))
-	writeAccess.Lock()
+	// Once Write is entered, a partial error or panic may have issued bytes.
+	defer func() { answers.Delivered(time.Now()) }()
 	conn.Write(responseBuffer.Bytes())
-	writeAccess.Unlock()
 }
 
 func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn N.PacketConn, cachedPackets []*N.PacketBuffer, metadata adapter.InboundContext) error {
@@ -138,7 +186,10 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 				timeout.Update()
 			}
 			metadataInQuery := metadata
-			router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
+			answers := &adapter.FakeIPAnswerBatch{}
+			queryContext := adapter.ContextWithFakeIPAnswerSink(ctx, answers)
+			exchangeDNSAnswer(adapter.WithContext(queryContext, &metadataInQuery), router, &message, adapter.DNSQueryOptions{}, answers, func(response *mDNS.Msg, err error) {
+				defer answers.Abort()
 				if err != nil {
 					cancel(err)
 					return
@@ -150,8 +201,9 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 					return
 				}
 				writeAccess.Lock()
+				defer writeAccess.Unlock()
+				defer func() { answers.Delivered(time.Now()) }()
 				writeErr := conn.WritePacket(responseBuffer, destination)
-				writeAccess.Unlock()
 				if writeErr != nil {
 					cancel(writeErr)
 				}
@@ -211,7 +263,10 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 				timeout.Update()
 			}
 			metadataInQuery := metadata
-			router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
+			answers := &adapter.FakeIPAnswerBatch{}
+			queryContext := adapter.ContextWithFakeIPAnswerSink(ctx, answers)
+			exchangeDNSAnswer(adapter.WithContext(queryContext, &metadataInQuery), router, &message, adapter.DNSQueryOptions{}, answers, func(response *mDNS.Msg, err error) {
+				defer answers.Abort()
 				if err != nil {
 					cancel(err)
 					return
@@ -223,8 +278,9 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 					return
 				}
 				writeAccess.Lock()
+				defer writeAccess.Unlock()
+				defer func() { answers.Delivered(time.Now()) }()
 				writeErr := conn.WritePacket(responseBuffer, destination)
-				writeAccess.Unlock()
 				if writeErr != nil {
 					cancel(writeErr)
 				}
@@ -235,4 +291,16 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 		conn.Close()
 	})
 	return group.Run(fastClose)
+}
+
+// A dispatch panic is a definitely-undelivered exit unless the callback already
+// entered its writer (whose terminal Delivered call wins over Abort).
+func exchangeDNSAnswer(ctx context.Context, router adapter.DNSRouter, message *mDNS.Msg, options adapter.DNSQueryOptions, answers *adapter.FakeIPAnswerBatch, callback func(*mDNS.Msg, error)) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			answers.Abort()
+			panic(recovered)
+		}
+	}()
+	queryRouter(ctx, router).ExchangeAsync(ctx, message, options, callback)
 }
