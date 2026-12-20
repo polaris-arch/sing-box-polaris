@@ -210,6 +210,8 @@ require (
 
 replace github.com/sagernet/sing-tun => ./third_party/sing-tun
 
+replace github.com/sagernet/tailscale => ./third_party/tailscale
+
 // Source-owned Meta v1.8.8 ALPN compatibility; baseline and exact delta in release/dependency-sources.
 replace github.com/metacubex/utls => ./third_party/metacubex-utls
 
@@ -225,6 +227,9 @@ replace github.com/sagernet/sing => ./third_party/sing
 // Preserve the server-side runtime ownership hooks on the pinned sing-quic base.
 replace github.com/sagernet/sing-quic => ./third_party/sing-quic
 
+// Pinned WireGuard graph-facing completion; exact baseline and reviewed delta retained.
+replace github.com/sagernet/wireguard-go => ./third_party/wireguard-go
+
 // Pinned TFO callback/racer completion; original module and bounded review retained.
 replace github.com/database64128/tfo-go/v2 => ./third_party/tfo-go
 
@@ -233,6 +238,11 @@ replace github.com/sagernet/sing-vmess => ./third_party/sing-vmess
 
 // Pinned NAT discovery/mapping completion; upstream identity and full license are retained in-tree.
 replace github.com/libp2p/go-nat => ./third_party/go-nat
+
+// Pinned VPN client recovery carriers. Provenance is recorded beside each module.
+replace github.com/sagernet/sing-openconnect => ./third_party/sing-openconnect
+
+replace github.com/sagernet/sing-openvpn => ./third_party/sing-openvpn
 
 // Pinned official nftables: one 32-bit panic-format fix; provenance/removal gate in third_party/google-nftables/UPSTREAM.json.
 replace github.com/google/nftables => ./third_party/google-nftables
