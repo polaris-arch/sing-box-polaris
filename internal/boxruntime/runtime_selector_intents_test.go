@@ -1,0 +1,799 @@
+package boxruntime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/experimental/cachefile"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group"
+	boxHTTP "github.com/sagernet/sing-box/protocol/http"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+func TestSelectorIntentCandidateMembershipAndType(t *testing.T) {
+	options := option.Options{Outbounds: []option.Outbound{{Type: C.TypeSelector, Tag: "default", Options: &option.SelectorOutboundOptions{Outbounds: []string{"a", "b"}}}}}
+	intent := RuntimeSelectorIntent{Group: "default", Selected: "a", ExpectedSelectionPath: []string{"default", "auto", "a"}}
+	if err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err != nil {
+		t.Fatal(err)
+	}
+	intent.Selected = "removed"
+	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+		t.Fatal("removed member admitted")
+	}
+	intent.Selected = "a"
+	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent, intent}) == nil {
+		t.Fatal("duplicate group admitted")
+	}
+	options.Outbounds[0].Type = C.TypeURLTest
+	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+		t.Fatal("non-selector target admitted")
+	}
+}
+
+func TestSelectorIntentSnapshotOwnsCallerPath(t *testing.T) {
+	input := []RuntimeSelectorIntent{{Group: "rule", Selected: "winner", ExpectedSelectionPath: []string{"rule", "winner"}}}
+	frozen := cloneRuntimeSelectorIntents(input)
+	input[0].ExpectedSelectionPath[1] = "other"
+	if frozen[0].ExpectedSelectionPath[1] != "winner" {
+		t.Fatal("plan aliases mutable caller state")
+	}
+}
+
+func TestSelectorIntentFingerprintOnlyChangesTarget(t *testing.T) {
+	nodes := []runtimegraph.DependencyNode{{Name: "outbound:default", Fingerprint: "same"}, {Name: "outbound:rule", Fingerprint: "same"}}
+	runtimeBindSelectorIntentFingerprints(nodes, []RuntimeSelectorIntent{{Group: "default", Selected: "a"}})
+	if nodes[0].Fingerprint == "same" || nodes[1].Fingerprint != "same" {
+		t.Fatal("selection scope crossed independent rule group")
+	}
+}
+
+func TestSelectorPinMustMatchConfirmedPhysicalWinner(t *testing.T) {
+	options := option.Options{Outbounds: []option.Outbound{
+		{Type: C.TypeSelector, Tag: "rule", Options: &option.SelectorOutboundOptions{Outbounds: []string{"a", "auto"}}},
+		{Type: C.TypeDirect, Tag: "a", Options: &option.DirectOutboundOptions{}},
+		{Type: C.TypeURLTest, Tag: "auto", Options: &option.URLTestOutboundOptions{Outbounds: []string{"a"}}},
+	}}
+	intent := RuntimeSelectorIntent{Group: "rule", Selected: "auto", ExpectedSelectionPath: []string{"rule", "auto", "a"}, PinCurrentTCP: true}
+	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+		t.Fatal("automatic group accepted as frozen physical winner")
+	}
+	intent.Selected = "a"
+	if err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err != nil {
+		t.Fatal(err)
+	}
+	intent.ExpectedSelectionPath = nil
+	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+		t.Fatal("new group claimed an observed winner")
+	}
+}
+
+func TestRuntimeProbeSlotDisregardsImportedChoiceAndReplacementSnapshot(t *testing.T) {
+	const slot = "probe-selector-0"
+	const custom = "probe-selector-9"
+	path := filepath.Join(t.TempDir(), "cache.db")
+	openCache := func() (*cachefile.CacheFile, *adapter.Scope) {
+		logger := log.NewNOPFactory().Logger()
+		scope := adapter.NewScope(t.Context(), logger)
+		cache := cachefile.New(t.Context(), logger, option.CacheFileOptions{Path: path, CacheID: "test"})
+		if err := cache.Start(adapter.StartStateInitialize, scope); err != nil {
+			_ = scope.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = scope.Close() })
+		return cache, scope
+	}
+	cache, scope := openCache()
+	for _, group := range []string{slot, custom, "proxy-selector"} {
+		if err := cache.StoreSelected(group, "a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := scope.Close(); err != nil {
+		t.Fatal(err)
+	}
+	config := func(port int) []byte {
+		return []byte(fmt.Sprintf(`{
+			"log":{"disabled":true},
+			"experimental":{"cache_file":{"enabled":true,"cache_id":"test","path":%q}},
+			"inbounds":[{"type":"http","tag":"probe-in-0","listen":"127.0.0.1"}],
+			"dns":{"servers":[{"type":"udp","tag":"resolver","server":"192.0.2.53"},
+				{"type":"https","tag":"dns-probe-exit-0","server":"223.5.5.5","server_port":443,"path":"/dns-query","detour":%q}],
+				"rules":[{"inbound":["probe-in-0"],"query_type":["A","AAAA"],"action":"route","server":"dns-probe-exit-0","disable_cache":true}],"final":"resolver"},
+			"outbounds":[{"type":"direct","tag":"direct"},
+				{"type":"socks","tag":"a","server":"192.0.2.1","server_port":%d},
+				{"type":"socks","tag":"b","server":"192.0.2.2","server_port":1080},
+				{"type":"selector","tag":%q,"outbounds":["a","b","direct"],"default":"direct","interrupt_exist_connections":true},
+				{"type":"selector","tag":%q,"outbounds":["a","b","direct"],"default":"direct","interrupt_exist_connections":true},
+				{"type":"selector","tag":"proxy-selector","outbounds":["a","b","direct"],"default":"direct"}],
+			"route":{"rules":[{"inbound":["probe-in-0"],"action":"route","outbound":%q}],"final":"proxy-selector"}
+		}`, path, slot, port, slot, custom, slot))
+	}
+	start := func(legacy bool) *runtimeTestFixture {
+		f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
+		boxHTTP.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
+		transport.RegisterHTTPS(service.FromContext[adapter.DNSTransportRegistry](f.ctx).(*dns.TransportRegistry))
+		options.Options = option.Options{}
+		if err := json.UnmarshalContext(f.ctx, config(1080), &options.Options); err != nil {
+			t.Fatal(err)
+		}
+		if legacy {
+			options.Certificate = &option.CertificateOptions{Store: C.CertificateStoreNone, CertificateDirectoryPath: []string{t.TempDir()}}
+		}
+		box, err := New(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.box = box
+		t.Cleanup(func() { _ = box.CloseWithResult() })
+		if (box.runtime == nil) != legacy {
+			t.Fatal("fixture reached unexpected Box construction path")
+		}
+		f.start(t)
+		return f
+	}
+	check := func(f *runtimeTestFixture, group, want string) {
+		t.Helper()
+		outbound, exists := f.box.Outbound().Outbound(group)
+		if !exists {
+			t.Fatalf("missing group %s", group)
+		}
+		if got := outbound.(adapter.OutboundGroup).Selected(N.NetworkTCP).Tag(); got != want {
+			t.Errorf("%s selected %s; want %s", group, got, want)
+		}
+	}
+	choose := func(f *runtimeTestFixture, group, member string) {
+		t.Helper()
+		outbound, exists := f.box.Outbound().Outbound(group)
+		if !exists || !outbound.(interface{ SelectOutbound(string) bool }).SelectOutbound(member) {
+			t.Fatalf("legacy-compatible selector mutation rejected %s → %s", group, member)
+		}
+		check(f, group, member)
+	}
+
+	f := start(false)
+	apply := func(content []byte, revision uint64) {
+		t.Helper()
+		_, request := f.plan(t, content)
+		operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", request)
+		if err != nil || operation.Active.Revision != revision {
+			t.Fatalf("failed real graph replacement: revision=%d, err=%v", operation.Active.Revision, err)
+		}
+	}
+	check(f, slot, "direct")
+	check(f, custom, "direct")
+	check(f, "proxy-selector", "direct")
+	choose(f, slot, "b")
+	choose(f, custom, "b")
+	choose(f, "proxy-selector", "b")
+	apply(config(1081), 2)
+	check(f, slot, "direct")
+	check(f, custom, "b")
+	check(f, "proxy-selector", "b")
+	choose(f, slot, "b")
+
+	// A route-only update after bootstrap reuses this exact selector, listener,
+	// DNS transport and member. Only a winning publication may clear its pin.
+	func() {
+		previousLease, err := f.box.runtime.store.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer previousLease.Release()
+		previous := previousLease.View().(*runtimeView)
+		slotOutbound, _ := previous.OutboundManager().Outbound(slot)
+		probe := slotOutbound.(*group.Selector)
+		dialCtx, selected, proofCurrent := probe.ScopePoolProbeSelection(t.Context(), previous.Identity().Revision)
+		if selected == nil || selected.Tag() != "b" || !proofCurrent() {
+			t.Fatal("old graph did not capture the selected member")
+		}
+		actualB := selected.(*runtimeTestSocks)
+		remote, peer := net.Pipe()
+		defer remote.Close()
+		defer peer.Close()
+		actualB.dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
+		business, _ := previous.OutboundManager().Outbound("proxy-selector")
+		conn, err := business.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		next := bytes.Replace(config(1081), []byte(`"outbound":"probe-selector-0"}],"final":"proxy-selector"`), []byte(`"outbound":"probe-selector-0"},{"domain":"unrelated.example","action":"route","outbound":"proxy-selector"}],"final":"proxy-selector"`), 1)
+
+		failed := bytes.Replace(next, []byte(`"outbounds":[`), []byte(`"outbounds":[{"type":"socks","tag":"reject-stage","server":"192.0.2.3","server_port":1080},`), 1)
+		f.setConstructorHook(func(outbound *runtimeTestSocks) error {
+			if outbound.Tag() == "reject-stage" {
+				outbound.startHook = func(stage adapter.StartStage) error {
+					if stage == adapter.StartStatePostStart {
+						return errors.New("rejected before publishing probe reset")
+					}
+					return nil
+				}
+			}
+			return nil
+		})
+		_, request := f.plan(t, failed)
+		rejected, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", request)
+		f.setConstructorHook(nil)
+		if err != nil || len(rejected.Errors) == 0 || rejected.Active.Revision != previous.Identity().Revision || !proofCurrent() {
+			t.Fatalf("failed publication changed the active probe: revision=%d, errors=%v, err=%v", rejected.Active.Revision, rejected.Errors, err)
+		}
+		check(f, slot, "b")
+		apply(next, 3)
+		activeLease, err := f.box.runtime.store.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer activeLease.Release()
+		active := activeLease.View().(*runtimeView)
+		reused, _ := active.OutboundManager().Outbound(slot)
+		if reused != slotOutbound || active.componentIDs["outbound:"+slot] != previous.componentIDs["outbound:"+slot] ||
+			active.componentIDs["inbound:probe-in-0"] != previous.componentIDs["inbound:probe-in-0"] ||
+			active.componentIDs["dns-transport:dns-probe-exit-0"] != previous.componentIDs["dns-transport:dns-probe-exit-0"] {
+			t.Fatal("route-only publication rebuilt an unchanged probe resource")
+		}
+		check(f, slot, "direct")
+		if outbounds, servers := probe.References(); len(outbounds) != 1 || outbounds[0] != "direct" || len(servers) != 0 {
+			t.Fatalf("retired probe member still contributes census references: outbounds=%v servers=%v", outbounds, servers)
+		}
+		if proofCurrent() {
+			t.Fatal("old in-flight probe could prove a reset selection")
+		}
+		if _, err := probe.DialContext(dialCtx, N.NetworkTCP, M.Socksaddr{}); !errors.Is(err, urltest.ErrProbeNotRun) {
+			t.Fatalf("old in-flight DNS detour borrowed the reset member: %v", err)
+		}
+
+		manager := f.box.Outbound().(*runtimeOutboundManager)
+		if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), active.Identity(), slot, "b"); !accepted || err != nil {
+			t.Fatalf("fresh graph could not reselect the same slot member: %v", err)
+		}
+		if accepted, err := manager.SelectOutboundAtGraphContext(t.Context(), previous.Identity(), slot, "direct"); accepted || !errors.Is(err, adapter.ErrProbeGraphChanged) {
+			t.Fatalf("old graph release reached the new selection: accepted=%v error=%v", accepted, err)
+		}
+		if _, selected, _ := probe.ScopePoolProbeSelection(t.Context(), previous.Identity().Revision); selected != nil || proofCurrent() {
+			t.Fatal("old graph borrowed the new selection of its previous member")
+		}
+		check(f, slot, "b")
+		deadline, _ := runtimeTestContext(t).Deadline()
+		if err := conn.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte("admitted business")
+		sent := make(chan error, 1)
+		go func() {
+			_, writeErr := peer.Write(payload)
+			sent <- writeErr
+		}()
+		reader := make([]byte, len(payload))
+		if _, err := conn.Read(reader); err != nil || !bytes.Equal(reader, payload) {
+			t.Fatalf("admitted business flow interrupted, got=%q err=%v", reader, err)
+		}
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	var typed option.Options
+	if err := json.UnmarshalContext(f.ctx, config(1081), &typed); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtimeValidateSelectorIntents(typed, []RuntimeSelectorIntent{{Group: slot, Selected: "b"}}); err == nil {
+		t.Fatal("durable intent accepted for an ephemeral pool slot")
+	}
+	if err := runtimeValidateSelectorIntents(typed, []RuntimeSelectorIntent{{Group: custom, Selected: "b"}}); err != nil {
+		t.Fatal("durable intent rejected for ordinary selector with reserve-like tag", err)
+	}
+	t.Run("ordinary_consumers", func(t *testing.T) {
+		isEphemeral := func(o option.Options) bool {
+			index := slices.IndexFunc(o.Outbounds, func(outbound option.Outbound) bool { return outbound.Tag == slot })
+			return o.Outbounds[index].Options.(*option.SelectorOutboundOptions).EphemeralPoolProbe
+		}
+		for _, test := range []struct {
+			name    string
+			consume func(*option.Options)
+		}{
+			{"ordinary selector member", func(o *option.Options) {
+				group := o.Outbounds[len(o.Outbounds)-1].Options.(*option.SelectorOutboundOptions)
+				group.Outbounds = append(group.Outbounds, slot)
+			}},
+			{"URL-test member", func(o *option.Options) {
+				o.Outbounds = append(o.Outbounds, option.Outbound{Type: C.TypeURLTest, Tag: "custom-test", Options: &option.URLTestOutboundOptions{Outbounds: []string{slot}}})
+			}},
+			{"custom outbound detour", func(o *option.Options) {
+				o.Outbounds[1].Options.(*option.SOCKSOutboundOptions).Detour = slot
+			}},
+			{"additional DNS route", func(o *option.Options) {
+				rule := o.DNS.Rules[0]
+				rule.DefaultOptions.Inbound = []string{"other-in"}
+				o.DNS.Rules = append(o.DNS.Rules, rule)
+			}},
+			{"custom resolver", func(o *option.Options) {
+				o.Route.DefaultDomainResolver = &option.DomainResolveOptions{Server: "dns-probe-exit-0"}
+			}},
+			{"remote rule-set download detour", func(o *option.Options) {
+				o.Route.RuleSet = []option.RuleSet{{Type: C.RuleSetTypeRemote, RemoteOptions: option.RemoteRuleSet{DownloadDetour: slot}}}
+			}},
+			{"remote rule-set HTTP client", func(o *option.Options) {
+				o.Route.RuleSet = []option.RuleSet{{Type: C.RuleSetTypeRemote, RemoteOptions: option.RemoteRuleSet{HTTPClient: &option.HTTPClientOptions{
+					DialerOptions: option.DialerOptions{Detour: slot},
+				}}}}
+			}},
+			{"certificate provider HTTP client", func(o *option.Options) {
+				o.CertificateProviders = []option.CertificateProvider{{Options: &option.ACMECertificateProviderOptions{HTTPClient: &option.HTTPClientOptions{
+					DialerOptions: option.DialerOptions{Detour: slot},
+				}}}}
+			}},
+			{"implicit default outbound", func(o *option.Options) {
+				o.Route.Final = ""
+				o.Outbounds[0], o.Outbounds[3] = o.Outbounds[3], o.Outbounds[0]
+			}},
+			{"implicit default DNS", func(o *option.Options) {
+				o.DNS.Final = ""
+				o.DNS.Servers[0], o.DNS.Servers[1] = o.DNS.Servers[1], o.DNS.Servers[0]
+			}},
+			{"DNS wildcard", func(o *option.Options) {
+				o.DNS.Rules[0].DefaultOptions.QueryType = nil
+			}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				var ordinary option.Options
+				if err := json.UnmarshalContext(f.ctx, config(1081), &ordinary); err != nil {
+					t.Fatal(err)
+				}
+				configured := withAppProbeSelectionScope(ordinary)
+				if isEphemeral(ordinary) || !isEphemeral(configured) {
+					t.Fatal("selector ownership mutated shared configuration or missed the App slot")
+				}
+				test.consume(&configured)
+				if replacement := withAppProbeSelectionScope(configured); isEphemeral(replacement) || !isEphemeral(configured) {
+					t.Fatal("ordinary consumer retained an ephemeral slot or changed the borrowed owner")
+				}
+			})
+		}
+	})
+
+	// Changing only the route role must replace the slot, even though its own
+	// options and all resolved member outbounds are exactly the same.
+	ordinary := bytes.Replace(config(1081), []byte(`"action":"route","outbound"`), []byte(`"action":"route","network":"tcp","outbound"`), 1)
+	apply(ordinary, 4)
+	check(f, slot, "a")
+	choose(f, slot, "b")
+	apply(config(1081), 5)
+	check(f, slot, "direct")
+	choose(f, slot, "b")
+	choose(f, slot, "direct")
+	if err := f.box.CloseWithResult(); err != nil {
+		t.Fatal(err)
+	}
+
+	cache, scope = openCache()
+	if err := cache.StoreSelected(slot, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacy := start(true)
+	check(legacy, slot, "direct")
+	check(legacy, custom, "b")
+	choose(legacy, slot, "b")
+	if err := legacy.box.CloseWithResult(); err != nil {
+		t.Fatal(err)
+	}
+	cache, _ = openCache()
+	if got := cache.LoadSelected(slot); got != "a" {
+		t.Errorf("probe slot rewrote the previously imported cache row: %q", got)
+	}
+	if got := cache.LoadSelected(custom); got != "b" {
+		t.Fatalf("custom selector's persisted choice = %q", got)
+	}
+}
+
+func TestRuntimeColdStartJudgesSelectorDefaultOverCache(t *testing.T) {
+	for _, test := range []struct {
+		name, cached, defaultTag string
+		fails                    bool
+	}{
+		{"cached failed node, good default", "b", "a", false},
+		{"cached good node, failed default", "a", "b", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cache.db")
+			logger := log.NewNOPFactory().Logger()
+			scope := adapter.NewScope(t.Context(), logger)
+			cache := cachefile.New(t.Context(), logger, option.CacheFileOptions{Path: path, CacheID: "test"})
+			if err := cache.Start(adapter.StartStateInitialize, scope); err != nil {
+				_ = scope.Close()
+				t.Fatal(err)
+			}
+			if err := cache.StoreSelected("select", test.cached); err != nil {
+				_ = scope.Close()
+				t.Fatal(err)
+			}
+			if err := scope.Close(); err != nil {
+				t.Fatal(err)
+			}
+			content := bytes.Replace(runtimeTestConfig(1080, "example.org"), []byte(`"default":"a"`), []byte(`"default":"`+test.defaultTag+`"`), 1)
+			content = bytes.Replace(content, []byte(`"log":`), []byte(fmt.Sprintf(`"experimental":{"cache_file":{"enabled":true,"cache_id":"test","path":%q}},"log":`, path)), 1)
+			f := newRuntimeTestFixture(t, content, func(outbound *runtimeTestSocks) error {
+				if outbound.Tag() == "b" {
+					outbound.startHook = func(stage adapter.StartStage) error {
+						if stage == adapter.StartStateStart {
+							return errors.New("injected selected start failure")
+						}
+						return nil
+					}
+				}
+				return nil
+			})
+			err := f.box.Start()
+			if test.fails != (err != nil) || err != nil && !strings.Contains(err.Error(), "outbound/socks[b]") {
+				t.Fatalf("cold start: %v", err)
+			}
+			if !test.fails {
+				selector, _ := f.box.Outbound().Outbound("select")
+				if got := selector.(adapter.OutboundGroup).Selected(N.NetworkTCP).Tag(); got != test.defaultTag {
+					t.Fatalf("select selected %s; want %s", got, test.defaultTag)
+				}
+			}
+		})
+	}
+}
+
+func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testing.T) {
+	for _, testCase := range []struct {
+		name      string
+		interrupt bool
+		selected  string
+		closed    bool
+	}{
+		{"switch on, changed", true, "b", true},
+		{"switch off, changed", false, "b", false},
+		{"switch on, unchanged", true, "a", false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			content := runtimeTestConfig(1080, "example.com")
+			content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(fmt.Sprintf(`"default":"a","interrupt_exist_connections":%t}`, testCase.interrupt)), 1)
+			f := newRuntimeTestFixture(t, content, nil)
+			f.start(t)
+			runtimeTestPublishBootstrapPlatformClosure(t, f)
+			lease, view := f.acquire(t)
+			previous, _ := view.OutboundManager().Outbound("select")
+			leaf := runtimeTestResource(t, f, view.componentIDs["outbound:a"])
+			dnsResource := runtimeTestResource(t, f, view.componentIDs["dns-transport:resolver"])
+			lease.Release()
+			remote, internalPeer := net.Pipe()
+			defer internalPeer.Close()
+			oldLeaf, _ := view.OutboundManager().Outbound("a")
+			oldLeaf.(*runtimeTestSocks).dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
+			internal, err := previous.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer internal.Close()
+			verdict := adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, uint8(header.TCPProtocolNumber),
+				netip.MustParseAddrPort("192.0.2.10:1234"), netip.MustParseAddrPort("198.51.100.2:80"), nil)
+			defer verdict.Release()
+			if verdict.Action != tun.ActionAccept {
+				t.Fatalf("expected TUN route handoff, got %v", verdict.Action)
+			}
+			delivery, err := verdict.CloneForDelivery()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer delivery.Release()
+			peer, upstream, externalClosed := f.routeTCPPipe(t, delivery.BindContext(t.Context()), oldLeaf.(*runtimeTestSocks))
+			delivery.Release()
+			content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
+			content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
+			intent := RuntimeSelectorIntent{Group: "select", Selected: testCase.selected, ExpectedSelectionPath: []string{"select", "a"}}
+			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content, intent)
+			if err != nil || !plan.Applicable {
+				t.Fatalf("intent plan rejected: %+v, %v", plan, err)
+			}
+			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+				t.Fatalf("intent not published: %+v, %v", operation, err)
+			}
+			if err = dnsResource.owner.WaitClosed(runtimeTestContext(t)); err != nil {
+				t.Fatalf("retired DNS transport was retained by a TUN verdict: %v", err)
+			}
+			if testCase.closed {
+				runtimeTestWait(t, externalClosed, "retired external flow interruption")
+			} else {
+				select {
+				case <-leaf.owner.Closed():
+					t.Fatal("retired live flow lost its selected leaf")
+				default:
+				}
+				deadline, _ := runtimeTestContext(t).Deadline()
+				_ = peer.SetDeadline(deadline)
+				_ = upstream.SetDeadline(deadline)
+				sent := make(chan error, 1)
+				go func() { _, err := peer.Write([]byte("x")); sent <- err }()
+				var payload [1]byte
+				if _, err = io.ReadFull(upstream, payload[:]); err != nil || payload[0] != 'x' {
+					t.Fatalf("old flow could not forward after DNS retirement: %q, %v", payload, err)
+				}
+				if err = <-sent; err != nil {
+					t.Fatal(err)
+				}
+				active, activeView := f.acquire(t)
+				current, _ := activeView.OutboundManager().Outbound(testCase.selected)
+				active.Release()
+				f.routeTCPPipe(t, verdict.BindContext(t.Context()), current.(*runtimeTestSocks))
+				_ = peer.Close()
+				_ = upstream.Close()
+				runtimeTestWait(t, externalClosed, "old flow completion")
+			}
+			if closed := remote.SetDeadline(time.Time{}) != nil; closed != (testCase.selected != "a") {
+				t.Fatalf("retired internal flow closed=%t; want %t", closed, testCase.selected != "a")
+			}
+			verdict.Release()
+			if err = leaf.owner.WaitClosed(runtimeTestContext(t)); err != nil {
+				t.Fatalf("retired leaf did not drain after the flow and verdict released: %v", err)
+			}
+		})
+	}
+}
+
+func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
+	for _, interrupt := range []bool{true, false} {
+		t.Run(fmt.Sprintf("interrupt_exist_connections=%t", interrupt), func(t *testing.T) {
+			content := runtimeTestConfig(1080, "example.com")
+			content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(fmt.Sprintf(`"default":"a","interrupt_exist_connections":%t}`, interrupt)), 1)
+			f := newRuntimeTestFixture(t, content, nil)
+			f.start(t)
+			runtimeTestPublishBootstrapPlatformClosure(t, f)
+			lease, view := f.acquire(t)
+			previous, _ := view.OutboundManager().Outbound("select")
+			oldLeaf, _ := view.OutboundManager().Outbound("a")
+			lease.Release()
+			remote, internalPeer := net.Pipe()
+			defer internalPeer.Close()
+			oldLeaf.(*runtimeTestSocks).dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
+			internal, err := previous.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer internal.Close()
+			peer, upstream, externalClosed := f.routeTCPPipe(t, t.Context(), oldLeaf.(*runtimeTestSocks))
+			content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
+			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
+			if err != nil || !plan.Applicable {
+				t.Fatalf("plan rejected: %+v, %v", plan, err)
+			}
+			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+				t.Fatalf("candidate not published: %+v, %v", operation, err)
+			}
+			active, activeView := f.acquire(t)
+			current, _ := activeView.OutboundManager().Outbound("select")
+			id := activeView.componentIDs["outbound:select"]
+			active.Release()
+			if current == previous {
+				t.Fatal("selector was not replaced")
+			}
+			if !f.box.runtime.SelectRuntimeOutbound(id, "select", "b") {
+				t.Fatal("selection rejected")
+			}
+			deadline, _ := runtimeTestContext(t).Deadline()
+			_ = internalPeer.SetDeadline(deadline)
+			if _, err = internalPeer.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("retired internal flow survived the selection change: %v", err)
+			}
+			if interrupt {
+				runtimeTestWait(t, externalClosed, "retired external flow interruption")
+				return
+			}
+			_ = peer.SetDeadline(deadline)
+			_ = upstream.SetDeadline(deadline)
+			sent := make(chan error, 1)
+			go func() { _, err := peer.Write([]byte("x")); sent <- err }()
+			var payload [1]byte
+			if _, err = io.ReadFull(upstream, payload[:]); err != nil || payload[0] != 'x' {
+				t.Fatalf("retired external flow was interrupted with the switch off: %q, %v", payload, err)
+			}
+			if err = <-sent; err != nil {
+				t.Fatal(err)
+			}
+			_ = peer.Close()
+			_ = upstream.Close()
+			runtimeTestWait(t, externalClosed, "old flow completion")
+		})
+	}
+}
+
+// runtimeTestRetiredSelector is a selector retired earlier, which
+// publication checks before those it retires.
+type runtimeTestRetiredSelector struct {
+	adapter.Outbound
+	checked func()
+}
+
+func (s *runtimeTestRetiredSelector) RuntimeInterruptReplaced(adapter.Outbound) bool {
+	s.checked()
+	return false
+}
+
+// A selection made while publication retires a selector waits for the list of
+// retired selectors to carry it, and interrupts the flows it keeps.
+func TestRuntimeSelectionDuringRetirementInterruptsRetiredFlows(t *testing.T) {
+	content := runtimeTestConfig(1080, "example.com")
+	content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(`"default":"a","interrupt_exist_connections":true}`), 1)
+	f := newRuntimeTestFixture(t, content, nil)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	lease, view := f.acquire(t)
+	previous, _ := view.OutboundManager().Outbound("select")
+	oldLeaf, _ := view.OutboundManager().Outbound("a")
+	other, _ := view.OutboundManager().Outbound("b")
+	lease.Release()
+	remote, internalPeer := net.Pipe()
+	defer internalPeer.Close()
+	oldLeaf.(*runtimeTestSocks).dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) { return remote, nil }
+	internal, err := previous.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer internal.Close()
+	coordinator := f.box.runtime
+	selected := make(chan bool, 1)
+	var once sync.Once
+	coordinator.access.Lock()
+	coordinator.retiredSelectors = []runtimeRetiredSelector{&runtimeTestRetiredSelector{Outbound: other, checked: func() {
+		once.Do(func() {
+			active, activeView := f.acquire(t)
+			id := activeView.componentIDs["outbound:select"]
+			active.Release()
+			go func() { selected <- coordinator.SelectRuntimeOutbound(id, "select", "b") }()
+			select {
+			case <-coordinator.controlEffects.token:
+				coordinator.controlEffects.Unlock()
+				t.Error("a selection can pass the retirement of the published selectors")
+			default:
+			}
+		})
+	}}}
+	coordinator.access.Unlock()
+	content = bytes.Replace(content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
+	if err != nil || !plan.Applicable {
+		t.Fatalf("plan rejected: %+v, %v", plan, err)
+	}
+	operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+	if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+		t.Fatalf("candidate not published: %+v, %v", operation, err)
+	}
+	if !<-selected {
+		t.Fatal("selection rejected")
+	}
+	deadline, _ := runtimeTestContext(t).Deadline()
+	_ = internalPeer.SetDeadline(deadline)
+	if _, err = internalPeer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("retired flow survived the selection made during retirement: %v", err)
+	}
+}
+
+func TestRuntimeSwitchDoesNotInterruptRetiredFlowsRetroactively(t *testing.T) {
+	content := runtimeTestConfig(1080, "example.com")
+	content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(`"default":"a","interrupt_exist_connections":false}`), 1)
+	f := newRuntimeTestFixture(t, content, nil)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	lease, view := f.acquire(t)
+	oldLeaf, _ := view.OutboundManager().Outbound("a")
+	lease.Release()
+	peer, upstream, externalClosed := f.routeTCPPipe(t, t.Context(), oldLeaf.(*runtimeTestSocks))
+	deadline, _ := runtimeTestContext(t).Deadline()
+	_ = peer.SetDeadline(deadline)
+	_ = upstream.SetDeadline(deadline)
+	forwards := func(stage string) {
+		t.Helper()
+		sent := make(chan error, 1)
+		go func() { _, err := peer.Write([]byte("x")); sent <- err }()
+		var payload [1]byte
+		if _, err := io.ReadFull(upstream, payload[:]); err != nil || payload[0] != 'x' {
+			t.Fatalf("retired external flow was interrupted %s: %q, %v", stage, payload, err)
+		}
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish := func(next []byte) adapter.RuntimeResourceID {
+		t.Helper()
+		plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), next)
+		if err != nil || !plan.Applicable {
+			t.Fatalf("plan rejected: %+v, %v", plan, err)
+		}
+		operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+		if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+			t.Fatalf("candidate not published: %+v, %v", operation, err)
+		}
+		active, activeView := f.acquire(t)
+		defer active.Release()
+		return activeView.componentIDs["outbound:select"]
+	}
+	content = bytes.Replace(content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	if !f.box.runtime.SelectRuntimeOutbound(publish(content), "select", "b") {
+		t.Fatal("selection rejected")
+	}
+	forwards("by a switch with the switch off")
+	content = bytes.Replace(content, []byte(`"interrupt_exist_connections":false`), []byte(`"interrupt_exist_connections":true`), 1)
+	id := publish(content)
+	forwards("by enabling the switch after the switch")
+	if !f.box.runtime.SelectRuntimeOutbound(id, "select", "a") {
+		t.Fatal("selection rejected")
+	}
+	runtimeTestWait(t, externalClosed, "retired external flow interruption by a later switch")
+}
+
+func TestRuntimePortFlowKeepsOnlyBoundResourceClosure(t *testing.T) {
+	content := bytes.Replace(runtimeTestConfig(1080, "example.com"), []byte(`"outbounds":[`), []byte(`"outbounds":[{"type":"direct","tag":"d"},`), 1)
+	content = bytes.Replace(content, []byte(`"final":"select"`), []byte(`"final":"d"`), 1)
+	f := newRuntimeTestFixture(t, content, nil)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	lease, view := f.acquire(t)
+	unrelated := runtimeTestResource(t, f, view.componentIDs["outbound:a"])
+	direct := runtimeTestResource(t, f, view.componentIDs["outbound:d"])
+	lease.Release()
+	handler := runtimeTestPortHandler{judge: func(network uint8, source, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+		return adapter.JudgeFlow(f.box.Router(), adapter.InboundContext{}, network, source, destination, firstPacket)
+	}}
+	dispatcher := tun.NewForwardDispatcher(handler, nil, logger.NOP(), tun.UDPNatOptions{}, 0)
+	defer dispatcher.Close()
+	packet := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize)
+	ip := header.IPv4(packet)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr: netip.MustParseAddr("192.0.2.10"), DstAddr: netip.MustParseAddr("198.51.100.2"),
+	})
+	icmp := header.ICMPv4(ip.Payload())
+	icmp.SetType(header.ICMPv4Echo)
+	icmp.SetIdent(7)
+	// Dispatch stages the actual port flow without sending the raw packet.
+	if !dispatcher.NewStage(nil).Dispatch(packet) {
+		t.Fatal("dispatcher did not establish the direct ICMP port flow")
+	}
+	content = bytes.Replace(content, []byte(`{"type":"direct","tag":"d"}`), []byte(`{"type":"direct","tag":"d","connect_timeout":"5s"}`), 1)
+	content = bytes.Replace(content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	_, request := f.plan(t, content)
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), request))
+	runtimeTestWait(t, unrelated.owner.Closed(), "unrelated outbound retirement while port is live")
+	select {
+	case <-direct.owner.Closed():
+		t.Fatal("dispatcher lost the retired port while it was in use")
+	default:
+	}
+	dispatcher.Close()
+	if err := dispatcher.WaitDetached(runtimeTestContext(t)); err != nil {
+		t.Fatal(err)
+	}
+	runtimeTestWait(t, direct.owner.Closed(), "direct port retirement")
+}

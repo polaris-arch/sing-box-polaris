@@ -14,12 +14,24 @@ import (
 )
 
 func NewServer(startedService *StartedService, secret string) *grpc.Server {
-	server := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(newUnaryAuthInterceptor(secret), UnaryLocaleInterceptor),
-		grpc.ChainStreamInterceptor(newStreamAuthInterceptor(secret), StreamLocaleInterceptor),
-	)
+	return NewServerWithRuntimeIngress(startedService, secret, nil)
+}
+
+// The ingress extension is only installed by an owned local API listener.
+// Plain daemon and libbox callers retain their original actor/authentication.
+func NewServerWithRuntimeIngress(startedService *StartedService, secret string, owner RuntimeIngress, options ...grpc.ServerOption) *grpc.Server {
+	unary := []grpc.UnaryServerInterceptor{newUnaryAuthInterceptor(secret), UnaryLocaleInterceptor}
+	streams := []grpc.StreamServerInterceptor{newStreamAuthInterceptor(secret), StreamLocaleInterceptor}
+	if owner != nil {
+		unary = append(unary, ingressUnary(owner))
+		streams = append(streams, ingressStreams(owner))
+	}
+	options = append(options, grpc.ChainUnaryInterceptor(unary...), grpc.ChainStreamInterceptor(streams...))
+	server := grpc.NewServer(options...)
 	healthServer := health.NewServer()
 	RegisterStartedServiceServer(server, startedService)
+	RegisterRuntimeConfigServiceServer(server, startedService)
+	healthServer.SetServingStatus(RuntimeConfigService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
 	healthServer.SetServingStatus(StartedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
 	grpc_health_v1.RegisterHealthServer(server, healthServer)
 	reflection.Register(server)
@@ -32,7 +44,13 @@ func newUnaryAuthInterceptor(secret string) grpc.UnaryServerInterceptor {
 		if err != nil {
 			return nil, err
 		}
-		return handler(ctx, request)
+		scope := "daemon:shared-credential"
+		if secret == "" {
+			scope = "daemon:trusted-local"
+		} else {
+			ctx = ContextWithPoolProbeAuthorization(ctx)
+		}
+		return handler(ContextWithRuntimeActor(ctx, scope), request)
 	}
 }
 

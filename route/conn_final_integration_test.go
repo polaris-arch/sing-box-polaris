@@ -3,8 +3,10 @@ package route
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,10 +14,16 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	out "github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
+	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
+	vm "github.com/sagernet/sing-vmess"
+	vl "github.com/sagernet/sing-vmess/vless"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
 )
 
@@ -41,6 +49,10 @@ type finalReadObserved struct {
 func (c *finalReadObserved) Read(b []byte) (int, error) {
 	c.once.Do(func() { close(c.entered) })
 	return c.Conn.Read(b)
+}
+
+func routedSetupMetadata(destination string) adapter.InboundContext {
+	return adapter.InboundContext{Destination: M.ParseSocksaddr(destination), OutboundChain: []adapter.Outbound{&referenceTestOutbound{tag: "routed"}}}
 }
 
 // This tests a shared route/lease contract with actual bidirectional Copy loops,
@@ -69,9 +81,10 @@ func TestFinalLogicalFlowActualTCPAndOwner(t *testing.T) {
 	inboundObserved := &finalReadObserved{Conn: incoming, entered: make(chan struct{})}
 	outboundObserved := &finalReadObserved{Conn: raw, entered: make(chan struct{})}
 	manager := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
+	manager.trafficStats = trafficcontrol.NewManager()
 	flowDone := make(chan struct{})
 	var doneOnce sync.Once
-	manager.NewConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalVirtualDialer{owner, outboundObserved}, inboundObserved, adapter.InboundContext{Destination: M.ParseSocksaddr("virtual.invalid:443")}, func(error) { doneOnce.Do(func() { close(flowDone) }) })
+	manager.NewConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalVirtualDialer{owner, outboundObserved}, inboundObserved, routedSetupMetadata("virtual.invalid:443"), func(error) { doneOnce.Do(func() { close(flowDone) }) })
 	for _, ready := range []<-chan struct{}{inboundObserved.entered, outboundObserved.entered} {
 		select {
 		case <-ready:
@@ -153,6 +166,9 @@ func TestFinalLogicalFlowActualTCPAndOwner(t *testing.T) {
 	default:
 		t.Fatal("terminal callback missing")
 	}
+	if succeeded, failed := manager.trafficStats.ConnectionSetupTotals(); succeeded != 1 || failed != 0 {
+		t.Fatalf("TCP setup totals = (%d, %d), want (1, 0)", succeeded, failed)
+	}
 	t.Log("actual bidirectional payload passed; host cancel+owner seal+CloseAll left virtual flow alive; new final-only logical stop joined tasks and released owner")
 }
 
@@ -195,7 +211,8 @@ func TestFinalLogicalFlowActualPacketCopyAndOwner(t *testing.T) {
 	local := bufio.NewPacketConn(bufio.NewUnbindPacketConn(a))
 	remote := bufio.NewUnbindPacketConn(b)
 	manager := NewConnectionManager(context.Background(), log.NewNOPFactory().Logger())
-	manager.NewPacketConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalPacketDialer{owner, remote}, local, adapter.InboundContext{Destination: M.ParseSocksaddr("virtual.invalid:12345")}, nil)
+	manager.trafficStats = trafficcontrol.NewManager()
+	manager.NewPacketConnection(adapter.ContextWithRuntimeResourceLease(host, parent), finalPacketDialer{owner, remote}, local, routedSetupMetadata("virtual.invalid:12345"), nil)
 	managerAwait(t, a.entered)
 	managerAwait(t, b.entered)
 	if manager.Count() != 0 || manager.diagnosticTasks.Load() != 2 {
@@ -222,6 +239,266 @@ func TestFinalLogicalFlowActualPacketCopyAndOwner(t *testing.T) {
 	}
 	if manager.diagnosticTasks.Load() != 0 {
 		t.Fatal("packet tails remain")
+	}
+	if succeeded, failed := manager.trafficStats.ConnectionSetupTotals(); succeeded != 1 || failed != 0 {
+		t.Fatalf("UDP setup totals = (%d, %d), want (1, 0)", succeeded, failed)
+	}
+}
+
+type failedSetupDialer struct{ err error }
+
+func (d failedSetupDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, d.err
+}
+
+func (d failedSetupDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, d.err
+}
+
+func TestConnectionSetupCountsOnlyRoutedOutcomes(t *testing.T) {
+	manager := finalManager()
+	manager.trafficStats = trafficcontrol.NewManager()
+	dialError := errors.New("dial failed")
+	for _, test := range []struct {
+		name      string
+		udp       bool
+		connected bool
+		probe     bool
+		dialErr   error
+		want      int64
+	}{
+		{name: "TCP", dialErr: dialError, want: 1},
+		{name: "UDP connect", udp: true, connected: true, dialErr: context.DeadlineExceeded, want: 2},
+		{name: "UDP listen", udp: true, dialErr: dialError, want: 3},
+		{name: "probe", probe: true, dialErr: dialError, want: 3},
+		{name: "cancellation", dialErr: context.Canceled, want: 3},
+		{name: "closed", dialErr: net.ErrClosed, want: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			metadata := routedSetupMetadata("virtual.invalid:443")
+			metadata.UDPConnect = test.connected
+			ctx := t.Context()
+			if test.probe {
+				ctx = urltest.ContextWithScopedProbe(ctx)
+			}
+			incoming, caller := net.Pipe()
+			defer caller.Close()
+			defer incoming.Close()
+			dialer := failedSetupDialer{test.dialErr}
+			if test.udp {
+				manager.NewPacketConnection(ctx, dialer, bufio.NewPacketConn(bufio.NewUnbindPacketConn(incoming)), metadata, nil)
+			} else {
+				manager.NewConnection(ctx, dialer, incoming, metadata, nil)
+			}
+			if succeeded, failed := manager.trafficStats.ConnectionSetupTotals(); succeeded != 0 || failed != test.want {
+				t.Fatalf("setup totals = (%d, %d), want (0, %d)", succeeded, failed, test.want)
+			}
+		})
+	}
+}
+
+type setupPacketReader struct{ remaining int }
+
+func (r *setupPacketReader) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	if r.remaining == 0 {
+		return M.Socksaddr{}, io.EOF
+	}
+	r.remaining--
+	buffer.Extend(1)[0] = 42
+	return M.ParseSocksaddr("127.0.0.1:53"), nil
+}
+
+type setupPacketSink struct {
+	writes int
+	failAt int
+	err    error
+}
+
+func (w *setupPacketSink) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	buffer.Release()
+	w.writes++
+	if w.writes == w.failAt {
+		return w.err
+	}
+	return nil
+}
+
+func TestLazyPacketSetupUsesOnlyTheFirstActualWrite(t *testing.T) {
+	firstWriteError := errors.New("lazy write failed")
+	for _, test := range []struct {
+		name      string
+		packets   int
+		failAt    int
+		wantCount int
+		wantError error
+	}{
+		{name: "no datagram"},
+		{name: "first write fails", packets: 2, failAt: 1, wantCount: 1, wantError: firstWriteError},
+		{name: "later write fails", packets: 2, failAt: 2, wantCount: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sink := &setupPacketSink{failAt: test.failAt, err: firstWriteError}
+			var outcomes []error
+			writer := &packetSetupWriter{PacketWriter: sink, firstWriteSetup: firstWriteSetup{report: func(err error) { outcomes = append(outcomes, err) }}}
+			_, _ = bufio.CopyPacket(writer, &setupPacketReader{remaining: test.packets})
+			if len(outcomes) != test.wantCount || len(outcomes) != 0 && outcomes[0] != test.wantError {
+				t.Fatalf("setup outcomes = %v, want count %d and error %v", outcomes, test.wantCount, test.wantError)
+			}
+			if test.failAt == 2 && (sink.writes != 2 || N.UnwrapPacketWriter(writer) != sink) {
+				t.Fatal("successful first write did not release the wrapper for subsequent packets")
+			}
+		})
+	}
+}
+
+type setupStreamSink struct{ err error }
+
+func (w setupStreamSink) Write(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, io.EOF
+	}
+	if w.err != nil {
+		return 0, w.err
+	}
+	return len(data), nil
+}
+
+func TestLazyStreamSetupIgnoresEmptyWrites(t *testing.T) {
+	writeError := errors.New("lazy stream write failed")
+	for _, test := range []struct {
+		name, payload string
+		writeError    error
+	}{
+		{name: "no payload"},
+		{name: "first payload succeeds", payload: "data"},
+		{name: "first payload fails", payload: "data", writeError: writeError},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var outcomes []error
+			writer := &streamSetupWriter{
+				ExtendedWriter:  bufio.NewExtendedWriter(setupStreamSink{err: test.writeError}),
+				firstWriteSetup: firstWriteSetup{report: func(err error) { outcomes = append(outcomes, err) }},
+			}
+			if _, err := writer.Write(nil); err != io.EOF || len(outcomes) != 0 {
+				t.Fatalf("empty write = %v, %v", err, outcomes)
+			}
+			_, _ = bufio.Copy(writer, io.LimitReader(strings.NewReader(test.payload), int64(len(test.payload))))
+			if test.payload == "" {
+				if len(outcomes) != 0 {
+					t.Fatalf("no payload recorded an outcome: %v", outcomes)
+				}
+			} else if len(outcomes) != 1 || outcomes[0] != test.writeError || !writer.WriterReplaceable() {
+				t.Fatalf("first payload outcomes = %v, want one %v and a released writer", outcomes, test.writeError)
+			}
+		})
+	}
+}
+
+type setupProtocolCarrier struct {
+	net.Conn
+	err           error
+	failFirstOnly bool
+	writes        int
+}
+
+func (c *setupProtocolCarrier) Write(payload []byte) (int, error) {
+	c.writes++
+	if c.err != nil && (!c.failFirstOnly || c.writes == 1) {
+		return 0, c.err
+	}
+	return len(payload), nil
+}
+
+func TestRuntimeProtocolSetupObservesFirstWriteWithoutExposingCarrier(t *testing.T) {
+	const userID = "00000000-0000-0000-0000-000000000001"
+	vmessClient, err := vm.NewClient(userID, "zero", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlessClient, err := vl.NewClient(userID, "", log.NewNOPFactory().Logger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFailure := errors.New("protocol carrier write failed")
+	for _, protocol := range []string{"VLESS UDP", "VMess UDP", "VMess XUDP", "VLESS TCP"} {
+		for _, test := range []struct {
+			name            string
+			writeErr        error
+			cancel          bool
+			wantOK, wantErr int64
+		}{
+			{name: "success", wantOK: 1},
+			{name: "failure", writeErr: writeFailure, wantErr: 1},
+			{name: "cancel-before-payload", cancel: true},
+		} {
+			t.Run(protocol+"/"+test.name, func(t *testing.T) {
+				wire, peer := net.Pipe()
+				defer peer.Close()
+				carrier := &setupProtocolCarrier{Conn: wire, err: test.writeErr, failFirstOnly: protocol == "VLESS UDP" && test.writeErr != nil}
+				parent, fence := out.WrapRuntimeOwnedConn(carrier)
+				defer fence.RuntimeCloseAndWait()
+				metadata := routedSetupMetadata("127.0.0.1:53")
+				var connection any
+				switch protocol {
+				case "VLESS UDP":
+					packet, dialErr := vlessClient.DialEarlyPacketConn(parent, metadata.Destination)
+					if dialErr != nil {
+						t.Fatal(dialErr)
+					}
+					connection = out.PreserveRuntimePacketConnClose(packet, parent)
+				case "VMess UDP":
+					connection = out.PreserveRuntimePacketConnClose(vmessClient.DialEarlyPacketConn(parent, metadata.Destination), parent)
+				case "VMess XUDP":
+					connection = out.PreserveRuntimePacketConnClose(vmessClient.DialEarlyXUDPPacketConn(parent, metadata.Destination), parent)
+				case "VLESS TCP":
+					stream, dialErr := vlessClient.DialEarlyConn(parent, metadata.Destination)
+					if dialErr != nil {
+						t.Fatal(dialErr)
+					}
+					connection = out.PreserveRuntimeConnClose(stream, parent)
+				}
+				wait, known := out.RuntimeConnectionCloseWaiter(connection.(io.Closer))
+				if !known || N.NeedHandshakeForWriteAny(connection) {
+					t.Fatal("accounting must keep the original opaque carrier and handshake behavior")
+				}
+				defer wait()
+				manager := finalManager()
+				manager.trafficStats = trafficcontrol.NewManager()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				report := manager.recordOrDeferConnectionSetup(ctx, &metadata, connection)
+				if report == nil {
+					t.Fatal("the protocol had not sent its request yet")
+				}
+				if success, failed := manager.trafficStats.ConnectionSetupTotals(); success != 0 || failed != 0 {
+					t.Fatalf("outcome recorded before first write: (%d, %d)", success, failed)
+				}
+				packetCount, payload := 1, "payload"
+				if test.cancel {
+					cancel()
+					packetCount, payload = 0, ""
+				}
+				var copyErr error
+				switch conn := connection.(type) {
+				case net.PacketConn:
+					writer := &packetSetupWriter{PacketWriter: bufio.NewPacketConn(conn), firstWriteSetup: firstWriteSetup{report: report}}
+					_, copyErr = bufio.CopyPacket(writer, &setupPacketReader{remaining: packetCount})
+				case net.Conn:
+					writer := &streamSetupWriter{ExtendedWriter: bufio.NewExtendedWriter(conn), firstWriteSetup: firstWriteSetup{report: report}}
+					_, copyErr = bufio.Copy(writer, strings.NewReader(payload))
+				}
+				if carrier.failFirstOnly {
+					pending := out.ConnectionWriteSetupPending(connection)
+					if !errors.Is(copyErr, test.writeErr) || carrier.writes != 1 || !pending {
+						t.Errorf("failed VLESS header: copy error = %v, carrier writes = %d, header pending = %v", copyErr, carrier.writes, pending)
+					}
+				}
+				success, failed := manager.trafficStats.ConnectionSetupTotals()
+				if success != test.wantOK || failed != test.wantErr {
+					t.Fatalf("first write outcomes = (%d, %d), want (%d, %d)", success, failed, test.wantOK, test.wantErr)
+				}
+			})
+		}
 	}
 }
 

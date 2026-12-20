@@ -12,8 +12,32 @@ import (
 
 const (
 	DefaultAppleNetworkExtensionMemoryLimit = 50 * 1024 * 1024
-	DefaultAppleNetworkExtensionGCPercent   = 50
+	DefaultAppleNetworkExtensionGCPercent   = 25
+	AppleNetworkExtensionGoMemoryLimit      = 32 * 1024 * 1024
 )
+
+// HostOptions is the process owner's default OOM configuration. Profile JSON
+// can declare its own OOM service but cannot set these host options.
+type HostOptions struct {
+	Enabled             bool
+	KillerDisabled      bool
+	MemoryLimitOverride uint64
+}
+
+type hostOptionsKey struct{}
+
+func ContextWithHostOptions(ctx context.Context, options HostOptions) context.Context {
+	return context.WithValue(ctx, hostOptionsKey{}, options)
+}
+
+func HostOptionsFromContext(ctx context.Context) (HostOptions, bool) {
+	options, ok := ctx.Value(hostOptionsKey{}).(HostOptions)
+	return options, ok
+}
+
+func (o HostOptions) ServiceOptions() *option.OOMKillerServiceOptions {
+	return &option.OOMKillerServiceOptions{KillerDisabled: o.KillerDisabled, MemoryLimitOverride: o.MemoryLimitOverride}
+}
 
 type policyMode uint8
 
@@ -41,9 +65,13 @@ func (m policyMode) String() string {
 	}
 }
 
-func resolvePolicyMode(ctx context.Context, options option.OOMKillerServiceOptions) (uint64, policyMode) {
+func InAppleNetworkExtension(ctx context.Context) bool {
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
-	if C.IsIos && platformInterface != nil && platformInterface.UnderNetworkExtension() {
+	return C.IsIos && platformInterface != nil && platformInterface.UnderNetworkExtension()
+}
+
+func resolvePolicyMode(ctx context.Context, options option.OOMKillerServiceOptions) (uint64, policyMode) {
+	if InAppleNetworkExtension(ctx) {
 		return DefaultAppleNetworkExtensionMemoryLimit, policyModeNetworkExtension
 	}
 	if options.MemoryLimitOverride > 0 {

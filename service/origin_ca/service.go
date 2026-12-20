@@ -57,6 +57,7 @@ func RegisterCertificateProvider(registry *certificate.Registry) {
 var _ adapter.CertificateProviderService = (*Service)(nil)
 
 type Service struct {
+	runtime *runtimeOriginCA
 	certificate.Adapter
 	logger            log.ContextLogger
 	ctx               context.Context
@@ -112,9 +113,17 @@ func NewCertificateProvider(ctx context.Context, logger log.ContextLogger, tag s
 	)
 	if options.DataDirectory != "" {
 		dataDirectory = filemanager.BasePath(ctx, os.ExpandEnv(options.DataDirectory))
+		dataDirectory = adapter.ConfigurationDirectoryPath(ctx, dataDirectory)
 		storage = &certmagic.FileStorage{Path: dataDirectory}
 	} else {
 		storage = certmagic.Default.Storage
+		if fileStorage, ok := storage.(*certmagic.FileStorage); ok {
+			if path := adapter.ConfigurationDirectoryPath(ctx, fileStorage.Path); path != fileStorage.Path {
+				local := *fileStorage
+				local.Path = path
+				storage = &local
+			}
+		}
 	}
 	timeFunc := ntp.TimeFuncFromContext(ctx)
 	if timeFunc == nil {
@@ -127,7 +136,7 @@ func NewCertificateProvider(ctx context.Context, logger log.ContextLogger, tag s
 		certmagic.StorageKeys.Safe(storageIssuerKey),
 		certmagic.StorageKeys.Safe(storageNamesKey),
 	}, "/")
-	return &Service{
+	result := &Service{
 		Adapter:           certificate.NewAdapter(C.TypeCloudflareOriginCA, tag),
 		logger:            logger,
 		ctx:               ctx,
@@ -143,7 +152,13 @@ func NewCertificateProvider(ctx context.Context, logger log.ContextLogger, tag s
 		domain:            domain,
 		requestType:       requestType,
 		requestedValidity: requestedValidity,
-	}, nil
+	}
+	if adapter.IsRuntimePreparation(ctx) {
+		if err := result.initializeRuntime(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 func originCAHTTPClient(ctx context.Context, logger log.ContextLogger, options option.CloudflareOriginCACertificateProviderOptions) (*http.Client, error) {
@@ -157,6 +172,9 @@ func originCAHTTPClient(ctx context.Context, logger log.ContextLogger, options o
 }
 
 func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if s.runtime != nil {
+		return s.PrepareRuntime(stage, scope)
+	}
 	if stage == adapter.StartStateInitialize {
 		if s.dataDirectory == "" {
 			return nil
@@ -170,8 +188,26 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return nil
 	}
 	ctx := scope.Context()
+	if err := s.initializeCertificate(ctx); err != nil {
+		return err
+	}
+
+	done := make(chan struct{})
+	go s.refreshLoop(ctx, done)
+	scope.Add(func() error {
+		<-done
+		return nil
+	})
+	return nil
+}
+
+func (s *Service) initializeCertificate(ctx context.Context) error {
 	cachedCertificate, cachedLeaf, err := s.loadCachedCertificate(ctx)
 	if err != nil {
+		if originStorageIsUnsafe(err) {
+			s.recordRuntimeCleanup(err)
+			return err
+		}
 		s.logger.Warn(E.Cause(err, "load cached Cloudflare Origin CA certificate"))
 	} else if cachedCertificate != nil {
 		s.setCurrentCertificate(cachedCertificate, cachedLeaf)
@@ -184,19 +220,21 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	} else if s.shouldRenew(cachedLeaf, s.timeFunc()) {
 		err = s.issueAndStoreCertificate(ctx)
 		if err != nil {
+			if originStorageIsUnsafe(err) {
+				s.recordRuntimeCleanup(err)
+				return err
+			}
 			s.logger.Warn(E.Cause(err, "renew cached Cloudflare Origin CA certificate"))
 		}
 	}
-	done := make(chan struct{})
-	go s.refreshLoop(ctx, done)
-	scope.Add(func() error {
-		<-done
-		return nil
-	})
 	return nil
 }
 
-func (s *Service) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+func (s *Service) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return s.GetCertificateWithContext(certificate.HelloContext(hello), hello)
+}
+
+func (s *Service) certificateValue() (*tls.Certificate, error) {
 	s.access.RLock()
 	certificate := s.currentCertificate
 	s.access.RUnlock()
@@ -271,19 +309,25 @@ func (s *Service) effectiveRenewBefore(leaf *x509.Certificate) time.Duration {
 	return min(lifetime/3, defaultRenewBefore)
 }
 
-func (s *Service) issueAndStoreCertificate(ctx context.Context) error {
+func (s *Service) issueAndStoreCertificate(ctx context.Context) (resultErr error) {
 	err := s.storage.Lock(ctx, s.storageLockKey)
 	if err != nil {
+		s.recordRuntimeCleanup(err)
 		return E.Cause(err, "lock Cloudflare Origin CA certificate storage")
 	}
 	defer func() {
-		err = s.storage.Unlock(context.WithoutCancel(ctx), s.storageLockKey)
-		if err != nil {
-			s.logger.Warn(E.Cause(err, "unlock Cloudflare Origin CA certificate storage"))
+		if unlockErr := s.storage.Unlock(context.WithoutCancel(ctx), s.storageLockKey); unlockErr != nil {
+			cleanupErr := &originCACompensationError{cause: E.Cause(unlockErr, "unlock Cloudflare Origin CA certificate storage")}
+			s.recordRuntimeCleanup(cleanupErr)
+			resultErr = errors.Join(resultErr, cleanupErr)
 		}
 	}()
 	cachedCertificate, cachedLeaf, err := s.loadCachedCertificate(ctx)
 	if err != nil {
+		if originStorageIsUnsafe(err) {
+			s.recordRuntimeCleanup(err)
+			return err
+		}
 		s.logger.Warn(E.Cause(err, "load cached Cloudflare Origin CA certificate"))
 	} else if cachedCertificate != nil && !s.shouldRenew(cachedLeaf, s.timeFunc()) {
 		s.setCurrentCertificate(cachedCertificate, cachedLeaf)
@@ -307,6 +351,7 @@ func (s *Service) issueAndStoreCertificate(ctx context.Context) error {
 		IssuerData:     issuerData,
 	})
 	if err != nil {
+		s.recordRuntimeCleanup(err)
 		return E.Cause(err, "store Cloudflare Origin CA certificate")
 	}
 	s.setCurrentCertificate(tlsCertificate, leaf)
@@ -377,7 +422,11 @@ func (s *Service) requestCertificate(ctx context.Context) ([]byte, []byte, *tls.
 	if err != nil {
 		return nil, nil, nil, nil, E.Cause(err, "request certificate from Cloudflare")
 	}
-	defer response.Body.Close()
+	defer func() {
+		if closeErr := response.Body.Close(); closeErr != nil && s.runtime != nil {
+			s.recordRuntimeCleanup(&originCACompensationError{cause: E.Cause(closeErr, "close Cloudflare Origin CA response")})
+		}
+	}()
 	responseBody, err := io.ReadAll(response.Body)
 	if err != nil {
 		return nil, nil, nil, nil, E.Cause(err, "read Cloudflare response")
@@ -410,6 +459,9 @@ func (s *Service) requestCertificate(ctx context.Context) ([]byte, []byte, *tls.
 func (s *Service) loadCachedCertificate(ctx context.Context) (*tls.Certificate, *x509.Certificate, error) {
 	certificateResource, err := loadCertificateResource(ctx, s.storage, s.storageIssuerKey, s.storageNamesKey)
 	if err != nil {
+		if originStorageIsUnsafe(err) {
+			return nil, nil, err
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, nil
 		}
@@ -530,15 +582,49 @@ func storeCertificateResource(ctx context.Context, storage certmagic.Storage, is
 			value: metaBytes,
 		},
 	}
+	// Capture exact preimages while the caller holds the certificate storage
+	// lock. A failed write can itself be partial, so restore that key as well as
+	// completed predecessors. Never erase a previously valid private key/cert.
+	type preimage struct {
+		value  []byte
+		exists bool
+	}
+	before := make([]preimage, len(keyValueList))
 	for i, item := range keyValueList {
-		err = storage.Store(ctx, item.key, item.value)
-		if err != nil {
-			for j := i - 1; j >= 0; j-- {
-				storage.Delete(ctx, keyValueList[j].key)
+		value, loadErr := storage.Load(ctx, item.key)
+		if originStorageIsUnsafe(loadErr) {
+			return loadErr
+		}
+		if loadErr != nil && !errors.Is(loadErr, fs.ErrNotExist) {
+			return loadErr
+		}
+		before[i] = preimage{value: value, exists: loadErr == nil}
+	}
+	for i, item := range keyValueList {
+		if err = storage.Store(ctx, item.key, item.value); err != nil {
+			restoreContext := context.WithoutCancel(ctx)
+			var restoreErrors []error
+			for j := i; j >= 0; j-- {
+				var restoreErr error
+				if before[j].exists {
+					restoreErr = storage.Store(restoreContext, keyValueList[j].key, before[j].value)
+				} else {
+					restoreErr = storage.Delete(restoreContext, keyValueList[j].key)
+					if errors.Is(restoreErr, fs.ErrNotExist) {
+						restoreErr = nil
+					}
+				}
+				if restoreErr != nil {
+					restoreErrors = append(restoreErrors, restoreErr)
+				}
+			}
+			if len(restoreErrors) != 0 {
+				return errors.Join(err, &originCACompensationError{cause: errors.Join(restoreErrors...)})
 			}
 			return err
 		}
 	}
+
 	return nil
 }
 
@@ -614,4 +700,27 @@ type originCAResponseResult struct {
 type originCAIssuerData struct {
 	RequestType       option.CloudflareOriginCARequestType     `json:"request_type,omitempty"`
 	RequestedValidity option.CloudflareOriginCARequestValidity `json:"requested_validity,omitempty"`
+}
+
+// This opaque marker survives Scope's benign canceled/closed error filtering.
+type originCACompensationError struct{ cause error }
+
+func (e *originCACompensationError) Error() string {
+	return "Origin CA storage restoration incomplete: " + e.cause.Error()
+}
+func (*originCACompensationError) RuntimeCleanupIncomplete() bool { return true }
+func (s *Service) recordRuntimeCleanup(err error) {
+	if s.runtime == nil || err == nil {
+		return
+	}
+	var incomplete interface {
+		error
+		RuntimeCleanupIncomplete() bool
+	}
+	if !errors.As(err, &incomplete) || !incomplete.RuntimeCleanupIncomplete() {
+		return
+	}
+	s.runtime.mu.Lock()
+	s.runtime.closeErr = errors.Join(s.runtime.closeErr, incomplete)
+	s.runtime.mu.Unlock()
 }

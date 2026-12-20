@@ -2,13 +2,10 @@ package api
 
 import (
 	"context"
-	"net"
-	"net/http"
 	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
 	boxService "github.com/sagernet/sing-box/adapter/service"
-	"github.com/sagernet/sing-box/common/badhttp"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -18,7 +15,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
-	aTLS "github.com/sagernet/sing/common/tls"
+	"github.com/sagernet/sing/service"
 )
 
 func RegisterService(registry *boxService.Registry) {
@@ -32,18 +29,24 @@ type Service struct {
 	listener  *listener.Listener
 	tlsConfig tls.ServerConfig
 	dashboard *dashboard
+	runtime   *runtimeAPI
+	legacy    *apiEndpoint
 }
 
 func NewService(ctx context.Context, logger log.ContextLogger, tag string, options option.APIServiceOptions) (adapter.Service, error) {
+	if service.FromContext[adapter.RuntimeAPIProvider](ctx) != nil {
+		options = adapter.NormalizeRuntimeAPIOptions(options)
+	}
 	s := &Service{
 		Adapter: boxService.NewAdapter(C.TypeAPI, tag),
 		logger:  logger,
 		options: options,
 		listener: listener.New(listener.Options{
-			Context: ctx,
-			Logger:  logger,
-			Network: []string{N.NetworkTCP},
-			Listen:  options.ListenOptions,
+			Exclusive: service.FromContext[adapter.RuntimeAPIProvider](ctx) != nil,
+			Context:   ctx,
+			Logger:    logger,
+			Network:   []string{N.NetworkTCP},
+			Listen:    options.ListenOptions,
 		}),
 	}
 	if options.TLS != nil {
@@ -54,7 +57,14 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 		s.tlsConfig = tlsConfig
 	}
 	if options.Dashboard != nil && options.Dashboard.Enabled {
-		s.dashboard = newDashboard(ctx, logger, *options.Dashboard)
+		s.dashboard = newDashboard(ctx, logger, tag, *options.Dashboard)
+	}
+	if provider := service.FromContext[adapter.RuntimeAPIProvider](ctx); provider != nil {
+		runtime, err := newRuntimeAPI(ctx, s, provider)
+		if err != nil {
+			return nil, err
+		}
+		s.runtime = runtime
 	}
 	return s, nil
 }
@@ -62,6 +72,9 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStarted {
 		return nil
+	}
+	if s.runtime != nil {
+		return s.runtime.start(scope)
 	}
 	ctx := scope.Context()
 	startedService := daemon.NewAttachedService(ctx)
@@ -75,46 +88,43 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return nil
 	})
 	if s.dashboard != nil {
+		scope.Add(s.dashboard.close)
 		err := s.dashboard.start(ctx)
 		if err != nil {
 			return E.Cause(err, "start dashboard")
 		}
-		scope.Add(s.dashboard.close)
 	}
-	httpServer := &http.Server{
-		Handler: newHTTPHandler(s.logger, grpcServer, s.options, s.dashboard),
-		BaseContext: func(net.Listener) context.Context {
-			return ctx
-		},
-	}
-	badhttp.ConfigureHTTP2(httpServer, true)
 	if s.tlsConfig != nil {
-		err := s.tlsConfig.Start()
-		if err != nil {
-			return E.Cause(err, "create TLS config")
-		}
 		scope.Add(s.tlsConfig.Close)
-		if !slices.Contains(s.tlsConfig.NextProtos(), "h2") {
-			s.tlsConfig.SetNextProtos(append([]string{"h2"}, s.tlsConfig.NextProtos()...))
-		}
-		if !slices.Contains(s.tlsConfig.NextProtos(), "http/1.1") {
-			s.tlsConfig.SetNextProtos(append(s.tlsConfig.NextProtos(), "http/1.1"))
+		if err := s.startTLS(); err != nil {
+			return err
 		}
 	}
 	tcpListener, err := s.listener.ListenTCP()
 	if err != nil {
 		return err
 	}
-	scope.Add(s.listener.Close)
 	if s.tlsConfig != nil {
-		tcpListener = aTLS.NewListener(tcpListener, s.tlsConfig)
+		tcpListener = apiTLSListener{Listener: tcpListener, config: s.tlsConfig}
 	}
-	scope.Add(httpServer.Close)
-	go func() {
-		serveErr := httpServer.Serve(tcpListener)
-		if serveErr != nil && ctx.Err() == nil {
-			s.logger.Error("serve error: ", serveErr)
-		}
-	}()
+	e := &apiEndpoint{listener: tcpListener, conns: make(map[*apiOwnedConn]struct{}), serveDone: make(chan struct{})}
+	s.legacy = e
+	scope.Add(e.close)
+	e.startHandler(ctx, newHTTPHandler(s.logger, grpcServer, s.options, s.dashboard))
+	return nil
+}
+
+// Both initial ingress owners use the same TLS lifecycle. Register its close
+// before calling this: a failed Start may already own provider/watch work.
+func (s *Service) startTLS() error {
+	if err := s.tlsConfig.Start(); err != nil {
+		return E.Cause(err, "create TLS config")
+	}
+	if !slices.Contains(s.tlsConfig.NextProtos(), "h2") {
+		s.tlsConfig.SetNextProtos(append([]string{"h2"}, s.tlsConfig.NextProtos()...))
+	}
+	if !slices.Contains(s.tlsConfig.NextProtos(), "http/1.1") {
+		s.tlsConfig.SetNextProtos(append(s.tlsConfig.NextProtos(), "http/1.1"))
+	}
 	return nil
 }

@@ -2,13 +2,16 @@ package route
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
@@ -51,6 +54,23 @@ func TestInterfaceEpochInvalidatesBeforeStartAndOfflineReturn(t *testing.T) {
 	}
 }
 
+func TestSecondAddressFamilyRefreshesEpochWithoutRequestingReset(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	defer history.Close()
+	r := &NetworkManager{urlTestHistory: history}
+	previous := history.Epoch()
+	iface := &control.Interface{Index: 1, Name: "en0"}
+	r.notifyInterfaceUpdate(iface, tun.FlagAddressFamilyAdded)
+	if history.Epoch() == previous || r.networkResetPending {
+		t.Fatal("expected a fresh probe epoch without a connection reset")
+	}
+	r.notifyInterfaceUpdate(nil, 0)
+	r.notifyInterfaceUpdate(iface, tun.FlagAddressFamilyAdded)
+	if !r.networkResetPending {
+		t.Fatal("address addition erased a pending network loss")
+	}
+}
+
 type readyEpochMonitor struct {
 	tun.DefaultInterfaceMonitor
 	mu      sync.Mutex
@@ -63,6 +83,107 @@ func (m *readyEpochMonitor) DefaultInterface() *control.Interface {
 	return m.current
 }
 func (m *readyEpochMonitor) AndroidVPNEnabled() bool { return false }
+
+func TestInterfaceChangesSegmentCellularTrafficBeforeStatusRead(t *testing.T) {
+	traffic := trafficcontrol.NewManager()
+	wifi := &control.Interface{Index: 1, Name: "wifi"}
+	cellular := &control.Interface{Index: 2, Name: "cellular"}
+	monitor := &readyEpochMonitor{current: wifi}
+	r := &NetworkManager{interfaceMonitor: monitor, trafficStats: traffic}
+	r.networkInterfaces.Store([]adapter.NetworkInterface{
+		{Interface: *wifi, Type: C.InterfaceTypeWIFI},
+		{Interface: *cellular, Type: C.InterfaceTypeCellular},
+	})
+	changeInterface := func(current *control.Interface) {
+		monitor.current = current
+		r.notifyInterfaceUpdate(current, 0)
+	}
+	outbound := &referenceTestOutbound{tag: "routed"}
+	metadata := adapter.InboundContext{OutboundChain: []adapter.Outbound{outbound}}
+	flow := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
+	flow.AttachFlow(nil)
+	flow.CountForward(2) // default interface has not been observed yet
+	flow.CountReverse(3)
+	changeInterface(wifi)
+	flow.CountForward(20)
+	flow.CountReverse(30)
+	changeInterface(cellular)
+	flow.CountForward(5)
+	r.notifyInterfaceUpdate(wifi, 0) // a late callback cannot restore the old interface
+	flow.CountReverse(7)
+	changeInterface(wifi)
+	flow.CountForward(11)
+	flow.CountReverse(13)
+	changeInterface(cellular)
+	flow.CountForward(17)
+	flow.CountReverse(19)
+	flow.CloseFlow(tun.FlowCloseFinished)
+	traffic.Clear()
+
+	assertTotals := func(wantUp, wantDown, wantCellular, wantNonCellular int64) {
+		t.Helper()
+		up, down, cell, other := traffic.TotalsByNetwork()
+		if up != wantUp || down != wantDown || cell != wantCellular || other != wantNonCellular {
+			t.Fatalf("totals = (%d, %d, %d, %d), want (%d, %d, %d, %d)", up, down, cell, other, wantUp, wantDown, wantCellular, wantNonCellular)
+		}
+	}
+	assertTotals(55, 72, 48, 74) // first status read, after multiple changes
+	changeInterface(nil)
+	changeInterface(&control.Interface{Index: 3, Name: "pending"}) // type metadata is absent
+	next := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
+	next.AttachFlow(nil)
+	next.CountForward(1)
+	next.CountReverse(1)
+	changeInterface(wifi)
+	next.CountForward(23)
+	next.CountReverse(29)
+	assertTotals(79, 102, 48, 126)
+}
+
+type testTrafficInventory struct {
+	rulesNetworkTestPlatform
+	interfaces []adapter.NetworkInterface
+}
+
+func (*testTrafficInventory) UsePlatformNetworkInterfaces() bool { return true }
+func (p *testTrafficInventory) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
+	return p.interfaces, nil
+}
+
+func TestTrafficUsesRefreshedTypeWithoutDefaultInterfaceChange(t *testing.T) {
+	traffic := trafficcontrol.NewManager()
+	iface := control.Interface{Index: 40000, Name: "traffic-test", Flags: net.FlagUp}
+	platform := new(testTrafficInventory)
+	r := &NetworkManager{
+		platformInterface: platform, interfaceMonitor: &readyEpochMonitor{current: &iface},
+		trafficStats: traffic, interfaceFinder: control.NewDefaultInterfaceFinder(), logger: log.NewNOPFactory().Logger(),
+	}
+	defer func() {
+		r.environmentUpdateAccess.Lock()
+		if r.environmentUpdateTimer != nil {
+			r.environmentUpdateTimer.Stop()
+		}
+		r.environmentUpdateAccess.Unlock()
+	}()
+	outbound := &referenceTestOutbound{tag: "routed"}
+	metadata := adapter.InboundContext{OutboundChain: []adapter.Outbound{outbound}}
+	flow := traffic.RoutedFlow(t.Context(), metadata, nil, outbound)
+	flow.AttachFlow(nil)
+	flow.CountForward(7)
+	platform.interfaces = []adapter.NetworkInterface{{Interface: iface, Type: C.InterfaceTypeCellular}}
+	if err := r.UpdateInterfaces(); err != nil {
+		t.Fatal(err)
+	}
+	flow.CountForward(11)
+	platform.interfaces = nil
+	if err := r.UpdateInterfaces(); err != nil {
+		t.Fatal(err)
+	}
+	flow.CountForward(13)
+	if up, _, cellular, nonCellular := traffic.TotalsByNetwork(); up != 31 || cellular != 11 || nonCellular != 0 || r.networkResetPending {
+		t.Fatalf("totals = (%d, %d, %d), route reset pending = %v", up, cellular, nonCellular, r.networkResetPending)
+	}
+}
 
 type heldEpochWIFI struct{ entered, release chan struct{} }
 

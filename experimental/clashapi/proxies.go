@@ -2,10 +2,12 @@ package clashapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -89,11 +91,25 @@ func proxyInfo(server *Server, detour adapter.Outbound) *badjson.JSONObject {
 
 func getProxies(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
+		outboundManager, endpointManager := server.outbound, server.endpoint
+		release := func() {}
+		if admission, ok := urltest.RuntimeAdmissionFromContext(server.ctx); ok {
+			lease, err := admission.Acquire()
+			if err != nil {
+				render.Status(r, http.StatusServiceUnavailable)
+				render.JSON(w, r, newError("Runtime graph is not ready"))
+				return
+			}
+			release = sync.OnceFunc(lease.Release)
+			defer release()
+			view := lease.View()
+			outboundManager, endpointManager = view.OutboundManager(), view.EndpointManager()
+		}
 		var proxyMap badjson.JSONObject
-		outbounds := common.Filter(server.outbound.Outbounds(), func(detour adapter.Outbound) bool {
+		outbounds := common.Filter(outboundManager.Outbounds(), func(detour adapter.Outbound) bool {
 			return detour.Tag() != ""
 		})
-		outbounds = append(outbounds, common.Map(common.Filter(server.endpoint.Endpoints(), func(detour adapter.Endpoint) bool {
+		outbounds = append(outbounds, common.Map(common.Filter(endpointManager.Endpoints(), func(detour adapter.Endpoint) bool {
 			return detour.Tag() != ""
 		}), func(it adapter.Endpoint) adapter.Outbound {
 			return it
@@ -109,7 +125,7 @@ func getProxies(server *Server) func(w http.ResponseWriter, r *http.Request) {
 			allProxies = append(allProxies, detour.Tag())
 		}
 
-		defaultTag := server.outbound.Default().Tag()
+		defaultTag := outboundManager.Default().Tag()
 
 		sort.SliceStable(allProxies, func(i, j int) bool {
 			return allProxies[i] == defaultTag
@@ -137,6 +153,8 @@ func getProxies(server *Server) func(w http.ResponseWriter, r *http.Request) {
 		var responseMap badjson.JSONObject
 		responseMap.Put("proxies", &proxyMap)
 		response, err := responseMap.MarshalJSON()
+		// The serialized response no longer needs graph owners while the client reads it.
+		release()
 		if err != nil {
 			render.Status(r, http.StatusInternalServerError)
 			render.JSON(w, r, newError(err.Error()))
@@ -172,7 +190,7 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
-	selector, ok := proxy.(*group.Selector)
+	selector, ok := proxy.(interface{ SelectOutbound(string) bool })
 	if !ok {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, newError("Must be a Selector"))
@@ -227,35 +245,76 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		}
 
 		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
-		defer cancel()
-
-		delay, err := urltest.URLTest(ctx, url, proxy)
-		defer func() {
-			realTag := group.RealTag(proxy, N.NetworkTCP)
-			if err != nil {
-				server.urlTestHistory.DeleteURLTestHistory(realTag)
-			} else {
-				server.urlTestHistory.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
-					Time:  time.Now(),
-					Delay: delay,
-				})
+		ctx, cancel := context.WithTimeout(server.ctx, time.Millisecond*time.Duration(timeout))
+		stopRequest := context.AfterFunc(r.Context(), cancel)
+		defer func() { stopRequest(); cancel() }()
+		if r.Context().Err() != nil {
+			cancel()
+		}
+		history := server.urlTestHistory
+		manager := server.outbound
+		probe, connected, admissionErr := urltest.AcquireRuntimeProbeFromContext(server.ctx, ctx, proxy.Tag())
+		if connected {
+			if admissionErr != nil {
+				render.Status(r, http.StatusServiceUnavailable)
+				render.JSON(w, r, newError("Probe target or network is not ready"))
+				return
 			}
-			for _, detour := range server.outbound.Outbounds() {
-				urlTestGroup, isURLTestGroup := detour.(adapter.URLTestGroup)
-				if !isURLTestGroup {
-					continue
-				}
-				if !groupContains(server.outbound, urlTestGroup, realTag, map[string]bool{detour.Tag(): true}) {
-					continue
-				}
-				urlTestGroup.PerformUpdateCheck()
+			defer probe.Release()
+			proxy, manager, history, ctx = probe.Outbound(), probe.OutboundManager(), probe.History(), probe.Context()
+		}
+		target, realTag := group.URLTestTarget(proxy, N.NetworkTCP)
+		epoch := history.Epoch()
+		probeCtx, stopProbe, admissionErr := history.ProbeContext(ctx, epoch)
+		if target == nil || admissionErr != nil {
+			if stopProbe != nil {
+				stopProbe()
 			}
-		}()
-
-		if ctx.Err() != nil {
+			render.Status(r, http.StatusServiceUnavailable)
+			render.JSON(w, r, newError("Probe target or network is not ready"))
+			return
+		}
+		defer stopProbe()
+		delay, err := urltest.URLTest(probeCtx, url, target)
+		if errors.Is(err, urltest.ErrProbeNotRun) {
 			render.Status(r, http.StatusGatewayTimeout)
 			render.JSON(w, r, ErrRequestTimeout)
+			return
+		}
+		committed := false
+		// The request cancellation callback may still be waiting to run.
+		if r.Context().Err() == nil && probeCtx.Err() == nil {
+			if connected {
+				var value *adapter.URLTestHistory
+				if err == nil {
+					value = &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
+				}
+				committed = urltest.PublishRuntimeResult(probeCtx, epoch, realTag, value)
+				if committed {
+					group.PerformRuntimeUpdateChecks(probeCtx, epoch, realTag)
+				}
+			} else if err != nil {
+				committed = history.DeleteIfCurrent(epoch, realTag)
+			} else {
+				committed = history.StoreIfCurrent(epoch, realTag, &adapter.URLTestHistory{Time: time.Now(), Delay: delay})
+			}
+		}
+		if committed && !connected {
+			for _, detour := range manager.Outbounds() {
+				urlTestGroup, ok := detour.(adapter.URLTestGroup)
+				if ok && groupContains(manager, urlTestGroup, realTag, map[string]bool{detour.Tag(): true}) {
+					urlTestGroup.PerformUpdateCheck()
+				}
+			}
+		}
+		if r.Context().Err() != nil || ctx.Err() != nil {
+			render.Status(r, http.StatusGatewayTimeout)
+			render.JSON(w, r, ErrRequestTimeout)
+			return
+		}
+		if !committed || !history.IsCurrent(epoch) || (connected && !probe.IsCurrent()) {
+			render.Status(r, http.StatusServiceUnavailable)
+			render.JSON(w, r, newError("Probe result is no longer current"))
 			return
 		}
 

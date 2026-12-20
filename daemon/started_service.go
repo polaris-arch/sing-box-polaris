@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"runtime"
@@ -31,7 +32,10 @@ import (
 	"github.com/gofrs/uuid/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -45,9 +49,11 @@ const (
 var _ StartedServiceServer = (*StartedService)(nil)
 
 type StartedService struct {
+	UnimplementedRuntimeConfigServiceServer
 	ctx context.Context
 	// platform adapter.PlatformInterface
 	handler           PlatformHandler
+	keepDefaultLogger bool
 	debug             bool
 	oomKillerEnabled  bool
 	oomKillerDisabled bool
@@ -57,31 +63,44 @@ type StartedService struct {
 	// userID           int
 	// groupID          int
 	// systemProxyEnabled      bool
-	lifecycleAccess         sync.Mutex
-	serviceAccess           sync.RWMutex
-	closed                  bool
-	startInterrupted        bool
-	serviceStatus           *ServiceStatus
-	serviceStatusSubscriber *observable.Subscriber[*ServiceStatus]
-	serviceStatusObserver   *observable.Observer[*ServiceStatus]
-	logAccess               sync.RWMutex
-	logLines                logRing
-	logSubscriber           *observable.Subscriber[*log.Entry]
-	logObserver             *observable.Observer[*log.Entry]
-	instance                *Instance
-	startedAt               time.Time
-	urlTestSubscriber       *observable.Subscriber[struct{}]
-	urlTestObserver         *observable.Observer[struct{}]
-	clashModeSubscriber     *observable.Subscriber[struct{}]
-	clashModeObserver       *observable.Observer[struct{}]
-	notificationSubscriber  *observable.Subscriber[*NotificationEvent]
-	notificationObserver    *observable.Observer[*NotificationEvent]
+	lifecycleAccess           sync.Mutex
+	serviceAccess             sync.RWMutex
+	closed                    bool
+	strictCleanup             bool
+	finalCleanupBudget        time.Duration
+	shutdownRequested         bool
+	cleanupErr                error                     // protected by lifecycleAccess; sticky for strict hosts
+	tailscaleRetirementAccess sync.Mutex                // registry only; no native callbacks under this guard
+	tailscaleRetirementRuns   []*tailscaleRetirementRun // immutable original births; registry guard
+	tailscaleReservedRuns     int                       // unclassified opt-in births; registry guard
+	tailscaleScopedExitAccess sync.Mutex
+	tailscaleScopedExitDone   <-chan struct{}
+	tailscaleScopedExitResult func() error
+	startInterrupted          bool
+	serviceStatus             *ServiceStatus
+	serviceStatusSubscriber   *observable.Subscriber[*ServiceStatus]
+	serviceStatusObserver     *observable.Observer[*ServiceStatus]
+	logAccess                 sync.RWMutex
+	logLines                  logRing
+	logSubscriber             *observable.Subscriber[*log.Entry]
+	logObserver               *observable.Observer[*log.Entry]
+	instance                  *Instance
+	widgetTraffic             *widgetTraffic
+	startedAt                 time.Time
+	urlTestSubscriber         *observable.Subscriber[struct{}]
+	urlTestObserver           *observable.Observer[struct{}]
+	clashModeSubscriber       *observable.Subscriber[struct{}]
+	clashModeObserver         *observable.Observer[struct{}]
+	notificationSubscriber    *observable.Subscriber[*NotificationEvent]
+	notificationObserver      *observable.Observer[*NotificationEvent]
 }
 
 type ServiceOptions struct {
 	Context context.Context
 	// Platform           adapter.PlatformInterface
 	Handler           PlatformHandler
+	KeepDefaultLogger bool
+	StrictCleanup     bool
 	Debug             bool
 	LogMaxLines       int
 	OOMKillerEnabled  bool
@@ -92,6 +111,11 @@ type ServiceOptions struct {
 	// UserID             int
 	// GroupID            int
 	// SystemProxyEnabled bool
+
+	// FinalCleanupBudget bounds confirmation on final strict CloseService,
+	// measured from entry and including the initial cleanup wait.
+	FinalCleanupBudget time.Duration
+	WidgetTraffic      bool
 }
 
 func NewStartedService(options ServiceOptions) *StartedService {
@@ -99,6 +123,8 @@ func NewStartedService(options ServiceOptions) *StartedService {
 		ctx: options.Context,
 		// platform:                options.Platform,
 		handler:           options.Handler,
+		keepDefaultLogger: options.KeepDefaultLogger,
+		strictCleanup:     options.StrictCleanup,
 		debug:             options.Debug,
 		logLines:          logRing{maxLines: options.LogMaxLines},
 		oomKillerEnabled:  options.OOMKillerEnabled,
@@ -115,12 +141,17 @@ func NewStartedService(options ServiceOptions) *StartedService {
 		urlTestSubscriber:       observable.NewSubscriber[struct{}](1),
 		clashModeSubscriber:     observable.NewSubscriber[struct{}](1),
 		notificationSubscriber:  observable.NewSubscriber[*NotificationEvent](notificationQueueSize),
+
+		finalCleanupBudget: options.FinalCleanupBudget,
 	}
 	s.serviceStatusObserver = observable.NewObserver(s.serviceStatusSubscriber, 2)
 	s.logObserver = observable.NewObserver(s.logSubscriber, 64)
 	s.urlTestObserver = observable.NewObserver(s.urlTestSubscriber, 1)
 	s.clashModeObserver = observable.NewObserver(s.clashModeSubscriber, 1)
 	s.notificationObserver = observable.NewObserver(s.notificationSubscriber, notificationQueueSize)
+	if options.WidgetTraffic {
+		s.widgetTraffic = new(widgetTraffic)
+	}
 	return s
 }
 
@@ -167,11 +198,11 @@ func (s *StartedService) interruptStart() {
 	s.serviceAccess.Unlock()
 }
 
+// waitForStarted is an admission wait, not an instance lifetime reservation.
 func (s *StartedService) waitForStarted(ctx context.Context) error {
 	s.serviceAccess.RLock()
 	currentStatus := s.serviceStatus.Status
 	s.serviceAccess.RUnlock()
-
 	switch currentStatus {
 	case ServiceStatus_STARTED:
 		return nil
@@ -179,32 +210,70 @@ func (s *StartedService) waitForStarted(ctx context.Context) error {
 	default:
 		return os.ErrInvalid
 	}
+	return s.waitForStartedAfterStarting(ctx)
+}
 
+func (s *StartedService) waitForStartedAfterStarting(ctx context.Context) error {
 	subscription, done, err := s.serviceStatusObserver.Subscribe()
 	if err != nil {
 		return err
 	}
 	defer s.serviceStatusObserver.UnSubscribe(subscription)
-
 	for {
+		// Subscribe before rechecking: STARTED may already have been emitted
+		// and drained between the first snapshot and subscription. Notifications
+		// are wakeups only; queued older status values cannot admit stale state.
+		s.serviceAccess.RLock()
+		current := s.serviceStatus
+		s.serviceAccess.RUnlock()
+		switch current.Status {
+		case ServiceStatus_STARTED:
+			return nil
+		case ServiceStatus_FATAL:
+			return status.Error(codes.FailedPrecondition, current.ErrorMessage)
+		case ServiceStatus_IDLE, ServiceStatus_STOPPING:
+			return os.ErrInvalid
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.ctx.Done():
 			return s.ctx.Err()
-		case statusUpdate := <-subscription:
-			switch statusUpdate.Status {
-			case ServiceStatus_STARTED:
-				return nil
-			case ServiceStatus_FATAL:
-				return status.Error(codes.FailedPrecondition, statusUpdate.ErrorMessage)
-			case ServiceStatus_IDLE, ServiceStatus_STOPPING:
-				return os.ErrInvalid
-			}
+		case <-subscription:
 		case <-done:
 			return os.ErrClosed
 		}
 	}
+}
+
+// startedInstance captures status and pointer in one lock epoch after the wait.
+// Once returned, it is never retargeted to another run. The pointer keeps the Go
+// object alive, not its sockets: normal stop cancellation and resource-specific
+// admission/close contracts still apply. No lock is held across caller I/O.
+func (s *StartedService) startedInstance(ctx context.Context) (*Instance, error) {
+	if err := s.waitForStarted(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.readStartedInstance()
+}
+
+func (s *StartedService) readStartedInstance() (*Instance, error) {
+	s.serviceAccess.RLock()
+	defer s.serviceAccess.RUnlock()
+	if s.serviceStatus == nil || s.serviceStatus.Status != ServiceStatus_STARTED || s.instance == nil || s.instance.closeStarted.Load() {
+		return nil, status.Error(codes.Unavailable, "no active instance")
+	}
+	return s.instance, nil
+}
+
+func (s *StartedService) serviceStatusSnapshot() *ServiceStatus {
+	s.serviceAccess.RLock()
+	defer s.serviceAccess.RUnlock()
+	// Status messages are immutable after publication under serviceAccess.
+	return s.serviceStatus
 }
 
 func (s *StartedService) followInstance(ctx context.Context, run func(ctx context.Context, instance *Instance) error) error {
@@ -220,46 +289,139 @@ func (s *StartedService) followInstance(ctx context.Context, run func(ctx contex
 			instance = nil
 		}
 		s.serviceAccess.RUnlock()
+		snapshot, changed, release, snapshotErr := instance.runtimeSnapshot()
+		if snapshotErr != nil {
+			return snapshotErr
+		}
 		runCtx, cancel := context.WithCancel(ctx)
+		runCtx = snapshot.runtimeOperationContext(runCtx)
 		runResult := make(chan error, 1)
-		go func() {
-			runResult <- run(runCtx, instance)
-		}()
+		go func() { runResult <- run(runCtx, snapshot) }()
+		var result error
+		finished, terminal := false, false
 		select {
 		case <-statusSubscription:
-			cancel()
-			<-runResult
-		case err = <-runResult:
-			cancel()
-			return err
+		case <-changed:
+		case result = <-runResult:
+			finished, terminal = true, true
 		case <-ctx.Done():
-			cancel()
-			<-runResult
-			return ctx.Err()
+			result, terminal = ctx.Err(), true
 		case <-s.ctx.Done():
-			cancel()
-			<-runResult
-			return s.ctx.Err()
+			result, terminal = s.ctx.Err(), true
 		case <-statusDone:
-			cancel()
+			terminal = true
+		}
+		cancel()
+		if !finished {
 			<-runResult
-			return nil
+		}
+		// run must join its provider work before returning; only then may the
+		// immutable view's resource closure retire.
+		release()
+		if terminal {
+			return result
 		}
 	}
 }
 
+// closeInstance runs under lifecycleAccess. Strict hosts retain any
+// ambiguous cleanup result; an IDLE status or a second close cannot clear it.
+func (s *StartedService) closeInstance(instance *Instance, cleanupDeadline time.Time) error {
+	var err error
+	if s.strictCleanup {
+		err = instance.closeWithResult(cleanupDeadline)
+		if err != nil && s.cleanupErr == nil {
+			s.cleanupErr = err
+		}
+	} else {
+		err = instance.Close()
+	}
+	s.retireWidgetTraffic(instance)
+	return err
+}
+
 func (s *StartedService) StartOrReloadService(ctx context.Context, profileContent string, options *OverrideOptions) error {
+	return s.StartOrReloadServiceWithBeforeStart(ctx, profileContent, options, nil)
+}
+
+// StartOrReloadServiceWithBeforeStart runs the caller's snapshot preparation
+// under the same lifecycle lock as the terminal check. A closed old host must
+// never write shared configuration after its CloseService acknowledged.
+func (s *StartedService) StartOrReloadServiceWithBeforeStart(ctx context.Context, profileContent string, options *OverrideOptions, beforeStart func()) error {
+	return s.startOrReloadService(ctx, profileContent, options, beforeStart, nil)
+}
+
+// StartOrReloadServiceWithTailscaleStartup takes the startup census before
+// another management listener can replace this exact successfully started Box.
+func (s *StartedService) StartOrReloadServiceWithTailscaleStartup(ctx context.Context, profileContent string, options *OverrideOptions, beforeStart func()) (string, error) {
+	var startup string
+	err := s.startOrReloadService(ctx, profileContent, options, beforeStart, &startup)
+	return startup, err
+}
+
+func (s *StartedService) startOrReloadService(ctx context.Context, profileContent string, options *OverrideOptions, beforeStart func(), startup *string) error {
 	s.interruptStart()
 	s.lifecycleAccess.Lock()
 	defer s.lifecycleAccess.Unlock()
 	s.serviceAccess.Lock()
-	if s.closed {
+	if s.closed || (s.strictCleanup && s.shutdownRequested) {
+		s.serviceAccess.Unlock()
+		return os.ErrClosed
+	}
+	if s.strictCleanup && s.cleanupErr != nil {
+		s.serviceAccess.Unlock()
+		return s.cleanupErr
+	}
+	s.serviceAccess.Unlock()
+	// Existing STARTING interruption above is preserved. For a stable STARTED
+	// service, predictable admission failures must not stop the old runtime.
+	prepared, err := s.prepareInstance(ctx, profileContent, options)
+	if err != nil {
+		// Preserve failed first-start diagnostics without overwriting the
+		// snapshot or status of a runtime that survived a rejected reload.
+		s.serviceAccess.Lock()
+		if s.closed || (s.strictCleanup && s.shutdownRequested) {
+			s.serviceAccess.Unlock()
+			return os.ErrClosed
+		}
+		initialStart := s.instance == nil
+		s.serviceAccess.Unlock()
+		if initialStart {
+			if beforeStart != nil {
+				beforeStart()
+			}
+			s.serviceAccess.Lock()
+			s.updateStatusError(err)
+			s.serviceAccess.Unlock()
+		}
+		return err
+	}
+	if startup != nil {
+		count := 1 // the original whole-configuration parent
+		if prepared.runtimeGraph {
+			count += len(tailscaleRetirementTags(prepared.options.Endpoints))
+		}
+		reservation, err := s.reserveTailscaleStartupRuns(count)
+		if err != nil {
+			return err
+		}
+		prepared.startupReservation = reservation
+		defer reservation.releaseUnused()
+	} else if err := s.admitTailscaleRetirementRun(); err != nil {
+		return err
+	}
+	if err := s.prepareReloadAdmission(ctx, prepared, beforeStart, s.prepareManagedDirectories); err != nil {
+		return err
+	}
+	defer prepared.abortDirectories()
+	s.serviceAccess.Lock()
+	if s.closed || (s.strictCleanup && s.shutdownRequested) {
 		s.serviceAccess.Unlock()
 		return os.ErrClosed
 	}
 	oldInstance := s.instance
 	if oldInstance != nil {
-		s.instance = nil
+		s.detachInstanceLocked()
 		s.updateStatus(ServiceStatus_STOPPING)
 		s.serviceAccess.Unlock()
 		oomRecorder := service.FromContext[*oomkiller.Recorder](s.ctx)
@@ -267,8 +429,14 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 			oomRecorder.BeginReload()
 			defer oomRecorder.EndReload()
 		}
-		_ = oldInstance.Close()
+		closeErr := s.closeInstance(oldInstance, time.Time{})
 		runtimeDebug.FreeOSMemory()
+		if s.strictCleanup && closeErr != nil {
+			s.serviceAccess.Lock()
+			s.updateStatusError(closeErr)
+			s.serviceAccess.Unlock()
+			return closeErr
+		}
 		s.serviceAccess.Lock()
 	}
 	s.startInterrupted = false
@@ -277,12 +445,12 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 		s.resetLogs()
 	}
 	s.serviceAccess.Unlock()
-	instance, err := s.newInstance(ctx, profileContent, options, oldInstance != nil)
+	instance, err := s.newPreparedInstance(prepared, oldInstance != nil)
 	if err != nil {
 		s.serviceAccess.Lock()
 		s.updateStatusError(err)
 		s.serviceAccess.Unlock()
-		return err
+		return E.Cause(err, "construct service instance")
 	}
 	instance.urlTestHistoryStorage.AddUpdateHook(s.urlTestSubscriber)
 	if instance.clashMode != nil {
@@ -295,21 +463,33 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 	s.serviceAccess.Lock()
 	if s.startInterrupted {
 		s.startInterrupted = false
-		s.instance = nil
+		s.detachInstanceLocked()
 		s.serviceAccess.Unlock()
-		_ = instance.Close()
+		closeErr := s.closeInstance(instance, time.Time{})
 		runtimeDebug.FreeOSMemory()
+		if s.strictCleanup && closeErr != nil {
+			return closeErr
+		}
 		return nil
 	}
 	if err != nil {
-		s.instance = nil
+		s.detachInstanceLocked()
 		s.updateStatusError(err)
 		s.serviceAccess.Unlock()
-		_ = instance.Close()
+		closeErr := s.closeInstance(instance, time.Time{})
 		runtimeDebug.FreeOSMemory()
-		return err
+		if s.strictCleanup && closeErr != nil {
+			return E.Append(E.Cause(err, "start service instance"), closeErr, func(closeErr error) error {
+				return E.Cause(closeErr, "cleanup after failed start")
+			})
+		}
+		return E.Cause(err, "start service instance")
 	}
 	s.startedAt = time.Now()
+	cohort := instance.tailscaleRetirement.sealStartup(startup != nil)
+	if startup != nil {
+		*startup = cohort
+	}
 	s.updateStatus(ServiceStatus_STARTED)
 	s.serviceAccess.Unlock()
 	runtimeDebug.FreeOSMemory()
@@ -328,6 +508,17 @@ func (s *StartedService) Close() {
 }
 
 func (s *StartedService) CloseService() error {
+	var cleanupDeadline time.Time
+	if s.strictCleanup {
+		if s.finalCleanupBudget > 0 {
+			cleanupDeadline = time.Now().Add(s.finalCleanupBudget)
+		}
+		// Close may beat Start into the Go lifecycle lock. Mark the host terminal
+		// first so a late Start cannot initialize it after Close returned.
+		s.serviceAccess.Lock()
+		s.shutdownRequested = true
+		s.serviceAccess.Unlock()
+	}
 	s.interruptStart()
 	s.lifecycleAccess.Lock()
 	defer s.lifecycleAccess.Unlock()
@@ -335,19 +526,25 @@ func (s *StartedService) CloseService() error {
 	instance := s.instance
 	if instance == nil && s.serviceStatus.Status != ServiceStatus_STARTING && s.serviceStatus.Status != ServiceStatus_STARTED {
 		s.serviceAccess.Unlock()
+		if s.strictCleanup {
+			return s.cleanupErr
+		}
 		return nil
 	}
-	s.instance = nil
+	s.detachInstanceLocked()
 	s.updateStatus(ServiceStatus_STOPPING)
 	s.serviceAccess.Unlock()
 	if instance != nil {
-		_ = instance.Close()
+		_ = s.closeInstance(instance, cleanupDeadline)
 	}
 	s.serviceAccess.Lock()
 	s.startedAt = time.Time{}
 	s.updateStatus(ServiceStatus_IDLE)
 	s.serviceAccess.Unlock()
 	runtimeDebug.FreeOSMemory()
+	if s.strictCleanup {
+		return s.cleanupErr
+	}
 	return nil
 }
 
@@ -364,7 +561,7 @@ func (s *StartedService) SubscribeServiceStatus(empty *emptypb.Empty, server grp
 		return err
 	}
 	defer s.serviceStatusObserver.UnSubscribe(subscription)
-	err = server.Send(s.serviceStatus)
+	err = server.Send(s.serviceStatusSnapshot())
 	if err != nil {
 		return err
 	}
@@ -374,8 +571,10 @@ func (s *StartedService) SubscribeServiceStatus(empty *emptypb.Empty, server grp
 			return s.ctx.Err()
 		case <-server.Context().Done():
 			return server.Context().Err()
-		case newStatus := <-subscription:
-			err = server.Send(newStatus)
+		case <-subscription:
+			// Coalesce notifications to the current protected snapshot, so an
+			// older queued event cannot follow a newer initial snapshot.
+			err = server.Send(s.serviceStatusSnapshot())
 			if err != nil {
 				return err
 			}
@@ -533,8 +732,16 @@ func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.Serve
 	for {
 		s.serviceAccess.RLock()
 		var groups *Groups
+		var graphChanged <-chan struct{}
 		if s.serviceStatus.Status == ServiceStatus_STARTED {
-			groups = s.readGroups()
+			snapshot, changed, release, snapshotErr := s.instance.runtimeSnapshot()
+			if snapshotErr != nil {
+				s.serviceAccess.RUnlock()
+				return snapshotErr
+			}
+			graphChanged = changed
+			groups = s.readGroups(snapshot)
+			release()
 		} else {
 			groups = &Groups{}
 		}
@@ -544,17 +751,8 @@ func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.Serve
 			return err
 		}
 		lastSendTime = time.Now()
-		select {
-		case <-subscription:
-		case <-statusSubscription:
-		case <-s.ctx.Done():
-			return s.ctx.Err()
-		case <-server.Context().Done():
-			return server.Context().Err()
-		case <-done:
-			return nil
-		case <-statusDone:
-			return nil
+		if stop, waitErr := s.waitRuntimeAPIUpdate(server.Context(), graphChanged, subscription, done, statusSubscription, statusDone); stop {
+			return waitErr
 		}
 		throttleDelay := urlTestPushMinInterval - time.Since(lastSendTime)
 		if throttleDelay <= 0 {
@@ -587,10 +785,13 @@ func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.Serve
 	}
 }
 
-func (s *StartedService) readGroups() *Groups {
-	historyStorage := s.instance.urlTestHistoryStorage
-	boxService := s.instance
-	outbounds := boxService.outboundManager.Outbounds()
+func (s *StartedService) readGroups(boxService *Instance) *Groups {
+	historyStorage := boxService.urlTestHistoryStorage
+	outboundManager := boxService.outboundManager
+	if lease, ok := adapter.RuntimeLeaseFromContext(boxService.ctx); ok {
+		outboundManager = lease.View().OutboundManager()
+	}
+	outbounds := outboundManager.Outbounds()
 	var iGroups []adapter.OutboundGroup
 	for _, it := range outbounds {
 		if group, isGroup := it.(adapter.OutboundGroup); isGroup {
@@ -602,7 +803,7 @@ func (s *StartedService) readGroups() *Groups {
 		var g Group
 		g.Tag = iGroup.Tag()
 		g.Type = iGroup.Type()
-		_, g.Selectable = iGroup.(*group.Selector)
+		_, g.Selectable = iGroup.(interface{ SelectOutbound(string) bool })
 		if selected := iGroup.Selected(N.NetworkTCP); selected != nil {
 			g.Selected = selected.Tag()
 		}
@@ -613,7 +814,7 @@ func (s *StartedService) readGroups() *Groups {
 		}
 
 		for _, itemTag := range iGroup.All() {
-			itemOutbound, isLoaded := boxService.outboundManager.Outbound(itemTag)
+			itemOutbound, isLoaded := outboundManager.Outbound(itemTag)
 			if !isLoaded {
 				continue
 			}
@@ -716,6 +917,12 @@ func (s *StartedService) SetClashMode(ctx context.Context, request *ClashMode) (
 }
 
 func (s *StartedService) URLTest(ctx context.Context, request *URLTestRequest) (*emptypb.Empty, error) {
+	if request == nil {
+		return nil, status.Error(codes.InvalidArgument, "missing URL test request")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.serviceAccess.RLock()
 	if s.serviceStatus.Status != ServiceStatus_STARTED {
 		s.serviceAccess.RUnlock()
@@ -724,31 +931,91 @@ func (s *StartedService) URLTest(ctx context.Context, request *URLTestRequest) (
 	boxService := s.instance
 	s.serviceAccess.RUnlock()
 	outboundTag := request.OutboundTag
+	// This RPC schedules work owned by the host. Admission and the actual
+	// graph/receiver handles are acquired before publication of the goroutine.
+	probe, connected, probeErr := boxService.instance.AcquireRuntimeURLTest(boxService.ctx, outboundTag)
+	if connected {
+		if probeErr != nil {
+			return nil, status.Error(codes.FailedPrecondition, probeErr.Error())
+		}
+		go func() {
+			defer probe.Release()
+			actual := probe.Outbound()
+			if native, ok := actual.(adapter.URLTestGroup); ok {
+				// Native requestCheck transfers another continuation to its real
+				// worker, including when its waiter returns before raw probes.
+				_, _ = native.URLTest(probe.Context())
+				return
+			}
+			if selectedGroup, ok := actual.(adapter.OutboundGroup); ok {
+				members := common.FilterNotNil(common.Map(selectedGroup.All(), func(tag string) adapter.Outbound {
+					member, _ := probe.OutboundManager().Outbound(tag)
+					return member
+				}))
+				group.URLTestOutboundsEpoch(probe.Context(), probe.OutboundManager(), probe.History(), boxService.logFactory.Logger(), members, "", 0, true, probe.Epoch())
+				return
+			}
+			target, realTag := group.URLTestTarget(actual, N.NetworkTCP)
+			if target == nil {
+				return
+			}
+			delay, err := urltest.URLTest(probe.Context(), "", target)
+			if probe.Context().Err() != nil || errors.Is(err, urltest.ErrProbeNotRun) {
+				return
+			}
+			var history *adapter.URLTestHistory
+			if err == nil {
+				history = &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
+			}
+			if urltest.PublishRuntimeResult(probe.Context(), probe.Epoch(), realTag, history) {
+				group.PerformRuntimeUpdateChecks(probe.Context(), probe.Epoch(), realTag)
+			}
+		}()
+		return &emptypb.Empty{}, nil
+	}
 	outbound, isLoaded := boxService.outboundManager.Outbound(outboundTag)
 	if !isLoaded {
 		return nil, status.Error(codes.NotFound, "outbound not found: "+outboundTag)
 	}
 	historyStorage := boxService.urlTestHistoryStorage
-	urlTest, isURLTest := outbound.(*group.URLTest)
+	urlTest, isURLTest := outbound.(interface{ CheckOutbounds() })
 	outboundGroup, isOutboundGroup := outbound.(adapter.OutboundGroup)
 	if isURLTest {
-		go urlTest.CheckOutbounds()
+		urlTest.CheckOutbounds()
 	} else if isOutboundGroup {
 		outbounds := common.FilterNotNil(common.Map(outboundGroup.All(), func(it string) adapter.Outbound {
 			itOutbound, _ := boxService.outboundManager.Outbound(it)
 			return itOutbound
 		}))
-		go group.URLTestOutbounds(boxService.ctx, boxService.outboundManager, historyStorage, boxService.logFactory.Logger(), outbounds, "", 0, true)
-	} else {
+		epoch := historyStorage.Epoch()
+		probeCtx, stopProbe, err := historyStorage.ProbeContext(boxService.ctx, epoch)
+		if err != nil {
+			return nil, err
+		}
 		go func() {
-			t, err := urltest.URLTest(boxService.ctx, "", outbound)
+			defer stopProbe()
+			group.URLTestOutboundsEpoch(probeCtx, boxService.outboundManager, historyStorage, boxService.logFactory.Logger(), outbounds, "", 0, true, epoch)
+		}()
+	} else {
+		target, realTag := group.URLTestTarget(outbound, N.NetworkTCP)
+		if target == nil {
+			return nil, status.Error(codes.NotFound, "missing probe target")
+		}
+		epoch := historyStorage.Epoch()
+		probeCtx, cancel, err := historyStorage.ProbeContext(boxService.ctx, epoch)
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			defer cancel()
+			t, err := urltest.URLTest(probeCtx, "", target)
+			if probeCtx.Err() != nil || errors.Is(err, urltest.ErrProbeNotRun) {
+				return
+			}
 			if err != nil {
-				historyStorage.DeleteURLTestHistory(outboundTag)
+				historyStorage.DeleteIfCurrent(epoch, realTag)
 			} else {
-				historyStorage.StoreURLTestHistory(outboundTag, &adapter.URLTestHistory{
-					Time:  time.Now(),
-					Delay: t,
-				})
+				historyStorage.StoreIfCurrent(epoch, realTag, &adapter.URLTestHistory{Time: time.Now(), Delay: t})
 			}
 		}()
 	}
@@ -762,15 +1029,55 @@ func (s *StartedService) SelectOutbound(ctx context.Context, request *SelectOutb
 	if boxService == nil {
 		return nil, os.ErrInvalid
 	}
+	if values := metadata.ValueFromIncomingContext(ctx, "x-polaris-probe-graph"); len(values) > 0 {
+		if len(values) != 1 {
+			return nil, status.Error(codes.InvalidArgument, "expected one probe graph")
+		}
+		graph, valid := adapter.ParseRuntimeRevisionToken(values[0])
+		if !valid {
+			return nil, status.Error(codes.InvalidArgument, "invalid probe graph")
+		}
+		manager, supported := boxService.outboundManager.(interface {
+			SelectOutboundAtGraphContext(context.Context, adapter.RuntimeRevision, string, string) (bool, error)
+		})
+		if !supported {
+			return nil, status.Error(codes.Unimplemented, "probe graph selection unavailable")
+		}
+		selected, err := manager.SelectOutboundAtGraphContext(ctx, graph, request.GetGroupTag(), request.GetOutboundTag())
+		if errors.Is(err, adapter.ErrProbeGraphChanged) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		if !selected {
+			return nil, status.Error(codes.NotFound, "outbound not found in selector: "+request.GetOutboundTag())
+		}
+		return &emptypb.Empty{}, nil
+	}
 	outboundGroup, isLoaded := boxService.outboundManager.Outbound(request.GroupTag)
 	if !isLoaded {
 		return nil, status.Error(codes.NotFound, "selector not found: "+request.GroupTag)
 	}
-	selector, isSelector := outboundGroup.(*group.Selector)
+	selector, isSelector := outboundGroup.(interface{ SelectOutbound(string) bool })
 	if !isSelector {
 		return nil, status.Error(codes.InvalidArgument, "outbound is not a selector: "+request.GroupTag)
 	}
-	if !selector.SelectOutbound(request.OutboundTag) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	var selected bool
+	if contextual, ok := selector.(interface {
+		SelectOutboundContext(context.Context, string) bool
+	}); ok {
+		selected = contextual.SelectOutboundContext(ctx, request.OutboundTag)
+	} else {
+		selected = selector.SelectOutbound(request.OutboundTag)
+	}
+	if !selected {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		return nil, status.Error(codes.NotFound, "outbound not found in selector: "+request.OutboundTag)
 	}
 	return &emptypb.Empty{}, nil
@@ -793,33 +1100,51 @@ func (s *StartedService) SetGroupExpand(ctx context.Context, request *SetGroupEx
 }
 
 func (s *StartedService) SubscribeConnections(request *SubscribeConnectionsRequest, server grpc.ServerStreamingServer[ConnectionEvents]) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.startedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	trafficManager := boxService.trafficManager
 	if trafficManager == nil {
 		return status.Error(codes.Unimplemented, "connection tracking not available")
 	}
 
-	subscription, done, err := trafficManager.SubscribeEvents()
+	subscription, err := trafficManager.SubscribeEvents()
 	if err != nil {
 		return err
 	}
-	defer trafficManager.UnSubscribeEvents(subscription)
+	defer subscription.Close()
 
 	connectionSnapshots := make(map[uuid.UUID]connectionSnapshot)
-	initialEvents := s.buildInitialConnectionState(trafficManager, connectionSnapshots)
-	err = server.Send(&ConnectionEvents{
-		Events: initialEvents,
-		Reset_: true,
-	})
-	if err != nil {
+	batch := connectionEventBatch{
+		server:       server,
+		frame:        &ConnectionEvents{Reset_: true},
+		subscription: subscription,
+		serviceCtx:   s.ctx,
+		instance:     boxService,
+	}
+	web := server.Context().Value(boundedConnectionEventsKey{}) == true
+	batchedSnapshot := request.GetBatchFrames()
+	if batchedSnapshot {
+		batch.frame.SnapshotComplete = proto.Bool(false)
+	}
+	if web || batchedSnapshot {
+		batch.limit = connectionEventFrameLimit
+		batch.size = proto.Size(batch.frame)
+	}
+	if err := s.buildInitialConnectionState(trafficManager, connectionSnapshots, batch.add); err != nil {
 		return err
+	}
+	if err := batch.send(); err != nil {
+		return err
+	}
+	if batchedSnapshot {
+		if err := batch.sendFrame(&ConnectionEvents{SnapshotComplete: proto.Bool(true)}); err != nil {
+			return err
+		}
+		batch.frame.SnapshotComplete = nil
+		batch.size = 0
 	}
 
 	interval := time.Duration(request.Interval)
@@ -829,49 +1154,205 @@ func (s *StartedService) SubscribeConnections(request *SubscribeConnectionsReque
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	events := subscription.Events()
 	for {
+		if err := batch.checkStream(); err != nil {
+			return err
+		}
 		select {
 		case <-s.ctx.Done():
 			return s.ctx.Err()
 		case <-server.Context().Done():
 			return server.Context().Err()
-		case <-done:
-			return nil
+		case <-subscription.Done():
+			return batch.checkStream()
 
-		case event := <-subscription:
-			var pendingEvents []*ConnectionEvent
-			if protoEvent := s.applyConnectionEvent(event, connectionSnapshots); protoEvent != nil {
-				pendingEvents = append(pendingEvents, protoEvent)
-			}
-		drain:
-			for {
-				select {
-				case event = <-subscription:
-					if protoEvent := s.applyConnectionEvent(event, connectionSnapshots); protoEvent != nil {
-						pendingEvents = append(pendingEvents, protoEvent)
+		case event := <-events:
+			// Drain only already queued events before checking the ticker and cancellation.
+			for remaining := len(events); ; remaining-- {
+				if protoEvent := s.applyConnectionEvent(event, connectionSnapshots); protoEvent != nil {
+					if err := batch.add(protoEvent); err != nil {
+						return err
 					}
-				default:
-					break drain
 				}
+				if remaining == 0 {
+					break
+				}
+				event = <-events
 			}
-			if len(pendingEvents) > 0 {
-				err = server.Send(&ConnectionEvents{Events: pendingEvents})
-				if err != nil {
-					return err
-				}
+			if err := batch.send(); err != nil {
+				return err
 			}
 
 		case <-ticker.C:
-			protoEvents := s.buildTrafficUpdates(trafficManager, connectionSnapshots)
-			if len(protoEvents) == 0 {
-				continue
+			if err := s.buildTrafficUpdates(trafficManager, connectionSnapshots, batch.add); err != nil {
+				return err
 			}
-			err = server.Send(&ConnectionEvents{Events: protoEvents})
-			if err != nil {
+			if err := batch.send(); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+const (
+	connectionEventFrameLimit = 1024 * 1024
+	// ConnectionEventSnapshotLimit bounds the cumulative size of batched reset data.
+	ConnectionEventSnapshotLimit = 64 * 1024 * 1024
+)
+
+// ErrConnectionEventSnapshotTooLarge ends a batched reset before completion.
+var ErrConnectionEventSnapshotTooLarge = status.Error(codes.ResourceExhausted, "connection snapshot exceeds its byte limit")
+
+type connectionEventBatch struct {
+	server       grpc.ServerStreamingServer[ConnectionEvents]
+	frame        *ConnectionEvents
+	size         int
+	limit        int
+	snapshotSize int
+	subscription *trafficcontrol.ConnectionEventSubscription
+	serviceCtx   context.Context
+	instance     *Instance
+}
+
+func (b *connectionEventBatch) add(event *ConnectionEvent) error {
+	if err := b.checkStream(); err != nil {
+		return err
+	}
+	if b.limit > 0 {
+		size := protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(event))
+		if size > b.limit {
+			return status.Error(codes.ResourceExhausted, "connection event exceeds stream frame limit")
+		}
+		if size > b.limit-b.size {
+			if err := b.send(); err != nil {
+				return err
+			}
+			if size > b.limit-b.size {
+				return status.Error(codes.ResourceExhausted, "connection event exceeds stream frame limit")
+			}
+		}
+		b.size += size
+	}
+	b.frame.Events = append(b.frame.Events, event)
+	return nil
+}
+
+func (b *connectionEventBatch) send() error {
+	if len(b.frame.Events) == 0 && !b.frame.Reset_ {
+		return nil
+	}
+	if b.frame.SnapshotComplete != nil {
+		b.snapshotSize += b.size
+		if b.snapshotSize > ConnectionEventSnapshotLimit {
+			if err := b.checkStream(); err != nil {
+				return err
+			}
+			return ErrConnectionEventSnapshotTooLarge
+		}
+	}
+	if err := b.sendFrame(b.frame); err != nil {
+		return err
+	}
+	b.frame = &ConnectionEvents{SnapshotComplete: b.frame.SnapshotComplete}
+	b.size = proto.Size(b.frame)
+	return nil
+}
+
+func (b *connectionEventBatch) checkStream() error {
+	if err := b.server.Context().Err(); err != nil {
+		return err
+	}
+	if b.subscription != nil {
+		if err := b.serviceCtx.Err(); err != nil {
+			return err
+		}
+		if b.instance.closeStarted.Load() || b.instance.ctx.Err() != nil {
+			return status.Error(codes.Unavailable, "no active instance")
+		}
+		if b.subscription.Lost() {
+			return status.Error(codes.Aborted, "connection events lost, subscribe again")
+		}
+	}
+	return nil
+}
+
+func (b *connectionEventBatch) sendFrame(frame *ConnectionEvents) error {
+	if err := b.checkStream(); err != nil {
+		return err
+	}
+	if err := b.server.Send(frame); err != nil {
+		return err
+	}
+	return b.checkStream()
+}
+
+const (
+	connectionSnapshotChunkLimit = 256 * 1024
+	connectionSnapshotTotalLimit = 4 * 1024 * 1024
+)
+
+func (s *StartedService) StreamConnectionSnapshot(_ *emptypb.Empty, stream grpc.ServerStreamingServer[ConnectionSnapshotChunk]) error {
+	ctx := stream.Context()
+	boxService, err := s.startedInstance(ctx)
+	if err != nil {
+		return err
+	}
+	trafficManager := boxService.trafficManager
+	if trafficManager == nil {
+		return status.Error(codes.FailedPrecondition, "connection tracking not available")
+	}
+	checkActive := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if boxService.closeStarted.Load() || boxService.ctx.Err() != nil {
+			return status.Error(codes.Unavailable, "no active instance")
+		}
+		return nil
+	}
+	send := func(chunk *ConnectionSnapshotChunk) error {
+		if err := checkActive(); err != nil {
+			return err
+		}
+		return stream.Send(chunk)
+	}
+
+	chunk := &ConnectionSnapshotChunk{}
+	var chunkSize, totalSize int
+	var rangeErr error
+	trafficManager.RangeConnections(func(metadata *trafficcontrol.TrackerMetadata) bool {
+		if rangeErr = checkActive(); rangeErr != nil {
+			return false
+		}
+		entry := &ConnectionSnapshotEntry{Id: metadata.ID.String(), ChainList: metadata.Chain}
+		// Field 1 encodes each entry as a length-delimited message. Complete is omitted on data frames.
+		entrySize := protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(entry))
+		if entrySize > connectionSnapshotChunkLimit || entrySize > connectionSnapshotTotalLimit-totalSize {
+			rangeErr = status.Error(codes.ResourceExhausted, "connection snapshot exceeds size limit")
+			return false
+		}
+		if entrySize > connectionSnapshotChunkLimit-chunkSize {
+			if rangeErr = send(chunk); rangeErr != nil {
+				return false
+			}
+			chunk = &ConnectionSnapshotChunk{}
+			chunkSize = 0
+		}
+		chunk.Entries = append(chunk.Entries, entry)
+		chunkSize += entrySize
+		totalSize += entrySize
+		return true
+	})
+	if rangeErr != nil {
+		return rangeErr
+	}
+	if len(chunk.Entries) > 0 {
+		if err := send(chunk); err != nil {
+			return err
+		}
+	}
+	return send(&ConnectionSnapshotChunk{Complete: true})
 }
 
 type connectionSnapshot struct {
@@ -880,32 +1361,32 @@ type connectionSnapshot struct {
 	hadTraffic bool
 }
 
-func (s *StartedService) buildInitialConnectionState(manager *trafficcontrol.Manager, snapshots map[uuid.UUID]connectionSnapshot) []*ConnectionEvent {
-	var events []*ConnectionEvent
-
-	for _, metadata := range manager.Connections() {
-		events = append(events, &ConnectionEvent{
-			Type:       ConnectionEventType_CONNECTION_EVENT_NEW,
-			Id:         metadata.ID.String(),
-			Connection: buildConnectionProto(metadata),
-		})
-		snapshots[metadata.ID] = connectionSnapshot{
-			uplink:   metadata.Upload.Load(),
-			downlink: metadata.Download.Load(),
+func (s *StartedService) buildInitialConnectionState(manager *trafficcontrol.Manager, snapshots map[uuid.UUID]connectionSnapshot, emit func(*ConnectionEvent) error) error {
+	for metadata := range manager.RangeConnections {
+		if err := emit(newTrackedConnectionEvent(metadata, snapshots)); err != nil {
+			return err
 		}
 	}
 
 	for _, metadata := range manager.ClosedConnections() {
 		conn := buildConnectionProto(metadata)
 		conn.ClosedAt = metadata.ClosedAt.UnixMilli()
-		events = append(events, &ConnectionEvent{
+		if err := emit(&ConnectionEvent{
 			Type:       ConnectionEventType_CONNECTION_EVENT_NEW,
-			Id:         metadata.ID.String(),
+			Id:         conn.Id,
 			Connection: conn,
-		})
+		}); err != nil {
+			return err
+		}
 	}
 
-	return events
+	return nil
+}
+
+func newTrackedConnectionEvent(metadata *trafficcontrol.TrackerMetadata, snapshots map[uuid.UUID]connectionSnapshot) *ConnectionEvent {
+	conn := buildConnectionProto(metadata)
+	snapshots[metadata.ID] = connectionSnapshot{uplink: conn.UplinkTotal, downlink: conn.DownlinkTotal}
+	return &ConnectionEvent{Type: ConnectionEventType_CONNECTION_EVENT_NEW, Id: conn.Id, Connection: conn}
 }
 
 func (s *StartedService) applyConnectionEvent(event trafficcontrol.ConnectionEvent, snapshots map[uuid.UUID]connectionSnapshot) *ConnectionEvent {
@@ -914,15 +1395,7 @@ func (s *StartedService) applyConnectionEvent(event trafficcontrol.ConnectionEve
 		if _, exists := snapshots[event.ID]; exists {
 			return nil
 		}
-		snapshots[event.ID] = connectionSnapshot{
-			uplink:   event.Metadata.Upload.Load(),
-			downlink: event.Metadata.Download.Load(),
-		}
-		return &ConnectionEvent{
-			Type:       ConnectionEventType_CONNECTION_EVENT_NEW,
-			Id:         event.ID.String(),
-			Connection: buildConnectionProto(event.Metadata),
-		}
+		return newTrackedConnectionEvent(event.Metadata, snapshots)
 	case trafficcontrol.ConnectionEventClosed:
 		delete(snapshots, event.ID)
 		protoEvent := &ConnectionEvent{
@@ -948,72 +1421,52 @@ func (s *StartedService) applyConnectionEvent(event trafficcontrol.ConnectionEve
 	}
 }
 
-func (s *StartedService) buildTrafficUpdates(manager *trafficcontrol.Manager, snapshots map[uuid.UUID]connectionSnapshot) []*ConnectionEvent {
+func (s *StartedService) buildTrafficUpdates(manager *trafficcontrol.Manager, snapshots map[uuid.UUID]connectionSnapshot, emit func(*ConnectionEvent) error) error {
 	activeConnections := manager.Connections()
-	activeIndex := make(map[uuid.UUID]*trafficcontrol.TrackerMetadata, len(activeConnections))
-	var events []*ConnectionEvent
+	previousCount := len(snapshots)
+	matched := 0
 
 	for _, metadata := range activeConnections {
-		activeIndex[metadata.ID] = metadata
-		currentUpload := metadata.Upload.Load()
-		currentDownload := metadata.Download.Load()
 		snapshot, exists := snapshots[metadata.ID]
 		if !exists {
-			snapshots[metadata.ID] = connectionSnapshot{
-				uplink:   currentUpload,
-				downlink: currentDownload,
+			if err := emit(newTrackedConnectionEvent(metadata, snapshots)); err != nil {
+				return err
 			}
-			events = append(events, &ConnectionEvent{
-				Type:       ConnectionEventType_CONNECTION_EVENT_NEW,
-				Id:         metadata.ID.String(),
-				Connection: buildConnectionProto(metadata),
-			})
 			continue
 		}
+		matched++
+		currentUpload := metadata.Upload.Load()
+		currentDownload := metadata.Download.Load()
 		uplinkDelta := currentUpload - snapshot.uplink
 		downlinkDelta := currentDownload - snapshot.downlink
 		if uplinkDelta < 0 || downlinkDelta < 0 {
-			if snapshot.hadTraffic {
-				events = append(events, &ConnectionEvent{
-					Type:          ConnectionEventType_CONNECTION_EVENT_UPDATE,
-					Id:            metadata.ID.String(),
-					UplinkDelta:   0,
-					DownlinkDelta: 0,
-				})
-			}
-			snapshot.uplink = currentUpload
-			snapshot.downlink = currentDownload
-			snapshot.hadTraffic = false
-			snapshots[metadata.ID] = snapshot
-			continue
+			uplinkDelta, downlinkDelta = 0, 0
 		}
-		if uplinkDelta > 0 || downlinkDelta > 0 {
-			snapshot.uplink = currentUpload
-			snapshot.downlink = currentDownload
-			snapshot.hadTraffic = true
-			snapshots[metadata.ID] = snapshot
-			events = append(events, &ConnectionEvent{
+		next := connectionSnapshot{uplink: currentUpload, downlink: currentDownload, hadTraffic: uplinkDelta > 0 || downlinkDelta > 0}
+		if next != snapshot {
+			snapshots[metadata.ID] = next
+		}
+		if next.hadTraffic || snapshot.hadTraffic {
+			if err := emit(&ConnectionEvent{
 				Type:          ConnectionEventType_CONNECTION_EVENT_UPDATE,
 				Id:            metadata.ID.String(),
 				UplinkDelta:   uplinkDelta,
 				DownlinkDelta: downlinkDelta,
-			})
-			continue
-		}
-		if snapshot.hadTraffic {
-			snapshot.uplink = currentUpload
-			snapshot.downlink = currentDownload
-			snapshot.hadTraffic = false
-			snapshots[metadata.ID] = snapshot
-			events = append(events, &ConnectionEvent{
-				Type:          ConnectionEventType_CONNECTION_EVENT_UPDATE,
-				Id:            metadata.ID.String(),
-				UplinkDelta:   0,
-				DownlinkDelta: 0,
-			})
+			}); err != nil {
+				return err
+			}
 		}
 	}
 
+	// A matching sample has no missed close to reconcile. Build the index only
+	// for the recovery path, using the same sample used for traffic deltas.
+	if matched == previousCount {
+		return nil
+	}
+	activeIndex := make(map[uuid.UUID]struct{}, len(activeConnections))
+	for _, metadata := range activeConnections {
+		activeIndex[metadata.ID] = struct{}{}
+	}
 	var closedIndex map[uuid.UUID]*trafficcontrol.TrackerMetadata
 	for id := range snapshots {
 		if _, exists := activeIndex[id]; exists {
@@ -1034,16 +1487,18 @@ func (s *StartedService) buildTrafficUpdates(manager *trafficcontrol.Manager, sn
 			conn = buildConnectionProto(metadata)
 			conn.ClosedAt = closedAt.UnixMilli()
 		}
-		events = append(events, &ConnectionEvent{
+		if err := emit(&ConnectionEvent{
 			Type:       ConnectionEventType_CONNECTION_EVENT_CLOSED,
 			Id:         id.String(),
 			ClosedAt:   closedAt.UnixMilli(),
 			Connection: conn,
-		})
+		}); err != nil {
+			return err
+		}
 		delete(snapshots, id)
 	}
 
-	return events
+	return nil
 }
 
 func buildConnectionProto(metadata *trafficcontrol.TrackerMetadata) *Connection {
@@ -1176,9 +1631,21 @@ func (s *StartedService) SubscribeOutbounds(_ *emptypb.Empty, server grpc.Server
 		started := s.serviceStatus.Status == ServiceStatus_STARTED
 		s.serviceAccess.RUnlock()
 		var list OutboundList
+		var graphChanged <-chan struct{}
+		release := func() {}
 		if started {
+			snapshot, changed, snapshotRelease, snapshotErr := boxService.runtimeSnapshot()
+			if snapshotErr != nil {
+				return snapshotErr
+			}
+			boxService, graphChanged, release = snapshot, changed, snapshotRelease
 			historyStorage := boxService.urlTestHistoryStorage
-			for _, ob := range boxService.outboundManager.Outbounds() {
+			outboundManager := boxService.outboundManager
+			if lease, ok := adapter.RuntimeLeaseFromContext(boxService.ctx); ok {
+				// Serialize one coherent inventory under the snapshot lease.
+				outboundManager = lease.View().OutboundManager()
+			}
+			for _, ob := range outboundManager.Outbounds() {
 				item := &GroupItem{
 					Tag:  ob.Tag(),
 					Type: ob.Type(),
@@ -1201,22 +1668,14 @@ func (s *StartedService) SubscribeOutbounds(_ *emptypb.Empty, server grpc.Server
 				list.Outbounds = append(list.Outbounds, item)
 			}
 		}
+		release()
 		err = server.Send(&list)
 		if err != nil {
 			return err
 		}
 		lastSendTime = time.Now()
-		select {
-		case <-subscription:
-		case <-statusSubscription:
-		case <-s.ctx.Done():
-			return s.ctx.Err()
-		case <-server.Context().Done():
-			return server.Context().Err()
-		case <-done:
-			return nil
-		case <-statusDone:
-			return nil
+		if stop, waitErr := s.waitRuntimeAPIUpdate(server.Context(), graphChanged, subscription, done, statusSubscription, statusDone); stop {
+			return waitErr
 		}
 		throttleDelay := urlTestPushMinInterval - time.Since(lastSendTime)
 		if throttleDelay <= 0 {
@@ -1261,7 +1720,7 @@ func resolveOutbound(instance *Instance, tag string) (adapter.Outbound, error) {
 }
 
 func resolveTailscaleEndpoint(instance *Instance, tag string) (adapter.Endpoint, error) {
-	endpointManager := service.FromContext[adapter.EndpointManager](instance.ctx)
+	endpointManager := instance.endpointManager
 	endpoint, loaded := endpointManager.Get(tag)
 	if !loaded {
 		return nil, status.Error(codes.NotFound, "endpoint not found: "+tag)
@@ -1328,7 +1787,7 @@ func NewSTUNTestResult(result *stun.Result) *STUNTestProgress {
 
 func resolveEndpoint[T adapter.Endpoint](instance *Instance, tag string, endpointType string, endpointName string) (T, error) {
 	var zero T
-	endpointManager := service.FromContext[adapter.EndpointManager](instance.ctx)
+	endpointManager := instance.endpointManager
 	endpoint, loaded := endpointManager.Get(tag)
 	if !loaded {
 		return zero, status.Error(codes.NotFound, "endpoint not found: "+tag)
@@ -1346,6 +1805,12 @@ type endpointStatusProvider interface {
 
 func subscribeEndpointStatus[T endpointStatusProvider](ctx context.Context, startedService *StartedService, endpointType string, send func([]T) error) error {
 	return startedService.followInstance(ctx, func(runCtx context.Context, instance *Instance) error {
+		runCtx, cancel := context.WithCancel(runCtx)
+		var watchers sync.WaitGroup
+		defer func() {
+			cancel()
+			watchers.Wait()
+		}()
 		var endpoints []T
 		if instance != nil {
 			for _, endpoint := range instance.endpointManager.Endpoints() {
@@ -1357,7 +1822,8 @@ func subscribeEndpointStatus[T endpointStatusProvider](ctx context.Context, star
 		updated := make(chan struct{}, 1)
 		updated <- struct{}{}
 		for _, endpoint := range endpoints {
-			go func(provider T) {
+			provider := endpoint
+			watchers.Go(func() {
 				for {
 					statusUpdated := provider.StatusUpdated()
 					select {
@@ -1370,7 +1836,7 @@ func subscribeEndpointStatus[T endpointStatusProvider](ctx context.Context, star
 						return
 					}
 				}
-			}(endpoint)
+			})
 		}
 
 		for {
@@ -1398,7 +1864,12 @@ func streamTaggedStatus[T any](ctx context.Context, sources []taggedStatusSource
 		latest   chan T
 		finished chan struct{}
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	var waitGroup sync.WaitGroup
+	defer func() {
+		cancel()
+		waitGroup.Wait()
+	}()
 	subscriptions := make([]subscription, 0, len(sources))
 	for _, source := range sources {
 		current := subscription{
@@ -1456,20 +1927,17 @@ func streamTaggedStatus[T any](ctx context.Context, sources []taggedStatusSource
 			}
 		})
 	}
-	go func() {
-		waitGroup.Wait()
-		close(updates)
-	}()
-
-	for update := range updates {
-		statuses[update.tag] = update.status
-		err = send(statuses)
-		if err != nil {
-			return err
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case update := <-updates:
+			statuses[update.tag] = update.status
+			if err := send(statuses); err != nil {
+				return err
+			}
 		}
 	}
-	<-ctx.Done()
-	return nil
 }
 
 func storeLatestStatus[T any](slot chan T, status T) {
@@ -1492,13 +1960,10 @@ func (s *StartedService) StartNetworkQualityTest(
 	request *NetworkQualityTestRequest,
 	server grpc.ServerStreamingServer[NetworkQualityTestProgress],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.startedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	outbound, err := resolveOutbound(boxService, request.OutboundTag)
 	if err != nil {
@@ -1538,13 +2003,10 @@ func (s *StartedService) StartSTUNTest(
 	request *STUNTestRequest,
 	server grpc.ServerStreamingServer[STUNTestProgress],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.startedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	outbound, err := resolveOutbound(boxService, request.OutboundTag)
 	if err != nil {
@@ -1689,20 +2151,18 @@ func (s *StartedService) StartTailscalePing(
 	request *TailscalePingRequest,
 	server grpc.ServerStreamingServer[TailscalePingResponse],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, release, err := s.startedGraphInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
 
 	provider, _, err := resolveTailscaleProvider(boxService, request.EndpointTag)
 	if err != nil {
 		return err
 	}
 
-	return provider.StartTailscalePing(server.Context(), request.PeerIP, func(result *adapter.TailscalePingResult) {
+	return provider.StartTailscalePing(boxService.runtimeOperationContext(server.Context()), request.PeerIP, func(result *adapter.TailscalePingResult) {
 		_ = server.Send(&TailscalePingResponse{
 			LatencyMs:      result.LatencyMs,
 			IsDirect:       result.IsDirect,
@@ -1716,13 +2176,12 @@ func (s *StartedService) StartTailscalePing(
 }
 
 func (s *StartedService) SetTailscaleExitNode(ctx context.Context, request *SetTailscaleExitNodeRequest) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
+	ctx = boxService.runtimeOperationContext(ctx)
 
 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
 	if err != nil {
@@ -1740,13 +2199,12 @@ func (s *StartedService) SetTailscaleExitNode(ctx context.Context, request *SetT
 }
 
 func (s *StartedService) TailscaleLogout(ctx context.Context, request *TailscaleLogoutRequest) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
+	ctx = boxService.runtimeOperationContext(ctx)
 
 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
 	if err != nil {
@@ -1764,13 +2222,12 @@ func (s *StartedService) TailscaleLogout(ctx context.Context, request *Tailscale
 }
 
 func (s *StartedService) TailscaleReauthenticate(ctx context.Context, request *TailscaleReauthenticateRequest) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
+	ctx = boxService.runtimeOperationContext(ctx)
 
 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
 	if err != nil {
@@ -1788,13 +2245,12 @@ func (s *StartedService) TailscaleReauthenticate(ctx context.Context, request *T
 }
 
 func (s *StartedService) GetTailscaleCertificate(ctx context.Context, request *TailscaleCertificateRequest) (*TailscaleCertificate, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
+	ctx = boxService.runtimeOperationContext(ctx)
 
 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
 	if err != nil {
@@ -1883,13 +2339,11 @@ func openConnectEndpointStatusToProto(tag string, endpointStatus adapter.OpenCon
 }
 
 func (s *StartedService) SubmitOpenConnectAuthResponse(ctx context.Context, request *OpenConnectAuthResponseSubmission) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
 
 	endpoint, err := resolveEndpoint[adapter.OpenConnectEndpoint](boxService, request.EndpointTag, C.TypeOpenConnect, "OpenConnect client")
 	if err != nil {
@@ -1920,13 +2374,11 @@ func (s *StartedService) SubmitOpenConnectAuthResponse(ctx context.Context, requ
 }
 
 func (s *StartedService) CancelOpenConnectAuthChallenge(ctx context.Context, request *OpenConnectAuthChallengeCancel) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
 
 	endpoint, err := resolveEndpoint[adapter.OpenConnectEndpoint](boxService, request.EndpointTag, C.TypeOpenConnect, "OpenConnect client")
 	if err != nil {
@@ -2023,13 +2475,11 @@ func openVPNTunnelInfoToProto(tunnelInfo *adapter.OpenVPNTunnelInfo) *OpenVPNTun
 }
 
 func (s *StartedService) SubmitOpenVPNChallengeResponse(ctx context.Context, request *OpenVPNChallengeSubmission) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
 
 	endpoint, err := resolveEndpoint[adapter.OpenVPNEndpoint](boxService, request.EndpointTag, C.TypeOpenVPNClient, "OpenVPN client")
 	if err != nil {
@@ -2047,13 +2497,11 @@ func (s *StartedService) SubmitOpenVPNChallengeResponse(ctx context.Context, req
 }
 
 func (s *StartedService) CancelOpenVPNChallenge(ctx context.Context, request *OpenVPNChallengeCancel) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, release, err := s.startedGraphInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
+	defer release()
 
 	endpoint, err := resolveEndpoint[adapter.OpenVPNEndpoint](boxService, request.EndpointTag, C.TypeOpenVPNClient, "OpenVPN client")
 	if err != nil {

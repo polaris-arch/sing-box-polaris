@@ -1,0 +1,307 @@
+package boxruntime
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/wireguard"
+	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
+)
+
+type runtimeClientEndpointFixture struct {
+	adapter.Endpoint
+	events      *[]string
+	name        string
+	stageErr    error
+	validateErr error
+}
+
+func (f *runtimeClientEndpointFixture) RuntimeValidate() error {
+	*f.events = append(*f.events, f.name+":validate")
+	return f.validateErr
+}
+
+func (f *runtimeClientEndpointFixture) RuntimeReservePhysical(context.Context) error {
+	*f.events = append(*f.events, f.name+":reserve")
+	return nil
+}
+
+func (f *runtimeClientEndpointFixture) RuntimeStagePhysical(context.Context) error {
+	*f.events = append(*f.events, f.name+":stage")
+	return f.stageErr
+}
+
+func (f *runtimeClientEndpointFixture) RuntimeReleasePhysicalReservation(context.Context) error {
+	*f.events = append(*f.events, f.name+":release")
+	return nil
+}
+
+func (f *runtimeClientEndpointFixture) RuntimeCloseAndWait() error {
+	*f.events = append(*f.events, f.name+":close")
+	return nil
+}
+
+func (f *runtimeClientEndpointFixture) RuntimePreparePublication() (func(), error) {
+	*f.events = append(*f.events, f.name+":prepare")
+	return func() { *f.events = append(*f.events, f.name+":publish") }, nil
+}
+
+func TestRuntimeClientEndpointStageFailureCompensatesWithoutPublishing(t *testing.T) {
+	var events []string
+	a := &runtimeClientEndpointFixture{events: &events, name: "a"}
+	b := &runtimeClientEndpointFixture{events: &events, name: "b", stageErr: errors.New("stage failed")}
+	tx := runtimeClientEndpointTransaction{next: []runtimePreparedClientEndpoint{a, b}}
+	if tx.stage(context.Background()) == nil {
+		t.Fatal("expected stage failure")
+	}
+	if len(tx.publish) != 0 {
+		t.Fatal("failed stage published callbacks")
+	}
+	if err := tx.compensate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	expected := []string{"a:validate", "b:validate", "a:reserve", "b:reserve", "a:stage", "b:stage", "b:close", "a:close", "b:release", "a:release"}
+	if !reflect.DeepEqual(events, expected) {
+		t.Fatalf("events %v", events)
+	}
+}
+
+func TestRuntimeClientEndpointPublicationIsExplicit(t *testing.T) {
+	var events []string
+	a := &runtimeClientEndpointFixture{events: &events, name: "a"}
+	tx := runtimeClientEndpointTransaction{next: []runtimePreparedClientEndpoint{a}}
+	if err := tx.stage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.preparePublication(); err != nil {
+		t.Fatal(err)
+	}
+	if events[len(events)-1] != "a:prepare" {
+		t.Fatal("published during preparation")
+	}
+	tx.publish[0]()
+	if events[len(events)-1] != "a:publish" {
+		t.Fatal("missing explicit publication")
+	}
+}
+
+func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
+	endpoints := []option.Endpoint{
+		{Type: C.TypeIKEv2Client, Tag: "vpn", Options: &option.IKEv2ClientEndpointOptions{System: true}},
+		{Type: C.TypeOpenConnect, Tag: "vpn", Options: &option.OpenConnectEndpointOptions{System: true}},
+		{Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{System: true}},
+		{Type: C.TypeMASQUEClient, Tag: "vpn", Options: &option.MASQUEClientEndpointOptions{System: true}},
+	}
+	for _, endpoint := range endpoints {
+		t.Run(endpoint.Type, func(t *testing.T) {
+			config := option.Options{Endpoints: []option.Endpoint{endpoint}}
+			instance := &Box{runtime: &runtimeCoordinator{ctx: context.Background()}}
+			unchanged := func([]*runtimeResource) (map[string]bool, error) { return nil, nil }
+			changed := func([]*runtimeResource) (map[string]bool, error) {
+				return map[string]bool{"endpoint:vpn": true}, nil
+			}
+			requireRestart := func(err error) {
+				t.Helper()
+				var plan *runtimeEndpointRestartRequiredError
+				if !errors.As(err, &plan) || plan.detail.Code != "RESTART_REQUIRED" || plan.detail.Path != "endpoints.vpn" {
+					t.Fatalf("expected a restart for endpoints.vpn, got %v", err)
+				}
+			}
+
+			_, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
+			if C.IsLinux || C.IsDarwin && !C.IsIos || C.IsWindows && endpoint.Type != C.TypeMASQUEClient {
+				// A new system device has no previous owner to reconnect.
+				if err != nil {
+					t.Fatalf("explicit addition should hand off the device: %v", err)
+				}
+				_, err = instance.preflightRuntimeEndpoints(0, config, changed)
+			}
+			requireRestart(err)
+			instance.runtime.options = config
+			if _, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, unchanged); err != nil {
+				t.Fatalf("unrelated edit should retain the system device: %v", err)
+			}
+			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
+			requireRestart(err)
+			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, option.Options{}, unchanged)
+			requireRestart(err)
+		})
+	}
+}
+
+func TestRuntimeSystemDeviceHandoffPlatforms(t *testing.T) {
+	endpoints := map[string]option.Endpoint{
+		C.TypeIKEv2Client:   {Type: C.TypeIKEv2Client, Tag: "vpn", Options: &option.IKEv2ClientEndpointOptions{System: true}},
+		C.TypeOpenConnect:   {Type: C.TypeOpenConnect, Tag: "vpn", Options: &option.OpenConnectEndpointOptions{System: true}},
+		C.TypeOpenVPNClient: {Type: C.TypeOpenVPNClient, Tag: "vpn", Options: &option.OpenVPNClientEndpointOptions{System: true}},
+		C.TypeMASQUEClient:  {Type: C.TypeMASQUEClient, Tag: "vpn", Options: &option.MASQUEClientEndpointOptions{System: true}},
+	}
+	replaced := map[string]bool{"endpoint:vpn": true}
+	for _, test := range []struct {
+		goos, endpointType string
+		policy             RuntimeClientImpactPolicyVersion
+		handoff            bool
+	}{
+		{"linux", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, true},
+		{"darwin", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeOpenConnect, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeOpenVPNClient, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeIKEv2Client, RuntimeClientImpactPolicyExplicit, true},
+		{"windows", C.TypeOpenVPNClient, 0, false},
+		{"windows", C.TypeMASQUEClient, RuntimeClientImpactPolicyExplicit, false},
+		{"ios", C.TypeOpenVPNClient, RuntimeClientImpactPolicyExplicit, false},
+	} {
+		plan, err := planRuntimeSystemHandoffs(test.goos, test.policy, nil, []option.Endpoint{endpoints[test.endpointType]}, replaced, nil)
+		var restart *runtimeEndpointRestartRequiredError
+		if test.handoff && (err != nil || !plan.wait["vpn"]) || !test.handoff && !errors.As(err, &restart) {
+			t.Fatalf("%s %s policy %d: handoff %v, got wait %v err %v", test.goos, test.endpointType, test.policy, test.handoff, plan.wait, err)
+		}
+	}
+	// The protocol constructors install the handoff owner by the same rule.
+	// Windows installs it only for an IKEv2, OpenVPN or OpenConnect system device: a
+	// userspace client keeps its restart, so an OpenConnect fixed DTLS port
+	// that cannot move in place is not stopped before its successor starts.
+	for _, test := range []struct {
+		goos, endpointType string
+		system, handoff    bool
+	}{
+		{"linux", C.TypeOpenConnect, false, true},
+		{"android", C.TypeOpenVPNClient, false, true},
+		{"darwin", C.TypeMASQUEClient, false, true},
+		{"windows", C.TypeOpenConnect, true, true},
+		{"windows", C.TypeOpenVPNClient, true, true},
+		{"windows", C.TypeOpenConnect, false, false},
+		{"windows", C.TypeOpenVPNClient, false, false},
+		{"windows", C.TypeMASQUEClient, true, false},
+		{"windows", C.TypeWireGuard, true, false},
+		{"ios", C.TypeOpenConnect, true, false},
+	} {
+		if got := C.RuntimeClientHandoff(test.goos, test.endpointType, test.system); got != test.handoff {
+			t.Fatalf("%s %s system %v: handoff %v, got %v", test.goos, test.endpointType, test.system, test.handoff, got)
+		}
+	}
+	// A Windows OpenVPN device may hand off to a userspace MASQUE candidate,
+	// but never to a MASQUE system device.
+	before := []option.Endpoint{endpoints[C.TypeOpenVPNClient]}
+	userspace := option.Endpoint{Type: C.TypeMASQUEClient, Tag: "vpn", Options: &option.MASQUEClientEndpointOptions{}}
+	for _, test := range []struct {
+		after  option.Endpoint
+		reason string
+	}{
+		{userspace, "system device has no restorable owner"},
+		{endpoints[C.TypeMASQUEClient], "system device handoff requires restart"},
+	} {
+		_, err := planRuntimeSystemHandoffs("windows", RuntimeClientImpactPolicyExplicit, before, []option.Endpoint{test.after}, replaced, nil)
+		var restart *runtimeEndpointRestartRequiredError
+		if !errors.As(err, &restart) || restart.detail.Message != test.reason {
+			t.Fatalf("expected %q, got %v", test.reason, err)
+		}
+	}
+}
+
+func TestRuntimeWireGuardSystemAdditionRequiresExplicitLinuxPolicy(t *testing.T) {
+	options := option.Options{Endpoints: []option.Endpoint{{
+		Type: C.TypeWireGuard, Tag: "wg", Options: &option.WireGuardEndpointOptions{System: true},
+	}}}
+	instance := &Box{runtime: &runtimeCoordinator{ctx: context.Background()}}
+	replacements := func([]*runtimeResource) (map[string]bool, error) {
+		return map[string]bool{"endpoint:wg": true}, nil
+	}
+	_, err := instance.preflightRuntimeEndpoints(0, options, replacements)
+	var restart *runtimeEndpointRestartRequiredError
+	if !errors.As(err, &restart) {
+		t.Fatalf("legacy clients require restart, got %v", err)
+	}
+	impacts, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, options, replacements)
+	if C.IsLinux || C.IsDarwin && !C.IsIos {
+		if err != nil || len(impacts) != 0 {
+			t.Fatalf("first system device should have no old sessions to reset: %v %v", impacts, err)
+		}
+	} else if !errors.As(err, &restart) {
+		t.Fatalf("unverified platform should require restart, got %v", err)
+	}
+}
+
+func TestRuntimeWireGuardSharedPeerReplacementRequiresConfirmation(t *testing.T) {
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.org"), nil)
+	wireguard.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](f.ctx).(*endpoint.Registry))
+	original := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `"outbounds":`, `"endpoints":[{
+		"type":"wireguard","tag":"wg","address":["192.0.2.17/32"],
+		"private_key":"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"on_demand":true,"peers":[{
+			"address":"127.0.0.1","port":51820,"public_key":"AwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"allowed_ips":["192.0.2.0/24"]
+		}]
+	}],"outbounds":`, 1)
+	if err := json.UnmarshalContext(f.ctx, []byte(original), &options.Options); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.box = instance
+	t.Cleanup(func() {
+		if err := instance.CloseWithResult(); err != nil {
+			t.Error(err)
+		}
+	})
+	f.start(t)
+	before := f.identity()
+	changed := strings.Replace(original, "192.0.2.17", "192.0.2.18", 1)
+	for _, test := range []struct {
+		name, content string
+		policy        RuntimeClientImpactPolicyVersion
+		confirm       bool
+		restart       bool
+	}{
+		{name: "same peer with a new tunnel address", content: changed, policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "legacy client", content: changed, policy: RuntimeClientImpactPolicyLegacy, restart: true},
+		{name: "equivalent clamped local key", content: strings.Replace(changed, "AQAAAA", "AgAAAA", 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "different local key", content: strings.Replace(changed, "AQAAAA", "AQEAAA", 1), policy: RuntimeClientImpactPolicyExplicit},
+		{name: "different remote key", content: strings.Replace(changed, "AwAAAA", "BAAAAA", 1), policy: RuntimeClientImpactPolicyExplicit},
+		{name: "same remote key at a different configured target", content: strings.Replace(changed, "127.0.0.1", "peer-alias.test", 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "new userspace name", content: strings.Replace(original, `"tag":"wg"`, `"tag":"wg","name":"wg-new"`, 1), policy: RuntimeClientImpactPolicyExplicit},
+		{name: "new userspace name and tunnel address", content: strings.Replace(changed, `"tag":"wg"`, `"tag":"wg","name":"wg-new"`, 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "other DNS server", content: strings.Replace(original, "192.0.2.53", "192.0.2.54", 1), policy: RuntimeClientImpactPolicyExplicit},
+		{name: "unchanged endpoint", content: strings.Replace(original, "example.org", "unrelated.invalid", 1), policy: RuntimeClientImpactPolicyExplicit},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plan, err := instance.PlanRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", before, []byte(test.content), nil, test.policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.restart {
+				if plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "RESTART_REQUIRED" || plan.Errors[0].Path != "endpoints.wg" {
+					t.Fatalf("expected an endpoint-specific restart, got %+v", plan)
+				}
+				return
+			}
+			if !plan.Applicable || plan.ImpactConfirmationRequired != test.confirm {
+				t.Fatalf("wrong confirmation for a userspace WireGuard change: %+v", plan)
+			}
+			if test.confirm {
+				var impacts []RuntimeImpact
+				for _, impact := range plan.Impacts {
+					if impact.ReconnectRequired {
+						impacts = append(impacts, impact)
+					}
+				}
+				if len(impacts) != 1 || impacts[0].Path != "endpoints.wg" || impacts[0].UpdateClass != "AFFECTED_RECONNECT" {
+					t.Fatalf("expected only the changed endpoint to reconnect, got %+v", impacts)
+				}
+			}
+			if f.identity() != before {
+				t.Fatal("planning changed the active generation")
+			}
+		})
+	}
+}

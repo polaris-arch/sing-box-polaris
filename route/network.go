@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/settings"
 	"github.com/sagernet/sing-box/common/taskmonitor"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -38,6 +39,7 @@ type NetworkManager struct {
 	runtimeWIFIProvider     RuntimeWIFIProvider
 	runtimeInventory        RuntimeNetworkInventory
 	urlTestHistory          *urltest.HistoryStorage
+	trafficStats            *trafficcontrol.Manager
 	ctx                     context.Context
 	logger                  logger.ContextLogger
 	router                  adapter.Router
@@ -105,6 +107,9 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 		inbound:             service.FromContext[adapter.InboundManager](ctx),
 		outbound:            service.FromContext[adapter.OutboundManager](ctx),
 		needWIFIState:       hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
+	}
+	if (C.IsAndroid || C.IsIos) && !C.IsTvOS && nm.platformInterface != nil {
+		nm.trafficStats = service.PtrFromContext[trafficcontrol.Manager](ctx)
 	}
 	usePlatformDefaultInterfaceMonitor := nm.platformInterface != nil && nm.platformInterface.UsePlatformDefaultInterfaceMonitor()
 	enforceInterfaceMonitor := options.AutoDetectInterface
@@ -178,6 +183,11 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 					r.interfaceMonitor.UnregisterCallback(interfaceUpdateElement)
 					return nil
 				})
+			}
+			if r.trafficStats != nil {
+				r.interfaceUpdateAccess.Lock()
+				r.updateTrafficNetworkLocked()
+				r.interfaceUpdateAccess.Unlock()
 			}
 		}
 	case adapter.StartStateStart:
@@ -286,9 +296,14 @@ func (r *NetworkManager) UpdateInterfaces() error {
 }
 
 func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error {
-	var superseded bool
+	var superseded, published bool
 	defer func() {
 		if !superseded && (isCurrent == nil || isCurrent()) {
+			if published && r.trafficStats != nil {
+				r.interfaceUpdateAccess.Lock()
+				r.updateTrafficNetworkLocked()
+				r.interfaceUpdateAccess.Unlock()
+			}
 			r.postUpdateNetworkEnvironment()
 		}
 	}()
@@ -333,6 +348,7 @@ func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error 
 		})
 		r.networkInterfaces.Store(newInterfaces)
 		r.interfacePublishedSeq = seq
+		published = true
 		if len(newInterfaces) > 0 && !slices.EqualFunc(oldInterfaces, newInterfaces, func(oldInterface adapter.NetworkInterface, newInterface adapter.NetworkInterface) bool {
 			return oldInterface.Interface.Index == newInterface.Interface.Index &&
 				oldInterface.Interface.Name == newInterface.Interface.Name &&
@@ -358,6 +374,11 @@ func (r *NetworkManager) UpdateInterfacesIfCurrent(isCurrent func() bool) error 
 }
 
 func (r *NetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
+	current, _ := r.defaultNetworkInterface()
+	return current
+}
+
+func (r *NetworkManager) defaultNetworkInterface() (*adapter.NetworkInterface, bool) {
 	var iif *control.Interface
 	if !r.autoDetectInterface && r.defaultOptions.BindInterface != "" {
 		iif = r.bindInterface.Load()
@@ -365,14 +386,14 @@ func (r *NetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
 		iif = r.interfaceMonitor.DefaultInterface()
 	}
 	if iif == nil {
-		return nil
+		return nil, false
 	}
 	for _, it := range r.networkInterfaces.Load() {
 		if it.Interface.Index == iif.Index {
-			return &it
+			return &it, it.Interface.Name == iif.Name
 		}
 	}
-	return &adapter.NetworkInterface{Interface: *iif}
+	return &adapter.NetworkInterface{Interface: *iif}, false
 }
 
 func (r *NetworkManager) NetworkInterfaces() []adapter.NetworkInterface {
@@ -394,20 +415,27 @@ func (r *NetworkManager) AutoDetectInterfaceFunc() control.Func {
 		if r.interfaceMonitor == nil {
 			return nil
 		}
-		return control.BindToInterfaceFunc(r.interfaceFinder, func(network string, address string) (interfaceName string, interfaceIndex int, err error) {
+		return func(network, address string, conn syscall.RawConn) error {
 			remoteAddr := M.ParseSocksaddr(address).Addr
 			if remoteAddr.IsValid() {
+				// A dedicated group route can work with no default gateway.
+				// The UDP dialer selects it after applying socket marks.
+				if remoteAddr.Is4() && remoteAddr.IsMulticast() && strings.HasPrefix(network, "udp") {
+					if monitor, ok := r.interfaceMonitor.(tun.MulticastInterfaceMonitor); ok && len(monitor.MulticastInterfaces()) != 0 {
+						return nil
+					}
+				}
 				iif, err := r.interfaceFinder.ByAddr(remoteAddr)
 				if err == nil {
-					return iif.Name, iif.Index, nil
+					return control.BindToInterface0(r.interfaceFinder, conn, network, address, iif.Name, iif.Index, false)
 				}
 			}
 			defaultInterface := r.interfaceMonitor.DefaultInterface()
 			if defaultInterface == nil {
-				return "", -1, tun.ErrNoRoute
+				return tun.ErrNoRoute
 			}
-			return defaultInterface.Name, defaultInterface.Index, nil
-		})
+			return control.BindToInterface0(r.interfaceFinder, conn, network, address, defaultInterface.Name, defaultInterface.Index, false)
+		}
 	}
 }
 
@@ -679,7 +707,7 @@ func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, flags int) 
 	}
 	r.interfaceUpdateAccess.Lock()
 	defer r.interfaceUpdateAccess.Unlock()
-	r.interfaceChangedLocked()
+	r.interfaceChangedLocked(flags != tun.FlagAddressFamilyAdded)
 }
 
 func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interface) {
@@ -696,11 +724,14 @@ func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interfac
 		return
 	}
 	r.bindInterface.Store(bindInterface)
-	r.interfaceChangedLocked()
+	r.interfaceChangedLocked(true)
 }
 
-func (r *NetworkManager) interfaceChangedLocked() {
-	r.networkResetPending = true
+func (r *NetworkManager) interfaceChangedLocked(resetConnections bool) {
+	r.updateTrafficNetworkLocked()
+	// A second address family refreshes probes and DNS without tearing down
+	// fresh connections. It must not cancel a pending reset from a real loss.
+	r.networkResetPending = r.networkResetPending || resetConnections
 	// Invalidate before any early offline/not-started return. Only this transition
 	// owner advances history; ResetNetwork has unrelated callers.
 	r.urlTestHistory.AdvanceNetworkEpoch()
@@ -711,6 +742,20 @@ func (r *NetworkManager) interfaceChangedLocked() {
 	if r.startedCtx != nil {
 		r.dispatchInterfaceUpdateLocked()
 	}
+}
+
+func (r *NetworkManager) updateTrafficNetworkLocked() {
+	if r.trafficStats == nil {
+		return
+	}
+	// Read the committed interface under our callback lock. An older
+	// notification delivered late must not restore the preceding segment.
+	current, known := r.defaultNetworkInterface()
+	var networkType C.InterfaceType
+	if known {
+		networkType = current.Type
+	}
+	r.trafficStats.SetNetworkType(networkType, known)
 }
 
 func (r *NetworkManager) dispatchInterfaceUpdateLocked() {

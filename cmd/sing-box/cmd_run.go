@@ -2,17 +2,21 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	runtimeDebug "runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -34,6 +38,9 @@ var commandRun = &cobra.Command{
 		}
 	},
 }
+
+// Polaris desktop's non-TUN RunMain passes this once for the lifetime of the process.
+var polarisDisableProcessLookup = !C.IsAndroid && !C.IsIos && os.Getenv("POLARIS_DISABLE_PROCESS_LOOKUP") == "1"
 
 func init() {
 	mainCommand.AddCommand(commandRun)
@@ -130,7 +137,7 @@ func mergeOptionsList(optionsList []*OptionsEntry) (option.Options, error) {
 	return mergedOptions, nil
 }
 
-func create(options option.Options) (*box.Box, context.CancelFunc, error) {
+func create(options option.Options, persist func(box.RuntimeIdentity, []byte) error, persistenceMode string) (*box.Box, context.CancelFunc, error) {
 	if disableColor {
 		if options.Log == nil {
 			options.Log = &option.LogOptions{}
@@ -138,6 +145,24 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
 		options.Log.DisableColor = true
 	}
 	ctx, cancel := context.WithCancel(service.ExtendContext(globalCtx))
+	if polarisDisableProcessLookup && !slices.ContainsFunc(options.Inbounds, func(inbound option.Inbound) bool { return inbound.Type == C.TypeTun }) {
+		ctx = process.ContextWithLookupDisabled(ctx)
+	}
+	if envelope := options.PolarisWindowsDirectory; envelope != nil &&
+		envelope.Version == option.WindowsDirectoryEmptyStandaloneVersion &&
+		workingDir != "" && resourceDirectory != "" &&
+		len(configPaths) == 1 && len(configDirectories) == 0 {
+		// The helper passes stdin. A direct run retains its existing exact-file
+		// persistence and qualifies only with the profile in the explicit root.
+		path := configPaths[0]
+		if path == "stdin" || workingDir == resourceDirectory &&
+			filepath.IsAbs(path) && filepath.Dir(path) == resourceDirectory {
+			ctx = adapter.ContextWithTailscaleWindowsStartupRoot(ctx, resourceDirectory)
+		}
+	}
+	if disableColor {
+		ctx = box.ContextWithRuntimeLogDisableColor(ctx)
+	}
 	instance, err := box.New(box.Options{
 		Context:                    ctx,
 		Options:                    options,
@@ -146,6 +171,14 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
 	if err != nil {
 		cancel()
 		return nil, nil, E.Cause(err, "create service")
+	}
+
+	if persist != nil && instance.RuntimeCapabilities().Identity.Incarnation != "" {
+		if err := instance.BindRuntimePersistenceOptions(persist, persistenceMode, true); err != nil {
+			cancel()
+			_ = instance.Close()
+			return nil, nil, E.Cause(err, "bind configuration persistence")
+		}
 	}
 
 	osSignals := make(chan os.Signal, 1)
@@ -166,7 +199,13 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
 	finishStart()
 	if err != nil {
 		cancel()
-		return nil, nil, E.Cause(err, "start service")
+		err = E.Cause(err, "start service")
+		// Start already closed the Box. Retrieve its retained cleanup result.
+		if closeErr := instance.CloseWithResult(); closeErr != nil {
+			log.Error(runtimeCleanupDiagnosticMessage(func() any { return instance.RuntimeCleanupSnapshot() }))
+			err = errors.Join(err, E.Cause(closeErr, "sing-box did not close properly"))
+		}
+		return nil, nil, err
 	}
 	return instance, cancel, nil
 }
@@ -188,46 +227,64 @@ func run() error {
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(osSignals)
 	for {
-		instance, cancel, createErr := create(options)
+		persist, persistenceMode, persistErr := cliRuntimePersistence(optionsList)
+		if persistErr != nil {
+			return persistErr
+		}
+		instance, cancel, createErr := create(options, persist, persistenceMode)
 		if createErr != nil {
 			return createErr
 		}
 		runtimeDebug.FreeOSMemory()
-		for {
-			osSignal := <-osSignals
-			if osSignal == syscall.SIGHUP {
-				err = check()
-				if err != nil {
-					log.Error(E.Cause(err, "reload service"))
-					continue
-				}
-			}
-			cancel()
-			closeCtx, closed := context.WithCancel(context.Background())
-			go closeMonitor(closeCtx)
-			err = instance.Close()
-			closed()
-			if osSignal != syscall.SIGHUP {
-				if err != nil {
-					log.Error(E.Cause(err, "sing-box did not closed properly"))
-				}
-				return nil
-			}
-			break
+		reload, closeErr := runUntilSignal(osSignals, check, cancel, instance.Close, func() any { return instance.RuntimeCleanupSnapshot() })
+		if closeErr != nil {
+			return closeErr
 		}
-		options, err = readConfigAndMerge()
+		if !reload {
+			return nil
+		}
+
+		optionsList, err = readConfig()
+		if err != nil {
+			return err
+		}
+		options, err = mergeOptionsList(optionsList)
 		if err != nil {
 			return err
 		}
 	}
 }
 
+// A failed close never permits the caller to create a replacement owner.
+func runUntilSignal(signals <-chan os.Signal, checkReload func() error, cancel context.CancelFunc, closeInstance func() error, snapshot func() any) (bool, error) {
+	for {
+		osSignal := <-signals
+		if osSignal == syscall.SIGHUP {
+			if err := checkReload(); err != nil {
+				log.Error(E.Cause(err, "reload service"))
+				continue
+			}
+		}
+		cancel()
+		closeCtx, closed := context.WithCancel(context.Background())
+		go closeMonitor(closeCtx)
+		err := closeInstance()
+		closed()
+		if err != nil {
+			log.Error(runtimeCleanupDiagnosticMessage(snapshot))
+			return false, E.Cause(err, "sing-box did not close properly")
+		}
+		return osSignal == syscall.SIGHUP, nil
+	}
+}
+
 func closeMonitor(ctx context.Context) {
-	time.Sleep(C.FatalStopTimeout)
+	timer := time.NewTimer(C.FatalStopTimeout)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return
-	default:
+	case <-timer.C:
+		log.Fatal("sing-box did not close!")
 	}
-	log.Fatal("sing-box did not close!")
 }

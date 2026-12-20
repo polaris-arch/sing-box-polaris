@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/tlsfragment"
 	"github.com/sagernet/sing-box/common/tlsspoof"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/constant/goos"
@@ -53,17 +55,22 @@ type ConnectionManager struct {
 	closeErr        error
 	logger          logger.ContextLogger
 	urlTestHistory  *urltest.HistoryStorage
+	trafficStats    *trafficcontrol.Manager
 	access          sync.Mutex
 	connections     list.List[io.Closer]
 	dialing         chan struct{}
 }
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
-	return &ConnectionManager{
+	m := &ConnectionManager{
 		logger:         logger,
 		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
 		dialing:        make(chan struct{}, connectionDialLimit),
 	}
+	if (C.IsAndroid || C.IsIos) && !C.IsTvOS {
+		m.trafficStats = service.PtrFromContext[trafficcontrol.Manager](ctx)
+	}
+	return m
 }
 
 // reserveDial waits for a dial slot for a proxy handshake. Direct and block
@@ -185,6 +192,7 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 	}
 	dialDone()
 	if err != nil {
+		m.recordConnectionSetup(ctx, &metadata, err)
 		if verifyProbe != nil &&
 			!errors.Is(err, context.Canceled) &&
 			!errors.Is(err, urltest.ErrProbeNotRun) &&
@@ -222,6 +230,7 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 	if metadata.TLSSpoof != "" {
 		spoofConn, spoofErr := tlsspoof.NewConn(remoteConn, metadata.TLSSpoofMethod, metadata.TLSSpoof)
 		if spoofErr != nil {
+			m.recordConnectionSetup(ctx, &metadata, spoofErr)
 			spoofErr = E.Cause(spoofErr, "tls_spoof setup")
 			remoteConn.Close()
 			N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, spoofErr)
@@ -239,6 +248,9 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 	}
 	err = N.ReportConnHandshakeSuccess(conn, remoteConn)
 	if err != nil {
+		if !E.IsClosed(err) {
+			m.recordConnectionSetup(ctx, &metadata, err)
+		}
 		err = E.Cause(err, "report handshake success")
 		m.closer(ctx, remoteConn).Close()
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, err)
@@ -249,37 +261,42 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 		var spliced bool
 		spliced, err = m.spliceConnection(ctx, conn, remoteConn, onClose)
 		if err != nil {
+			m.recordConnectionSetup(ctx, &metadata, err)
 			N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, err)
 			m.closer(ctx, remoteConn).Close()
 			m.logger.ErrorContext(ctx, err)
 			return
 		}
 		if spliced {
+			m.recordConnectionSetup(ctx, &metadata, nil)
 			anchorManagedFlow(ctx, this)
 			return
 		}
 	}
 	var done atomic.Bool
-	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
+	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose, &metadata); closed {
 		return
 	}
 	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
-	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose)
+	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose, &metadata)
 	if closed {
 		return
 	}
+	reportSetup := m.recordOrDeferConnectionSetup(ctx, &metadata, remoteConn)
 	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) {
 		if sourceEOF {
 			m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, onClose)
 		} else {
-			m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
+			m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose, reportSetup)
 		}
 	}); taskErr != nil {
 		_ = m.closer(ctx, remoteConn).Close()
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, taskErr)
 		return
 	}
-	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) { m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose) }); taskErr != nil {
+	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) {
+		m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose, nil)
+	}); taskErr != nil {
 		_ = m.closer(ctx, remoteConn).Close()
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, taskErr)
 		return
@@ -316,6 +333,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		}
 		dialDone()
 		if err != nil {
+			m.recordConnectionSetup(ctx, &metadata, err)
 			var remoteString string
 			if len(metadata.DestinationAddresses) > 0 {
 				remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -353,6 +371,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		}
 		dialDone()
 		if err != nil {
+			m.recordConnectionSetup(ctx, &metadata, err)
 			var dialerString string
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
@@ -379,11 +398,15 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	}
 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
 	if err != nil {
+		if !E.IsClosed(err) {
+			m.recordConnectionSetup(ctx, &metadata, err)
+		}
 		m.closer(ctx, conn).Close()
 		m.closer(ctx, remotePacketConn).Close()
 		m.logger.ErrorContext(ctx, "report handshake success: ", err)
 		return
 	}
+	reportSetup := m.recordOrDeferConnectionSetup(ctx, &metadata, remotePacketConn)
 	udpTimeout := packetTimeout(&metadata)
 	var (
 		spliceRemote any = remotePacketConn
@@ -438,17 +461,46 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		return
 	}
 	var done atomic.Bool
-	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) { m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose) }); taskErr != nil {
+	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) {
+		m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose, reportSetup)
+	}); taskErr != nil {
 		_ = m.closer(ctx, destination).Close()
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, taskErr)
 		return
 	}
-	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) { m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose) }); taskErr != nil {
+	if taskErr := m.runtimeTask(ctx, func(ctx context.Context) { m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose, nil) }); taskErr != nil {
 		_ = m.closer(ctx, destination).Close()
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, taskErr)
 		return
 	}
 	anchorManagedFlow(ctx, this)
+}
+
+func (m *ConnectionManager) tracksConnectionSetup(ctx context.Context, metadata *adapter.InboundContext) bool {
+	// The outbound chain is set by routing. Internal dialers and measurement
+	// probes are outside the routed connection count.
+	return m.trafficStats != nil && len(metadata.OutboundChain) > 0 && !urltest.IsScopedProbe(ctx)
+}
+
+func (m *ConnectionManager) recordConnectionSetup(ctx context.Context, metadata *adapter.InboundContext, err error) {
+	if !m.tracksConnectionSetup(ctx, metadata) {
+		return
+	}
+	if errors.Is(ctx.Err(), context.Canceled) || E.IsMulti(err, context.Canceled, net.ErrClosed, io.ErrClosedPipe) {
+		return
+	}
+	m.trafficStats.RecordConnectionSetup(err == nil)
+}
+
+func (m *ConnectionManager) recordOrDeferConnectionSetup(ctx context.Context, metadata *adapter.InboundContext, destination any) func(error) {
+	if !m.tracksConnectionSetup(ctx, metadata) {
+		return nil
+	}
+	if outbound.ConnectionWriteSetupPending(destination) {
+		return func(err error) { m.recordConnectionSetup(ctx, metadata, err) }
+	}
+	m.recordConnectionSetup(ctx, metadata, nil)
+	return nil
 }
 
 func anchorManagedFlow(ctx context.Context, dialer N.Dialer) {
@@ -490,8 +542,12 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
 	}
 }
 
-func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
-	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc, reportSetup func(error)) {
+	var writer io.Writer = destination
+	if reportSetup != nil {
+		writer = &streamSetupWriter{ExtendedWriter: bufio.NewExtendedWriter(destination), firstWriteSetup: firstWriteSetup{report: reportSetup}}
+	}
+	_, err := bufio.CopyWithIncreateBuffer(writer, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
 	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
 }
 
@@ -535,16 +591,17 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	}
 }
 
-func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
+func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc, metadata *adapter.InboundContext) (bool, bool) {
 	if !N.NeedHandshakeForWrite(destination) {
 		return false, false
 	}
 	sourceReader, readCounters := N.UnwrapCountReader(source, nil)
 	destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
 	var (
-		payload   *buf.Buffer
-		sourceEOF bool
-		err       error
+		payload    *buf.Buffer
+		sourceEOF  bool
+		readFailed bool
+		err        error
 	)
 	if cachedReader, ok := sourceReader.(N.CachedReader); ok {
 		payload = cachedReader.ReadCached()
@@ -560,6 +617,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 		} else if E.IsTimeout(err) {
 			err = nil
 		} else if err != nil {
+			readFailed = true
 			err = E.Cause(err, "read payload")
 		}
 		if err != nil || payload.IsEmpty() {
@@ -590,6 +648,9 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 			return false, sourceEOF
 		}
 	}
+	if !E.IsClosed(err) || !direction && !readFailed {
+		m.recordConnectionSetup(ctx, metadata, err)
+	}
 	if !done.Swap(true) {
 		if onClose != nil {
 			onClose(err)
@@ -604,8 +665,65 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	return true, false
 }
 
-func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketConn, destination N.PacketConn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
-	_, err := bufio.CopyPacket(destination, source)
+// The copy handshake upgrade drops these upload-only writers after the first
+// real write. Empty TCP writes are only probes and don't complete setup.
+type firstWriteSetup struct {
+	report func(error)
+}
+
+func (w *firstWriteSetup) WriterReplaceable() bool     { return w.report == nil }
+func (w *firstWriteSetup) NeedHandshakeForWrite() bool { return w.report != nil }
+
+func (w *firstWriteSetup) afterWrite(err error) {
+	if w.report != nil {
+		w.report(err)
+		w.report = nil
+	}
+}
+
+type streamSetupWriter struct {
+	N.ExtendedWriter
+	firstWriteSetup
+}
+
+func (w *streamSetupWriter) Upstream() any { return w.ExtendedWriter }
+
+func (w *streamSetupWriter) Write(data []byte) (int, error) {
+	n, err := w.ExtendedWriter.Write(data)
+	if len(data) > 0 {
+		w.afterWrite(err)
+	}
+	return n, err
+}
+
+func (w *streamSetupWriter) WriteBuffer(buffer *buf.Buffer) error {
+	nonempty := !buffer.IsEmpty()
+	err := w.ExtendedWriter.WriteBuffer(buffer)
+	if nonempty {
+		w.afterWrite(err)
+	}
+	return err
+}
+
+type packetSetupWriter struct {
+	N.PacketWriter
+	firstWriteSetup
+}
+
+func (w *packetSetupWriter) Upstream() any { return w.PacketWriter }
+
+func (w *packetSetupWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	err := w.PacketWriter.WritePacket(buffer, destination)
+	w.afterWrite(err)
+	return err
+}
+
+func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketConn, destination N.PacketConn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc, reportSetup func(error)) {
+	var writer N.PacketWriter = destination
+	if reportSetup != nil {
+		writer = &packetSetupWriter{PacketWriter: destination, firstWriteSetup: firstWriteSetup{report: reportSetup}}
+	}
+	_, err := bufio.CopyPacket(writer, source)
 	if !direction {
 		if err == nil {
 			m.logger.DebugContext(ctx, "packet upload finished")
