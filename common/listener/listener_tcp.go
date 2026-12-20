@@ -20,16 +20,42 @@ import (
 )
 
 func (l *Listener) ListenTCP() (net.Listener, error) {
+	if l.runtime != nil {
+		return nil, ErrRuntimeRawTransport
+	}
+	return l.listenTCP()
+}
+
+func (l *Listener) listenTCP() (net.Listener, error) {
+	socket, err := l.listenTCPWithSpec(nil)
+	if err == nil {
+		l.tcpListener = socket
+		l.logger.Info("tcp server started at ", socket.Addr())
+	}
+	return socket, err
+}
+
+// listenTCPWithSpec opens one real socket. Its caller immediately owns it.
+func (l *Listener) listenTCPWithSpec(spec *runtimeTCPBindSpec) (net.Listener, error) {
 	//nolint:staticcheck
 	if l.listenOptions.ProxyProtocol || l.listenOptions.ProxyProtocolAcceptNoHeader {
 		return nil, E.New("Proxy Protocol is deprecated and removed in sing-box 1.6.0")
 	}
 	var err error
 	bindAddr := M.SocksaddrFrom(l.listenOptions.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), l.listenOptions.ListenPort)
+	if spec != nil {
+		bindAddr = M.SocksaddrFrom(spec.address, spec.port)
+	}
 	var (
 		listenConfig    net.ListenConfig
 		followInterface func(conn syscall.Conn)
 	)
+	if l.exclusive {
+		if l.listenOptions.ReuseAddr {
+			return nil, E.New("exclusive control-plane listener cannot enable reuse_addr")
+		}
+		listenConfig.Control = apiExclusiveControl
+	}
 	if l.listenOptions.BindInterface != "" {
 		var bindFunc control.Func
 		bindFunc, followInterface = l.followBindInterface()
@@ -69,13 +95,20 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 			})
 		})
 	}
+	network := M.NetworkFromNetAddr(N.NetworkTCP, bindAddr.Addr)
+	if spec != nil {
+		network = spec.network
+		if err := l.controlRuntimeTCPMember(&listenConfig, *spec); err != nil {
+			return nil, err
+		}
+	}
 	tcpListener, err := ListenNetworkNamespace[net.Listener](l.ctx, l.listenOptions.NetNs, func() (net.Listener, error) {
 		if l.listenOptions.TCPFastOpen {
 			var tfoConfig tfo.ListenConfig
 			tfoConfig.ListenConfig = listenConfig
-			return tfoConfig.Listen(l.ctx, M.NetworkFromNetAddr(N.NetworkTCP, bindAddr.Addr), bindAddr.String())
+			return tfoConfig.Listen(l.ctx, network, bindAddr.String())
 		} else {
-			return listenConfig.Listen(l.ctx, M.NetworkFromNetAddr(N.NetworkTCP, bindAddr.Addr), bindAddr.String())
+			return listenConfig.Listen(l.ctx, network, bindAddr.String())
 		}
 	})
 	if err != nil {
@@ -84,20 +117,25 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 	if followInterface != nil {
 		followInterface(tcpListener.(syscall.Conn))
 	}
-	l.logger.Info("tcp server started at ", tcpListener.Addr())
-	l.tcpListener = tcpListener
-	return tcpListener, err
+	return tcpListener, nil
 }
 
-func (l *Listener) loopTCPIn() {
-	tcpListener := l.tcpListener
+func (l *Listener) loopTCPIn() { l.loopTCPInFor(l.tcpListener) }
+
+func (l *Listener) loopTCPInFor(tcpListener net.Listener) {
 	var (
 		metadata    adapter.InboundContext
 		acceptDelay time.Duration
 	)
 	for {
+		if !l.runtimeWaitIngress() {
+			return
+		}
 		conn, err := tcpListener.Accept()
 		if err != nil {
+			if l.runtimeIngressStopped() {
+				return
+			}
 			if l.shutdown.Load() && E.IsClosed(err) {
 				return
 			}
@@ -112,7 +150,11 @@ func (l *Listener) loopTCPIn() {
 				time.Sleep(acceptDelay)
 				continue
 			}
-			l.tcpListener.Close()
+			if l.runtime == nil {
+				tcpListener.Close()
+			} else {
+				l.recordRuntimeIngressError(err)
+			}
 			l.logger.Error("tcp listener closed: ", err)
 			return
 		}
@@ -123,6 +165,10 @@ func (l *Listener) loopTCPIn() {
 		metadata.OriginDestination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
 		ctx := log.ContextWithNewID(l.ctx)
 		l.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-		go l.connHandler.NewConnection(ctx, conn, metadata, nil)
+		if l.runtime != nil {
+			l.dispatchRuntimeConnection(ctx, conn, metadata)
+		} else {
+			go l.connHandler.NewConnection(ctx, conn, metadata, nil)
+		}
 	}
 }

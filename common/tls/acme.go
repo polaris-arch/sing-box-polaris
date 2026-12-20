@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -25,6 +26,7 @@ import (
 )
 
 type acmeWrapper struct {
+	runtime       *RuntimeACME
 	ctx           context.Context
 	cfg           *certmagic.Config
 	cache         *certmagic.Cache
@@ -35,6 +37,14 @@ type acmeWrapper struct {
 }
 
 func (w *acmeWrapper) Start() error {
+	if w.runtime != nil {
+		for _, stage := range adapter.ListStartStages {
+			if err := w.runtime.PrepareRuntime(stage, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if w.dataDirectory != "" {
 		err := filemanager.MkdirAll(w.ctx, w.dataDirectory, 0o700)
 		if err != nil {
@@ -60,6 +70,9 @@ func (w *acmeWrapper) Start() error {
 }
 
 func (w *acmeWrapper) Close() error {
+	if w.runtime != nil {
+		return w.runtime.RuntimeCloseAndWait()
+	}
 	if w.cache != nil {
 		w.cache.Stop()
 	}
@@ -67,6 +80,9 @@ func (w *acmeWrapper) Close() error {
 }
 
 func (w *acmeWrapper) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if w.runtime != nil {
+		return w.runtime.GetCertificate(hello)
+	}
 	return w.cfg.GetCertificate(hello)
 }
 
@@ -93,11 +109,19 @@ func startACME(ctx context.Context, logger logger.Logger, options option.Inbound
 	)
 	if options.DataDirectory != "" {
 		dataDirectory = filemanager.BasePath(ctx, os.ExpandEnv(options.DataDirectory))
+		dataDirectory = adapter.ConfigurationDirectoryPath(ctx, dataDirectory)
 		storage = &certmagic.FileStorage{
 			Path: dataDirectory,
 		}
 	} else {
 		storage = certmagic.Default.Storage
+		if fileStorage, ok := storage.(*certmagic.FileStorage); ok {
+			if path := adapter.ConfigurationDirectoryPath(ctx, fileStorage.Path); path != fileStorage.Path {
+				local := *fileStorage
+				local.Path = path
+				storage = &local
+			}
+		}
 	}
 	zapLogger := zap.New(zapcore.NewCore(
 		zapcore.NewConsoleEncoder(ACMEEncoderConfig()),
@@ -130,12 +154,10 @@ func startACME(ctx context.Context, logger logger.Logger, options option.Inbound
 		switch dnsOptions.Provider {
 		case C.DNSProviderAliDNS:
 			solver.DNSProvider = &alidns.Provider{
-				CredentialInfo: alidns.CredentialInfo{
-					AccessKeyID:     dnsOptions.AliDNSOptions.AccessKeyID,
-					AccessKeySecret: dnsOptions.AliDNSOptions.AccessKeySecret,
-					RegionID:        dnsOptions.AliDNSOptions.RegionID,
-					SecurityToken:   dnsOptions.AliDNSOptions.SecurityToken,
-				},
+				AccessKeyID:     dnsOptions.AliDNSOptions.AccessKeyID,
+				AccessKeySecret: dnsOptions.AliDNSOptions.AccessKeySecret,
+				RegionID:        dnsOptions.AliDNSOptions.RegionID,
+				SecurityToken:   dnsOptions.AliDNSOptions.SecurityToken,
 			}
 		case C.DNSProviderCloudflare:
 			solver.DNSProvider = &cloudflare.Provider{
@@ -162,12 +184,47 @@ func startACME(ctx context.Context, logger logger.Logger, options option.Inbound
 	if !acmeConfig.DisableTLSALPNChallenge && acmeConfig.DNS01Solver == nil {
 		nextProtos = []string{C.ACMETLS1Protocol}
 	}
-	return &acmeWrapper{
+	wrapper := &acmeWrapper{
 		ctx:           ctx,
 		cfg:           config,
 		zapLogger:     zapLogger,
 		dataDirectory: dataDirectory,
 		domain:        options.Domain,
 		nextProtos:    nextProtos,
-	}, nil
+	}
+	if adapter.IsRuntimePreparation(ctx) {
+		var err error
+		wrapper.runtime, err = NewRuntimeACME(ctx, logger, *config, acmeConfig, nil, options.Domain, dataDirectory, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return wrapper, nil
 }
+
+func (w *acmeWrapper) RuntimeValidate() error {
+	if w.runtime == nil {
+		return E.New("inline ACME was not privately constructed")
+	}
+	return w.runtime.RuntimeValidate()
+}
+
+func (w *acmeWrapper) RuntimeResourceID() adapter.RuntimeResourceID {
+	if w.runtime == nil {
+		return adapter.RuntimeResourceID{}
+	}
+	return w.runtime.RuntimeResourceID()
+}
+func (w *acmeWrapper) StageRuntime(ctx context.Context) error { return w.runtime.StageRuntime(ctx) }
+func (w *acmeWrapper) CompensateRuntime() error               { return w.runtime.CompensateRuntime() }
+func (w *acmeWrapper) RuntimeActivate()                       { w.runtime.RuntimeActivate() }
+func (w *acmeWrapper) RuntimeStop()                           { w.runtime.RuntimeStop() }
+func (w *acmeWrapper) RuntimeCloseAndWait() error             { return w.Close() }
+func (w *acmeWrapper) GetCertificateWithContext(ctx context.Context, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if w.runtime != nil {
+		return w.runtime.GetCertificateWithContext(ctx, hello)
+	}
+	return w.cfg.GetCertificateWithContext(ctx, hello)
+}
+
+func (w *acmeWrapper) RuntimeExternalEffects() bool { return true }

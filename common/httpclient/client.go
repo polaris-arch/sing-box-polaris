@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -15,16 +17,24 @@ import (
 )
 
 func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, options option.HTTPClientOptions) (*ManagedTransport, error) {
-	rawDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:                 ctx,
-		Options:                 options.DialerOptions,
-		RemoteIsDomain:          true,
-		DirectResolver:          options.DirectResolver,
-		ResolverOnDetour:        options.ResolveOnDetour,
-		NewDialer:               options.ResolveOnDetour,
-		DisableEmptyDirectCheck: options.DisableEmptyDirectCheck,
-		DefaultOutbound:         options.DefaultOutbound,
-	})
+	return newManagedTransport(ctx, logger, tag, options, nil)
+}
+
+// A manager binds its owned callback fence once during construction. Children
+// created after publication belong to that manager; they never append cleanup
+// to the candidate's already-published construction scope.
+func newManagedTransport(ctx context.Context, logger logger.ContextLogger, tag string, options option.HTTPClientOptions, ownerAdmission func(context.Context) (context.Context, func(), error)) (*ManagedTransport, error) {
+	if ownerAdmission != nil {
+		ctx = adapter.ContextWithConstructionScope(ctx, nil)
+	}
+	if err := ValidateRuntimeOptions(options); err != nil {
+		return nil, err
+	}
+	options, cloneErr := cloneHTTPClientOptions(ctx, options)
+	if cloneErr != nil {
+		return nil, cloneErr
+	}
+	rawDialer, err := dialer.NewWithOptions(TransportDialerOptions(ctx, options))
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +53,17 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 		if err != nil {
 			return nil, err
 		}
-		return &ManagedTransport{
+		var ownedFence *outbound.RuntimeIOFence
+		admitOwned := ownerAdmission
+		if admitOwned == nil {
+			ownedFence = outbound.NewRuntimeIOFence(nil)
+			admitOwned, err = outbound.RegisterRuntimeOwnedFence(ctx, ownedFence)
+			if err != nil {
+				return nil, err
+			}
+		}
+		managed := &ManagedTransport{
+			ownedCallbacks:  ownedFence,
 			dialer:          rawDialer,
 			headers:         headers,
 			host:            host,
@@ -52,9 +72,13 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 			domainResolver:  domainResolver,
 			defaultOutbound: options.DefaultOutbound,
 			factory: func() (innerTransport, error) {
-				return newAppleTransport(ctx, logger, rawDialer, options)
+				return newAppleTransportWithRuntime(ctx, logger, rawDialer, options, admitOwned)
 			},
-		}, nil
+		}
+		if err := managed.initializeRuntime(ctx); err != nil {
+			return nil, err
+		}
+		return managed, nil
 	case "", C.TLSEngineGo:
 		cheapRebuild = true
 	default:
@@ -91,7 +115,23 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 		},
 	}
 	managedTransport.epoch.Store(&transportEpoch{transport: inner})
+	if err := managedTransport.initializeRuntime(ctx); err != nil {
+		return nil, err
+	}
 	return managedTransport, nil
+}
+
+func TransportDialerOptions(ctx context.Context, options option.HTTPClientOptions) dialer.Options {
+	return dialer.Options{
+		Context:                 ctx,
+		Options:                 options.DialerOptions,
+		RemoteIsDomain:          true,
+		DirectResolver:          options.DirectResolver,
+		ResolverOnDetour:        options.ResolveOnDetour,
+		NewDialer:               options.ResolveOnDetour,
+		DisableEmptyDirectCheck: options.DisableEmptyDirectCheck,
+		DefaultOutbound:         options.DefaultOutbound,
+	}
 }
 
 func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.HTTPClientOptions) (innerTransport, error) {

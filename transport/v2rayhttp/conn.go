@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/baderror"
@@ -131,8 +132,10 @@ func (c *HTTPConn) Upstream() any {
 }
 
 type HTTP2Conn struct {
-	reader io.Reader
-	writer io.Writer
+	reader    io.Reader
+	writer    io.Writer
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func NewHTTPConn(reader io.Reader, writer io.Writer) HTTP2Conn {
@@ -153,7 +156,8 @@ func (c *HTTP2Conn) Write(b []byte) (n int, err error) {
 }
 
 func (c *HTTP2Conn) Close() error {
-	return common.Close(c.reader, c.writer)
+	c.closeOnce.Do(func() { c.closeErr = common.Close(c.writer, c.reader) })
+	return c.closeErr
 }
 
 func (c *HTTP2Conn) LocalAddr() net.Addr {
@@ -276,6 +280,9 @@ func (w *HTTP2ConnWrapper) Upstream() any {
 }
 
 func DupContext(ctx context.Context) context.Context {
+	if _, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
+		return context.WithoutCancel(ctx)
+	}
 	id, loaded := log.IDFromContext(ctx)
 	if !loaded {
 		return context.Background()

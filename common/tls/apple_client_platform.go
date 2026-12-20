@@ -26,6 +26,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
@@ -34,11 +35,7 @@ import (
 )
 
 func (c *appleClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (Conn, error) {
-	tcpConn, ok := N.UnwrapReader(conn).(*net.TCPConn)
-	if !ok {
-		return nil, E.New("apple TLS: requires fd-backed TCP connection")
-	}
-	syscallConn, err := tcpConn.SyscallConn()
+	syscallConn, err := outbound.RuntimeSyscallConn(conn)
 	if err != nil {
 		return nil, E.Cause(err, "access raw connection")
 	}
@@ -195,9 +192,10 @@ func waitAppleTLSClientReady(ctx context.Context, client *C.box_apple_tls_client
 }
 
 type appleTLSConn struct {
-	rawConn net.Conn
-	client  *C.box_apple_tls_client_t
-	state   tls.ConnectionState
+	closeErr error
+	rawConn  net.Conn
+	client   *C.box_apple_tls_client_t
+	state    tls.ConnectionState
 
 	readAccess     sync.Mutex
 	writeAccess    sync.Mutex
@@ -349,18 +347,17 @@ func (c *appleTLSConn) CreateReadWaiter() (N.ReadWaiter, bool) {
 }
 
 func (c *appleTLSConn) Close() error {
-	var closeErr error
 	c.closeOnce.Do(func() {
 		close(c.closed)
 		C.box_apple_tls_client_cancel(c.client)
-		closeErr = c.rawConn.Close()
+		c.closeErr = c.rawConn.Close()
 		c.ioAccess.Lock()
 		c.ioGroup.Wait()
 		C.box_apple_tls_client_free(c.client)
 		c.client = nil
 		c.ioAccess.Unlock()
 	})
-	return closeErr
+	return c.closeErr
 }
 
 func (c *appleTLSConn) LocalAddr() net.Addr {

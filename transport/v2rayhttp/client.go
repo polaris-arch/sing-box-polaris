@@ -10,9 +10,10 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/badhttp"
+	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/tls"
-	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/http2client"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -23,6 +24,8 @@ import (
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
 
 type Client struct {
+	boundary   *httpclient.RuntimeTransportBoundary
+	source     adapter.RuntimeResourceSource
 	dialer     N.Dialer
 	serverAddr M.Socksaddr
 	http2      *http2client.Client
@@ -67,15 +70,47 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		dialer:     dialer,
 		serverAddr: serverAddr,
 		requestURL: requestURL,
-		host:       options.Host,
+		host:       append([]string(nil), options.Host...),
 		method:     options.Method,
 		headers:    options.Headers.Build(),
 		http2:      http2Client,
 	}
+	client.source, _ = adapter.RuntimeResourceSourceFromContext(ctx)
+	var closePool func() error
+	if client.http2 != nil {
+		closePool = client.http2.Close
+	}
+	client.boundary = httpclient.NewRuntimeTransportBoundary(closePool)
 	return client, nil
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+	ctx, release, err := adapter.AcquireRuntimeOperation(ctx, c.source)
+	if err != nil {
+		return nil, err
+	}
+	leave, err := c.boundary.Acquire()
+	if err != nil {
+		release()
+		return nil, err
+	}
+	defer leave()
+	if c.source != nil {
+		ctx, err = outbound.ContextForRuntimeOwnedSession(ctx, c.source)
+		if err != nil {
+			release()
+			return nil, err
+		}
+	}
+	conn, err := c.dialContextOwned(ctx)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return outbound.WrapRuntimeConn(ctx, release, conn), nil
+}
+
+func (c *Client) dialContextOwned(ctx context.Context) (net.Conn, error) {
 	if c.http2 == nil {
 		return c.dialHTTP(ctx)
 	} else {
@@ -84,7 +119,9 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) dialHTTP(ctx context.Context) (net.Conn, error) {
-	conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, c.serverAddr)
+	conn, err := c.boundary.Dial(ctx, func(ctx context.Context) (net.Conn, error) {
+		return c.dialer.DialContext(ctx, N.NetworkTCP, c.serverAddr)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -125,15 +162,7 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	default:
 		request.Host = c.host[rand.Intn(hostLen)]
 	}
-	session, _, err := c.http2.Acquire(ctx)
-	if err != nil {
-		return nil, err
-	}
-	responseTimeout := C.TCPTimeout
-	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
-		responseTimeout = time.Until(deadline)
-	}
-	return session.Open(ctx, request, responseTimeout), nil
+	return c.http2.Open(ctx, request, false)
 }
 
 func (c *Client) MultiplexEnabled() bool {
@@ -152,9 +181,7 @@ func (c *Client) CloseIdleConnections() {
 	}
 }
 
-func (c *Client) Close() error {
-	if c.http2 != nil {
-		return c.http2.Close()
-	}
-	return nil
-}
+func (c *Client) Close() error               { return c.boundary.RuntimeCloseAndWait() }
+func (c *Client) RuntimeCloseAndWait() error { return c.Close() }
+
+func (c *Client) StopRuntimeOperations() { c.boundary.StopRuntimeOperations() }

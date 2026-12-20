@@ -33,6 +33,9 @@ type DNSClient interface {
 }
 
 type DNSQueryOptions struct {
+	// UseRules selects dial-side DNS rules with one timeout for the entire lookup.
+	UseRules               bool
+	Policy                 string
 	Transport              DNSTransport
 	Strategy               C.DomainStrategy
 	LookupStrategy         C.DomainStrategy
@@ -73,6 +76,11 @@ type DNSTransport interface {
 type DNSTransportWithPreferredDomain interface {
 	DNSTransport
 	PreferredDomain(domain string) bool
+}
+
+type DNSTransportWithNeighborLookup interface {
+	DNSTransport
+	LookupNeighbor(ctx context.Context, domain string) []netip.Addr
 }
 
 type DNSTransportWithConfiguration interface {

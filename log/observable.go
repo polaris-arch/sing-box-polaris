@@ -17,21 +17,23 @@ import (
 var _ ObservableFactory = (*defaultFactory)(nil)
 
 type defaultFactory struct {
-	ctx               context.Context
-	formatter         Formatter
-	platformFormatter Formatter
-	writer            io.Writer
-	file              *os.File
-	filePath          string
-	platformWriters   atomic.Pointer[[]PlatformWriter]
-	needConsole       bool
-	needObservable    bool
-	level             Level
-	subscriber        *observable.Subscriber[Entry]
-	observer          *observable.Observer[Entry]
-	startAccess       sync.Mutex
-	started           atomic.Bool
-	pendingEntries    []pendingEntry
+	ctx                 context.Context
+	formatter           Formatter
+	platformFormatter   Formatter
+	writer              io.Writer
+	file                *os.File
+	filePath            string
+	platformWriters     atomic.Pointer[[]PlatformWriter]
+	needConsole         bool
+	needObservable      bool
+	sharedObservable    bool // stable runtime owner owns the bus
+	runtimeExistingFile bool // hot preparation may not create a new output path
+	level               atomic.Int32
+	subscriber          *observable.Subscriber[Entry]
+	observer            *observable.Observer[Entry]
+	startAccess         sync.Mutex
+	started             atomic.Bool
+	pendingEntries      []pendingEntry
 }
 
 type pendingEntry struct {
@@ -61,9 +63,9 @@ func NewDefaultFactory(
 		filePath:       filePath,
 		needConsole:    writer != io.Discard || filePath != "",
 		needObservable: needObservable,
-		level:          LevelTrace,
 		subscriber:     observable.NewSubscriber[Entry](128),
 	}
+	factory.SetLevel(LevelTrace)
 	if platformWriter != nil {
 		factory.platformWriters.Store(&[]PlatformWriter{platformWriter})
 	}
@@ -76,7 +78,11 @@ func NewDefaultFactory(
 func (f *defaultFactory) Start() error {
 	var err error
 	if f.filePath != "" {
-		logFile, openErr := filemanager.OpenFile(f.ctx, f.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		flags := os.O_APPEND | os.O_WRONLY
+		if !f.runtimeExistingFile {
+			flags |= os.O_CREATE
+		}
+		logFile, openErr := filemanager.OpenFile(f.ctx, f.filePath, flags, 0o644)
 		if openErr != nil {
 			err = openErr
 		} else {
@@ -85,7 +91,7 @@ func (f *defaultFactory) Start() error {
 		}
 		f.needConsole = f.writer != io.Discard
 	}
-	if f.needObservable {
+	if f.needObservable && !f.sharedObservable {
 		f.observer = observable.NewObserver[Entry](f.subscriber, 64)
 	}
 	f.startAccess.Lock()
@@ -103,6 +109,9 @@ func (f *defaultFactory) Close() error {
 	f.startAccess.Lock()
 	f.pendingEntries = nil
 	f.startAccess.Unlock()
+	if f.sharedObservable {
+		return common.Close(common.PtrOrNil(f.file))
+	}
 	return common.Close(
 		common.PtrOrNil(f.file),
 		f.subscriber,
@@ -123,11 +132,11 @@ func (f *defaultFactory) loadPlatformWriters() []PlatformWriter {
 }
 
 func (f *defaultFactory) Level() Level {
-	return f.level
+	return Level(f.level.Load())
 }
 
 func (f *defaultFactory) SetLevel(level Level) {
-	f.level = level
+	f.level.Store(int32(level))
 }
 
 func (f *defaultFactory) Logger() ContextLogger {
@@ -147,7 +156,7 @@ func (f *defaultFactory) UnSubscribe(sub observable.Subscription[Entry]) {
 }
 
 func (f *defaultFactory) output(ctx context.Context, level Level, tag string, message string, timestamp time.Time) {
-	if level <= f.level && (f.needConsole || level == LevelPanic || level == LevelFatal) {
+	if level <= f.Level() && (f.needConsole || level == LevelPanic || level == LevelFatal) {
 		formatted := f.formatter.Format(ctx, level, tag, message, timestamp)
 		if level == LevelPanic {
 			panic(formatted)
@@ -179,7 +188,7 @@ type observableLogger struct {
 func (l *observableLogger) Log(ctx context.Context, level Level, args []any) {
 	level = OverrideLevelFromContext(level, ctx)
 	platformWriters := l.loadPlatformWriters()
-	if level > l.level && len(platformWriters) == 0 && !l.needObservable {
+	if level > l.Level() && len(platformWriters) == 0 && !l.needObservable {
 		return
 	}
 	nowTime := time.Now()

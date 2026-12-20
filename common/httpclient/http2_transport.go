@@ -21,6 +21,7 @@ var errHTTP2Fallback = E.New("fallback to HTTP/1.1")
 
 type http2Transport struct {
 	h2Transport       *http.Transport
+	boundary          *RuntimeTransportBoundary
 	h1Transport       *http1Transport
 	fallbackAccess    sync.RWMutex
 	fallbackAuthority map[string]struct{}
@@ -45,6 +46,11 @@ func newHTTP2Transport(rawDialer N.Dialer, baseTLSConfig tls.Config, options opt
 		}
 		return conn, err
 	})
+	transport.boundary = NewRuntimeTransportBoundary(func() error {
+		transport.h2Transport.CloseIdleConnections()
+		return nil
+	})
+	transport.boundary.BindHTTP1(transport.h2Transport)
 	return transport
 }
 
@@ -84,11 +90,16 @@ func (t *http2Transport) RoundTrip(request *http.Request) (*http.Response, error
 		return t.h1Transport.RoundTrip(request)
 	}
 	if t.fallbackAuthority == nil {
-		return t.h2Transport.RoundTrip(request)
+		return t.boundary.RoundTrip(request, t.h2Transport.RoundTrip)
 	}
 	if t.isH2Fallback(requestAuthority(request)) {
 		return t.h1Transport.RoundTrip(request)
 	}
+	// Keep the request body owned across the H2 attempt and the H1 fallback.
+	return t.boundary.RoundTrip(request, t.roundTripWithFallback)
+}
+
+func (t *http2Transport) roundTripWithFallback(request *http.Request) (*http.Response, error) {
 	h2Request := request
 	var body *fallbackRequestBody
 	if request.Body != nil && request.Body != http.NoBody {
@@ -105,9 +116,6 @@ func (t *http2Transport) RoundTrip(request *http.Request) (*http.Response, error
 	if errors.Is(err, errHTTP2Fallback) {
 		return t.h1Transport.RoundTrip(request)
 	}
-	if body != nil {
-		request.Body.Close()
-	}
 	return response, err
 }
 
@@ -117,6 +125,11 @@ func (t *http2Transport) CloseIdleConnections() {
 }
 
 func (t *http2Transport) Close() error {
-	t.CloseIdleConnections()
-	return nil
+	t.StopRuntimeOperations()
+	return errors.Join(t.boundary.Close(), t.h1Transport.Close())
+}
+
+func (t *http2Transport) StopRuntimeOperations() {
+	t.boundary.StopRuntimeOperations()
+	t.h1Transport.StopRuntimeOperations()
 }

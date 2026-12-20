@@ -13,16 +13,16 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
-	qtls "github.com/sagernet/sing-quic"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
 type http3Transport struct {
-	h3Transport *http3.Transport
+	h3Transport *runtimeHTTP3RoundTripper
 }
 
 type http3BrokenEntry struct {
@@ -31,7 +31,7 @@ type http3BrokenEntry struct {
 }
 
 type http3FallbackTransport struct {
-	h3Transport   *http3.Transport
+	h3Transport   *runtimeHTTP3RoundTripper
 	h2Fallback    innerTransport
 	fallbackDelay time.Duration
 	brokenAccess  sync.Mutex
@@ -42,7 +42,7 @@ func newHTTP3RoundTripper(
 	rawDialer N.Dialer,
 	baseTLSConfig tls.Config,
 	options option.QUICOptions,
-) *http3.Transport {
+) *runtimeHTTP3RoundTripper {
 	var handshakeTimeout time.Duration
 	if baseTLSConfig != nil {
 		handshakeTimeout = baseTLSConfig.HandshakeTimeout()
@@ -51,39 +51,46 @@ func newHTTP3RoundTripper(
 	if handshakeTimeout > 0 {
 		quicConfig.HandshakeIdleTimeout = handshakeTimeout
 	}
-	h3Transport := &http3.Transport{
+	var h3Transport *http3.Transport
+	boundary := NewRuntimeTransportBoundary(func() error { return h3Transport.Close() })
+	h3Transport = &http3.Transport{
 		TLSClientConfig: &stdTLS.Config{},
 		QUICConfig:      quicConfig,
 		Dial: func(ctx context.Context, addr string, tlsConfig *stdTLS.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+			ctx, release, err := boundary.BeginDial(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
 			if handshakeTimeout > 0 && quicConfig.HandshakeIdleTimeout == 0 {
 				quicConfig = quicConfig.Clone()
 				quicConfig.HandshakeIdleTimeout = handshakeTimeout
 			}
 			destination := M.ParseSocksaddr(addr)
+			if baseTLSConfig != nil {
+				tlsConfig, err = tls.QUICClientConfig(ctx, prepareTLSConfig(baseTLSConfig, destination, []string{http3.NextProtoH3}))
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				tlsConfig = tlsConfig.Clone()
+				tlsConfig.NextProtos = []string{http3.NextProtoH3}
+			}
 			conn, err := rawDialer.DialContext(ctx, N.NetworkUDP, destination)
 			if err != nil {
 				return nil, err
 			}
-			var quicConn *quic.Conn
-			if baseTLSConfig != nil {
-				quicConn, err = qtls.DialEarly(ctx, conn, prepareTLSConfig(baseTLSConfig, destination, []string{http3.NextProtoH3}), quicConfig, nil)
-			} else {
-				tlsConfig = tlsConfig.Clone()
-				tlsConfig.NextProtos = []string{http3.NextProtoH3}
-				quicConn, err = quic.DialEarlyConn(ctx, conn, tlsConfig, quicConfig)
-			}
+			session, err := DialRuntimeQUIC(ctx, conn, tlsConfig, quicConfig, nil, boundary.RecordClose)
 			if err != nil {
-				conn.Close()
 				return nil, err
 			}
-			go func() {
-				<-quicConn.Context().Done()
-				conn.Close()
-			}()
-			return quicConn, nil
+			if err = boundary.RegisterResource(session); err != nil {
+				return nil, err
+			}
+			return session.Conn, nil
 		},
 	}
-	return h3Transport
+	return &runtimeHTTP3RoundTripper{transport: h3Transport, boundary: boundary}
 }
 
 func newHTTP3Transport(
@@ -115,7 +122,7 @@ func (t *http3Transport) RoundTrip(request *http.Request) (*http.Response, error
 	return roundTripHTTP3(t.h3Transport, request)
 }
 
-func roundTripHTTP3(transport *http3.Transport, request *http.Request) (*http.Response, error) {
+func roundTripHTTP3(transport *runtimeHTTP3RoundTripper, request *http.Request) (*http.Response, error) {
 	response, err := transport.RoundTrip(request)
 	if !errors.Is(err, http3.ErrNoMoreStreams) || !requestReplayable(request) {
 		return response, err
@@ -132,7 +139,6 @@ func (t *http3Transport) CloseIdleConnections() {
 }
 
 func (t *http3Transport) Close() error {
-	t.CloseIdleConnections()
 	return t.h3Transport.Close()
 }
 
@@ -155,7 +161,7 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 			return response, nil
 		}
 		if !errors.Is(err, http3.ErrNoMoreStreams) {
-			t.markH3Broken(authority)
+			t.markH3Broken(authority, err)
 		}
 		return nil, err
 	}
@@ -165,7 +171,7 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 		return response, nil
 	}
 	if !errors.Is(err, http3.ErrNoCachedConn) && !errors.Is(err, http3.ErrNoMoreStreams) {
-		t.markH3Broken(authority)
+		t.markH3Broken(authority, err)
 		request, err = cloneRequestForRetry(request)
 		if err != nil {
 			return nil, err
@@ -209,12 +215,10 @@ func (t *http3FallbackTransport) roundTripHTTP3Race(request *http.Request, autho
 			}
 		}
 		for range len(cancels) - received {
-			go func() {
-				loser := <-results
-				if loser.response != nil {
-					loser.response.Body.Close()
-				}
-			}()
+			loser := <-results
+			if loser.response != nil {
+				loser.response.Body.Close()
+			}
 		}
 	}
 	startRoundTrip(true)
@@ -244,7 +248,7 @@ func (t *http3FallbackTransport) roundTripHTTP3Race(request *http.Request, autho
 			}
 			if raceResult.h3 {
 				if !errors.Is(raceResult.err, http3.ErrNoMoreStreams) {
-					t.markH3Broken(authority)
+					t.markH3Broken(authority, raceResult.err)
 				}
 				h3Err = raceResult.err
 				if len(cancels) == 1 {
@@ -292,8 +296,8 @@ func (t *http3FallbackTransport) CloseIdleConnections() {
 }
 
 func (t *http3FallbackTransport) Close() error {
-	t.CloseIdleConnections()
-	return t.h3Transport.Close()
+	t.StopRuntimeOperations()
+	return errors.Join(t.h3Transport.Close(), t.h2Fallback.Close())
 }
 
 func (t *http3FallbackTransport) h3Broken(authority string) bool {
@@ -322,8 +326,8 @@ func (t *http3FallbackTransport) clearH3Broken(authority string) {
 	t.brokenAccess.Unlock()
 }
 
-func (t *http3FallbackTransport) markH3Broken(authority string) {
-	if authority == "" {
+func (t *http3FallbackTransport) markH3Broken(authority string, err error) {
+	if authority == "" || adapter.IsOutboundForegroundSlot(err) {
 		return
 	}
 	t.brokenAccess.Lock()
@@ -358,4 +362,29 @@ func NewQUICConfig(options option.QUICOptions) *quic.Config {
 		quicConfig.MaxIncomingStreams = int64(options.MaxConcurrentStreams)
 	}
 	return quicConfig
+}
+
+// The dependency remains unchanged; every callback/body/socket edge is owned
+// by this local boundary, including cached-only requests and losing races.
+type runtimeHTTP3RoundTripper struct {
+	transport *http3.Transport
+	boundary  *RuntimeTransportBoundary
+}
+
+func (t *runtimeHTTP3RoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return t.boundary.RoundTrip(r, t.transport.RoundTrip)
+}
+
+func (t *runtimeHTTP3RoundTripper) RoundTripOpt(r *http.Request, o http3.RoundTripOpt) (*http.Response, error) {
+	return t.boundary.RoundTrip(r, func(r *http.Request) (*http.Response, error) { return t.transport.RoundTripOpt(r, o) })
+}
+func (t *runtimeHTTP3RoundTripper) CloseIdleConnections() { t.transport.CloseIdleConnections() }
+func (t *runtimeHTTP3RoundTripper) Close() error          { return t.boundary.Close() }
+
+func (t *http3Transport) StopRuntimeOperations() { t.h3Transport.boundary.StopRuntimeOperations() }
+func (t *http3FallbackTransport) StopRuntimeOperations() {
+	t.h3Transport.boundary.StopRuntimeOperations()
+	if stopper, ok := t.h2Fallback.(interface{ StopRuntimeOperations() }); ok {
+		stopper.StopRuntimeOperations()
+	}
 }

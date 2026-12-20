@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -21,14 +22,16 @@ import (
 var _ net.Conn = (*GunConn)(nil)
 
 type GunConn struct {
-	rawReader     io.ReadCloser
+	rawReader     io.Reader
 	reader        *std_bufio.Reader
 	writer        io.Writer
 	flusher       http.Flusher
 	readRemaining uint64
+	closeOnce     sync.Once
+	closeErr      error
 }
 
-func newGunConn(reader io.ReadCloser, writer io.Writer, flusher http.Flusher) *GunConn {
+func newGunConn(reader io.Reader, writer io.Writer, flusher http.Flusher) *GunConn {
 	return &GunConn{
 		rawReader: reader,
 		reader:    std_bufio.NewReader(reader),
@@ -114,7 +117,8 @@ func (c *GunConn) FrontHeadroom() int {
 }
 
 func (c *GunConn) Close() error {
-	return c.rawReader.Close()
+	c.closeOnce.Do(func() { c.closeErr = common.Close(c.rawReader) })
+	return c.closeErr
 }
 
 func (c *GunConn) LocalAddr() net.Addr {

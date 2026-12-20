@@ -2,6 +2,7 @@ package http2client
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -25,22 +26,19 @@ type StreamConn struct {
 	onClose     func()
 	access      sync.Mutex
 	closed      atomic.Bool
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 func (c *StreamConn) setup(reader io.ReadCloser, err error) {
 	c.access.Lock()
-	closed := c.closed.Load()
-	if closed {
-		c.err = net.ErrClosed
-	} else {
-		c.reader = reader
-		c.err = err
+	c.reader = reader
+	if c.closed.Load() {
+		err = net.ErrClosed
 	}
+	c.err = err
 	close(c.created)
 	c.access.Unlock()
-	if closed && reader != nil {
-		reader.Close()
-	}
 }
 
 func (c *StreamConn) Read(p []byte) (int, error) {
@@ -79,21 +77,21 @@ func (c *StreamConn) CloseWrite() error {
 }
 
 func (c *StreamConn) Close() error {
-	c.access.Lock()
-	if c.closed.Swap(true) {
+	c.closeOnce.Do(func() {
+		c.access.Lock()
+		c.closed.Store(true)
 		c.access.Unlock()
-		return nil
-	}
-	reader := c.reader
-	c.access.Unlock()
-	c.writer.Close()
-	c.requestBody.Close()
-	if reader != nil {
-		reader.Close()
-	}
-	c.cancel()
-	c.onClose()
-	return nil
+		c.cancel()
+		c.closeErr = errors.Join(c.writer.Close(), c.requestBody.Close())
+		// Setup may publish a response body after cancellation. Join its
+		// cleanup before releasing the reservation or returning.
+		<-c.created
+		if c.reader != nil {
+			c.closeErr = errors.Join(c.closeErr, c.reader.Close())
+		}
+		c.onClose()
+	})
+	return c.closeErr
 }
 
 func (c *StreamConn) LocalAddr() net.Addr {

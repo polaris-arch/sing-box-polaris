@@ -1,7 +1,9 @@
 package constant
 
 const (
-	DefaultDNSTTL = 600
+	DefaultDNSTTL             = 600
+	NetworkCanaryInbound      = "np-probe-in"
+	NetworkCanaryDomainSuffix = ".np-canary.polaris.invalid"
 )
 
 type DomainStrategy = uint8

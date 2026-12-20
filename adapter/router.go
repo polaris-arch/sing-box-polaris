@@ -41,11 +41,15 @@ const (
 )
 
 type PreMatchResult struct {
-	Action      PreMatchAction
-	Outbound    Outbound
-	Destination netip.AddrPort
-	UDPTimeout  time.Duration
-	NewTracker  func() tun.FlowTracker
+	// Ownership is moved into the verdict, including ordinary accept fallback.
+	Ownership        RuntimeLease
+	ViewChanged      <-chan struct{}
+	SocketOwnerValid func() bool
+	Action           PreMatchAction
+	Outbound         Outbound
+	Destination      netip.AddrPort
+	UDPTimeout       time.Duration
+	NewTracker       func() tun.FlowTracker
 }
 
 func JudgeFlow(router Router, metadata InboundContext, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
@@ -61,13 +65,14 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 		metadata.Destination.Port = 0
 	}
 	result := router.PreMatch(metadata, firstPacket)
+	ownership := RuntimeFlowOwnership(result.Ownership)
 	switch result.Action {
 	case PreMatchFlow:
 		port, isPort := result.Outbound.(tun.Port)
 		if !isPort {
-			return tun.FlowVerdict{Action: tun.ActionAccept}
+			return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionAccept, SocketOwnerValid: result.SocketOwnerValid}
 		}
-		verdict := tun.FlowVerdict{Action: tun.ActionFlow, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
+		verdict := tun.FlowVerdict{Ownership: ownership, Action: tun.ActionFlow, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker, SocketOwnerValid: result.SocketOwnerValid}
 		if result.Destination.IsValid() {
 			destinationPort := result.Destination.Port()
 			if networkName == N.NetworkICMP {
@@ -77,19 +82,19 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 		}
 		return verdict
 	case PreMatchReject:
-		return tun.FlowVerdict{Action: tun.ActionReject}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionReject, ViewChanged: result.ViewChanged, SocketOwnerValid: result.SocketOwnerValid}
 	case PreMatchDrop:
-		return tun.FlowVerdict{Action: tun.ActionDrop}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionDrop, ViewChanged: result.ViewChanged, SocketOwnerValid: result.SocketOwnerValid}
 	case PreMatchBypass:
 		port, isPort := result.Outbound.(tun.Port)
 		if !isPort {
-			return tun.FlowVerdict{Action: tun.ActionBypass}
+			return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass, SocketOwnerValid: result.SocketOwnerValid}
 		}
-		return tun.FlowVerdict{Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker, SocketOwnerValid: result.SocketOwnerValid}
 	case PreMatchHijackDNS:
-		return tun.FlowVerdict{Action: tun.ActionHijackDNS}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionHijackDNS}
 	default:
-		return tun.FlowVerdict{Action: tun.ActionAccept}
+		return tun.FlowVerdict{Ownership: ownership, Action: tun.ActionAccept, SocketOwnerValid: result.SocketOwnerValid}
 	}
 }
 

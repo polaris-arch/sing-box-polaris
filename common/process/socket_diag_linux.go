@@ -13,6 +13,8 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -20,6 +22,7 @@ const (
 	sizeOfSocketDiagRequest     = syscall.SizeofNlMsghdr + sizeOfSocketDiagRequestData
 	socketDiagResponseMinSize   = 72
 	socketDiagByFamily          = 20
+	socketDiagIPv6Only          = 11 // INET_DIAG_SKV6ONLY
 	socketDiagTimeout           = 100 * time.Millisecond
 )
 
@@ -28,6 +31,8 @@ type socketDiagConn struct {
 	family   uint8
 	protocol uint8
 	fd       int
+	buffer   []byte
+	closed   bool
 }
 
 type socketDiagEntry struct {
@@ -35,6 +40,7 @@ type socketDiagEntry struct {
 	destination netip.AddrPort
 	uid         uint32
 	inode       uint32
+	ipv6Only    bool
 }
 
 func socketDiagConnIndex(family, protocol uint8) int {
@@ -71,6 +77,7 @@ func socketDiagSettings(network string, source netip.AddrPort) (family, protocol
 func (c *socketDiagConn) Close() error {
 	c.access.Lock()
 	defer c.access.Unlock()
+	c.closed = true
 	return c.closeLocked()
 }
 
@@ -93,6 +100,9 @@ func (c *socketDiagConn) query(source netip.AddrPort, destination netip.AddrPort
 }
 
 func (c *socketDiagConn) ensureOpenLocked() error {
+	if c.closed {
+		return os.ErrClosed
+	}
 	if c.fd != -1 {
 		return nil
 	}
@@ -231,69 +241,94 @@ func dumpSocketDiag(family, protocol uint8, source netip.AddrPort, destination n
 }
 
 func dumpSocketDiagFamily(family, protocol uint8, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
+	var localMatch, wildcardMatch socketDiagEntry
 	fd, err := openSocketDiag()
 	if err != nil {
 		return 0, 0, E.Cause(err, "dial netlink")
 	}
 	defer syscall.Close(fd)
-	_, err = syscall.Write(fd, packSocketDiagRequest(family, protocol, source, netip.AddrPort{}, true))
-	if err != nil {
-		return 0, 0, E.Cause(err, "write netlink request")
-	}
-	var (
-		localMatch       socketDiagEntry
-		hasLocalMatch    bool
-		wildcardMatch    socketDiagEntry
-		hasWildcardMatch bool
-		buffer           = make([]byte, 64<<10)
-		n                int
-		messages         []syscall.NetlinkMessage
-	)
-	for {
-		n, err = syscall.Read(fd, buffer)
-		if err != nil {
-			return 0, 0, E.Cause(err, "read netlink response")
+	err = walkSocketDiagFD(fd, make([]byte, 64<<10), family, protocol, source, func(entry socketDiagEntry) bool {
+		if entry.source.Addr() == source.Addr() && (!destination.IsValid() || entry.destination == destination) {
+			localMatch = entry
+			return false
 		}
-		messages, err = syscall.ParseNetlinkMessage(buffer[:n])
+		if protocol == syscall.IPPROTO_UDP {
+			if localMatch == (socketDiagEntry{}) && entry.source.Addr() == source.Addr() {
+				localMatch = entry
+			}
+			if wildcardMatch == (socketDiagEntry{}) && entry.source.Addr().IsUnspecified() {
+				wildcardMatch = entry
+			}
+		}
+		return true
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if localMatch.inode != 0 || localMatch.uid != 0 {
+		return localMatch.inode, localMatch.uid, nil
+	}
+	if wildcardMatch.inode != 0 || wildcardMatch.uid != 0 {
+		return wildcardMatch.inode, wildcardMatch.uid, nil
+	}
+	return 0, 0, ErrNotFound
+}
+
+// A reused connection must consume the complete dump before another query.
+func (c *socketDiagConn) walk(source netip.AddrPort, visit func(socketDiagEntry)) error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if err := c.ensureOpenLocked(); err != nil {
+		return err
+	}
+	if c.buffer == nil {
+		c.buffer = make([]byte, 64<<10)
+	}
+	err := walkSocketDiagFD(c.fd, c.buffer, c.family, c.protocol, source, func(entry socketDiagEntry) bool {
+		visit(entry)
+		return true
+	})
+	if err != nil {
+		_ = c.closeLocked()
+	}
+	return err
+}
+
+func walkSocketDiagFD(fd int, buffer []byte, family, protocol uint8, source netip.AddrPort, visit func(socketDiagEntry) bool) error {
+	_, err := syscall.Write(fd, packSocketDiagRequest(family, protocol, source, netip.AddrPort{}, true))
+	if err != nil {
+		return E.Cause(err, "write netlink request")
+	}
+	for {
+		n, err := syscall.Read(fd, buffer)
 		if err != nil {
-			return 0, 0, E.Cause(err, "parse netlink message")
+			return E.Cause(err, "read netlink response")
+		}
+		messages, err := syscall.ParseNetlinkMessage(buffer[:n])
+		if err != nil {
+			return E.Cause(err, "parse netlink message")
 		}
 		if len(messages) == 0 {
-			return 0, 0, E.New("empty netlink response")
+			return E.New("empty netlink response")
 		}
 		for _, message := range messages {
+			if message.Header.Flags&unix.NLM_F_DUMP_INTR != 0 {
+				return E.New("interrupted socket diag dump")
+			}
 			switch message.Header.Type {
 			case syscall.NLMSG_DONE:
-				if hasLocalMatch {
-					return localMatch.inode, localMatch.uid, nil
+				if len(message.Data) >= 4 {
+					return unpackSocketDiagError(&message)
 				}
-				if hasWildcardMatch {
-					return wildcardMatch.inode, wildcardMatch.uid, nil
-				}
-				return 0, 0, ErrNotFound
+				return nil
 			case syscall.NLMSG_ERROR:
-				err = unpackSocketDiagError(&message)
-				if err != nil {
-					return 0, 0, err
+				if err := unpackSocketDiagError(&message); err != nil {
+					return err
 				}
 			case socketDiagByFamily:
 				entry, valid := unpackSocketDiagEntry(&message)
-				if !valid || (entry.inode == 0 && entry.uid == 0) || entry.source.Port() != source.Port() {
-					continue
-				}
-				if entry.source.Addr() == source.Addr() && (!destination.IsValid() || entry.destination == destination) {
-					return entry.inode, entry.uid, nil
-				}
-				if protocol != syscall.IPPROTO_UDP {
-					continue
-				}
-				if !hasLocalMatch && entry.source.Addr() == source.Addr() {
-					hasLocalMatch = true
-					localMatch = entry
-				}
-				if !hasWildcardMatch && entry.source.Addr().IsUnspecified() {
-					hasWildcardMatch = true
-					wildcardMatch = entry
+				if valid && (entry.inode != 0 || entry.uid != 0) && entry.source.Port() == source.Port() && !visit(entry) {
+					return nil
 				}
 			}
 		}
@@ -316,12 +351,30 @@ func unpackSocketDiagEntry(msg *syscall.NetlinkMessage) (socketDiagEntry, bool) 
 	default:
 		return socketDiagEntry{}, false
 	}
-	return socketDiagEntry{
+	entry := socketDiagEntry{
 		source:      netip.AddrPortFrom(sourceAddr, binary.BigEndian.Uint16(data[4:6])),
 		destination: netip.AddrPortFrom(destinationAddr, binary.BigEndian.Uint16(data[6:8])),
 		uid:         binary.NativeEndian.Uint32(data[64:68]),
 		inode:       binary.NativeEndian.Uint32(data[68:72]),
-	}, true
+	}
+	if data[0] == syscall.AF_INET6 && entry.source.Addr().IsUnspecified() {
+		for attrs := data[socketDiagResponseMinSize:]; len(attrs) >= 4; {
+			length := int(binary.NativeEndian.Uint16(attrs[:2]))
+			if length < 4 || length > len(attrs) {
+				break
+			}
+			if length >= 5 && binary.NativeEndian.Uint16(attrs[2:4]) == socketDiagIPv6Only {
+				entry.ipv6Only = attrs[4] != 0
+				break
+			}
+			padded := (length + 3) &^ 3
+			if padded > len(attrs) {
+				break
+			}
+			attrs = attrs[padded:]
+		}
+	}
+	return entry, true
 }
 
 func unpackSocketDiagError(msg *syscall.NetlinkMessage) error {
@@ -340,6 +393,6 @@ func unpackSocketDiagError(msg *syscall.NetlinkMessage) error {
 	case syscall.ENOENT, syscall.ESRCH:
 		return ErrNotFound
 	default:
-		return E.New("netlink message: ", sysErr)
+		return E.Cause(sysErr, "netlink message")
 	}
 }

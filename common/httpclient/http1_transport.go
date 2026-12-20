@@ -12,6 +12,7 @@ import (
 
 type http1Transport struct {
 	*http.Transport
+	boundary *RuntimeTransportBoundary
 }
 
 func newHTTP1Transport(rawDialer N.Dialer, baseTLSConfig tls.Config) *http1Transport {
@@ -25,10 +26,17 @@ func newHTTP1Transport(rawDialer N.Dialer, baseTLSConfig tls.Config) *http1Trans
 			return dialTLS(ctx, rawDialer, baseTLSConfig, M.ParseSocksaddr(addr), []string{"http/1.1"}, "")
 		}
 	}
-	return &http1Transport{Transport: transport}
+	boundary := NewRuntimeTransportBoundary(func() error { transport.CloseIdleConnections(); return nil })
+	boundary.BindHTTP1(transport)
+	return &http1Transport{Transport: transport, boundary: boundary}
+}
+
+func (t *http1Transport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return t.boundary.RoundTrip(request, t.Transport.RoundTrip)
 }
 
 func (t *http1Transport) Close() error {
-	t.CloseIdleConnections()
-	return nil
+	return t.boundary.Close()
 }
+
+func (t *http1Transport) StopRuntimeOperations() { t.boundary.StopRuntimeOperations() }

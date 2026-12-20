@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sagernet/sing-box/common/badtls"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -16,13 +15,9 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	aTLS "github.com/sagernet/sing/common/tls"
 )
 
-var (
-	errMissingServerName         = E.New("missing server_name or insecure=true")
-	errRealityVerificationFailed = E.New("reality verification failed")
-)
+var errMissingServerName = E.New("missing server_name or insecure=true")
 
 func parseTLSSpoofOptions(serverName string, options option.OutboundTLSOptions) (string, tlsspoof.Method, error) {
 	spoof, method, err := tlsspoof.ParseOptions(options.Spoof, options.SpoofMethod)
@@ -79,6 +74,27 @@ type ClientOptions struct {
 	DirectResolver       bool
 }
 
+func HasECH(options option.OutboundTLSOptions) bool {
+	return options.ECH != nil && options.ECH.Enabled
+}
+
+// QueriesECHConfig reports ECH without a static config. Each config fetch
+// then queries DNS through the constructor's router and transports.
+func QueriesECHConfig(options option.OutboundTLSOptions) bool {
+	return HasECH(options) && len(options.ECH.Config) == 0 && options.ECH.ConfigPath == ""
+}
+
+func standardGoClient(options option.OutboundTLSOptions) bool {
+	return (options.Engine == "" || options.Engine == C.TLSEngineGo) &&
+		(options.Reality == nil || !options.Reality.Enabled) && (options.UTLS == nil || !options.UTLS.Enabled)
+}
+
+// ClientBootstrapStatic only proves the standard Go path without an ECH
+// callback. In particular an ECH config path is not a bootstrap guarantee.
+func ClientBootstrapStatic(options *option.OutboundTLSOptions) bool {
+	return options == nil || (standardGoClient(*options) && !HasECH(*options))
+}
+
 func NewClientWithOptions(options ClientOptions) (Config, error) {
 	if !options.Options.Enabled {
 		return nil, nil
@@ -109,16 +125,11 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
 }
 
 func ClientHandshake(ctx context.Context, conn net.Conn, config Config) (Conn, error) {
-	tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
+	tlsConn, err := clientHandshakeOwned(ctx, conn, config)
 	if err != nil {
 		return nil, err
 	}
-	readWaitConn, err := badtls.NewReadWaitConn(tlsConn)
-	if err == nil {
-		return readWaitConn, nil
-	} else if err != os.ErrInvalid {
-		return nil, err
-	}
+
 	return tlsConn, nil
 }
 
@@ -148,36 +159,26 @@ func (d *defaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 }
 
 func (d *defaultDialer) DialTLSContext(ctx context.Context, destination M.Socksaddr) (Conn, error) {
-	tlsConn, err := d.dialContext(ctx, destination, d.config)
-	if err == nil {
-		return tlsConn, nil
-	}
-	var echErr *tls.ECHRejectionError
-	if !errors.As(err, &echErr) || len(echErr.RetryConfigList) == 0 {
-		return nil, err
-	}
-	retryConfig := d.config.Clone()
-	echTarget := retryConfig
-	if kTLSConfig, isKTLS := echTarget.(*KTLSClientConfig); isKTLS {
-		echTarget = kTLSConfig.Config
-	}
-	echConfig, isECH := echTarget.(ECHCapableConfig)
-	if !isECH {
-		return nil, err
-	}
-	echConfig.SetECHConfigList(echErr.RetryConfigList)
-	return d.dialContext(ctx, destination, retryConfig)
+	return d.dialContext(ctx, destination, d.config.Clone(), true)
 }
 
-func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, config Config) (Conn, error) {
+func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, config Config, echRetry bool) (Conn, error) {
 	conn, err := d.dialer.DialContext(ctx, N.NetworkTCP, destination)
 	if err != nil {
 		return nil, err
 	}
-	tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
+	tlsConn, err := clientHandshakeOwned(ctx, conn, config)
 	if err != nil {
-		if !errors.Is(err, errRealityVerificationFailed) {
-			conn.Close()
+		var echErr *tls.ECHRejectionError
+		if echRetry && errors.As(err, &echErr) && len(echErr.RetryConfigList) > 0 {
+			echTarget := config
+			if kTLSConfig, isKTLS := echTarget.(*KTLSClientConfig); isKTLS {
+				echTarget = kTLSConfig.Config
+			}
+			if echConfig, isECH := echTarget.(ECHCapableConfig); isECH {
+				echConfig.SetECHConfigList(echErr.RetryConfigList)
+				return d.dialContext(ctx, destination, config, false)
+			}
 		}
 		return nil, err
 	}

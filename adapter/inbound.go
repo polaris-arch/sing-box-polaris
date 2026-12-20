@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/common/interrupt"
-	"github.com/sagernet/sing-box/common/tlsspoof"
+	tlsspoofmethod "github.com/sagernet/sing-box/common/tlsspoof/method"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -43,6 +43,14 @@ type InboundManager interface {
 	Get(tag string) (Inbound, bool)
 	Create(ctx context.Context, router Router, logger log.ContextLogger, tag string, inboundType string, options any) error
 }
+
+type ProcessLookupLevel uint8
+
+const (
+	ProcessLookupNone ProcessLookupLevel = iota
+	ProcessLookupOwner
+	ProcessLookupPath
+)
 
 type InboundContext struct {
 	Inbound     string
@@ -84,27 +92,44 @@ type InboundContext struct {
 	TLSFragmentFallbackDelay  time.Duration
 	TLSRecordFragment         bool
 	TLSSpoof                  string
-	TLSSpoofMethod            tlsspoof.Method
+	TLSSpoofMethod            tlsspoofmethod.Method
 
 	NetworkStrategy *C.NetworkStrategy
 	FallbackDelay   time.Duration
 
 	DestinationAddresses                []netip.Addr
+	DNSResolverPolicy                   string
 	DNSResponse                         *dns.Msg
 	NamedDNSResponses                   map[string]*dns.Msg
 	DestinationAddressMatchFromResponse bool
 	SourceGeoIPCode                     string
 	GeoIPCode                           string
 	ProcessInfo                         *ConnectionOwner
-	SourceMACAddress                    net.HardwareAddr
-	SourceHostname                      string
-	QueryType                           uint16
-	QueryClientSubnet                   netip.Prefix
-	QueryDNSSEC                         bool
-	FakeIP                              bool
-	PreMatch                            bool
+	// ProcessLookupLevel records the highest attempted socket lookup. An
+	// owner supplied directly by an inbound has no socket lookup level.
+	ProcessLookupLevel          ProcessLookupLevel
+	SourceMACAddress            net.HardwareAddr
+	SourceHostname              string
+	NetworkCanary               bool
+	NetworkCanaryDNSUnconfirmed bool
+	NetworkCanarySSIDConfirmed  bool
+	QueryType                   uint16
+	QueryClientSubnet           netip.Prefix
+	QueryDNSSEC                 bool
+	FakeIP                      bool
+	PreMatch                    bool
+	// RuleSetRouter is the admitted view's route leaf while a DNS router serves
+	// that view. Rule-set items match its sets by tag instead of captured ones.
+	RuleSetRouter Router
 
 	// rule cache
+
+	// OwnerPredicateInverted tracks the polarity of nested matches, where
+	// missing process ownership cannot establish either a predicate or its negation.
+	OwnerPredicateInverted bool
+	// Legacy DNS needs to distinguish an unknown owner from a proven
+	// mismatch until the entire rule, including nested conditions, is done.
+	OwnerPredicateUnknown bool
 
 	IPCIDRMatchSource bool
 	IPCIDRAcceptEmpty bool
@@ -129,6 +154,7 @@ func (c *InboundContext) ResetRuleMatchCache() {
 	c.DestinationAddressMatch = false
 	c.DestinationPortMatch = false
 	c.DeferredIPCIDRMatchGroups = 0
+	c.OwnerPredicateUnknown = false
 }
 
 func (c *InboundContext) DNSResponseAddressesForMatch() []netip.Addr {

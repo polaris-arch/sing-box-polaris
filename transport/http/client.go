@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/badhttp"
 	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/tls"
@@ -35,6 +36,9 @@ type tlsDialer interface {
 }
 
 type ClientOptions struct {
+	// RuntimeSource binds the actual receiving allocation, never a tag lookup.
+	RuntimeSource          adapter.RuntimeResourceSource
+	runtimeTLS             bool
 	Dialer                 N.Dialer
 	HTTP1Dialer            N.Dialer
 	RawDialer              N.Dialer
@@ -67,6 +71,7 @@ type dialOffer struct {
 }
 
 type Client struct {
+	clientLifecycle
 	dialer                          N.Dialer
 	http1Dialer                     N.Dialer
 	server                          M.Socksaddr
@@ -88,6 +93,8 @@ type Client struct {
 }
 
 func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outboundDialer N.Dialer, serverOptions option.ServerOptions, tlsOptions option.OutboundTLSOptions, domainResolver *option.DomainResolveOptions, options ClientOptions) (*Client, error) {
+	options.RuntimeSource, _ = adapter.RuntimeResourceSourceFromContext(ctx)
+	options.runtimeTLS = tlsOptions.Enabled
 	if options.Version == 3 && !tlsOptions.Enabled {
 		return nil, C.ErrTLSRequired
 	}
@@ -128,11 +135,38 @@ func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outbound
 	}
 	options.RawDialer = outboundDialer
 	options.Server = serverOptions.Build()
-	return NewClient(options)
+	client, err := NewClient(options)
+	if err != nil {
+		return nil, err
+	}
+	if adapter.HasConstructionScope(ctx) {
+		if err := adapter.DeferConstructionCleanup(ctx, client.Close); err != nil {
+			return nil, err
+		}
+		// A canceled bound scope runs the registration immediately, even when
+		// the passed context is not that scope's context.
+		if client.isClosed() {
+			return nil, context.Canceled
+		}
+		if err := adapter.ConstructionScopeErr(ctx); err != nil {
+			return nil, errors.Join(err, client.Close())
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, client.Close())
+	}
+	return client, nil
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
+	if _, isTLS := options.Dialer.(tlsDialer); isTLS {
+		options.runtimeTLS = true
+	}
+	if _, isTLS := options.HTTP1Dialer.(tlsDialer); isTLS {
+		options.runtimeTLS = true
+	}
 	client := &Client{
+		clientLifecycle:        newClientLifecycle(options.RuntimeSource, options.runtimeTLS),
 		dialer:                 options.Dialer,
 		http1Dialer:            options.HTTP1Dialer,
 		server:                 options.Server,
@@ -161,7 +195,15 @@ func NewClient(options ClientOptions) (*Client, error) {
 	}
 	if dialer, isTLSDialer := options.Dialer.(tlsDialer); isTLSDialer && client.version >= 2 {
 		http2Client, err := http2client.NewTunnelClient(httpclient.NewHTTP2Config(options.HTTP2Options), func(ctx context.Context) (net.Conn, bool, error) {
-			return client.dialHTTP2(ctx, dialer)
+			dialCtx, err := client.ownedDialContext(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			conn, err := dialer.DialTLSContext(dialCtx, client.server)
+			if err != nil {
+				return nil, false, err
+			}
+			return conn, conn.ConnectionState().NegotiatedProtocol == "h2", nil
 		})
 		if err != nil {
 			return nil, err
@@ -225,6 +267,11 @@ func (c *Client) clearHTTP3Broken() {
 }
 
 func (c *Client) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	ctx, finish, err := c.beginOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 	case N.NetworkUDP:
@@ -232,41 +279,70 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
+	var http3Failure error
 	if c.http3Available() {
-		conn, err := c.http3.DialContext(ctx, destination)
+		dialCtx, err := c.ownedDialContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := c.http3.DialContext(dialCtx, destination)
 		if err == nil {
 			c.clearHTTP3Broken()
-			return conn, nil
+			return c.ownConnection(ctx, conn)
 		}
 		if c.disableVersionFallback || !errors.Is(err, ErrHTTP3Unavailable) {
 			return nil, err
 		}
+		http3Failure = err
 		c.markHTTP3Broken()
 	}
 	if c.http2 != nil && !c.http2Unsupported.Load() {
 		session, conn, err := c.http2.Acquire(ctx)
 		if err != nil {
+			if http3Failure != nil && adapter.IsOutboundForegroundSlot(err) {
+				err = errors.Join(http3Failure, err)
+			}
 			return nil, err
 		}
 		if session != nil {
 			return c.connectHTTP2(ctx, session, destination)
 		}
 		if c.disableVersionFallback {
-			conn.Close()
+			c.recordCloseError(closeHTTPResource(conn.Close))
 			return nil, ErrHTTP2Unsupported
 		}
+		c.http2Unsupported.Store(true)
 		return c.connectAndClose(ctx, conn, destination)
 	}
 	conn, err := c.http1Dialer.DialContext(ctx, N.NetworkTCP, c.server)
 	if err != nil {
+		if http3Failure != nil && adapter.IsOutboundForegroundSlot(err) {
+			err = errors.Join(http3Failure, err)
+		}
 		return nil, err
 	}
 	return c.connectAndClose(ctx, conn, destination)
 }
 
+func (c *Client) closeHTTP2() error {
+	if c.http2 == nil {
+		return nil
+	}
+	return c.http2.Close()
+}
+
 func (c *Client) ResetConnections() {
+	_ = c.ResetConnectionsContext(context.Background())
+}
+
+func (c *Client) ResetConnectionsContext(ctx context.Context) error {
+	_, finish, err := c.beginOperation(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	if c.http2 != nil {
-		c.http2.Close()
+		c.http2.ResetConnections()
 	}
 	c.http2Unsupported.Store(false)
 	c.http2ExtendedConnectUnsupported.Store(false)
@@ -275,6 +351,7 @@ func (c *Client) ResetConnections() {
 		c.clearHTTP3Broken()
 		c.http3ExtendedConnectUnsupported.Store(false)
 	}
+	return nil
 }
 
 func (c *Client) SetKeepIdleConnections(keep bool) {
@@ -297,9 +374,7 @@ func (c *Client) CloseIdleConnections() {
 }
 
 func (c *Client) connect(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
-	stop := context.AfterFunc(ctx, func() {
-		conn.Close()
-	})
+	stop := c.closeOnCancel(ctx, conn)
 	defer stop()
 	request := &http.Request{
 		Method: http.MethodConnect,
@@ -336,13 +411,7 @@ func (c *Client) connect(ctx context.Context, conn net.Conn, destination M.Socks
 		return nil, ctx.Err()
 	}
 	if reader.Buffered() > 0 {
-		buffer := buf.NewSize(reader.Buffered())
-		_, err = buffer.ReadFullFrom(reader, buffer.FreeLen())
-		if err != nil {
-			buffer.Release()
-			return nil, err
-		}
-		return bufio.NewCachedConn(conn, buffer), nil
+		return &clientBufferedConn{Conn: conn, reader: reader}, nil
 	}
 	return conn, nil
 }
@@ -363,16 +432,6 @@ func buildRequestHeader(headers http.Header, authorization string, originAuthori
 		}
 	}
 	return header
-}
-
-func (c *Client) Close() error {
-	if c.http2 != nil {
-		c.http2.Close()
-	}
-	if c.http3 != nil {
-		c.http3.Close()
-	}
-	return nil
 }
 
 const (
@@ -400,17 +459,27 @@ func statusError(response *http.Response) error {
 }
 
 func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	ctx, finish, err := c.beginOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	packetConn, err := c.listenPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
-	return deadline.NewPacketConn(bufio.NewNetPacketConn(&boundPacketConn{PacketConn: packetConn, destination: destination.Unwrap()})), nil
+	bound := bufio.NewNetPacketConn(&boundPacketConn{PacketConn: packetConn, destination: destination.Unwrap()})
+	if c.source != nil {
+		return c.newRuntimePacketConn(ctx, bound)
+	}
+	return deadline.NewPacketConn(bound), nil
 }
 
 func (c *Client) listenPacket(ctx context.Context, destination M.Socksaddr) (N.PacketConn, error) {
 	conn, stream, err := c.openTunnel(ctx, &ClientTunnelRequest{
-		protocol: connectUDPProtocol,
-		url:      connectUDPURL(destination),
+		protocol:    connectUDPProtocol,
+		url:         connectUDPURL(destination),
+		destination: destination,
 	})
 	if err != nil {
 		return nil, err

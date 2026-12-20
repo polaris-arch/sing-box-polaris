@@ -26,10 +26,11 @@ func init() {
 			handlePostHandshakeMessage: utlsHandlePostHandshakeMessage,
 			writeRecordLocked:          utlsWriteRecordLocked,
 
-			setErrorLocked:   utlsSetErrorLocked,
-			decrypt:          utlsDecrypt,
-			setTrafficSecret: utlsSetTrafficSecret,
-			explicitNonceLen: utlsExplicitNonceLen,
+			setErrorLocked:       utlsSetErrorLocked,
+			decrypt:              utlsDecrypt,
+			setTrafficSecret:     utlsSetTrafficSecret,
+			explicitNonceLen:     utlsExplicitNonceLen,
+			cipherSuiteTLS13ByID: metaCipherSuiteTLS13ByID, nextTrafficSecret: metaNextTrafficSecret, trafficKey: metaTrafficKey,
 		}, true
 	})
 }
@@ -54,3 +55,12 @@ func utlsSetTrafficSecret(hc unsafe.Pointer, suite unsafe.Pointer, level int, se
 
 //go:linkname utlsExplicitNonceLen github.com/metacubex/utls.(*halfConn).explicitNonceLen
 func utlsExplicitNonceLen(hc unsafe.Pointer) int
+
+//go:linkname metaCipherSuiteTLS13ByID github.com/metacubex/utls.cipherSuiteTLS13ByID
+func metaCipherSuiteTLS13ByID(id uint16) unsafe.Pointer
+
+//go:linkname metaNextTrafficSecret github.com/metacubex/utls.(*cipherSuiteTLS13).nextTrafficSecret
+func metaNextTrafficSecret(suite unsafe.Pointer, secret []byte) []byte
+
+//go:linkname metaTrafficKey github.com/metacubex/utls.(*cipherSuiteTLS13).trafficKey
+func metaTrafficKey(suite unsafe.Pointer, secret []byte) (key, iv []byte)

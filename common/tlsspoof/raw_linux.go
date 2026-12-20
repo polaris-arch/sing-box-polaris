@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 
@@ -123,7 +124,7 @@ func inheritRouting(rawSocket, tcpSocket int, src netip.AddrPort) error {
 // If the TCP_REPAIR_OFF revert fails, the socket would stay in TCP_REPAIR
 // state and subsequent Write() calls would silently buffer instead of sending.
 // Surface that error so callers can abort.
-func (s *linuxSpoofer) loadSequenceNumbers(tcpConn *net.TCPConn) error {
+func (s *linuxSpoofer) loadSequenceNumbers(tcpConn outbound.RuntimeTCPControlConn) error {
 	return control.Conn(tcpConn, func(raw uintptr) (err error) {
 		fd := int(raw)
 

@@ -28,6 +28,7 @@ import (
 type Listener struct {
 	ctx                      context.Context
 	logger                   logger.ContextLogger
+	exclusive                bool
 	network                  []string
 	listenOptions            option.ListenOptions
 	connHandler              adapter.ConnectionHandler
@@ -39,6 +40,8 @@ type Listener struct {
 	systemProxySOCKS         bool
 	tproxy                   bool
 
+	// tcpListener belongs exclusively to legacy raw transports. Runtime TCP
+	// ownership lives in runtime.tcp and is never mirrored into this field.
 	tcpListener          net.Listener
 	systemProxy          settings.SystemProxy
 	udpConn              *net.UDPConn
@@ -46,11 +49,16 @@ type Listener struct {
 	packetOutbound       chan *N.PacketBuffer
 	packetOutboundClosed chan struct{}
 	shutdown             atomic.Bool
+	runtime              *runtimeListener
+	runtimeOutputStarted atomic.Bool
 	interfaceAccess      sync.Mutex
 	interfaceCallbacks   []*list.Element[control.InterfaceUpdateCallback]
 }
 
 type Options struct {
+	// Exclusive requires an OS-enforced control-plane claim where available.
+	// It never enables reuse or changes ordinary protocol listener defaults.
+	Exclusive                bool
 	Context                  context.Context
 	Logger                   logger.ContextLogger
 	Network                  []string
@@ -68,11 +76,12 @@ type Options struct {
 func New(
 	options Options,
 ) *Listener {
-	return &Listener{
+	l := &Listener{
+		exclusive:                options.Exclusive,
 		ctx:                      options.Context,
 		logger:                   options.Logger,
-		network:                  options.Network,
-		listenOptions:            options.Listen,
+		network:                  append([]string(nil), options.Network...),
+		listenOptions:            freezeListenOptions(options.Listen),
 		connHandler:              options.ConnectionHandler,
 		packetHandler:            options.PacketHandler,
 		oobPacketHandler:         options.OOBPacketHandler,
@@ -82,9 +91,14 @@ func New(
 		systemProxySOCKS:         options.SystemProxySOCKS,
 		tproxy:                   options.TProxy,
 	}
+	l.initializeRuntime()
+	return l
 }
 
 func (l *Listener) Start() error {
+	if l.runtime != nil {
+		return l.Prepare()
+	}
 	if common.Contains(l.network, N.NetworkTCP) {
 		_, err := l.ListenTCP()
 		if err != nil {
@@ -127,6 +141,9 @@ func (l *Listener) Start() error {
 }
 
 func (l *Listener) Close() error {
+	if l.runtime != nil {
+		return l.RuntimeCloseAndWait()
+	}
 	l.shutdown.Store(true)
 	l.interfaceAccess.Lock()
 	if len(l.interfaceCallbacks) > 0 {
@@ -159,7 +176,8 @@ func (l *Listener) bindInterfaceFunc() control.Func {
 }
 
 func (l *Listener) followBindInterface() (control.Func, func(conn syscall.Conn)) {
-	if l.listenOptions.NetNs != "" {
+	// Runtime listeners retain their prepared bind identity until retirement.
+	if l.runtime != nil || l.listenOptions.NetNs != "" {
 		return l.bindInterfaceFunc(), nil
 	}
 	interfaceName := l.listenOptions.BindInterface
@@ -214,16 +232,25 @@ func (l *Listener) followBindInterface() (control.Func, func(conn syscall.Conn))
 	return bindFunc, followFunc
 }
 
+// TCPListener is a legacy raw descriptor accessor. Runtime callers must use
+// their staged transport adapter; exposing the descriptor would bypass ingress.
 func (l *Listener) TCPListener() net.Listener {
+	if l.runtime != nil {
+		return nil
+	}
 	return l.tcpListener
 }
 
+// UDPConn is legacy-only for the same reason as TCPListener.
 func (l *Listener) UDPConn() *net.UDPConn {
+	if l.runtime != nil {
+		return nil
+	}
 	return l.udpConn
 }
 
 func (l *Listener) ListenOptions() option.ListenOptions {
-	return l.listenOptions
+	return freezeListenOptions(l.listenOptions)
 }
 
 func ListenNetworkNamespace[T any](ctx context.Context, nameOrPath string, block func() (T, error)) (T, error) {

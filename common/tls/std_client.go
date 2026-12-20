@@ -246,7 +246,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		spoofMethod:           spoofMethod,
 	}
 	config.SetServerName(serverName)
-	if options.ECH != nil && options.ECH.Enabled {
+	if HasECH(options) {
 		var err error
 		config, err = parseECHClientConfig(ctx, config.(ECHCapableConfig), options, domainResolver, directResolver)
 		if err != nil {
@@ -298,4 +298,10 @@ func VerifyPinnedCertificate(certificateHashes [][]byte, publicKeyHashes [][]byt
 	}
 	return E.New("unrecognized peer certificate: sha256 ", base64.StdEncoding.EncodeToString(certificateHash[:]),
 		", public key sha256 ", base64.StdEncoding.EncodeToString(publicKeyHash[:]))
+}
+
+func (c *STDClientConfig) withRuntimeContext(ctx context.Context) Config {
+	copy := c.Clone().(*STDClientConfig)
+	copy.ctx = ctx
+	return copy
 }

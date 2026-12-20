@@ -5,6 +5,7 @@ package http2client
 import (
 	"net"
 	"net/http"
+	"strings"
 	_ "unsafe"
 )
 
@@ -19,10 +20,26 @@ type genericClientConn interface {
 }
 
 // http.ClientConn.RoundTrip rejects the :protocol pseudo-header required by extended CONNECT.
+type tunnelClientConn struct{ genericClientConn }
+
+func (c tunnelClientConn) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := c.genericClientConn.RoundTrip(request)
+	// The internal engine rejects unsupported extended CONNECT before it
+	// consumes the reservation.
+	if err != nil && strings.Contains(err.Error(), "extended connect not supported") {
+		c.Release()
+	}
+	return response, err
+}
+
 func newTunnelTransport(transport *http.Transport) (func(net.Conn) (clientConn, error), error) {
 	transportFromH1Transport(transport)
 	return func(conn net.Conn) (clientConn, error) {
-		return transportHTTP2NewClientConn(transport, conn, nil)
+		clientConn, err := transportHTTP2NewClientConn(transport, conn, nil)
+		if err != nil {
+			return nil, err
+		}
+		return tunnelClientConn{clientConn}, nil
 	}, nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/http2client"
@@ -25,8 +26,9 @@ var defaultClientHeader = http.Header{
 
 type Client struct {
 	*http2client.Client
-	url  *url.URL
-	host string
+	url    *url.URL
+	host   string
+	source adapter.RuntimeResourceSource
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayGRPCOptions, tlsConfig tls.Config) adapter.V2RayClientTransport {
@@ -42,7 +44,9 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		}
 		dialer = tls.NewDialer(dialer, tlsConfig)
 	}
+	source, _ := adapter.RuntimeResourceSourceFromContext(ctx)
 	return &Client{
+		source: source,
 		Client: http2client.NewClient(dialer, serverAddr, &http.Transport{
 			HTTP2: &http.HTTP2Config{
 				SendPingTimeout: time.Duration(options.IdleTimeout),
@@ -61,16 +65,35 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
-	session, _, err := c.Acquire(ctx)
+	ctx, release, err := adapter.AcquireRuntimeOperation(ctx, c.source)
 	if err != nil {
 		return nil, err
 	}
-	stream := session.Open(ctx, &http.Request{
+	if c.source != nil {
+		ctx, err = outbound.ContextForRuntimeOwnedSession(ctx, c.source)
+		if err != nil {
+			release()
+			return nil, err
+		}
+	}
+	conn, err := c.dialContextOwned(ctx)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return outbound.WrapRuntimeConn(ctx, release, conn), nil
+}
+
+func (c *Client) dialContextOwned(ctx context.Context) (net.Conn, error) {
+	stream, err := c.Open(ctx, &http.Request{
 		Method: http.MethodPost,
 		URL:    c.url,
 		Header: defaultClientHeader,
 		Host:   c.host,
-	}, 0)
+	}, true)
+	if err != nil {
+		return nil, err
+	}
 	return newGunConn(stream, stream, nil), nil
 }
 

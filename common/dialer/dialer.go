@@ -10,6 +10,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -26,6 +27,52 @@ type Options struct {
 	DisableEmptyDirectCheck bool
 	DirectOutbound          bool
 	DefaultOutbound         bool
+	DetourDialer            N.Dialer
+}
+
+func DirectOutboundOptions(ctx context.Context, options option.DialerOptions) Options {
+	return Options{Context: ctx, Options: options, RemoteIsDomain: true, DirectOutbound: true}
+}
+
+func Hysteria2OutboundOptions(ctx context.Context, options option.Hysteria2OutboundOptions) Options {
+	stunIsDomain := options.Realm != nil && options.Realm.STUNServersIsDomain()
+	return Options{
+		Context:          ctx,
+		Options:          options.DialerOptions,
+		RemoteIsDomain:   options.ServerIsDomain() || stunIsDomain,
+		ResolverOnDetour: stunIsDomain,
+		NewDialer:        stunIsDomain,
+	}
+}
+
+func (o Options) hasDomainResolver() bool {
+	resolver := o.Options.DomainResolver
+	return resolver != nil && (resolver.Server != "" || resolver.Mode == option.DomainResolverModeRules)
+}
+
+func (o Options) ResolvesAddress() bool {
+	return o.RemoteIsDomain && ((o.Options.Detour == "" && !o.DefaultOutbound) || o.ResolverOnDetour || o.hasDomainResolver())
+}
+
+// FixedResolver is the named resolver for a locally resolved address, when
+// the constructor can pin it without choosing a DNS rule or manager default.
+func (o Options) FixedResolver(defaults adapter.NetworkOptions) string {
+	if !o.ResolvesAddress() {
+		return ""
+	}
+	resolver := o.Options.DomainResolver
+	if resolver != nil {
+		if resolver.Validate() != nil || resolver.Mode == option.DomainResolverModeRules {
+			return ""
+		}
+		if resolver.Server != "" {
+			return resolver.Server
+		}
+	}
+	if o.DirectResolver || defaults.DomainResolveOptions.UseRules {
+		return ""
+	}
+	return defaults.DomainResolver
 }
 
 // TODO: merge with NewWithOptions
@@ -39,12 +86,24 @@ func New(ctx context.Context, options option.DialerOptions, remoteIsDomain bool)
 
 func NewWithOptions(options Options) (N.Dialer, error) {
 	dialOptions := options.Options
+	if resolver := dialOptions.DomainResolver; resolver != nil {
+		if err := resolver.Validate(); err != nil {
+			return nil, err
+		}
+		// DNS transports must bootstrap through an explicit server, even when
+		// their own address is an IP or their connection uses a detour.
+		if options.DirectResolver && resolver.Mode == option.DomainResolverModeRules {
+			return nil, E.New("DNS server domain_resolver cannot use rules mode")
+		}
+	}
+	hasDomainResolver := options.hasDomainResolver()
 	var (
 		dialer N.Dialer
 		err    error
 	)
-	hasDetour := dialOptions.Detour != "" || options.DefaultOutbound
-	if dialOptions.Detour != "" {
+	if options.DetourDialer != nil {
+		dialer = options.DetourDialer
+	} else if dialOptions.Detour != "" {
 		outboundManager := service.FromContext[adapter.OutboundManager](options.Context)
 		if outboundManager == nil {
 			return nil, E.New("missing outbound manager")
@@ -62,12 +121,11 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			return nil, err
 		}
 	}
-	if options.RemoteIsDomain && (!hasDetour || options.ResolverOnDetour || dialOptions.DomainResolver != nil && dialOptions.DomainResolver.Server != "") {
+	if options.ResolvesAddress() {
 		var (
 			server          string
 			dnsQueryOptions adapter.DNSQueryOptions
 		)
-		hasDomainResolver := dialOptions.DomainResolver != nil && dialOptions.DomainResolver.Server != ""
 		if options.DirectResolver {
 			if !hasDomainResolver {
 				return nil, E.New("missing domain resolver for domain server address")
@@ -102,6 +160,17 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 }
 
 func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolveOptions, newDialer bool) (adapter.DNSQueryOptions, error) {
+	if domainResolver != nil {
+		if err := domainResolver.Validate(); err != nil {
+			return adapter.DNSQueryOptions{}, err
+		}
+		if domainResolver.Mode == option.DomainResolverModeRules {
+			if err := validateResolverPolicy(ctx, common.PtrValueOrDefault(domainResolver.Policy)); err != nil {
+				return adapter.DNSQueryOptions{}, err
+			}
+			return domainResolveQueryOptions(domainResolver), nil
+		}
+	}
 	dnsTransport := service.FromContext[adapter.DNSTransportManager](ctx)
 	if domainResolver != nil && domainResolver.Server != "" {
 		transport, loaded := dnsTransport.Transport(domainResolver.Server)
@@ -113,6 +182,13 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 		return dnsQueryOptions, nil
 	}
 	defaultOptions := service.FromContext[adapter.NetworkManager](ctx).DefaultOptions()
+	defaultOptions.DomainResolveOptions.DisableReverseMapping = true
+	if defaultOptions.DomainResolveOptions.UseRules {
+		if err := validateResolverPolicy(ctx, defaultOptions.DomainResolveOptions.Policy); err != nil {
+			return adapter.DNSQueryOptions{}, err
+		}
+		return defaultOptions.DomainResolveOptions, nil
+	}
 	if defaultOptions.DomainResolver != "" {
 		transport, loaded := dnsTransport.Transport(defaultOptions.DomainResolver)
 		if !loaded {
@@ -120,7 +196,6 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 		}
 		dnsQueryOptions := defaultOptions.DomainResolveOptions
 		dnsQueryOptions.Transport = transport
-		dnsQueryOptions.DisableReverseMapping = true
 		return dnsQueryOptions, nil
 	}
 	if len(dnsTransport.Transports()) < 2 {
@@ -133,8 +208,23 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 	return adapter.DNSQueryOptions{DisableReverseMapping: true}, nil
 }
 
+// Policy existence is checked when constructing a dialer, once the DNS router
+// has the rule declarations. DNS rule actions are initialized later.
+func validateResolverPolicy(ctx context.Context, policy string) error {
+	if policy == "" {
+		return nil
+	}
+	policyRouter, ok := service.FromContext[adapter.DNSRouter](ctx).(interface{ HasResolverPolicy(string) bool })
+	if !ok || !policyRouter.HasResolverPolicy(policy) {
+		return E.New("unknown DNS resolver policy: ", policy)
+	}
+	return nil
+}
+
 func domainResolveQueryOptions(domainResolver *option.DomainResolveOptions) adapter.DNSQueryOptions {
 	return adapter.DNSQueryOptions{
+		UseRules:               domainResolver.Mode == option.DomainResolverModeRules,
+		Policy:                 common.PtrValueOrDefault(domainResolver.Policy),
 		Strategy:               C.DomainStrategy(domainResolver.Strategy),
 		Timeout:                time.Duration(domainResolver.Timeout),
 		DisableCache:           domainResolver.DisableCache,

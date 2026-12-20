@@ -32,12 +32,15 @@ type Device interface {
 	FrontHeadroom() int
 	NewOutboundQueue(handler func(packetBuffers []*buf.Buffer)) *tun.OutboundQueue
 	Close() error
+	// WaitDetached is valid after Close and observes actual embedded-stack completion.
+	WaitDetached(context.Context) error
 }
 
 type Options struct {
 	Context             context.Context
 	Logger              logger.ContextLogger
 	System              bool
+	ExclusiveDevice     bool
 	Handler             tun.Handler
 	UDPTimeout          time.Duration
 	ICMPTimeout         time.Duration

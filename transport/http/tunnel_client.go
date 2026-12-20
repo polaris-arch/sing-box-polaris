@@ -10,10 +10,10 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/transport/http2client"
-	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
 	"golang.org/x/net/http/httpguts"
@@ -22,6 +22,7 @@ import (
 type ClientTunnelRequest struct {
 	protocol            string
 	url                 *url.URL
+	destination         M.Socksaddr
 	http2PlainConnect   bool
 	originAuthorization bool
 }
@@ -48,6 +49,11 @@ func NewClientTunnelRequest(protocol string, path string, http2ConnectMode strin
 }
 
 func (c *Client) OpenTunnel(ctx context.Context, request *ClientTunnelRequest) (io.ReadWriteCloser, error) {
+	ctx, finish, err := c.beginOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	conn, stream, err := c.openTunnel(ctx, request)
 	if err != nil {
 		return nil, err
@@ -59,11 +65,17 @@ func (c *Client) OpenTunnel(ctx context.Context, request *ClientTunnelRequest) (
 }
 
 func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (net.Conn, DatagramStream, error) {
+	var http3Failure error
 	if c.http3Available() && !c.http3ExtendedConnectUnsupported.Load() {
-		stream, err := c.http3.OpenTunnel(ctx, request)
+		dialCtx, err := c.ownedDialContext(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		stream, err := c.http3.OpenTunnel(dialCtx, request)
 		if err == nil {
 			c.clearHTTP3Broken()
-			return nil, stream, nil
+			owned, ownErr := c.ownDatagramStream(ctx, stream)
+			return nil, owned, ownErr
 		}
 		if c.disableVersionFallback {
 			return nil, nil, err
@@ -75,7 +87,9 @@ func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (
 		} else {
 			return nil, nil, err
 		}
+		http3Failure = err
 	}
+
 	http2Available := c.http2 != nil && !c.http2Unsupported.Load()
 	if http2Available && !request.http2PlainConnect {
 		if !extendedConnectAvailable && c.disableVersionFallback {
@@ -86,6 +100,9 @@ func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (
 	if http2Available {
 		session, conn, err := c.http2.Acquire(ctx)
 		if err != nil {
+			if http3Failure != nil && adapter.IsOutboundForegroundSlot(err) {
+				err = errors.Join(http3Failure, err)
+			}
 			return nil, nil, err
 		}
 		if session != nil {
@@ -98,14 +115,18 @@ func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (
 			}
 			c.http2ExtendedConnectUnsupported.Store(true)
 		} else if c.disableVersionFallback {
-			conn.Close()
+			c.recordCloseError(closeHTTPResource(conn.Close))
 			return nil, nil, ErrHTTP2Unsupported
 		} else {
+			c.http2Unsupported.Store(true)
 			return c.openTunnelHTTP1AndClose(ctx, conn, request)
 		}
 	}
 	conn, err := c.http1Dialer.DialContext(ctx, N.NetworkTCP, c.server)
 	if err != nil {
+		if http3Failure != nil && adapter.IsOutboundForegroundSlot(err) {
+			err = errors.Join(http3Failure, err)
+		}
 		return nil, nil, err
 	}
 	return c.openTunnelHTTP1AndClose(ctx, conn, request)
@@ -114,19 +135,18 @@ func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (
 func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, request *ClientTunnelRequest) (net.Conn, DatagramStream, error) {
 	tunnelConn, err := c.openTunnelHTTP1(ctx, conn, request)
 	if err != nil {
-		conn.Close()
+		c.recordCloseError(closeHTTPResource(conn.Close))
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
 		return nil, nil, err
 	}
-	return tunnelConn, nil, nil
+	owned, err := c.ownConnection(ctx, tunnelConn)
+	return owned, nil, err
 }
 
 func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request *ClientTunnelRequest) (net.Conn, error) {
-	stop := context.AfterFunc(ctx, func() {
-		conn.Close()
-	})
+	stop := c.closeOnCancel(ctx, conn)
 	defer stop()
 	httpRequest := &http.Request{
 		Method: http.MethodGet,
@@ -156,13 +176,7 @@ func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request *Cl
 		return nil, ctx.Err()
 	}
 	if reader.Buffered() > 0 {
-		buffer := buf.NewSize(reader.Buffered())
-		_, err = buffer.ReadFullFrom(reader, buffer.FreeLen())
-		if err != nil {
-			buffer.Release()
-			return nil, err
-		}
-		return bufio.NewCachedConn(conn, buffer), nil
+		return &clientBufferedConn{Conn: conn, reader: reader}, nil
 	}
 	return conn, nil
 }
@@ -188,7 +202,11 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Sessi
 	if err != nil {
 		return nil, err
 	}
-	return streamConn, nil
+	destination := request.destination
+	if !destination.IsValid() {
+		destination = c.server
+	}
+	return c.ownConnection(ctx, newClientTunnelConn(streamConn, destination))
 }
 
 func (c *Client) authority() string {

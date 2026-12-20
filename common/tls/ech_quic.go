@@ -13,6 +13,15 @@ import (
 	qtls "github.com/sagernet/sing-quic"
 )
 
+// QUICClientConfig resolves discovery-backed ECH before the caller installs
+// its TLS provider and socket ownership guards.
+func QUICClientConfig(ctx context.Context, config Config) (*STDConfig, error) {
+	if ech, ok := config.(*ECHClientConfig); ok {
+		return ech.fetchSTDConfig(ctx)
+	}
+	return config.STDConfig()
+}
+
 func (s *ECHClientConfig) fetchSTDConfig(ctx context.Context) (*STDConfig, error) {
 	tlsConfig, err := s.handshakeConfig(ctx)
 	if err != nil {

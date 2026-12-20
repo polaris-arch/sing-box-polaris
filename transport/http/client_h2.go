@@ -15,20 +15,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-func (c *Client) dialHTTP2(ctx context.Context, dialer tlsDialer) (net.Conn, bool, error) {
-	conn, err := dialer.DialTLSContext(ctx, c.server)
-	if err != nil {
-		return nil, false, err
-	}
-	if conn.ConnectionState().NegotiatedProtocol != "h2" {
-		if !c.disableVersionFallback {
-			c.http2Unsupported.Store(true)
-		}
-		return conn, false, nil
-	}
-	return conn, true, nil
-}
-
 func (c *Client) connectHTTP2(ctx context.Context, session *http2client.Session, destination M.Socksaddr) (net.Conn, error) {
 	request := &http.Request{
 		Method: http.MethodConnect,
@@ -40,7 +26,7 @@ func (c *Client) connectHTTP2(ctx context.Context, session *http2client.Session,
 	if err != nil {
 		return nil, err
 	}
-	return newClientTunnelConn(streamConn, destination), nil
+	return c.ownConnection(ctx, newClientTunnelConn(streamConn, destination))
 }
 
 func roundTripHTTP2(ctx context.Context, session *http2client.Session, request *http.Request) (*http2client.StreamConn, error) {
@@ -71,13 +57,13 @@ func isExtendedConnectNotSupported(err error) bool {
 func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
 	result, err := c.connect(ctx, conn, destination)
 	if err != nil {
-		conn.Close()
+		c.recordCloseError(closeHTTPResource(conn.Close))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	return result, nil
+	return c.ownConnection(ctx, result)
 }
 
 type clientTunnelConn struct {

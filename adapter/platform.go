@@ -63,6 +63,12 @@ type PlatformInterface interface {
 	CreateAutoRedirect(options AutoRedirectOptions) (AutoRedirectSession, error)
 }
 
+// PlatformInterfaceBinder supplies per-socket named-interface binding on Android.
+// Other platform adapters retain their existing PlatformInterface contract.
+type PlatformInterfaceBinder interface {
+	BindInterfaceControl(fd int, interfaceName string) error
+}
+
 type AutoRedirectOptions struct {
 	TunOptions                     *tun.Options
 	TableName                      string
@@ -113,11 +119,13 @@ type FindConnectionOwnerRequest struct {
 }
 
 type ConnectionOwner struct {
-	ProcessID    uint32
-	UserId       int32
-	UserName     string
-	ProcessPaths []string
-	PackageNames []string
+	SocketOwnerValid func() bool `json:"-"`
+	RelayOwnerValid  func() bool `json:"-"`
+	ProcessID        uint32
+	UserId           int32
+	UserName         string
+	ProcessPaths     []string
+	PackageNames     []string
 }
 
 type Notification struct {

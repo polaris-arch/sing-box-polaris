@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,15 +32,80 @@ type managedCertificateProvider interface {
 	adapter.SimpleLifecycle
 }
 
+type sharedCertificateProvider struct {
+	tag      string
+	manager  adapter.CertificateProviderManager
+	provider adapter.CertificateProviderService
+}
+
+func (p *sharedCertificateProvider) Start() error {
+	provider, found := p.manager.Get(p.tag)
+	if !found {
+		return E.New("certificate provider not found: ", p.tag)
+	}
+	p.provider = provider
+	return nil
+}
+
+func (p *sharedCertificateProvider) Close() error {
+	return nil
+}
+
+func (p *sharedCertificateProvider) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return p.provider.GetCertificate(hello)
+}
+
+func (p *sharedCertificateProvider) GetACMENextProtos() []string {
+	return getACMENextProtos(p.provider)
+}
+
+type inlineCertificateProvider struct {
+	ctx      context.Context
+	logger   log.ContextLogger
+	provider adapter.CertificateProviderService
+	scope    *adapter.Scope
+}
+
+func (p *inlineCertificateProvider) Start() error {
+	p.scope = adapter.NewScope(p.ctx, p.logger)
+	name := "certificate-provider/" + p.provider.Type()
+	for _, stage := range adapter.ListStartStages {
+		err := p.scope.Start(name, p.provider, stage)
+		if err != nil {
+			return E.Errors(err, p.scope.Close())
+		}
+	}
+	return nil
+}
+
+func (p *inlineCertificateProvider) Close() error {
+	return p.scope.Close()
+}
+
+func (p *inlineCertificateProvider) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return p.provider.GetCertificate(hello)
+}
+
+func (p *inlineCertificateProvider) GetACMENextProtos() []string {
+	return getACMENextProtos(p.provider)
+}
+
+func getACMENextProtos(provider adapter.CertificateProvider) []string {
+	if acmeProvider, isACME := provider.(adapter.ACMECertificateProvider); isACME {
+		return acmeProvider.GetACMENextProtos()
+	}
+	return nil
+}
+
 type STDServerConfig struct {
+	runtime               *runtimeServerLifecycle
 	ctx                   context.Context
 	access                sync.RWMutex
 	reloadAccess          sync.Mutex
 	config                *tls.Config
 	handshakeTimeout      time.Duration
 	logger                log.Logger
-	certificateProvider   adapter.CertificateProvider
-	acmeService           adapter.SimpleLifecycle
+	certificateProvider   managedCertificateProvider
 	certificate           []byte
 	key                   []byte
 	certificatePath       string
@@ -103,28 +169,40 @@ func (c *STDServerConfig) Client(conn net.Conn) (Conn, error) {
 
 func (c *STDServerConfig) Server(conn net.Conn) (Conn, error) {
 	c.access.RLock()
-	defer c.access.RUnlock()
-	return tls.Server(conn, c.config), nil
+	config := c.config
+	c.access.RUnlock()
+	return tls.Server(conn, config), nil
 }
 
 func (c *STDServerConfig) Clone() Config {
 	c.access.RLock()
 	defer c.access.RUnlock()
 	return &STDServerConfig{
+		ctx: c.ctx, runtime: c.runtime,
 		config:           c.config.Clone(),
 		handshakeTimeout: c.handshakeTimeout,
 	}
 }
 
 func (c *STDServerConfig) Start() error {
-	if c.acmeService != nil {
-		err := c.acmeService.Start()
+	if c.runtime != nil {
+		return c.runtime.start(c.startUnfenced)
+	}
+	return c.startUnfenced()
+}
+
+func (c *STDServerConfig) startUnfenced() error {
+	if c.certificateProvider != nil {
+		err := c.certificateProvider.Start()
 		if err != nil {
 			return err
 		}
 	}
 	err := c.startWatcher()
 	if err != nil {
+		if c.runtime != nil {
+			return err
+		}
 		c.logger.Warn("create fsnotify watcher: ", err)
 	}
 	return nil
@@ -148,9 +226,33 @@ func (c *STDServerConfig) startWatcher() error {
 		return nil
 	}
 	watcher, err := fswatch.NewWatcher(fswatch.Options{
-		Path: watchPath,
+		// Directories also see replaced symlinks such as the ..data swap of
+		// Kubernetes secret volumes, which never touches the file names.
+		Directory: common.Map(watchPath, filepath.Dir),
 		Callback: func(path string) {
-			err := c.certificateUpdated(path)
+			// A directory entry is related if it is a watched file, the
+			// directory of a watched regular file, or the target of a watched
+			// symlink or a directory that target resolves through.
+			if !common.Any(watchPath, func(it string) bool {
+				if it == path {
+					return true
+				}
+				target, _ := os.Readlink(it)
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(it), target)
+				}
+				return strings.HasPrefix(target+string(filepath.Separator), path+string(filepath.Separator))
+			}) {
+				return
+			}
+			if c.runtime != nil {
+				leave, err := c.runtime.fence.Acquire()
+				if err != nil {
+					return
+				}
+				defer leave()
+			}
+			err := c.certificateUpdated()
 			if err != nil {
 				c.logger.Error(E.Cause(err, "reload certificate"))
 			}
@@ -158,6 +260,9 @@ func (c *STDServerConfig) startWatcher() error {
 	})
 	if err != nil {
 		return err
+	}
+	if c.runtime != nil {
+		c.watcher = watcher
 	}
 	err = watcher.Start()
 	if err != nil {
@@ -167,35 +272,40 @@ func (c *STDServerConfig) startWatcher() error {
 	return nil
 }
 
-func (c *STDServerConfig) certificateUpdated(path string) error {
+func (c *STDServerConfig) certificateUpdated() error {
 	c.reloadAccess.Lock()
 	defer c.reloadAccess.Unlock()
-	if path == c.certificatePath || path == c.keyPath {
-		switch path {
-		case c.certificatePath:
-			certificate, err := filemanager.ReadFile(c.ctx, c.certificatePath)
+	var err error
+	if c.certificatePath != "" || c.keyPath != "" {
+		certificate, key := c.certificate, c.key
+		if c.certificatePath != "" {
+			certificate, err = filemanager.ReadFile(c.ctx, c.certificatePath)
 			if err != nil {
-				return E.Cause(err, "reload certificate from ", c.certificatePath)
+				err = E.Cause(err, "reload certificate from ", c.certificatePath)
 			}
-			c.certificate = certificate
-		case c.keyPath:
-			key, err := filemanager.ReadFile(c.ctx, c.keyPath)
+		}
+		if err == nil && c.keyPath != "" {
+			key, err = filemanager.ReadFile(c.ctx, c.keyPath)
 			if err != nil {
-				return E.Cause(err, "reload key from ", c.keyPath)
+				err = E.Cause(err, "reload key from ", c.keyPath)
 			}
-			c.key = key
 		}
-		keyPair, err := tls.X509KeyPair(c.certificate, c.key)
-		if err != nil {
-			return E.Cause(err, "reload key pair")
+		if err == nil {
+			var keyPair tls.Certificate
+			keyPair, err = tls.X509KeyPair(certificate, key)
+			if err != nil {
+				err = E.Cause(err, "reload key pair")
+			} else {
+				c.access.Lock()
+				config := c.config.Clone()
+				config.Certificates = []tls.Certificate{keyPair}
+				c.config = config
+				c.access.Unlock()
+				c.logger.Info("reloaded TLS certificate")
+			}
 		}
-		c.access.Lock()
-		config := c.config.Clone()
-		config.Certificates = []tls.Certificate{keyPair}
-		c.config = config
-		c.access.Unlock()
-		c.logger.Info("reloaded TLS certificate")
-	} else if common.Contains(c.clientCertificatePath, path) {
+	}
+	if len(c.clientCertificatePath) > 0 {
 		clientCertificateCA := x509.NewCertPool()
 		var reloaded bool
 		for _, certPath := range c.clientCertificatePath {
@@ -211,30 +321,38 @@ func (c *STDServerConfig) certificateUpdated(path string) error {
 			reloaded = true
 		}
 		if !reloaded {
-			return E.New("client certificates is empty")
+			err = E.Errors(err, E.New("client certificates is empty"))
+		} else {
+			c.access.Lock()
+			config := c.config.Clone()
+			config.ClientCAs = clientCertificateCA
+			c.config = config
+			c.access.Unlock()
+			c.logger.Info("reloaded client certificates")
 		}
-		c.access.Lock()
-		config := c.config.Clone()
-		config.ClientCAs = clientCertificateCA
-		c.config = config
-		c.access.Unlock()
-		c.logger.Info("reloaded client certificates")
-	} else if path == c.echKeyPath {
-		echKey, err := filemanager.ReadFile(c.ctx, c.echKeyPath)
-		if err != nil {
-			return E.Cause(err, "reload ECH keys from ", c.echKeyPath)
-		}
-		err = c.setECHServerConfig(echKey)
-		if err != nil {
-			return err
-		}
-		c.logger.Info("reloaded ECH keys")
 	}
-	return nil
+	if c.echKeyPath != "" {
+		echKey, echErr := filemanager.ReadFile(c.ctx, c.echKeyPath)
+		if echErr != nil {
+			err = E.Errors(err, E.Cause(echErr, "reload ECH keys from ", c.echKeyPath))
+		} else if echErr = c.setECHServerConfig(echKey); echErr != nil {
+			err = E.Errors(err, echErr)
+		} else {
+			c.logger.Info("reloaded ECH keys")
+		}
+	}
+	return err
 }
 
 func (c *STDServerConfig) Close() error {
-	return common.Close(c.acmeService, common.PtrOrNil(c.watcher))
+	if c.runtime != nil {
+		return c.runtime.fence.RuntimeCloseAndWait()
+	}
+	return c.closeUnfenced()
+}
+
+func (c *STDServerConfig) closeUnfenced() error {
+	return common.Close(c.certificateProvider, common.PtrOrNil(c.watcher))
 }
 
 func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.InboundTLSOptions) (ServerConfig, error) {
@@ -245,29 +363,20 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 	if options.CertificateProvider != nil && options.ACME != nil {
 		return nil, E.New("certificate_provider and acme are mutually exclusive")
 	}
-	var (
-		certificateProvider adapter.CertificateProvider
-		acmeService         adapter.SimpleLifecycle
-		err                 error
-	)
+	var certificateProvider managedCertificateProvider
+	var err error
 	if options.CertificateProvider != nil {
-		manager := service.FromContext[adapter.CertificateProviderManager](ctx)
-		if manager == nil {
-			return nil, E.New("missing certificate provider manager in context")
-		}
-		certificateProvider, err = manager.Resolve(ctx, logger, options.CertificateProvider)
+		certificateProvider, err = newCertificateProvider(ctx, logger, options.CertificateProvider)
 		if err != nil {
 			return nil, err
 		}
 	} else if options.ACME != nil && len(options.ACME.Domain) > 0 { //nolint:staticcheck
 		deprecated.Report(ctx, deprecated.OptionInlineACME)
 		//nolint:staticcheck
-		inlineACME, acmeErr := startACME(ctx, logger, common.PtrValueOrDefault(options.ACME))
-		if acmeErr != nil {
-			return nil, acmeErr
+		certificateProvider, err = startACME(ctx, logger, common.PtrValueOrDefault(options.ACME))
+		if err != nil {
+			return nil, err
 		}
-		certificateProvider = inlineACME
-		acmeService = inlineACME
 	}
 	tlsConfig := &tls.Config{}
 	if certificateProvider != nil {
@@ -363,7 +472,7 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 	}
 	if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
 		if (len(options.ClientCertificateSHA256) > 0 || len(options.ClientCertificatePublicKeySHA256) > 0) && (len(options.ClientCertificate) > 0 || len(options.ClientCertificatePath) > 0) {
-			return nil, E.New("client_certificate_sha256 or client_certificate_public_key_sha256 is conflict with client_certificate or client_certificate_path")
+			return nil, E.New("client_certificate_sha256 or client_certificate_public_key_sha256 conflicts with client_certificate or client_certificate_path")
 		}
 		if len(options.ClientCertificate) > 0 {
 			clientCertificateCA := x509.NewCertPool()
@@ -419,12 +528,19 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 	keyPath := options.KeyPath
 	clientCertificatePath := slices.Clone(options.ClientCertificatePath)
 	for _, path := range []*string{&certificatePath, &keyPath, &echKeyPath} {
-		if *path != "" {
-			*path, _ = filepath.Abs(filemanager.BasePath(ctx, *path))
+		if *path == "" {
+			continue
+		}
+		*path, err = filepath.Abs(filemanager.BasePath(ctx, *path))
+		if err != nil {
+			return nil, E.Cause(err, "resolve TLS watch path")
 		}
 	}
 	for i, path := range clientCertificatePath {
-		clientCertificatePath[i], _ = filepath.Abs(filemanager.BasePath(ctx, path))
+		clientCertificatePath[i], err = filepath.Abs(filemanager.BasePath(ctx, path))
+		if err != nil {
+			return nil, E.Cause(err, "resolve client certificate watch path")
+		}
 	}
 	serverConfig := &STDServerConfig{
 		ctx:                   ctx,
@@ -432,7 +548,6 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		handshakeTimeout:      handshakeTimeout,
 		logger:                logger,
 		certificateProvider:   certificateProvider,
-		acmeService:           acmeService,
 		certificate:           certificate,
 		key:                   key,
 		certificatePath:       certificatePath,
@@ -441,10 +556,17 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		echKeyPath:            echKeyPath,
 	}
 	serverConfig.config.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+		if serverConfig.runtime != nil {
+			leave, err := serverConfig.runtime.fence.Acquire()
+			if err != nil {
+				return nil, err
+			}
+			defer leave()
+		}
 		serverConfig.access.RLock()
 		defer serverConfig.access.RUnlock()
-		if acmeProvider, isACME := serverConfig.certificateProvider.(adapter.ACMECertificateProvider); isACME && info.ServerName != "" {
-			acmeNextProtos := acmeProvider.GetACMENextProtos()
+		if serverConfig.certificateProvider != nil && info.ServerName != "" {
+			acmeNextProtos := serverConfig.certificateProvider.GetACMENextProtos()
 			if len(acmeNextProtos) > 0 && slices.Equal(info.SupportedProtos, acmeNextProtos) {
 				config := serverConfig.config.Clone()
 				config.NextProtos = acmeNextProtos
@@ -452,6 +574,18 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 			}
 		}
 		return serverConfig.config, nil
+	}
+	if err := serverConfig.initializeRuntimeServer(); err != nil {
+		return nil, err
+	}
+	if adapter.IsRuntimePreparation(ctx) && options.ACME != nil && certificateProvider != nil {
+		effect, ok := certificateProvider.(adapter.RuntimeStagedEffect)
+		if !ok {
+			return nil, E.New("inline ACME has no staged effect adapter")
+		}
+		if err := adapter.RegisterRuntimeEffect(ctx, effect); err != nil {
+			return nil, err
+		}
 	}
 	var config ServerConfig = serverConfig
 	if options.KernelTx || options.KernelRx {
@@ -466,4 +600,33 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		}
 	}
 	return config, nil
+}
+
+func newCertificateProvider(ctx context.Context, logger log.ContextLogger, options *option.CertificateProviderOptions) (managedCertificateProvider, error) {
+	if adapter.IsRuntimePreparation(ctx) {
+		return newRuntimeCertificateProvider(ctx, logger, options)
+	}
+	if options.IsShared() {
+		manager := service.FromContext[adapter.CertificateProviderManager](ctx)
+		if manager == nil {
+			return nil, E.New("missing certificate provider manager in context")
+		}
+		return &sharedCertificateProvider{
+			tag:     options.Tag,
+			manager: manager,
+		}, nil
+	}
+	registry := service.FromContext[adapter.CertificateProviderRegistry](ctx)
+	if registry == nil {
+		return nil, E.New("missing certificate provider registry in context")
+	}
+	provider, err := registry.Create(ctx, logger, "", options.Type, options.Options)
+	if err != nil {
+		return nil, E.Cause(err, "create inline certificate provider")
+	}
+	return &inlineCertificateProvider{
+		ctx:      ctx,
+		logger:   logger,
+		provider: provider,
+	}, nil
 }

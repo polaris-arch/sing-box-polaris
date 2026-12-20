@@ -2,17 +2,23 @@ package masque
 
 import (
 	"context"
+	"io"
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	transportHTTP "github.com/sagernet/sing-box/transport/http"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 const (
@@ -44,6 +50,8 @@ type ClientOptions struct {
 	Address              []netip.Prefix
 	AdvertiseRoutes      []netip.Prefix
 	Handler              ClientHandler
+	StartSuspended       bool
+	ScopedProbes         bool
 }
 
 type Client struct {
@@ -58,16 +66,46 @@ type Client struct {
 	handler              ClientHandler
 	access               sync.Mutex
 	current              *clientSession
+	probe                *probeActivation
+	dialCancel           context.CancelFunc
+	probePause           pause.Manager
+	stopProbePause       func()
 	suspended            bool
-	restarting           bool
+	reset                *sessionReset
 	lastError            error
 	stateUpdated         chan struct{}
 	loopDone             chan struct{}
 }
 
+type sessionReset struct {
+	done  chan struct{}
+	apply func()
+}
+
+type probeActivation struct {
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	users      sync.Map
+	persistent atomic.Bool
+	count      int
+	err        error
+}
+
+func (p *probeActivation) allBackground(classify func(context.Context) bool) bool {
+	foreground := false
+	p.users.Range(func(_, value any) bool {
+		ctx := value.(context.Context)
+		foreground = ctx.Err() == nil && !classify(ctx) && ctx.Err() == nil
+		return !foreground
+	})
+	return !foreground && !p.persistent.Load()
+}
+
 type clientSession struct {
 	*session
 	client        *Client
+	probe         *probeActivation
+	borrowers     int // guarded by client.access
 	access        sync.Mutex
 	configuration Configuration
 	ready         bool
@@ -90,6 +128,10 @@ func NewClient(options ClientOptions) (*Client, error) {
 		return nil, E.Cause(err, "build advertised routes")
 	}
 	ctx, cancel := context.WithCancel(options.Context)
+	var probePause pause.Manager
+	if options.ScopedProbes {
+		probePause = service.FromContext[pause.Manager](ctx)
+	}
 	return &Client{
 		ctx:                  ctx,
 		cancel:               cancel,
@@ -101,16 +143,36 @@ func NewClient(options ClientOptions) (*Client, error) {
 		advertiseRoutes:      advertiseRoutes,
 		handler:              options.Handler,
 		stateUpdated:         make(chan struct{}),
+		probePause:           probePause,
+		suspended:            options.StartSuspended,
 	}, nil
 }
 
 func (c *Client) Start() {
+	if c.probePause != nil {
+		callback := c.probePause.RegisterCallback(func(event int) {
+			if event != pause.EventDevicePaused && event != pause.EventNetworkPause {
+				return
+			}
+			c.access.Lock()
+			if c.suspended {
+				c.suspendLocked(urltest.ErrProbeNotRun)
+			} else {
+				c.notifyStateLocked()
+			}
+			c.access.Unlock()
+		})
+		c.stopProbePause = sync.OnceFunc(func() { c.probePause.UnregisterCallback(callback) })
+	}
 	c.loopDone = make(chan struct{})
 	go c.loop()
 }
 
 func (c *Client) Close() error {
 	c.cancel()
+	if c.stopProbePause != nil {
+		c.stopProbePause()
+	}
 	if c.loopDone != nil {
 		<-c.loopDone
 	}
@@ -125,16 +187,28 @@ func (c *Client) notifyStateLocked() {
 func (c *Client) loop() {
 	defer close(c.loopDone)
 	backoff := reconnectBackoffInitial
+	var latestReset *sessionReset
 	for {
 		c.access.Lock()
-		suspended := c.suspended
+		probe := c.probe
+		idle := c.suspended && probe == nil
+		reset := c.reset
 		stateUpdated := c.stateUpdated
-		c.restarting = false
-		if !suspended {
+		if !idle {
 			c.lastError = nil
 		}
 		c.access.Unlock()
-		if suspended {
+		if c.ctx.Err() != nil {
+			return
+		}
+		if reset != latestReset {
+			// Join the exact old pool reset before opening its successor.
+			reset.apply()
+			latestReset = reset
+			backoff = reconnectBackoffInitial
+			continue
+		}
+		if idle {
 			select {
 			case <-stateUpdated:
 				continue
@@ -142,12 +216,12 @@ func (c *Client) loop() {
 				return
 			}
 		}
-		established, err := c.connect()
+		established, err := c.connect(probe, reset)
 		if c.ctx.Err() != nil {
 			return
 		}
 		c.access.Lock()
-		interrupted := c.suspended || c.restarting
+		interrupted := c.reset != reset || (probe != nil && probe.ctx.Err() != nil) || (c.suspended && probe == nil)
 		if !interrupted {
 			c.lastError = err
 		}
@@ -177,42 +251,85 @@ func (c *Client) loop() {
 	}
 }
 
-func (c *Client) connect() (bool, error) {
-	dialCtx, cancelDial := context.WithTimeout(c.ctx, C.TCPTimeout)
-	stream, err := c.httpClient.OpenTunnel(dialCtx, c.request)
-	cancelDial()
+func (c *Client) connect(probe *probeActivation, reset *sessionReset) (bool, error) {
+	ownerCtx := c.ctx
+	if probe != nil {
+		ownerCtx = probe.ctx
+	}
+	c.access.Lock()
+	if c.reset != reset || (c.suspended && probe == nil) || ownerCtx.Err() != nil {
+		c.access.Unlock()
+		return false, context.Canceled
+	}
+	attemptCtx, cancelAttempt := context.WithCancel(ownerCtx)
+	c.dialCancel = cancelAttempt
+	c.access.Unlock()
+	dialCtx := attemptCtx
+	if probe != nil {
+		dialCtx = urltest.ContextWithSharedBackgroundProbe(attemptCtx, probe.allBackground)
+	}
+	stream, err := c.openTunnel(dialCtx)
+	c.access.Lock()
+	if probe != nil && adapter.IsOutboundForegroundSlot(err) {
+		if c.probe == probe && c.reset == reset && attemptCtx.Err() == nil {
+			if probe.allBackground(urltest.IsBackgroundProbe) {
+				c.endProbeLocked(probe, err)
+			} else {
+				c.access.Unlock()
+				stream, err = c.openTunnel(urltest.ContextWithSharedBackgroundProbe(attemptCtx, nil))
+				c.access.Lock()
+			}
+		}
+	}
+	c.dialCancel = nil
+	cancelAttempt()
 	if err != nil {
+		c.access.Unlock()
 		return false, err
 	}
-	current := &clientSession{client: c}
-	c.access.Lock()
-	if c.suspended || c.restarting {
+	current := &clientSession{client: c, probe: probe}
+	if (c.suspended && probe == nil) || c.reset != reset || ownerCtx.Err() != nil {
 		c.access.Unlock()
 		stream.Close()
 		return false, nil
 	}
-	current.session = newSession(c.ctx, stream, current, c.handler.FrontHeadroom)
+	current.session = newSession(ownerCtx, stream, current, c.handler.FrontHeadroom)
 	current.omitCapsuleContextID = c.omitCapsuleContextID
 	c.current = current
 	c.access.Unlock()
-	if len(c.staticAddresses) == 0 {
-		err = current.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, []AssignedAddress{
-			{RequestID: 1, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 32)},
-			{RequestID: 2, Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 128)},
-		}))
-	}
-	if err == nil && len(c.advertiseRoutes) > 0 {
-		err = current.writeCapsule(newRouteCapsule(c.advertiseRoutes))
-	}
-	if err == nil && len(c.staticAddresses) > 0 {
-		err = current.setAddresses(c.staticAddresses)
-	}
-	if err != nil {
-		current.cancel(err)
-	}
-	err = current.run()
+	err = current.run(func() error {
+		if len(c.staticAddresses) == 0 {
+			err := current.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, []AssignedAddress{
+				{RequestID: 1, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 32)},
+				{RequestID: 2, Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 128)},
+			}))
+			if err != nil {
+				return err
+			}
+		}
+		if len(c.advertiseRoutes) > 0 {
+			if err := current.writeCapsule(newRouteCapsule(c.advertiseRoutes)); err != nil {
+				return err
+			}
+		}
+		if len(c.staticAddresses) > 0 {
+			return current.setAddresses(c.staticAddresses)
+		}
+		return nil
+	})
 	c.access.Lock()
 	c.current = nil
+	if c.suspended && c.ctx.Err() == nil && (probe == nil || (c.probe == probe && probe.count == 0)) {
+		// A finished carrier's borrowers do not own the next physical dial.
+		if probe != nil {
+			c.cancelProbeLocked(probe, context.Canceled)
+		}
+		// Discard idle HTTP connections from the finished carrier. An explicit
+		// reset replacing this attempt has already taken ownership of that pool.
+		if c.reset == reset {
+			c.requestResetLocked()
+		}
+	}
 	c.access.Unlock()
 	current.access.Lock()
 	established := current.ready
@@ -221,10 +338,24 @@ func (c *Client) connect() (bool, error) {
 	return established, err
 }
 
+func (c *Client) openTunnel(ctx context.Context) (io.ReadWriteCloser, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancel()
+	return c.httpClient.OpenTunnel(dialCtx, c.request)
+}
+
 func (c *Client) activeSession() *clientSession {
 	c.access.Lock()
 	defer c.access.Unlock()
-	return c.current
+	return c.activeSessionLocked()
+}
+
+func (c *Client) activeSessionLocked() *clientSession {
+	current := c.current
+	if current != nil && current.ctx.Err() != nil {
+		return nil
+	}
+	return current
 }
 
 func (c *Client) Ready() bool {
@@ -238,45 +369,205 @@ func (c *Client) Ready() bool {
 }
 
 func (c *Client) WaitReady(ctx context.Context) error {
+	_, err := c.waitReady(ctx, false)
+	return err
+}
+
+// WaitReadyForProbe holds a scoped on-demand activation until the caller is
+// finished with the connection or packet carrier that uses the tunnel.
+func (c *Client) WaitReadyForProbe(ctx context.Context) (func(), error) {
+	return c.waitReady(ctx, true)
+}
+
+func (c *Client) probesPaused() bool {
+	return c.probePause != nil && (c.probePause.IsDevicePaused() || c.probePause.IsNetworkPaused())
+}
+
+func (c *Client) hasScopedDemandLocked() bool {
+	current := c.activeSessionLocked()
+	return (current != nil && current.borrowers != 0) || (c.probe != nil && c.probe.count != 0)
+}
+
+func (c *Client) releaseProbeSession(current *clientSession) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	current.borrowers--
+	if current == c.activeSessionLocked() && c.suspended && !c.hasScopedDemandLocked() {
+		c.suspendLocked(context.Canceled)
+	}
+}
+
+func (c *Client) endProbeLocked(probe *probeActivation, err error) {
+	c.cancelProbeLocked(probe, err)
+	c.requestResetLocked()
+	c.notifyStateLocked()
+}
+
+func (c *Client) cancelProbeLocked(probe *probeActivation, err error) {
+	probe.err = err
+	probe.cancel(err)
+	c.probe = nil
+}
+
+func (c *Client) requestResetLocked() *sessionReset {
+	if c.reset != nil {
+		select {
+		case <-c.reset.done:
+		default:
+			return c.reset
+		}
+	}
+	reset := &sessionReset{done: make(chan struct{})}
+	reset.apply = sync.OnceFunc(func() {
+		defer close(reset.done)
+		c.httpClient.ResetConnections()
+	})
+	c.reset = reset
+	return reset
+}
+
+func (c *Client) waitReady(ctx context.Context, scoped bool) (func(), error) {
+	waitCtx := ctx
+	var cancelWait context.CancelFunc
+	var probe *probeActivation
+	var key *byte
+	releaseWaiterLocked := func() {
+		probe.users.Delete(key)
+		probe.count--
+		if probe == c.probe && c.suspended && !c.hasScopedDemandLocked() {
+			c.suspendLocked(context.Canceled)
+		}
+		probe = nil
+	}
+	defer func() {
+		if cancelWait != nil {
+			cancelWait()
+		}
+		if probe != nil {
+			c.access.Lock()
+			releaseWaiterLocked()
+			c.access.Unlock()
+		}
+	}()
 	for {
 		c.access.Lock()
-		current := c.current
-		lastError := c.lastError
-		stateUpdated := c.stateUpdated
-		c.access.Unlock()
-		if current != nil {
+		if err := waitCtx.Err(); err != nil {
+			c.access.Unlock()
+			return nil, err
+		}
+		if err := c.ctx.Err(); err != nil {
+			c.access.Unlock()
+			return nil, err
+		}
+		if probe != nil && probe.err != nil {
+			err := probe.err
+			c.access.Unlock()
+			return nil, err
+		}
+		if scoped && c.probesPaused() {
+			c.access.Unlock()
+			return nil, urltest.ErrProbeNotRun
+		}
+		current := c.activeSessionLocked()
+		if current != nil && (probe == nil || probe == current.probe) {
 			current.access.Lock()
 			ready := current.ready
 			current.access.Unlock()
 			if ready {
-				return nil
+				if scoped {
+					current.borrowers++
+					if probe != nil {
+						releaseWaiterLocked()
+					}
+					c.access.Unlock()
+					return sync.OnceFunc(func() { c.releaseProbeSession(current) }), nil
+				}
+				c.access.Unlock()
+				return nil, nil
 			}
-		} else if lastError != nil {
-			return lastError
+		}
+		if scoped && probe == nil && (c.probe != nil || (c.suspended && current == nil)) {
+			if c.probe == nil {
+				ownerCtx, cancel := context.WithCancelCause(c.ctx)
+				c.probe = &probeActivation{ctx: ownerCtx, cancel: cancel}
+				c.lastError = nil
+				c.notifyStateLocked()
+			}
+			probe = c.probe
+			key = new(byte)
+			probe.users.Store(key, ctx)
+			probe.count++
+		}
+		if lastError := c.lastError; current == nil && lastError != nil {
+			c.access.Unlock()
+			return nil, lastError
+		}
+		stateUpdated := c.stateUpdated
+		c.access.Unlock()
+		if scoped && cancelWait == nil {
+			waitCtx, cancelWait = context.WithTimeout(ctx, C.TCPTimeout)
 		}
 		select {
 		case <-stateUpdated:
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-waitCtx.Done():
+			return nil, waitCtx.Err()
 		case <-c.ctx.Done():
-			return c.ctx.Err()
+			return nil, c.ctx.Err()
 		}
 	}
 }
 
 func (c *Client) Suspend() {
+	c.suspend(false)
+}
+
+// SuspendWhenIdle withdraws durable demand from a userspace session. Existing
+// scoped callers still own their exact carrier until their last release.
+func (c *Client) SuspendWhenIdle() {
+	c.suspend(true)
+}
+
+func (c *Client) suspend(allowBorrowers bool) {
 	c.access.Lock()
-	if c.suspended {
-		c.access.Unlock()
-		return
+	var probeErr error = context.Canceled
+	if allowBorrowers {
+		if c.probesPaused() {
+			probeErr = urltest.ErrProbeNotRun
+		} else if c.hasScopedDemandLocked() {
+			c.suspended = true
+			if c.probe != nil {
+				c.probe.persistent.Store(false)
+			}
+			c.access.Unlock()
+			return
+		}
+	}
+	reset := c.suspendLocked(probeErr)
+	c.access.Unlock()
+	if reset != nil {
+		reset.apply()
+	}
+}
+
+func (c *Client) suspendLocked(probeErr error) *sessionReset {
+	probe := c.probe
+	if c.ctx.Err() != nil || (c.suspended && probe == nil && c.activeSessionLocked() == nil) {
+		return nil
 	}
 	c.suspended = true
+	if c.dialCancel != nil {
+		c.dialCancel()
+	}
 	if c.current != nil {
 		c.current.cancel(E.New("suspended"))
 	}
-	c.notifyStateLocked()
-	c.access.Unlock()
-	c.httpClient.SetKeepIdleConnections(false)
+	if probe != nil {
+		c.endProbeLocked(probe, probeErr)
+	} else {
+		c.requestResetLocked()
+		c.notifyStateLocked()
+	}
+	return c.reset
 }
 
 func (c *Client) Resume() {
@@ -286,21 +577,26 @@ func (c *Client) Resume() {
 		return
 	}
 	c.suspended = false
+	if c.probe != nil {
+		c.probe.persistent.Store(true)
+	}
 	c.lastError = nil
-	c.httpClient.SetKeepIdleConnections(true)
 	c.notifyStateLocked()
 }
 
 func (c *Client) RestartSession() {
 	c.access.Lock()
-	c.restarting = true
+	reset := c.requestResetLocked()
+	if c.dialCancel != nil {
+		c.dialCancel()
+	}
 	if c.current != nil {
 		c.current.cancel(E.New("network changed"))
 	}
 	c.lastError = nil
 	c.notifyStateLocked()
 	c.access.Unlock()
-	c.httpClient.ResetConnections()
+	reset.apply()
 }
 
 func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool) error {

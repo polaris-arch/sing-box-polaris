@@ -23,8 +23,7 @@ func (w *KTLSClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (
 	}
 	kConn, err := ktls.NewConn(ctx, w.logger, tlsConn, w.kernelTx, w.kernelRx)
 	if err != nil {
-		tlsConn.Close()
-		return nil, E.Cause(err, "initialize kernel TLS")
+		return nil, runtimeProviderFailure(tlsConn, conn, E.Cause(err, "initialize kernel TLS"))
 	}
 	return kConn, nil
 }
@@ -51,8 +50,7 @@ func (w *KTlSServerConfig) ServerHandshake(ctx context.Context, conn net.Conn) (
 	}
 	kConn, err := ktls.NewConn(ctx, w.logger, tlsConn, w.kernelTx, w.kernelRx)
 	if err != nil {
-		tlsConn.Close()
-		return nil, E.Cause(err, "initialize kernel TLS")
+		return nil, runtimeProviderFailure(tlsConn, conn, E.Cause(err, "initialize kernel TLS"))
 	}
 	return kConn, nil
 }
@@ -64,4 +62,12 @@ func (w *KTlSServerConfig) Clone() Config {
 		w.kernelTx,
 		w.kernelRx,
 	}
+}
+
+func (w *KTLSClientConfig) withRuntimeContext(ctx context.Context) Config {
+	copy := w.Clone().(*KTLSClientConfig)
+	if contextual, ok := copy.Config.(interface{ withRuntimeContext(context.Context) Config }); ok {
+		copy.Config = contextual.withRuntimeContext(ctx)
+	}
+	return copy
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -42,6 +43,8 @@ type darwinConnectionEntry struct {
 	pid          uint32
 	effectivePid uint32
 	uid          int32
+	socket       darwinSocketRef
+	conflict     *darwinSocketRef
 }
 
 type darwinConnectionMatchKind uint8
@@ -75,21 +78,38 @@ func newDarwinConnectionFinder(ttl time.Duration) *darwinConnectionFinder {
 }
 
 func FindDarwinConnectionOwner(network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
-	return sharedDarwinConnectionFinder.find(network, source, destination)
+	return sharedDarwinConnectionFinder.find(network, source, destination, false)
 }
 
-func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
+func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, destination netip.AddrPort, fresh bool) (*adapter.ConnectionOwner, error) {
 	networkName := N.NetworkName(network)
 	source = normalizeDarwinAddrPort(source)
 	destination = normalizeDarwinAddrPort(destination)
 	var lastOwner *adapter.ConnectionOwner
 	for attempt := range 2 {
-		snapshot, fromCache, err := f.loadSnapshot(networkName, attempt > 0)
-		if err != nil {
-			return nil, err
+		var snapshot darwinSnapshot
+		var fromCache bool
+		// The PCB's last PID cannot show a handoff or concurrent holders.
+		// For a fresh same-user lookup use the current descriptors alone.
+		if fresh {
+			snapshot.entries = appendDarwinUserSockets(nil, networkName, uint32(os.Getpid()))
+		} else {
+			var err error
+			snapshot, fromCache, err = f.loadSnapshot(networkName, source, destination, attempt > 0)
+			if err != nil {
+				return nil, err
+			}
 		}
 		entry, matchKind, err := matchDarwinConnectionEntry(snapshot.entries, networkName, source, destination)
 		if err != nil {
+			if fresh && networkName == N.NetworkUDP && entry.conflict != nil {
+				// Either holder may keep a duplicate after the other exits.
+				// Both must still be present to reuse the ambiguous verdict.
+				a, b := entry.socket, *entry.conflict
+				return &adapter.ConnectionOwner{UserId: -1, RelayOwnerValid: func() bool {
+					return a.valid() && b.valid()
+				}}, nil
+			}
 			if err == ErrNotFound && fromCache {
 				continue
 			}
@@ -100,6 +120,9 @@ func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, des
 		}
 		owner := &adapter.ConnectionOwner{
 			UserId: entry.uid,
+		}
+		if fresh && networkName == N.NetworkUDP {
+			owner.RelayOwnerValid = entry.socket.valid
 		}
 		lastOwner = owner
 		if entry.pid == 0 {
@@ -135,7 +158,7 @@ func (f *darwinConnectionFinder) resetCache() {
 	clear(f.snapshots)
 }
 
-func (f *darwinConnectionFinder) loadSnapshot(network string, forceRefresh bool) (darwinSnapshot, bool, error) {
+func (f *darwinConnectionFinder) loadSnapshot(network string, source, destination netip.AddrPort, forceRefresh bool) (darwinSnapshot, bool, error) {
 	f.access.Lock()
 	defer f.access.Unlock()
 	if !forceRefresh {
@@ -146,6 +169,16 @@ func (f *darwinConnectionFinder) loadSnapshot(network string, forceRefresh bool)
 	snapshot, err := f.builder(network)
 	if err != nil {
 		return darwinSnapshot{}, false, err
+	}
+	// An unprivileged macOS process may only see its own sockets in
+	// pcblist_n. Check the requested tuple before walking same-user FDs.
+	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
+		entry, _, matchErr := matchDarwinConnectionEntry(snapshot.entries, network, source, destination)
+		self := uint32(os.Getpid())
+		if matchErr == ErrNotFound || network == N.NetworkUDP && entry.pid == self {
+			snapshot.entries = appendDarwinUserSockets(snapshot.entries, network, self)
+			snapshot.createdAt = time.Now()
+		}
 	}
 	f.snapshots[network] = snapshot
 	return snapshot, false, nil
@@ -222,37 +255,41 @@ func matchDarwinConnectionEntry(entries []darwinConnectionEntry, network string,
 	if !sourceAddr.IsValid() {
 		return darwinConnectionEntry{}, darwinConnectionMatchExact, os.ErrInvalid
 	}
-	var localFallback darwinConnectionEntry
-	var hasLocalFallback bool
-	var wildcardFallback darwinConnectionEntry
-	var hasWildcardFallback bool
+	var best darwinConnectionEntry
+	var found bool
+	var kind darwinConnectionMatchKind
 	for _, entry := range entries {
 		if entry.localPort != source.Port() || sourceAddr.BitLen() != entry.localAddr.BitLen() {
 			continue
 		}
-		if entry.localAddr == sourceAddr && destination.IsValid() && entry.remotePort == destination.Port() && entry.remoteAddr == destination.Addr() {
-			return entry, darwinConnectionMatchExact, nil
-		}
-		if !destination.IsValid() && entry.localAddr == sourceAddr {
-			return entry, darwinConnectionMatchExact, nil
-		}
-		if network != N.NetworkUDP {
+		var match darwinConnectionMatchKind
+		switch {
+		case entry.localAddr == sourceAddr && (!destination.IsValid() || entry.remotePort == destination.Port() && entry.remoteAddr == destination.Addr()):
+			match = darwinConnectionMatchExact
+		case network != N.NetworkUDP || runtime.GOOS == "darwin" && entry.remotePort != 0:
+			continue
+		case entry.localAddr == sourceAddr:
+			match = darwinConnectionMatchLocalFallback
+		case entry.localAddr.IsUnspecified():
+			match = darwinConnectionMatchWildcardFallback
+		default:
 			continue
 		}
-		if !hasLocalFallback && entry.localAddr == sourceAddr {
-			hasLocalFallback = true
-			localFallback = entry
+		// Unconnected UDP sockets, including wildcard bindings, can send
+		// the same tuple as a connected socket. Ranking cannot identify a sender.
+		if runtime.GOOS == "darwin" && found && (best.pid != entry.pid || best.effectivePid != entry.effectivePid || best.uid != entry.uid) {
+			if network == N.NetworkUDP && best.socket.pid != 0 && entry.socket.pid != 0 {
+				other := entry.socket
+				return darwinConnectionEntry{socket: best.socket, conflict: &other}, darwinConnectionMatchExact, ErrNotFound
+			}
+			return darwinConnectionEntry{}, darwinConnectionMatchExact, ErrNotFound
 		}
-		if !hasWildcardFallback && entry.localAddr.IsUnspecified() {
-			hasWildcardFallback = true
-			wildcardFallback = entry
+		if !found || match < kind {
+			best, kind, found = entry, match, true
 		}
 	}
-	if hasLocalFallback {
-		return localFallback, darwinConnectionMatchLocalFallback, nil
-	}
-	if hasWildcardFallback {
-		return wildcardFallback, darwinConnectionMatchWildcardFallback, nil
+	if found {
+		return best, kind, nil
 	}
 	return darwinConnectionEntry{}, darwinConnectionMatchExact, ErrNotFound
 }
@@ -264,23 +301,21 @@ func normalizeDarwinAddrPort(addrPort netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port())
 }
 
-func getExecPathFromPID(pid uint32) (string, error) {
-	const (
-		procpidpathinfo     = 0xb
-		procpidpathinfosize = 1024
-		proccallnumpidinfo  = 0x2
-	)
-	buf := make([]byte, procpidpathinfosize)
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_PROC_INFO,
-		proccallnumpidinfo,
-		uintptr(pid),
-		procpidpathinfo,
-		0,
-		uintptr(unsafe.Pointer(&buf[0])),
-		procpidpathinfosize)
+func darwinProcInfo(call, pid, flavor, arg uintptr, buf []byte) (int, error) {
+	n, _, errno := syscall.Syscall6(syscall.SYS_PROC_INFO, call, pid, flavor, arg,
+		uintptr(unsafe.Pointer(unsafe.SliceData(buf))), uintptr(len(buf)))
 	if errno != 0 {
-		return "", errno
+		return 0, errno
+	}
+	return int(n), nil
+}
+
+func getExecPathFromPID(pid uint32) (string, error) {
+	const procPIDPathInfo = 0xb
+	buf := make([]byte, 1024)
+	_, err := darwinProcInfo(2, uintptr(pid), procPIDPathInfo, 0, buf)
+	if err != nil {
+		return "", err
 	}
 	return unix.ByteSliceToString(buf), nil
 }
