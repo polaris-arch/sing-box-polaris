@@ -1,0 +1,244 @@
+{
+  "repository": "https://github.com/SagerNet/cronet-go",
+  "cronetVersion": "154.0.8037.49",
+  "wrapperCommit": "ccefd17767e7b91299e0d54a6b1bb0468cf9173f",
+  "libraryCommit": "2767273ce7abe85a7a09a81f89eaabfdd356028d",
+  "buildSourceCommit": "e265295f7be0bc2209ec36078028667e6b9c217e",
+  "naiveproxyCommit": "467414d80e1158e1a98dbd8b5b315ea860ec30f8",
+  "libraryModuleVersion": "v0.0.0-20261126082848-2767273ce7ab",
+  "upstreamBuildRuns": [
+    "https://github.com/SagerNet/cronet-go/actions/runs/45773778583",
+    "https://github.com/SagerNet/cronet-go/actions/runs/45773778235"
+  ],
+  "license": {
+    "sha256": "2f02b7486bcfa90d115c71a20437f3906b6fd5bef81c5dc0efd341399e89d0fd",
+    "noticeRecordIndex": 101
+  },
+  "modules": [
+    {
+      "module": "github.com/sagernet/cronet-go/all",
+      "version": "v0.0.0-20261126083600-ccefd17767e7",
+      "h1": "h1:iemU7kKFU+LBCA0YfIWqXQ32FUqLFAbRlkWPkmsmxOU=",
+      "verifiedH1": "h1:iemU7kKFU+LBCA0YfIWqXQ32FUqLFAbRlkWPkmsmxOU=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/all/@v/v0.0.0-20261126083600-ccefd17767e7.zip",
+      "zipBytes": 16105,
+      "zipSha256": "7d2c0a7c26c7ef772e3eebfaa477383b946e80079afe1dcb1111b37930ee98fc"
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/android_386",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:mwcuDINCXTj3SwluCazKALRKwLKyh9JYUcMCLirI+Bw=",
+      "verifiedH1": "h1:mwcuDINCXTj3SwluCazKALRKwLKyh9JYUcMCLirI+Bw=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/android_386/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 18450090,
+      "zipSha256": "0534b508b6380af8a0b780a27f6898fee76b388f09727af0fcd019149bb01cea",
+      "libraries": [
+        {
+          "path": "lib/android_386/libcronet.a",
+          "gitBlob": "c21810fdae19c23f0a1995d01d4123de5a3c8bab",
+          "bytes": 74844448,
+          "sha256": "c053bdaac0408f812b53146729c6a9be3e7491a086d3c2b20e52a8a86a565414"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/android_amd64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:Dy6GwDJPCYhpRLDJRJH52UwmY/uDflvrapIc0ojAeDM=",
+      "verifiedH1": "h1:Dy6GwDJPCYhpRLDJRJH52UwmY/uDflvrapIc0ojAeDM=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/android_amd64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 15710447,
+      "zipSha256": "60cff81b3ea8c1ef1d4f51c3acdc46bc8347fdd5b8295887c558eca0730e8597",
+      "libraries": [
+        {
+          "path": "lib/android_amd64/libcronet.a",
+          "gitBlob": "c4871aba970deb37f9bf0a47afbfdb256fc1ae0f",
+          "bytes": 67145186,
+          "sha256": "3f4d7464d0ccbebd1e4c95d1a342392f2e4d85f3140c8ec21fb5cee4fb5fba06"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/android_arm64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:Xfo3nqeYe3ecFS0AqKlzBJzuF5DK9dDPte3cP8yulvQ=",
+      "verifiedH1": "h1:Xfo3nqeYe3ecFS0AqKlzBJzuF5DK9dDPte3cP8yulvQ=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/android_arm64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 16530194,
+      "zipSha256": "703057a0677a1649d82a841f8ec504a56abbb8d9c952a3fd7b5cffdcaa6ae676",
+      "libraries": [
+        {
+          "path": "lib/android_arm64/libcronet.a",
+          "gitBlob": "e2a21d2af5f8bbda7b5020fe1230d698db2d2f8c",
+          "bytes": 71031392,
+          "sha256": "15ee05fa13bb868eba111af2bb91a8071a9dc2c8c7ad9b7849698235a61bd086"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/android_arm",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:VT4YPpKTwoJxSVQQHAcwViSRJKCiRm9AF9i0ywkgpao=",
+      "verifiedH1": "h1:VT4YPpKTwoJxSVQQHAcwViSRJKCiRm9AF9i0ywkgpao=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/android_arm/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 20832043,
+      "zipSha256": "a4161aff65c08ac2ded1ce06cd342769a7870c9e880fd2add89432c7addb28ea",
+      "libraries": [
+        {
+          "path": "lib/android_arm/libcronet.a",
+          "gitBlob": "ba8f3e01724c70b40194729f968f0d5576688def",
+          "bytes": 85851296,
+          "sha256": "1a82b2abef9b6bea224317d1be3318a0c093b5a0aa7a65261ef29594e5153827"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/darwin_amd64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:02j2tO8CXU9gi39kN1LFgJpq0ZcCJxaJgTPObR2Js2g=",
+      "verifiedH1": "h1:02j2tO8CXU9gi39kN1LFgJpq0ZcCJxaJgTPObR2Js2g=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/darwin_amd64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 14162537,
+      "zipSha256": "4364b5662cb8f0e64239dc2d05e518811e3435ec9c49a76f86dc2542d1de27d5",
+      "libraries": [
+        {
+          "path": "lib/darwin_amd64/libcronet.a",
+          "gitBlob": "f886e3f59c9b69c081f3dd4bb8a9485fceb03780",
+          "bytes": 50816560,
+          "sha256": "7959e707e5405c033338e00562348ce0249ce1be26f05bc62d5755ee8bab0931"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/darwin_arm64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:NuLOdg08UsZaq49TJw9KDeELhoaFGV094YZ5x6R+hBA=",
+      "verifiedH1": "h1:NuLOdg08UsZaq49TJw9KDeELhoaFGV094YZ5x6R+hBA=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/darwin_arm64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 13806684,
+      "zipSha256": "ed60a350a7b8ba25691f2dde4e35d1e39795389c1b2ac60bf2ea4e7e20380f79",
+      "libraries": [
+        {
+          "path": "lib/darwin_arm64/libcronet.a",
+          "gitBlob": "0176116fd1e249b97174e3dd2219d89e6da27c9b",
+          "bytes": 48142480,
+          "sha256": "d25cd5f048901cc16abbf875a9ca79ad542656e34c44d184acf4ef8823733be9"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/ios_amd64_simulator",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:fkXDvUsfsA1VfsT6cWSsnx7JHNIyFXB6Jx6S0YN2iqI=",
+      "verifiedH1": "h1:fkXDvUsfsA1VfsT6cWSsnx7JHNIyFXB6Jx6S0YN2iqI=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/ios_amd64_simulator/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 13480614,
+      "zipSha256": "3f3bc07ab41fd5d626b913ca6be875fa52f3bdfd683620707fa8099bdcdc1537",
+      "libraries": [
+        {
+          "path": "lib/ios_amd64_simulator/libcronet.a",
+          "gitBlob": "d7cef6a9398447630a6f22114cd2aca5766b4d91",
+          "bytes": 48730448,
+          "sha256": "e02f6bf2f6de736a0130f3600188934bceb699cfe62a62274bf57b511910b331"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/ios_arm64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:bHRZEWxhHy0lG48zMbKZKjMpZLz6gQ17w+VXmOjz4Cs=",
+      "verifiedH1": "h1:bHRZEWxhHy0lG48zMbKZKjMpZLz6gQ17w+VXmOjz4Cs=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/ios_arm64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 13169188,
+      "zipSha256": "c866a5f0768f3ee775b88a4fa7dfcd0ddea4ccba931a493bf53c444c128e9127",
+      "libraries": [
+        {
+          "path": "lib/ios_arm64/libcronet.a",
+          "gitBlob": "0f2f2c3931b3c1273c0e81b4af4fe50c41d49205",
+          "bytes": 46312928,
+          "sha256": "cdb90e94872a8e5f2d655b2accf197dd7829daa9979e30ebc0cfa0a702e9fae4"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/ios_arm64_simulator",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:ZKopUYSoSuRbLLUEJ9c4e1+WW10dGRAEd/UaP/utW7M=",
+      "verifiedH1": "h1:ZKopUYSoSuRbLLUEJ9c4e1+WW10dGRAEd/UaP/utW7M=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/ios_arm64_simulator/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 13147744,
+      "zipSha256": "b01bef79f55b63a170deb014a3c188aadf38dc54e94445eafe3e5300046f0bd0",
+      "libraries": [
+        {
+          "path": "lib/ios_arm64_simulator/libcronet.a",
+          "gitBlob": "977d11708156bf62c4700c5360df5e971bd60020",
+          "bytes": 46315256,
+          "sha256": "092b55a81154a82cb914780f3be26f1618109442e8e09ab55120fd832bc046e1"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/linux_amd64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:WIoCrpDkH9/O5qmP4KYfbZT7xLFb0TYXUwbHXJCsBJs=",
+      "verifiedH1": "h1:WIoCrpDkH9/O5qmP4KYfbZT7xLFb0TYXUwbHXJCsBJs=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/linux_amd64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 19765387,
+      "zipSha256": "4caa927c913ab85e162112241fa3d39a305419632d26a71cf9c3cfa42bd475a4",
+      "libraries": [
+        {
+          "path": "lib/linux_amd64/libcronet.a",
+          "gitBlob": "140dc64b397ce02363cc5401161f36f379667ae7",
+          "bytes": 60684234,
+          "sha256": "dfe7e2bd69627a032044c5ca6c44594ea6e5c2fa1557b848ae8b65a6d7eacecd"
+        },
+        {
+          "path": "lib/linux_amd64/libcronet.so",
+          "gitBlob": "cfdc67c4df3cb5e14a2b11e8b55aeafa7ece8b08",
+          "bytes": 12386536,
+          "sha256": "fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/linux_arm64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:ZhwM9Tks2ellslWONInL8pDUMuLMo109pH1F4Nqw3lo=",
+      "verifiedH1": "h1:ZhwM9Tks2ellslWONInL8pDUMuLMo109pH1F4Nqw3lo=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/linux_arm64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 20270180,
+      "zipSha256": "7877bb488b79e295909efb15872f8098b35b1ff23f805200bf348af95a0ffb78",
+      "libraries": [
+        {
+          "path": "lib/linux_arm64/libcronet.a",
+          "gitBlob": "b2146b81704f352ca18252663f468dc641a14c24",
+          "bytes": 63386542,
+          "sha256": "330ef6b6a8d4449a79d94d448fec81e187f41d8c5465cf7e14f937538996a201"
+        },
+        {
+          "path": "lib/linux_arm64/libcronet.so",
+          "gitBlob": "cc339a47b4f6745158b18479e76eb777c923b6c1",
+          "bytes": 12888456,
+          "sha256": "9633c2d0e1e4a41d9ba5da72810d87d6211e12cb6ce126ed5043f288023196b9"
+        }
+      ]
+    },
+    {
+      "module": "github.com/sagernet/cronet-go/lib/windows_amd64",
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:FTyApOncJlVBQZGTK31zcjq8z7SngapwmdZJnCTdDDU=",
+      "verifiedH1": "h1:FTyApOncJlVBQZGTK31zcjq8z7SngapwmdZJnCTdDDU=",
+      "zipUrl": "https://proxy.golang.org/github.com/sagernet/cronet-go/lib/windows_amd64/@v/v0.0.0-20261126082848-2767273ce7ab.zip",
+      "zipBytes": 4863101,
+      "zipSha256": "574a5c2433278e7b7f7beb4c887d79c7fa1abf21a454daecfa0c4f6304af51fa",
+      "libraries": [
+        {
+          "path": "lib/windows_amd64/libcronet.dll",
+          "gitBlob": "44990f4a35af71e4a1c11d61837cba522d5709a2",
+          "bytes": 9901056,
+          "sha256": "605af9efeb8daeab3926f6c3f34e0f075edf31645e2952be2e2a5dca13a97fc2"
+        }
+      ]
+    }
+  ]
+}

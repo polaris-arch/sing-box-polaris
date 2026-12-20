@@ -210,11 +210,29 @@ require (
 
 replace github.com/sagernet/sing-tun => ./third_party/sing-tun
 
+// Source-owned Meta v1.8.8 ALPN compatibility; baseline and exact delta in release/dependency-sources.
+replace github.com/metacubex/utls => ./third_party/metacubex-utls
+
+// Source-owned Cronet client admission repair; native module versions are unchanged.
+replace github.com/sagernet/cronet-go => ./third_party/cronet-go
+
 // Modified fswatch v0.1.3-0.20261206004412-0f3da2cc8c36 (GPL-3.0-or-later, third_party/fswatch/LICENSE): failed-Add unwind, Directory option, nested watch paths.
 replace github.com/sagernet/fswatch => ./third_party/fswatch
 
 // Pinned sing UDP session ownership hook; unchanged carrier manifest retained.
 replace github.com/sagernet/sing => ./third_party/sing
+
+// Preserve the server-side runtime ownership hooks on the pinned sing-quic base.
+replace github.com/sagernet/sing-quic => ./third_party/sing-quic
+
+// Pinned TFO callback/racer completion; original module and bounded review retained.
+replace github.com/database64128/tfo-go/v2 => ./third_party/tfo-go
+
+// Pinned Vision provider compatibility; preserve both TLS forks and their concrete layouts.
+replace github.com/sagernet/sing-vmess => ./third_party/sing-vmess
+
+// Pinned NAT discovery/mapping completion; upstream identity and full license are retained in-tree.
+replace github.com/libp2p/go-nat => ./third_party/go-nat
 
 // Pinned official nftables: one 32-bit panic-format fix; provenance/removal gate in third_party/google-nftables/UPSTREAM.json.
 replace github.com/google/nftables => ./third_party/google-nftables
