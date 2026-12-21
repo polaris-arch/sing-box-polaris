@@ -52,6 +52,7 @@ type Router struct {
 	rawRules              []option.DNSRule
 	rules                 []adapter.DNSRule
 	defaultDomainStrategy C.DomainStrategy
+	proxyIPv4Only         bool
 	dnsReverseMapping     *freelru.Cache[netip.Addr, string]
 	dnsECHPublicNames     *freelru.Cache[string, string]
 	platformInterface     adapter.PlatformInterface
@@ -78,6 +79,7 @@ func newRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 		declaredRules:         slices.Clone(options.Rules),
 		rules:                 make([]adapter.DNSRule, 0, len(options.Rules)),
 		defaultDomainStrategy: C.DomainStrategy(options.Strategy),
+		proxyIPv4Only:         options.ProxyIPv4Only,
 	}
 	encodedPolicyConfig, err := json.Marshal(struct {
 		Servers               []option.DNSServerOptions
@@ -1186,7 +1188,7 @@ type dnsExchangeContext struct {
 	metadata      *adapter.InboundContext
 }
 
-func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsExchangeContext, *mDNS.Msg, error) {
+func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg, options *adapter.DNSQueryOptions) (*dnsExchangeContext, *mDNS.Msg, error) {
 	if r.powerManager != nil {
 		recorder := r.powerManager.Recorder()
 		if recorder != nil {
@@ -1244,6 +1246,21 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 		metadata.IPVersion = 6
 	}
 	metadata.Domain = FqdnToDomain(message.Question[0].Name)
+	if r.proxyIPv4Only && metadata.InboundType == C.TypeTun && options.Transport == nil && options.Strategy == C.DomainStrategyAsIS {
+		switch metadata.QueryType {
+		case mDNS.TypeAAAA, mDNS.TypeHTTPS, mDNS.TypeSVCB:
+			// The runtime lease pins the same routing rules and selected
+			// outbounds as this DNS query, including after a hot commit.
+			router := metadata.RuleSetRouter
+			if router == nil {
+				router = service.FromContext[adapter.Router](r.ctx)
+			}
+			if classifier, ok := router.(interface{ ProxyDNSDestination(string, string) bool }); ok &&
+				classifier.ProxyDNSDestination(metadata.Inbound, metadata.Domain) {
+				options.Strategy = C.DomainStrategyIPv4Only
+			}
+		}
+	}
 	metadata.QueryClientSubnet = clientSubnetFromMessage(message)
 	edns0Option := message.IsEdns0()
 	metadata.QueryDNSSEC = edns0Option != nil && edns0Option.Do()
@@ -1441,7 +1458,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	if options.Policy != "" {
 		return r.exchangePolicy(ctx, message, options)
 	}
-	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message)
+	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message, &options)
 	if exchangeCtx == nil {
 		return earlyResponse, err
 	}
@@ -1496,7 +1513,7 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 		go func() { callback(r.exchangePolicy(ctx, message, options)) }()
 		return
 	}
-	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message)
+	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message, &options)
 	if exchangeCtx == nil {
 		callback(earlyResponse, err)
 		return

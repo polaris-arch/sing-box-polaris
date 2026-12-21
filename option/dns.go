@@ -20,6 +20,8 @@ type RawDNSOptions struct {
 	Rules          []DNSRule          `json:"rules,omitempty"`
 	Final          string             `json:"final,omitempty" reference:"dns_server"`
 	ReverseMapping bool               `json:"reverse_mapping,omitempty"`
+	// Limit answers for proxied TUN destinations, independently of dialer lookups.
+	ProxyIPv4Only bool `json:"proxy_ipv4_only,omitempty"`
 	DNSClientOptions
 }
 

@@ -18,6 +18,49 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
+// ProxyDNSDestination classifies only what is known before the client dials.
+// In particular the DNS server's port, transport and owner are not evidence
+// about the eventual connection. Do not run actions or resolve the name here.
+func (r *Router) ProxyDNSDestination(inbound, domain string) bool {
+	target := adapter.InboundContext{
+		Inbound:       inbound,
+		InboundType:   C.TypeTun,
+		Domain:        domain,
+		Destination:   M.Socksaddr{Fqdn: domain},
+		RuleSetRouter: r,
+	}
+	outbound := r.outbound.Default()
+	for _, rule := range r.rules {
+		target.ResetRuleCache()
+		if !rule.Match(&target) {
+			continue
+		}
+		switch action := rule.Action().(type) {
+		case *R.RuleActionRoute:
+			outbound, _ = r.outbound.Outbound(action.Outbound)
+		case *R.RuleActionBypass:
+			if action.Outbound == "" {
+				return false
+			}
+			outbound, _ = r.outbound.Outbound(action.Outbound)
+		case *R.RuleActionReject, *R.RuleActionHijackDNS:
+			return false
+		default:
+			continue
+		}
+		break
+	}
+	if outbound == nil {
+		return false
+	}
+	chain, err := resolveOutbound(outbound, N.NetworkTCP)
+	if err != nil {
+		return false
+	}
+	kind := chain[len(chain)-1].Type()
+	return kind != C.TypeDirect && kind != C.TypeBlock
+}
+
 // A static DNS carrier has no RuntimeDNSRouter to enrich each query.
 // Protocol handlers pass a private copy of the carrier metadata per request.
 type socketDNSRouter struct {

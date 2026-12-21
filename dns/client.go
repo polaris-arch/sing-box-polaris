@@ -99,6 +99,7 @@ type dnsCacheKey struct {
 	transportTag string
 	clientSubnet netip.Prefix
 	environment  uint64
+	hintFamily   uint8
 }
 
 type dnsExchangeKey struct {
@@ -114,6 +115,9 @@ func (k dnsCacheKey) persistentName() string {
 	if k.environment != 0 {
 		name += "\x01" + strconv.FormatUint(k.environment, 36)
 	}
+	if k.hintFamily != 0 {
+		name += "\x02" + strconv.Itoa(int(k.hintFamily))
+	}
 	return name
 }
 
@@ -128,8 +132,20 @@ func (c *Client) newCacheKey(transport adapter.DNSTransport, question dns.Questi
 			clientSubnet = clientSubnetFromMessage(message)
 		}
 	}
+	// A cached HTTPS/SVCB answer has already had its address hints filtered.
+	// Sharing it across route changes could expose or hide an address family.
+	var hintFamily uint8
+	if question.Qtype == dns.TypeHTTPS || question.Qtype == dns.TypeSVCB {
+		switch options.Strategy {
+		case C.DomainStrategyIPv4Only:
+			hintFamily = 4
+		case C.DomainStrategyIPv6Only:
+			hintFamily = 6
+		}
+	}
 	return dnsCacheKey{
 		Question:     question,
+		hintFamily:   hintFamily,
 		transportTag: transport.Tag(),
 		clientSubnet: clientSubnet,
 		environment:  c.environmentHash(transport),
@@ -727,20 +743,23 @@ func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 }
 
 func applyResponseOptions(question dns.Question, response *dns.Msg, options adapter.DNSQueryOptions) uint32 {
-	if question.Qtype == dns.TypeHTTPS && (options.Strategy == C.DomainStrategyIPv4Only || options.Strategy == C.DomainStrategyIPv6Only) {
+	if (question.Qtype == dns.TypeHTTPS || question.Qtype == dns.TypeSVCB) && (options.Strategy == C.DomainStrategyIPv4Only || options.Strategy == C.DomainStrategyIPv6Only) {
 		for _, rr := range response.Answer {
-			https, isHTTPS := rr.(*dns.HTTPS)
-			if !isHTTPS {
+			var content *dns.SVCB
+			switch record := rr.(type) {
+			case *dns.HTTPS:
+				content = &record.SVCB
+			case *dns.SVCB:
+				content = record
+			default:
 				continue
 			}
-			content := https.SVCB
 			content.Value = common.Filter(content.Value, func(it dns.SVCBKeyValue) bool {
 				if options.Strategy == C.DomainStrategyIPv4Only {
 					return it.Key() != dns.SVCB_IPV6HINT
 				}
 				return it.Key() != dns.SVCB_IPV4HINT
 			})
-			https.SVCB = content
 		}
 	}
 	timeToLive := computeTimeToLive(response)

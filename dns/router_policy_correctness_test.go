@@ -123,6 +123,37 @@ func correctnessWire(t *testing.T, router *Router, ctx context.Context, message 
 	}
 }
 
+func TestAddressHintsFollowQueryStrategyAcrossCaches(t *testing.T) {
+	for _, qtype := range []uint16{mDNS.TypeHTTPS, mDNS.TypeSVCB} {
+		store := new(correctnessCacheStore)
+		upstream := &policyTestTransport{tag: "resolver"}
+		upstream.exchange = func(_ context.Context, req *mDNS.Msg) (*mDNS.Msg, error) {
+			record, err := mDNS.NewRR("node.example. 60 IN " + mDNS.TypeToString[qtype] + " 1 . alpn=h2 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1")
+			response := new(mDNS.Msg).SetReply(req)
+			response.Answer = []mDNS.RR{record}
+			return response, err
+		}
+		for _, async := range []bool{false, true} {
+			router := correctnessRouter(t, C.DomainStrategyAsIS, nil, store, upstream)
+			for _, strategy := range []C.DomainStrategy{C.DomainStrategyIPv4Only, C.DomainStrategyAsIS, C.DomainStrategyIPv4Only} {
+				opts := adapter.DNSQueryOptions{Transport: upstream, Strategy: strategy}
+				response, err := correctnessWire(t, router, context.Background(), correctnessQuestion(qtype), opts, async)
+				require.NoError(t, err)
+				require.Len(t, response.Answer, 1)
+				answer := response.Answer[0].String()
+				require.Contains(t, answer, "alpn")
+				require.Contains(t, answer, "ipv4hint")
+				if strategy == C.DomainStrategyIPv4Only {
+					require.NotContains(t, answer, "ipv6hint")
+				} else {
+					require.Contains(t, answer, "ipv6hint")
+				}
+			}
+		}
+		require.EqualValues(t, 2, upstream.calls.Load())
+	}
+}
+
 func TestPolicyGlobalStrategyAcrossPersistentRouterCaches(t *testing.T) {
 	for _, async := range []bool{false, true} {
 		for _, family := range []struct {

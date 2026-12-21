@@ -127,6 +127,50 @@ func runtimeClientFakeIPIPv6(t *testing.T, options option.Options) option.Option
 	return options
 }
 
+func TestRuntimeFakeIPProxyAnswerFamilyFollowsRoute(t *testing.T) {
+	f, options := runtimeFakeIPCleanupConstruction(t, filepath.Join(t.TempDir(), "cache.db"), nil)
+	options.Options = runtimeClientFakeIPIPv6(t, options.Options)
+	options.Outbounds = append(options.Outbounds, option.Outbound{Type: C.TypeDirect, Tag: "direct", Options: &option.DirectOutboundOptions{}})
+	options.Route.Final = "direct"
+	options.DNS.ProxyIPv4Only = true
+	if err := json.UnmarshalContext(f.ctx, []byte(`[{"query_type":["A","AAAA"],"server":"fakeip"}]`), &options.DNS.Rules); err != nil {
+		t.Fatal(err)
+	}
+	runtimeFakeIPCleanupBox(t, f, options)
+	if err := f.box.BindRuntimePersistenceOptions(func(RuntimeIdentity, []byte) error { return nil }, "exact_configuration_file", true); err != nil {
+		t.Fatal(err)
+	}
+	f.start(t)
+	check := func(inbound, name string, qtype uint16, want int) {
+		t.Helper()
+		lease, view := f.acquire(t)
+		defer lease.Release()
+		ctx := adapter.ContextWithRuntimeLease(context.Background(), lease)
+		ctx = adapter.WithContext(ctx, &adapter.InboundContext{InboundType: inbound})
+		reply, err := view.DNSRouter().Exchange(ctx, new(mdns.Msg).SetQuestion(name, qtype), adapter.DNSQueryOptions{})
+		if err != nil || reply.Rcode != mdns.RcodeSuccess || len(reply.Answer) != want {
+			t.Fatalf("%s %s %d: expected %d answers, got %v (%v)", inbound, name, qtype, want, reply, err)
+		}
+	}
+	check(C.TypeTun, "www.example.org.", mdns.TypeA, 1)
+	check(C.TypeTun, "www.example.org.", mdns.TypeAAAA, 0)
+	check(C.TypeTun, "direct.test.", mdns.TypeAAAA, 1)
+	check(C.TypeMixed, "www.example.org.", mdns.TypeAAAA, 1)
+
+	next := options.Options
+	dns := *next.DNS
+	dns.ProxyIPv4Only = false
+	next.DNS = &dns
+	plan, apply := runtimeClientPlan(t, f, runtimeResourceEncode(t, f, next))
+	if plan.ImpactConfirmationRequired {
+		t.Fatal(plan.Impacts)
+	}
+	if op, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", apply); err != nil || op.Active.Revision != plan.Expected.Revision+1 {
+		t.Fatal(op, err)
+	}
+	check(C.TypeTun, "www.example.org.", mdns.TypeAAAA, 1)
+}
+
 // Same-range hot reload hands retained mappings to the next graph through the
 // one Box Manager. A store_fakeip IPv6 add/remove keeps IPv4 mappings in place.
 func TestRuntimeFakeIPHotReloadHandsOffMappingsInMemory(t *testing.T) {
