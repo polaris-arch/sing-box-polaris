@@ -121,6 +121,31 @@ func TestSharedBindingRetirementPreservesContinuation(t *testing.T) {
 	}
 }
 
+func TestRetainedFlowCanReplyAfterVerdictRelease(t *testing.T) {
+	b := newRuntimeBindingFixture(t, 1)
+	b.physical = &runtimeEndpointPhysical{ctx: t.Context()}
+	owned, release, err := b.acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdict := &runtimeBindingFlow{binding: b, owned: owned, release: release}
+	flow, err := verdict.Retain()
+	verdict.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.retireRoot()
+	reply, err := flow.Retain()
+	flow.Release()
+	if err != nil {
+		t.Fatalf("retained TUN flow lost its return path: %v", err)
+	}
+	reply.Release()
+	if err := b.closeAndWait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReleasedBindingCannotFallbackToPublishedGeneration(t *testing.T) {
 	old, next := newRuntimeBindingFixture(t, 1), newRuntimeBindingFixture(t, 2)
 	ctx := t.Context()

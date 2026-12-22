@@ -28,7 +28,9 @@ func (f *runtimeBindingFlow) Retain() (tun.FlowOwnership, error) {
 	if f.released {
 		return nil, errors.New("tailscale flow binding already released")
 	}
-	owned, release, err := f.binding.acquire(f.owned)
+	// The verdict is released before the first reply. Retain its exact binding
+	// independently. acquire joins the new handle to the physical endpoint.
+	owned, release, err := f.binding.acquire(context.WithoutCancel(f.owned))
 	if err != nil {
 		return nil, err
 	}
