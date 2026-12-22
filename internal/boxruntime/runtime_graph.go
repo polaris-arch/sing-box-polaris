@@ -59,6 +59,7 @@ type runtimeView struct {
 	ports              map[tun.Port]adapter.RuntimeResourceID
 	hostPorts          []runtimeHostPort
 	componentIDs       map[string]adapter.RuntimeResourceID
+	localRuleEndpoints map[adapter.RuntimeResourceID]bool
 }
 
 func (v *runtimeView) Identity() adapter.RuntimeRevision                { return v.identity }
@@ -92,7 +93,12 @@ func (v *runtimeView) RuntimePortResource(port tun.Port) (adapter.RuntimeResourc
 	return adapter.RuntimeResourceID{}, false
 }
 
-func (v *runtimeView) HostPort() tun.RoutedPort {
+func (v *runtimeView) HostPortFor(endpoint adapter.RuntimeResourceID) tun.RoutedPort {
+	// A local service grant (or explicit block) must reach the endpoint's
+	// inbound rules. Other endpoints still use the host's normal TUN path.
+	if v.localRuleEndpoints[endpoint] {
+		return nil
+	}
 	for _, binding := range v.hostPorts {
 		if port := binding.inbound.RuntimeHostPort(); port != nil {
 			return port

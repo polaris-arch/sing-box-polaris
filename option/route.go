@@ -21,6 +21,8 @@ type RouteOptions struct {
 	DefaultFallbackNetworkType badoption.Listable[InterfaceType] `json:"default_fallback_network_type,omitempty"`
 	DefaultFallbackDelay       badoption.Duration                `json:"default_fallback_delay,omitempty"`
 	DefaultHTTPClient          string                            `json:"default_http_client,omitempty"`
+	// Deliver traffic to these endpoints' own addresses through their inbound rules even with a host TUN.
+	LocalEndpointInbound badoption.Listable[string] `json:"local_endpoint_inbound,omitempty"`
 }
 
 type GeoIPOptions struct {

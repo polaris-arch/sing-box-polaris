@@ -322,7 +322,7 @@ type hostFlowTestView struct {
 	id   adapter.RuntimeResourceID
 }
 
-func (v hostFlowTestView) HostPort() tun.RoutedPort {
+func (v hostFlowTestView) HostPortFor(adapter.RuntimeResourceID) tun.RoutedPort {
 	select {
 	case <-v.port.retiring:
 		return nil

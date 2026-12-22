@@ -884,6 +884,16 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			}
 		}
 	}
+	if len(routeOptions.LocalEndpointInbound) > 0 {
+		view.localRuleEndpoints = make(map[adapter.RuntimeResourceID]bool)
+		for _, tag := range routeOptions.LocalEndpointInbound {
+			id, ok := view.componentIDs["endpoint:"+tag]
+			if !ok {
+				return prepared, fmt.Errorf("unknown local inbound endpoint %q", tag)
+			}
+			view.localRuleEndpoints[id] = true
+		}
+	}
 	// Preserve the TUN preference order even when a handover reopens a
 	// different physical stack under the same logical resource.
 	for i, inbound := range options.Inbounds {
