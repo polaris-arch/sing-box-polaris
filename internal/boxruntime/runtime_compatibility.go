@@ -219,6 +219,8 @@ func runtimeConfigCompatibilityWithClientImpactPolicy(ctx context.Context, previ
 		}
 		if path == "inbounds" {
 			switch {
+			case C.IsWindows && policy == RuntimeClientImpactPolicyExplicit && runtimeOnlyChangesTunExclusions(before["inbounds"], after["inbounds"]):
+				impact.Reason = "update route exclusions on the existing Wintun adapter"
 			case policy == RuntimeClientImpactPolicyExplicit && runtimeOnlyAddsClientCanary(before["inbounds"], after["inbounds"]):
 				impact.Reason = "add a dedicated loopback UDP canary without replacing existing ingress"
 			case policy == RuntimeClientImpactPolicyExplicit && runtimeOnlyRemovesClientCanary(before, after):

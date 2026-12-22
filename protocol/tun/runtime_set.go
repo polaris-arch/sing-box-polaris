@@ -3,15 +3,18 @@ package tun
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"sync/atomic"
+
+	C "github.com/sagernet/sing-box/constant"
 )
 
 // RuntimeSetTransaction replaces only physical TUN participants. Existing
 // non-TUN resources and the current Box graph remain alive throughout staging.
 // Physical replacement resets affected TUN sessions and cannot undo that reset.
-// A Linux route-only change hands the live device over and keeps its local
-// sessions.
+// Route-only changes on an externally resolved Linux TUN and Windows exclusion
+// changes hand the live device over and keep its local sessions.
 type RuntimeSetTransaction struct {
 	previous          []*Inbound
 	next              []*Inbound
@@ -27,6 +30,20 @@ type RuntimeSetTransaction struct {
 
 func NewRuntimeSetTransaction(previous, next []*Inbound) *RuntimeSetTransaction {
 	return &RuntimeSetTransaction{sessionsReset: new(atomic.Bool), previous: append([]*Inbound(nil), previous...), next: append([]*Inbound(nil), next...)}
+}
+
+// KeepsWindowsDevice checks the actual owners before admitting an update
+// without consent to reset existing flows. Native provider FDs never qualify.
+func (t *RuntimeSetTransaction) KeepsWindowsDevice() bool {
+	if !C.IsWindows || len(t.previous) != 1 || len(t.next) != 1 || t.previous[0].usePlatformInterface || t.next[0].usePlatformInterface {
+		return false
+	}
+	old, next := t.previous[0].runtime.options, t.next[0].runtime.options
+	if !old.AutoRoute || len(old.RouteAddressSet) != 0 || len(old.RouteExcludeAddressSet) != 0 || slices.Equal(old.RouteExcludeAddress, next.RouteExcludeAddress) {
+		return false
+	}
+	old.RouteExcludeAddress = next.RouteExcludeAddress
+	return reflect.DeepEqual(old, next)
 }
 
 func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
@@ -49,8 +66,9 @@ func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
 			}
 		}
 	}
-	if len(t.previous) == 1 && len(t.next) == 1 && (t.previous[0].runtime.options.LinuxResolvedExternal || t.next[0].runtime.options.LinuxResolvedExternal) {
-		if !runtimeRoutesOnly(t.previous[0].runtime.options, t.next[0].runtime.options) {
+	externalDNS := len(t.previous) == 1 && len(t.next) == 1 && (t.previous[0].runtime.options.LinuxResolvedExternal || t.next[0].runtime.options.LinuxResolvedExternal)
+	if externalDNS || t.KeepsWindowsDevice() {
+		if externalDNS && !runtimeRoutesOnly(t.previous[0].runtime.options, t.next[0].runtime.options) {
 			return errors.New("TUN with external resolved DNS can change only routing in place")
 		}
 		t.staged, t.routesOnly = true, true

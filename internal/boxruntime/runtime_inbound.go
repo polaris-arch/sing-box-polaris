@@ -308,6 +308,28 @@ func runtimeClientCanaryShape(item map[string]stdjson.RawMessage) bool {
 		runtimeResourceString(item["listen"]) == "127.0.0.1" && runtimeClientPort(item["listen_port"])
 }
 
+// Called after the client shape check. The live Wintun update cannot cover a
+// port change, a new adapter, a different firewall policy or another listener.
+func runtimeOnlyChangesTunExclusions(before, after stdjson.RawMessage) bool {
+	previous, previousOK := runtimeClientInboundInventory(before)
+	next, nextOK := runtimeClientInboundInventory(after)
+	if !previousOK || !nextOK || len(previous) != len(next) {
+		return false
+	}
+	changed := false
+	for i, old := range previous {
+		if runtimeResourceString(old["tag"]) == "tun-in" && string(old["auto_route"]) == "true" {
+			changed = !bytes.Equal(old["route_exclude_address"], next[i]["route_exclude_address"])
+			delete(old, "route_exclude_address")
+			delete(next[i], "route_exclude_address")
+		}
+		if !maps.EqualFunc(old, next[i], func(a, b stdjson.RawMessage) bool { return bytes.Equal(a, b) }) {
+			return false
+		}
+	}
+	return changed
+}
+
 func runtimeOnlyAddsClientCanary(before, after stdjson.RawMessage) bool {
 	previous, previousOK := runtimeClientInboundInventory(before)
 	next, nextOK := runtimeClientInboundInventory(after)

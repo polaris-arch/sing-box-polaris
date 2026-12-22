@@ -41,6 +41,7 @@ type NativeTun struct {
 	fwpmSession uintptr
 
 	scopedRoutes             []netip.Prefix
+	autoRoutes               windowsAutoRoutes
 	routeFamilies            []winipcfg.AddressFamily
 	interfaceAccess          sync.Mutex
 	forwardingWarned         []interfaceFamily
@@ -176,7 +177,6 @@ func (t *NativeTun) Start() error {
 	}
 	t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
 	luid := winipcfg.LUID(t.adapter.LUID())
-	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
 	routeRanges, err := t.options.BuildAutoRouteRanges(false)
 	if err != nil {
 		return err
@@ -193,7 +193,8 @@ func (t *NativeTun) Start() error {
 		t.enforceInterfaceOptions(luid)
 	})
 	t.enforceInterfaceOptions(luid)
-	err = addRouteList(luid, routeRanges, gateway4, gateway6, 0)
+	t.autoRoutes = make(windowsAutoRoutes, len(routeRanges))
+	err = t.autoRoutes.replace(&t.options, routeRanges, luid.AddRoute, luid.DeleteRoute)
 	if err != nil {
 		return err
 	}
@@ -700,63 +701,21 @@ func (t *NativeTun) Close() error {
 }
 
 func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
-	t.options = tunOptions
-	if t.options.EXP_ExternalConfiguration {
+	if t.autoRoutes == nil {
 		return nil
 	}
-	if !t.options.AutoRoute {
-		return nil
-	}
-	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-	routeRanges, err := t.options.BuildAutoRouteRanges(false)
+	routeRanges, err := tunOptions.BuildAutoRouteRanges(false)
 	if err != nil {
 		return err
 	}
 	luid := winipcfg.LUID(t.adapter.LUID())
-	err = luid.FlushRoutes(windows.AF_UNSPEC)
-	if err != nil {
+	if err = t.autoRoutes.replace(&tunOptions, routeRanges, luid.AddRoute, luid.DeleteRoute); err != nil {
 		return err
 	}
-	err = addRouteList(luid, routeRanges, gateway4, gateway6, 0)
-	if err != nil {
-		return err
-	}
-	err = windnsapi.FlushResolverCache()
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func addRouteList(luid winipcfg.LUID, destinations []netip.Prefix, gateway4 netip.Addr, gateway6 netip.Addr, metric uint32) error {
-	row := winipcfg.MibIPforwardRow2{}
-	row.Init()
-	row.InterfaceLUID = luid
-	row.Metric = metric
-	nextHop4 := row.NextHop
-	nextHop6 := row.NextHop
-	if gateway4.IsValid() {
-		nextHop4.SetAddr(gateway4)
-	}
-	if gateway6.IsValid() {
-		nextHop6.SetAddr(gateway6)
-	}
-	for _, destination := range destinations {
-		err := row.DestinationPrefix.SetPrefix(destination)
-		if err != nil {
-			return err
-		}
-		if destination.Addr().Is4() {
-			row.NextHop = nextHop4
-		} else {
-			row.NextHop = nextHop6
-		}
-		err = row.Create()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	t.interfaceAccess.Lock()
+	t.routeFamilies = routeFamilies(routeRanges)
+	t.interfaceAccess.Unlock()
+	return windnsapi.FlushResolverCache()
 }
 
 func generateGUIDByDeviceName(name string) *windows.GUID {

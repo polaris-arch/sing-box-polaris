@@ -65,8 +65,9 @@ func (s *Box) stageRuntimeTun(ctx context.Context, g *preparedRuntimeGraph, allo
 	if len(previous) == 0 && len(next) == 0 {
 		return nil
 	}
+	transaction := protocolTun.NewRuntimeSetTransaction(previous, next)
 	if len(previous) != 0 {
-		if g.clientImpactPolicy != RuntimeClientImpactPolicyExplicit || !allowReconnect {
+		if g.clientImpactPolicy != RuntimeClientImpactPolicyExplicit || (!allowReconnect && !transaction.KeepsWindowsDevice()) {
 			return errors.New("TUN physical replacement requires the stored explicit policy and accepted session-reset impact")
 		}
 		if problems := runtimeClientTunDependencyProblems(s.runtime.ctx, beforeOptions, g.options, captured, uint32(g.clientImpactPolicy)); len(problems) != 0 {
@@ -80,7 +81,7 @@ func (s *Box) stageRuntimeTun(ctx context.Context, g *preparedRuntimeGraph, allo
 			}
 		}
 	}
-	g.tunTransaction = protocolTun.NewRuntimeSetTransaction(previous, next)
+	g.tunTransaction = transaction
 	return g.tunTransaction.Stage(ctx)
 }
 

@@ -27,6 +27,42 @@ func (o *Options) windowsScopedRoute() bool {
 	return o.InterfaceScope && !o.AutoRoute && !o.EXP_ExternalConfiguration
 }
 
+// The live adapter keeps its gateways. Add new coverage before removing only
+// the prefixes we installed. Each successful operation is recorded immediately
+// so the TUN transaction can compensate even after a partial failure.
+type windowsAutoRoutes map[netip.Prefix]struct{}
+
+func (owned windowsAutoRoutes) replace(options *Options, prefixes []netip.Prefix, add func(netip.Prefix, netip.Addr, uint32) error, remove func(netip.Prefix, netip.Addr) error) error {
+	v4, v6 := options.Inet4GatewayAddr(), options.Inet6GatewayAddr()
+	gateway := func(prefix netip.Prefix) netip.Addr {
+		if prefix.Addr().Is4() {
+			return v4
+		}
+		return v6
+	}
+	wanted := make(map[netip.Prefix]struct{}, len(prefixes))
+	for _, prefix := range prefixes {
+		wanted[prefix] = struct{}{}
+		if _, ok := owned[prefix]; ok {
+			continue
+		}
+		if err := add(prefix, gateway(prefix), 0); err != nil {
+			return E.Cause(err, "add TUN route ", prefix)
+		}
+		owned[prefix] = struct{}{}
+	}
+	for prefix := range owned {
+		if _, ok := wanted[prefix]; ok {
+			continue
+		}
+		if err := remove(prefix, gateway(prefix)); err != nil {
+			return E.Cause(err, "delete TUN route ", prefix)
+		}
+		delete(owned, prefix)
+	}
+	return nil
+}
+
 // windowsScopedDefaultRoutes returns one default route per configured address
 // family. The device adds them at start and removes those routes at close.
 func windowsScopedDefaultRoutes(options *Options) []netip.Prefix {

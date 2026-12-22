@@ -978,6 +978,46 @@ func runtimeTunRequireOpen(t *testing.T, physical *runtimeTunPhysical, message s
 	}
 }
 
+func TestRuntimeTunRoutesOnlyWindowsExclusions(t *testing.T) {
+	if !C.IsWindows {
+		t.Skip("Wintun")
+	}
+	device := new(runtimeTunRouteDeviceFixture)
+	previous := runtimeTunFixture(func(p *runtimeTunPhysical) error {
+		p.inbound = &Inbound{tunIf: device, tunOptions: nativeTun.Options{AutoRoute: true}}
+		return nil
+	})
+	defer previous.RuntimeCloseAndWait()
+	previous.runtime.options.AutoRoute = true
+	publishRuntimeNativeFixture(t, previous)
+	physical := previous.activeRuntimePhysical()
+	next := runtimeTunFixture(func(*runtimeTunPhysical) error { return errors.New("reopened Wintun") })
+	defer next.RuntimeCloseAndWait()
+	next.runtime.options.AutoRoute = true
+	next.runtime.options.RouteExcludeAddress = []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fc00::/7")}
+	next.tunOptions.Inet4RouteExcludeAddress = next.runtime.options.RouteExcludeAddress[:1]
+	next.tunOptions.Inet6RouteExcludeAddress = next.runtime.options.RouteExcludeAddress[1:]
+	tx := NewRuntimeSetTransaction([]*Inbound{previous}, []*Inbound{next})
+	next.runtime.options.StrictRoute = true
+	if tx.KeepsWindowsDevice() {
+		t.Fatal("firewall change admitted as a prefix edit")
+	}
+	next.runtime.options.StrictRoute = false
+	if err := tx.Stage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Compensate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if tx.AffectedSessionsReset() || previous.activeRuntimePhysical() != physical || len(device.applied) != 2 {
+		t.Fatal("rollback failed to retain Wintun")
+	}
+	if len(device.applied[0].Inet4RouteExcludeAddress) != 1 || len(device.applied[0].Inet6RouteExcludeAddress) != 1 ||
+		len(device.applied[1].Inet4RouteExcludeAddress)+len(device.applied[1].Inet6RouteExcludeAddress) != 0 {
+		t.Fatal("both families must move and return")
+	}
+}
+
 func TestRuntimeTunRoutesOnlyFailureRestoresPreviousRoutes(t *testing.T) {
 	previous, device, platform, newOwner := runtimeTunRouteOwners(t)
 	physical := previous.activeRuntimePhysical()

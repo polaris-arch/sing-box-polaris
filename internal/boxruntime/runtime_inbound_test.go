@@ -1,6 +1,7 @@
 package boxruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	stdjson "encoding/json"
@@ -140,6 +141,30 @@ func TestRuntimeClientIngressShapePolicyAndNegativeControls(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRuntimeClientTunExclusionsDoNotAdmitOtherChanges(t *testing.T) {
+	old := []byte(`[{"type":"tun","tag":"tun-in","auto_route":true,"address":"172.19.0.1/16"},{"type":"mixed","tag":"mixed-in","listen_port":7890}]`)
+	next := bytes.Replace(old, []byte(`"auto_route":true`), []byte(`"auto_route":true,"route_exclude_address":["100.64.0.0/10","fc00::/7"]`), 1)
+	if !runtimeOnlyChangesTunExclusions(old, next) || !runtimeOnlyChangesTunExclusions(next, old) {
+		t.Fatal("adding or removing exclusions should keep Wintun")
+	}
+	if C.IsWindows {
+		config := func(inbounds []byte) []byte { return fmt.Appendf(nil, `{"inbounds":%s}`, inbounds) }
+		impacts, problems := runtimeConfigCompatibilityWithClientImpactPolicy(context.Background(), config(old), config(next), option.Options{}, RuntimeClientImpactPolicyExplicit, nil)
+		if len(problems) != 0 || len(impacts) != 1 || impacts[0].ReconnectRequired || runtimeAcceptedListenerReconnect(impacts) {
+			t.Fatalf("unexpected Wintun exclusion plan: %+v, %+v", impacts, problems)
+		}
+	}
+	for _, other := range [][]byte{
+		old, bytes.Replace(next, []byte("7890"), []byte("7891"), 1),
+		bytes.Replace(next, []byte("true"), []byte("false"), 1),
+		bytes.Replace(next, []byte(`"address"`), []byte(`"strict_route":true,"address"`), 1),
+	} {
+		if runtimeOnlyChangesTunExclusions(old, other) {
+			t.Fatal(string(other))
+		}
 	}
 }
 

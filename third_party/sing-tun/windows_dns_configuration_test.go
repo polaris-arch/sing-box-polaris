@@ -24,6 +24,44 @@ func dualDNSOptions() Options {
 	}
 }
 
+func TestWindowsAutoRoutesCompensatePartialChange(t *testing.T) {
+	o := dualDNSOptions()
+	owned := make(windowsAutoRoutes)
+	v4 := netip.MustParsePrefix("100.64.0.8/32")
+	v6 := netip.MustParsePrefix("fd7a:115c:a1e0::8/128")
+	keep := netip.MustParsePrefix("192.0.2.0/24")
+	busy := errors.New("busy")
+	var ops []string
+	add := func(p netip.Prefix, via netip.Addr, metric uint32) error {
+		if p.Addr().Is4() != via.Is4() || metric != 0 {
+			t.Fatal(p, via, metric)
+		}
+		ops = append(ops, "+"+p.String())
+		return nil
+	}
+	remove := func(p netip.Prefix, via netip.Addr) error {
+		ops = append(ops, "-"+p.String())
+		if p == v4 {
+			return busy
+		}
+		return nil
+	}
+	previous := []netip.Prefix{keep, v4}
+	if err := owned.replace(&o, previous, add, remove); err != nil {
+		t.Fatal(err)
+	}
+	ops = nil
+	if err := owned.replace(&o, []netip.Prefix{keep, v6}, add, remove); !errors.Is(err, busy) {
+		t.Fatalf("lost partial failure: %v", err)
+	}
+	if err := owned.replace(&o, previous, add, remove); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ops, []string{"+" + v6.String(), "-" + v4.String(), "-" + v6.String()}) {
+		t.Fatalf("unchanged or unowned routes touched: %v", ops)
+	}
+}
+
 func recordDNSOperations(events *[]dnsEvent, failOperation string, failFamily uint16, failure error) windowsAddressDNSOperations {
 	return windowsAddressDNSOperations{
 		setAddresses: func(family uint16, addresses []netip.Prefix) error {
