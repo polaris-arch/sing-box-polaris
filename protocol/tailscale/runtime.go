@@ -439,6 +439,24 @@ func (t *Endpoint) RuntimeRetireNativeWriter() func(context.Context) error {
 	return p.nativeRetirement.wait
 }
 
+// Only final box shutdown seals all ingress. A TCP flow in FIN linger can
+// retain its original graph until the stack has stopped. Never close this
+// stack when merely replacing a logical binding on a live physical writer.
+func (t *Endpoint) RuntimeShutdownIngress() error {
+	if t.runtime == nil {
+		return nil
+	}
+	child, leave, err := t.runtimeChild(false)
+	if err != nil {
+		return nil
+	}
+	defer leave()
+	if child.stack == nil {
+		return nil
+	}
+	return child.stack.Close()
+}
+
 func (t *Endpoint) RuntimeCloseAndWait() error {
 	r := t.runtime
 	if r == nil {
@@ -610,7 +628,10 @@ func (t *Endpoint) runtimeChild(_ bool) (*Endpoint, func(), error) {
 // The coordinator retains candidate construction leases from this validation
 // through Publish or abort, and does not call logical Close concurrently.
 // Native failure must never launch an autonomous logical detach.
-type RuntimeEndpointPublication struct{ bindings []*runtimeEndpointBinding }
+type RuntimeEndpointPublication struct {
+	bindings      []*runtimeEndpointBinding
+	restoreRoutes []func() error
+}
 
 func PrepareRuntimeEndpointPublication(endpoints []*Endpoint) (*RuntimeEndpointPublication, error) {
 	result := &RuntimeEndpointPublication{}
@@ -645,10 +666,39 @@ func PrepareRuntimeEndpointPublication(endpoints []*Endpoint) (*RuntimeEndpointP
 		}
 		result.bindings = append(result.bindings, b)
 	}
+	// Only change shared writers once all candidates are ready. This is outside
+	// the graph commit lock: EditPrefs may notify the DNS and route consumers.
+	for _, b := range result.bindings {
+		p := b.physical
+		p.mu.Lock()
+		active, child := p.active, p.child
+		p.mu.Unlock()
+		next := b.logical.runtime.options.AcceptRoutes
+		if active == nil || active.logical.runtime.options.AcceptRoutes == next {
+			continue
+		}
+		prev := active.logical.runtime.options.AcceptRoutes
+		result.restoreRoutes = append(result.restoreRoutes, func() error { return child.setAcceptRoutes(prev) })
+		if err := child.setAcceptRoutes(next); err != nil {
+			return result, err
+		}
+	}
 	return result, nil
 }
 
+func (p *RuntimeEndpointPublication) RestoreRoutes() error {
+	if p == nil {
+		return nil
+	}
+	var err error
+	for _, restore := range slices.Backward(p.restoreRoutes) {
+		err = errors.Join(err, restore())
+	}
+	return err
+}
+
 func (p *RuntimeEndpointPublication) Publish() {
+	p.restoreRoutes = nil
 	for _, b := range p.bindings {
 		owner := b.physical
 		owner.mu.Lock()

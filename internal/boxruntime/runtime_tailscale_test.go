@@ -529,6 +529,23 @@ func TestRuntimeTailscaleFixedInterfacePlanWaitsForRetiredOwner(t *testing.T) {
 	f.plan(t, fixed)
 }
 
+func TestRuntimeTailscaleAcceptRoutesKeepsWriter(t *testing.T) {
+	f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
+	original := candidate("node")
+	runtimeTailscaleApply(t, f, original)
+	writer := runtimeTailscaleLogicalEndpoint(t, f, "node").NATIdentity()
+	child := children.registration(t, 0)
+	enabled := bytes.Replace(original, []byte(`"tag":"node"`), []byte(`"tag":"node","accept_routes":true`), 1)
+	for _, content := range [][]byte{enabled, original, enabled} {
+		runtimeTailscaleApply(t, f, content)
+		current := runtimeTailscaleLogicalEndpoint(t, f, "node")
+		if current.NATIdentity() != writer || child.closed() || current.RuntimePhysicalOptions().AcceptRoutes != bytes.Equal(content, enabled) {
+			t.Fatal("subnet preference did not follow the same Tailscale writer")
+		}
+	}
+	runtimeTailscaleRestartRequired(t, f, bytes.Replace(enabled, []byte("k0-node"), []byte("new-name"), 1))
+}
+
 func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing.T) {
 	t.Run("desktop", func(t *testing.T) {
 		f, children, candidate := newRuntimeTailscaleHotFixture(t, false)

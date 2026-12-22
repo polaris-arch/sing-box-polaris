@@ -50,17 +50,7 @@ type runtimeTailscaleInput struct {
 }
 
 func runtimeTailscaleParticipants(resources []*runtimeResource) []*protocolTS.Endpoint {
-	var result []*protocolTS.Endpoint
-	seen := make(map[*protocolTS.Endpoint]bool)
-	for _, resource := range resources {
-		for _, component := range resource.components {
-			if endpoint, ok := component.endpoint.(*protocolTS.Endpoint); ok && !seen[endpoint] {
-				seen[endpoint] = true
-				result = append(result, endpoint)
-			}
-		}
-	}
-	return result
+	return runtimeEndpointParticipants[*protocolTS.Endpoint](resources)
 }
 
 // Rebuilding a logical cohort can keep its original physical writer. Native
@@ -325,7 +315,7 @@ func (t *runtimeTailscaleEndpointTransaction) compensate() error {
 	if t == nil {
 		return nil
 	}
-	var err error
+	err := t.publication.RestoreRoutes()
 	for _, value := range slices.Backward(t.next) {
 		err = errors.Join(err, value.RuntimeCloseAndWait())
 	}

@@ -37,11 +37,15 @@ func runtimeEndpointRestart(tag, message string) error {
 }
 
 func runtimeWireGuardParticipants(resources []*runtimeResource) []*protocolWG.Endpoint {
-	var result []*protocolWG.Endpoint
-	seen := make(map[*protocolWG.Endpoint]bool)
+	return runtimeEndpointParticipants[*protocolWG.Endpoint](resources)
+}
+
+func runtimeEndpointParticipants[T comparable](resources []*runtimeResource) []T {
+	var result []T
+	seen := make(map[T]bool)
 	for _, resource := range resources {
 		for _, component := range resource.components {
-			if value, ok := component.endpoint.(*protocolWG.Endpoint); ok && !seen[value] {
+			if value, ok := component.endpoint.(T); ok && !seen[value] {
 				seen[value] = true
 				result = append(result, value)
 			}

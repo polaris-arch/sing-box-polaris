@@ -634,6 +634,8 @@ func (t *Endpoint) watchState(ctx context.Context) {
 }
 
 func (t *Endpoint) editPrefs(sshEnabled bool) error {
+	t.suspendAccess.Lock()
+	defer t.suspendAccess.Unlock()
 	perfs := &ipn.MaskedPrefs{
 		RouteAll:                      t.acceptRoutes,
 		AdvertiseRoutes:               t.advertiseRoutes,
@@ -658,6 +660,26 @@ func (t *Endpoint) editPrefs(sshEnabled bool) error {
 	if err != nil {
 		return E.Cause(err, "update prefs")
 	}
+	return nil
+}
+
+// Changing the accepted subnets must not reset the selected exit, SSH or
+// advertised routes. Keep the bootstrap value in sync for the next login.
+func (t *Endpoint) setAcceptRoutes(enabled bool) error {
+	t.suspendAccess.Lock()
+	defer t.suspendAccess.Unlock()
+	backend := t.localBackend.Load()
+	if backend == nil {
+		return E.New("Tailscale is not ready yet")
+	}
+	prefs, err := backend.EditPrefs(&ipn.MaskedPrefs{RouteAll: enabled, RouteAllSet: true})
+	if err != nil {
+		return E.Cause(err, "update Tailscale subnet preference")
+	}
+	if prefs.RouteAll() != enabled {
+		return E.New("Tailscale subnet preference was not applied")
+	}
+	t.acceptRoutes = enabled
 	return nil
 }
 

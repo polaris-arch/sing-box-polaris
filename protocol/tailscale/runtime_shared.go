@@ -41,10 +41,9 @@ func (t *Endpoint) RuntimeSetPhysicalBase(ctx context.Context, source adapter.Ru
 	return nil
 }
 
-// RuntimeCanSharePhysical deliberately excludes only replaceable dialer policy.
-// Every identity, auth, directory, preference, device and feature option is
-// compared, including newly added fields. Default/expanded directory spelling
-// follows the captured original constructor's existing normalization.
+// Dialers belong to a logical binding. The subnet preference is applied to
+// the shared backend before publication. Identity, directories, authentication
+// and all other device settings must still agree.
 func (t *Endpoint) RuntimeCanSharePhysical(tag string, options option.TailscaleEndpointOptions) bool {
 	if t.runtime == nil || tag == "" {
 		return false
@@ -59,6 +58,7 @@ func (t *Endpoint) RuntimeCanSharePhysical(tag string, options option.TailscaleE
 	r.mu.Unlock()
 	old.DialerOptions = option.DialerOptions{}
 	options.DialerOptions = option.DialerOptions{}
+	old.AcceptRoutes = options.AcceptRoutes
 	if closing || p == nil || !reflect.DeepEqual(old, options) {
 		return false
 	}

@@ -40,17 +40,7 @@ type runtimePausedOpenConnect struct {
 }
 
 func runtimeClientEndpointParticipants(resources []*runtimeResource) []runtimePreparedClientEndpoint {
-	var result []runtimePreparedClientEndpoint
-	seen := make(map[adapter.Endpoint]bool)
-	for _, resource := range resources {
-		for _, component := range resource.components {
-			if value, ok := component.endpoint.(runtimePreparedClientEndpoint); ok && !seen[value] {
-				seen[value] = true
-				result = append(result, value)
-			}
-		}
-	}
-	return result
+	return runtimeEndpointParticipants[runtimePreparedClientEndpoint](resources)
 }
 
 func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {

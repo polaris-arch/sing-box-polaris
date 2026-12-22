@@ -426,7 +426,7 @@ func (s *Box) closeRuntimeResourcesContext(ctx context.Context) error {
 			for _, inbound := range runtimeTunParticipants(resources) {
 				ingressErr = errors.Join(ingressErr, inbound.RuntimeShutdownPhysical(context.Background()))
 			}
-			for _, endpoint := range runtimeWireGuardParticipants(resources) {
+			for _, endpoint := range runtimeEndpointParticipants[interface{ RuntimeShutdownIngress() error }](resources) {
 				ingressErr = errors.Join(ingressErr, closeRecovering(endpoint.RuntimeShutdownIngress))
 			}
 			c.shutdownDiagnosticPhase.Store(6) // reference observer join
