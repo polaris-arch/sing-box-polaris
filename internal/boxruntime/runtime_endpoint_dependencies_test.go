@@ -112,3 +112,35 @@ func TestRuntimePushedDNSAndEndpointShareCallbackCohort(t *testing.T) {
 		t.Fatal("endpoint callback and DNS owner can be reused separately")
 	}
 }
+
+func TestRuntimeMeshEndpointsMaySharePushedDNSCohort(t *testing.T) {
+	options := runtimeResolveGraphDefaults(option.Options{
+		Endpoints: []option.Endpoint{
+			{Type: C.TypeIKEv2Client, Tag: "ike", Options: &option.IKEv2ClientEndpointOptions{
+				DialerOptions: option.DialerOptions{DomainResolver: &option.DomainResolveOptions{Server: "oc-dns"}},
+				ServerOptions: option.ServerOptions{Server: "192.0.2.1"},
+			}},
+			{Type: C.TypeOpenConnect, Tag: "oc", Options: &option.OpenConnectEndpointOptions{
+				DialerOptions: option.DialerOptions{DomainResolver: &option.DomainResolveOptions{Server: "ike-dns"}},
+				Server:        "https://192.0.2.2",
+			}},
+		},
+		DNS: &option.DNSOptions{Servers: []option.DNSServerOptions{
+			{Type: C.DNSTypeIKEv2, Tag: "ike-dns", Options: &option.IKEv2DNSServerOptions{Endpoint: "ike"}},
+			{Type: C.DNSTypeOpenConnect, Tag: "oc-dns", Options: &option.OpenConnectDNSServerOptions{Endpoint: "oc"}},
+		}},
+	})
+	nodes, _, err := runtimeConfigNodes(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cohorts, err := runtimegraph.DependencyCohorts(nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(cohorts, func(cohort runtimegraph.Cohort) bool {
+		return slices.Contains(cohort.Members, "endpoint:ike") && slices.Contains(cohort.Members, "endpoint:oc")
+	}) {
+		t.Fatal("the two endpoints did not use a shared resource identity")
+	}
+}

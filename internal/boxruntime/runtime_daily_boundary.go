@@ -77,7 +77,7 @@ func runtimeDailyStructuralChangesWithClientImpactPolicy(before, after map[strin
 					if policy != RuntimeClientImpactPolicyExplicit {
 						runtimeChangedLeaves("route."+field, oldRoute[field], newRoute[field], paths)
 					}
-				case "rules", "rule_set", "final", "default_http_client", "default_domain_resolver", "default_interface", "default_mark", "default_network_strategy", "default_network_type", "default_fallback_network_type", "default_fallback_delay":
+				case "rules", "rule_set", "final", "default_http_client", "default_domain_resolver", "default_interface", "default_mark", "default_network_strategy", "default_network_type", "default_fallback_network_type", "default_fallback_delay", "local_endpoint_inbound":
 				default:
 					runtimeChangedLeaves("route."+field, oldRoute[field], newRoute[field], paths)
 				}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
@@ -25,7 +26,9 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/mixed"
 	protocolTun "github.com/sagernet/sing-box/protocol/tun"
+	"github.com/sagernet/sing-box/protocol/wireguard"
 	nativeTun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -587,6 +590,111 @@ func TestRuntimeRegisteredV1TunPublicPlanApplyUsesActualOwnerReceiptAndJoin(t *t
 	replay, err := f.box.ApplyRuntimeConfig(context.Background(), "actor-a", request)
 	if err != nil || replay.Active != operation.Active || len(bridge.snapshot()) != 2 {
 		t.Fatal("replay repeated native effects", replay, err)
+	}
+}
+
+func TestRuntimeMeshInboundPolicyHotWithOriginalTun(t *testing.T) {
+	bridge := &clientShapeNativeTunPlatform{clientShapeLegacyTunPlatform: &clientShapeLegacyTunPlatform{}}
+	bridge.version.Store(1)
+	f, options := clientShapeTunFixture(t, bridge)
+	registry := service.FromContext[adapter.EndpointRegistry](f.ctx).(*endpoint.Registry)
+	var source adapter.RuntimeResourceSource
+	endpoint.Register[option.WireGuardEndpointOptions](registry, C.TypeWireGuard, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardEndpointOptions) (adapter.Endpoint, error) {
+		source, _ = adapter.RuntimeResourceSourceFromContext(ctx)
+		return wireguard.NewEndpoint(ctx, router, logger, tag, options)
+	})
+	base := options.Options
+	if err := json.UnmarshalContext(f.ctx, []byte(`[{
+		"type":"wireguard","tag":"mesh","address":["192.0.2.17/32"],
+		"private_key":"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"on_demand":true,"peers":[{
+			"address":"127.0.0.1","port":51820,"public_key":"AwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"allowed_ips":["192.0.2.0/24"]
+		}]
+	}]`), &base.Endpoints); err != nil {
+		t.Fatal(err)
+	}
+	encode := func(candidate option.Options) []byte {
+		t.Helper()
+		content, err := json.MarshalContext(f.ctx, candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return content
+	}
+	apply := func(candidate option.Options) RuntimeConfigOperation {
+		t.Helper()
+		plan, request := runtimeClientPlan(t, f, encode(candidate))
+		if plan.ImpactConfirmationRequired {
+			t.Fatal("candidate unexpectedly requires reconnect confirmation", plan.Impacts)
+		}
+		operation, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
+		if err != nil || operation.Active.Incarnation != request.Expected.Incarnation || operation.Active.Revision != request.Expected.Revision+1 {
+			t.Fatal("candidate did not publish on the original Core", operation, err)
+		}
+		return operation
+	}
+	apply(base)
+	old, view := f.acquire(t)
+	if source == nil || source.ID() != view.componentIDs["endpoint:mesh"] {
+		t.Fatal("the endpoint did not acquire its published source")
+	}
+	mesh := runtimeTestResource(t, f, view.componentIDs["endpoint:mesh"])
+	ctx := adapter.ContextWithRuntimeResourceSource(t.Context(), source)
+	otherEndpoint := adapter.ContextWithRuntimeResourceSource(t.Context(), runtimeEndpointSource{ResourceOwner: mesh.owner, tag: "other"})
+	hostPort := func(ctx context.Context) nativeTun.RoutedPort {
+		t.Helper()
+		port, lease, err := f.box.runtime.gateway.AcquireHostPort(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+		return port
+	}
+	original := hostPort(ctx)
+	if original == nil {
+		t.Fatal("unmanaged endpoint did not select the original host TUN")
+	}
+	isBlocked := func() bool {
+		verdict := adapter.JudgeFlow(f.box.Router(),
+			adapter.InboundContext{Inbound: "mesh", InboundType: C.TypeWireGuard}, uint8(header.TCPProtocolNumber),
+			netip.MustParseAddrPort("192.0.2.18:1024"), netip.MustParseAddrPort("127.0.0.1:80"), nil)
+		defer verdict.Release()
+		return verdict.Action == nativeTun.ActionReject
+	}
+	if isBlocked() {
+		t.Fatal("block appeared before applying the endpoint policy")
+	}
+	protected := base
+	projection := *base.Route
+	projection.LocalEndpointInbound = []string{"mesh"}
+	var block option.Rule
+	if err := json.UnmarshalContext(f.ctx, []byte(`{"inbound":"mesh","action":"reject","no_drop":true}`), &block); err != nil {
+		t.Fatal(err)
+	}
+	projection.Rules = append([]option.Rule{block}, projection.Rules...)
+	protected.Route = &projection
+	apply(protected)
+	if hostPort(ctx) != nil || !isBlocked() || hostPort(otherEndpoint) != original ||
+		hostPort(adapter.ContextWithRuntimeLease(ctx, old)) != original {
+		t.Fatal("the policy did not switch only that endpoint's new admissions")
+	}
+
+	unknown := protected
+	invalidProjection := projection
+	invalidProjection.LocalEndpointInbound = []string{"unknown-mesh"}
+	unknown.Route = &invalidProjection
+	_, request := runtimeClientPlan(t, f, encode(unknown))
+	operation, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
+	if err != nil || operation.Active != request.Expected || hostPort(ctx) != nil || !isBlocked() ||
+		!slices.ContainsFunc(operation.Errors, func(problem RuntimePlanError) bool { return problem.Code == "PREPARATION_FAILED" }) {
+		t.Fatal("failed candidate changed the mesh policy", operation, err)
+	}
+
+	apply(base)
+	sessions := bridge.snapshot()
+	if hostPort(ctx) != original || isBlocked() || len(sessions) != 1 || !sessions[0].receipt.Published() {
+		t.Fatal("last policy removal did not restore the original TUN without reopening it")
 	}
 }
 

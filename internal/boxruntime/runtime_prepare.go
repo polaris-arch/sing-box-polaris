@@ -352,7 +352,11 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		}
 		ctx = adapter.ContextWithRuntimePreparedResourceCheck(ctx, func(id adapter.RuntimeResourceID) bool { return preparedIDs[id] })
 		ctx = adapter.ContextWithRuntimeControl(ctx, c)
-		ctx = adapter.ContextWithRuntimeResourceSource(ctx, resource.owner)
+		var source adapter.RuntimeResourceSource = resource.owner
+		if config.endpoint != nil {
+			source = runtimeEndpointSource{ResourceOwner: resource.owner, tag: config.endpoint.Tag}
+		}
+		ctx = adapter.ContextWithRuntimeResourceSource(ctx, source)
 		ctx = adapter.ContextWithRuntimeEffectRegistration(ctx, func(effect adapter.RuntimeStagedEffect) error {
 			if effect == nil {
 				return errors.New("nil runtime effect")
@@ -885,13 +889,13 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		}
 	}
 	if len(routeOptions.LocalEndpointInbound) > 0 {
-		view.localRuleEndpoints = make(map[adapter.RuntimeResourceID]bool)
+		view.localRuleEndpoints = make(map[string]adapter.RuntimeResourceID)
 		for _, tag := range routeOptions.LocalEndpointInbound {
 			id, ok := view.componentIDs["endpoint:"+tag]
 			if !ok {
 				return prepared, fmt.Errorf("unknown local inbound endpoint %q", tag)
 			}
-			view.localRuleEndpoints[id] = true
+			view.localRuleEndpoints[tag] = id
 		}
 	}
 	// Preserve the TUN preference order even when a handover reopens a

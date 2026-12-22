@@ -66,13 +66,13 @@ func (r *RuntimeRouter) AcquireHostPort(ctx context.Context) (tun.RoutedPort, ad
 	}
 	endpoint.Release()
 	view, ok := lease.View().(interface {
-		HostPortFor(adapter.RuntimeResourceID) tun.RoutedPort
+		HostPortFor(adapter.RuntimeResourceSource) tun.RoutedPort
 	})
 	if !ok {
 		lease.Release()
 		return nil, nil, errors.New("runtime view has no host port inventory")
 	}
-	return view.HostPortFor(source.ID()), lease, nil
+	return view.HostPortFor(source), lease, nil
 }
 
 func (r *RuntimeRouter) admit(ctx context.Context, routeFlow bool) (adapter.RuntimeLease, error) {

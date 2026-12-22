@@ -38,6 +38,12 @@ type runtimeHostPort struct {
 	id      adapter.RuntimeResourceID
 }
 
+// Distinct endpoints can share a dependency owner, for example via pushed DNS.
+type runtimeEndpointSource struct {
+	*runtimegraph.ResourceOwner
+	tag string
+}
+
 type runtimeView struct {
 	platform           *route.RuntimePlatform
 	histories          map[string]*urltest.HistoryStorage
@@ -59,7 +65,7 @@ type runtimeView struct {
 	ports              map[tun.Port]adapter.RuntimeResourceID
 	hostPorts          []runtimeHostPort
 	componentIDs       map[string]adapter.RuntimeResourceID
-	localRuleEndpoints map[adapter.RuntimeResourceID]bool
+	localRuleEndpoints map[string]adapter.RuntimeResourceID
 }
 
 func (v *runtimeView) Identity() adapter.RuntimeRevision                { return v.identity }
@@ -93,11 +99,13 @@ func (v *runtimeView) RuntimePortResource(port tun.Port) (adapter.RuntimeResourc
 	return adapter.RuntimeResourceID{}, false
 }
 
-func (v *runtimeView) HostPortFor(endpoint adapter.RuntimeResourceID) tun.RoutedPort {
+func (v *runtimeView) HostPortFor(source adapter.RuntimeResourceSource) tun.RoutedPort {
 	// A local service grant (or explicit block) must reach the endpoint's
 	// inbound rules. Other endpoints still use the host's normal TUN path.
-	if v.localRuleEndpoints[endpoint] {
-		return nil
+	if endpoint, bound := source.(runtimeEndpointSource); bound {
+		if id, listed := v.localRuleEndpoints[endpoint.tag]; listed && id == endpoint.ID() {
+			return nil
+		}
 	}
 	for _, binding := range v.hostPorts {
 		if port := binding.inbound.RuntimeHostPort(); port != nil {
