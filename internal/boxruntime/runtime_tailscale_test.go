@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -529,21 +530,64 @@ func TestRuntimeTailscaleFixedInterfacePlanWaitsForRetiredOwner(t *testing.T) {
 	f.plan(t, fixed)
 }
 
-func TestRuntimeTailscaleAcceptRoutesKeepsWriter(t *testing.T) {
+func TestRuntimeTailscaleRoutePrefsKeepWriter(t *testing.T) {
 	f, children, candidate := newRuntimeTailscaleHotFixture(t, false)
-	original := candidate("node")
-	runtimeTailscaleApply(t, f, original)
-	writer := runtimeTailscaleLogicalEndpoint(t, f, "node").NATIdentity()
-	child := children.registration(t, 0)
-	enabled := bytes.Replace(original, []byte(`"tag":"node"`), []byte(`"tag":"node","accept_routes":true`), 1)
-	for _, content := range [][]byte{enabled, original, enabled} {
-		runtimeTailscaleApply(t, f, content)
-		current := runtimeTailscaleLogicalEndpoint(t, f, "node")
-		if current.NATIdentity() != writer || child.closed() || current.RuntimePhysicalOptions().AcceptRoutes != bytes.Equal(content, enabled) {
-			t.Fatal("subnet preference did not follow the same Tailscale writer")
+	var config option.Options
+	if err := json.UnmarshalContext(f.ctx, candidate("node"), &config); err != nil {
+		t.Fatal(err)
+	}
+	options := config.Endpoints[0].Options.(*option.TailscaleEndpointOptions)
+	options.AdvertiseExitNode = true
+	encode := func() []byte {
+		t.Helper()
+		content, err := json.MarshalContext(f.ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return content
+	}
+	apply := func() {
+		t.Helper()
+		_, request := runtimeClientPlan(t, f, encode())
+		operation, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
+		if err != nil || !strings.HasPrefix(operation.State, "COMMITTED") || operation.Active.Incarnation != request.Expected.Incarnation {
+			t.Fatalf("route preferences did not commit in the same Core: %+v, %v", operation, err)
 		}
 	}
-	runtimeTailscaleRestartRequired(t, f, bytes.Replace(enabled, []byte("k0-node"), []byte("new-name"), 1))
+	apply()
+	writer := runtimeTailscaleLogicalEndpoint(t, f, "node").NATIdentity()
+	child := children.registration(t, 0)
+	first := []netip.Prefix{netip.MustParsePrefix("10.33.0.0/16"), netip.MustParsePrefix("fd00:33::/48")}
+	replacement := []netip.Prefix{netip.MustParsePrefix("10.44.0.0/16")}
+	for _, step := range []struct {
+		accept bool
+		routes []netip.Prefix
+	}{
+		{accept: true, routes: first},
+		{accept: true, routes: replacement},
+		{accept: false, routes: replacement},
+		{accept: false},
+		{accept: true, routes: first},
+	} {
+		options.AcceptRoutes, options.AdvertiseRoutes = step.accept, step.routes
+		apply()
+		current := runtimeTailscaleLogicalEndpoint(t, f, "node")
+		actual := current.RuntimePhysicalOptions()
+		if current.NATIdentity() != writer || child.closed() || actual.AcceptRoutes != step.accept || !slices.Equal(actual.AdvertiseRoutes, step.routes) {
+			t.Fatalf("route preferences %v, %v did not follow the same Tailscale writer", step.accept, step.routes)
+		}
+	}
+	options.AdvertiseRoutes = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
+	_, request := runtimeClientPlan(t, f, encode())
+	failed, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
+	current := runtimeTailscaleLogicalEndpoint(t, f, "node")
+	if err != nil || !strings.HasPrefix(failed.State, "ABORT") || failed.Active != request.Expected ||
+		current.NATIdentity() != writer || child.closed() || !slices.Equal(current.RuntimePhysicalOptions().AdvertiseRoutes, first) {
+		t.Fatalf("invalid advertised subnet changed the active writer: %+v, %v", failed, err)
+	}
+	options.AdvertiseRoutes = first
+	options.Hostname = "new-name"
+	runtimeTailscaleRestartRequired(t, f, encode())
 }
 
 func TestRuntimeTailscaleReAddSameDirectoryWaitsForRetiredWriterClose(t *testing.T) {

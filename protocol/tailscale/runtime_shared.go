@@ -41,7 +41,7 @@ func (t *Endpoint) RuntimeSetPhysicalBase(ctx context.Context, source adapter.Ru
 	return nil
 }
 
-// Dialers belong to a logical binding. The subnet preference is applied to
+// Dialers belong to a logical binding. Route preferences are applied to
 // the shared backend before publication. Identity, directories, authentication
 // and all other device settings must still agree.
 func (t *Endpoint) RuntimeCanSharePhysical(tag string, options option.TailscaleEndpointOptions) bool {
@@ -59,6 +59,7 @@ func (t *Endpoint) RuntimeCanSharePhysical(tag string, options option.TailscaleE
 	old.DialerOptions = option.DialerOptions{}
 	options.DialerOptions = option.DialerOptions{}
 	old.AcceptRoutes = options.AcceptRoutes
+	old.AdvertiseRoutes = options.AdvertiseRoutes
 	if closing || p == nil || !reflect.DeepEqual(old, options) {
 		return false
 	}

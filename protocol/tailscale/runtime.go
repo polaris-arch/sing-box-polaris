@@ -280,11 +280,6 @@ func (t *Endpoint) PrepareRuntime(stage adapter.StartStage, _ *adapter.Scope) er
 				return err
 			}
 		}
-		for _, route := range options.AdvertiseRoutes {
-			if route.Addr().IsUnspecified() && route.Bits() == 0 {
-				return errors.New("advertise_routes cannot contain a default route")
-			}
-		}
 		if options.AdvertiseExitNode && options.ExitNode != "" {
 			return errors.New("cannot advertise and use an exit node simultaneously")
 		}
@@ -673,13 +668,19 @@ func PrepareRuntimeEndpointPublication(endpoints []*Endpoint) (*RuntimeEndpointP
 		p.mu.Lock()
 		active, child := p.active, p.child
 		p.mu.Unlock()
-		next := b.logical.runtime.options.AcceptRoutes
-		if active == nil || active.logical.runtime.options.AcceptRoutes == next {
+		if active == nil {
 			continue
 		}
-		prev := active.logical.runtime.options.AcceptRoutes
-		result.restoreRoutes = append(result.restoreRoutes, func() error { return child.setAcceptRoutes(prev) })
-		if err := child.setAcceptRoutes(next); err != nil {
+		prev, next := active.logical.runtime.options, b.logical.runtime.options
+		acceptChanged := prev.AcceptRoutes != next.AcceptRoutes
+		advertiseChanged := !slices.Equal(prev.AdvertiseRoutes, next.AdvertiseRoutes)
+		if !acceptChanged && !advertiseChanged {
+			continue
+		}
+		result.restoreRoutes = append(result.restoreRoutes, func() error {
+			return child.setRoutePrefs(prev, acceptChanged, advertiseChanged)
+		})
+		if err := child.setRoutePrefs(next, acceptChanged, advertiseChanged); err != nil {
 			return result, err
 		}
 	}

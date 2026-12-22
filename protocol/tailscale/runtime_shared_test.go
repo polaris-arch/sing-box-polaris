@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +21,8 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tsnet"
 )
 
 type runtimeDirectoryTestManager struct {
@@ -257,6 +262,91 @@ func TestCandidateAbortDoesNotCloseSharedPhysical(t *testing.T) {
 	}
 	if err := late.closeAndWait(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRuntimeAdvertiseRoutesNativePrefsAndRollback(t *testing.T) {
+	server := &tsnet.Server{Dir: t.TempDir(), Hostname: "route-prefs", ControlURL: "http://127.0.0.1:1"}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	backend := server.ExportLocalBackend()
+	child := &Endpoint{server: server, advertiseExitNode: true}
+	child.localBackend.Store(backend)
+	if err := child.editPrefs(false); err != nil {
+		t.Fatal(err)
+	}
+	physical := &runtimeEndpointPhysical{child: child, attachments: make(map[*runtimeEndpointBinding]struct{})}
+	prepared := make(chan struct{})
+	close(prepared)
+	bind := func(options option.TailscaleEndpointOptions) *Endpoint {
+		t.Helper()
+		endpoint := &Endpoint{runtime: &runtimeEndpointState{physical: physical, options: options, operation: &runtimeEndpointOperation{done: prepared}}}
+		endpoint.runtime.binding = &runtimeEndpointBinding{logical: endpoint}
+		if err := physical.attach(endpoint.runtime.binding); err != nil {
+			t.Fatal(err)
+		}
+		return endpoint
+	}
+	assertPrefs := func(options option.TailscaleEndpointOptions) {
+		t.Helper()
+		prefs := backend.Prefs()
+		want := slices.Concat(options.AdvertiseRoutes, tsaddr.ExitRoutes())
+		if actual := prefs.AdvertiseRoutes().AsSlice(); prefs.RouteAll() != options.AcceptRoutes || !slices.Equal(actual, want) {
+			t.Fatalf("native route preferences = %v, %v; want %v, %v", prefs.RouteAll(), actual, options.AcceptRoutes, want)
+		}
+	}
+	base := option.TailscaleEndpointOptions{AdvertiseExitNode: true}
+	old := bind(base)
+	physical.active = old.runtime.binding
+	changed := base
+	changed.AcceptRoutes = true
+	changed.AdvertiseRoutes = []netip.Prefix{netip.MustParsePrefix("10.55.0.0/16"), netip.MustParsePrefix("fd00:55::/48")}
+	next := bind(changed)
+	publication, err := PrepareRuntimeEndpointPublication([]*Endpoint{next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPrefs(changed)
+	if err := publication.RestoreRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	assertPrefs(base)
+	if physical.active != old.runtime.binding {
+		t.Fatal("abort changed the active writer binding")
+	}
+	if err := physical.detach(next.runtime.binding); err != nil {
+		t.Fatal(err)
+	}
+	next = bind(changed)
+	publication, err = PrepareRuntimeEndpointPublication([]*Endpoint{next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication.Publish()
+	if err := physical.detach(old.runtime.binding); err != nil {
+		t.Fatal(err)
+	}
+	// Refreshing the shared child's bootstrap preferences uses its new values.
+	if err := child.editPrefs(false); err != nil {
+		t.Fatal(err)
+	}
+	assertPrefs(changed)
+}
+
+func TestRuntimeRejectsInvalidAdvertisedSubnets(t *testing.T) {
+	for _, route := range []netip.Prefix{{}, netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"), netip.MustParsePrefix("10.0.0.1/24")} {
+		ctx := adapter.ContextWithRuntimePreparation(t.Context())
+		ctx = adapter.ContextWithRuntimeResourceSource(ctx, &runtimeBindingTestSource{sequence: 1})
+		_, err := NewEndpoint(ctx, nil, nil, "test", option.TailscaleEndpointOptions{AdvertiseRoutes: []netip.Prefix{route}})
+		if err == nil || !strings.Contains(err.Error(), "advertise_routes") {
+			t.Errorf("invalid advertised route %v: %v", route, err)
+		}
 	}
 }
 

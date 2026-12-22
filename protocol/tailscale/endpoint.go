@@ -145,6 +145,14 @@ type scopedExitRoute struct {
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
+	for _, route := range options.AdvertiseRoutes {
+		if !route.IsValid() || route != route.Masked() {
+			return nil, E.New("invalid prefix in `advertise_routes`: ", route)
+		}
+		if route.Bits() == 0 {
+			return nil, E.New("`advertise_routes` cannot be default, use `advertise_exit_node` instead")
+		}
+	}
 	physical, _ := ctx.Value(runtimePhysicalEndpointKey{}).(*runtimeEndpointPhysical)
 	if adapter.IsRuntimePreparation(ctx) && physical == nil {
 		endpoint := &Endpoint{Adapter: endpoint.NewAdapter(C.TypeTailscale, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil), ctx: ctx, router: router, logger: logger, detour: options.Detour, onDemand: options.OnDemand, systemInterface: options.SystemInterface, systemInterfaceName: options.SystemInterfaceName, systemInterfaceMTU: options.SystemInterfaceMTU}
@@ -177,11 +185,6 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		err := adapter.CheckSecurityFeature(ctx, "Tailscale `ssh_server`")
 		if err != nil {
 			return nil, err
-		}
-	}
-	for _, advertiseRoute := range options.AdvertiseRoutes {
-		if advertiseRoute.Addr().IsUnspecified() && advertiseRoute.Bits() == 0 {
-			return nil, E.New("`advertise_routes` cannot be default, use `advertise_exit_node` instead.")
 		}
 	}
 	if options.AdvertiseExitNode && options.ExitNode != "" {
@@ -638,7 +641,7 @@ func (t *Endpoint) editPrefs(sshEnabled bool) error {
 	defer t.suspendAccess.Unlock()
 	perfs := &ipn.MaskedPrefs{
 		RouteAll:                      t.acceptRoutes,
-		AdvertiseRoutes:               t.advertiseRoutes,
+		AdvertiseRoutes:               t.routesToAdvertise(t.advertiseRoutes),
 		RunSSH:                        sshEnabled,
 		RouteAllSet:                   true,
 		ExitNodeIPSet:                 true,
@@ -646,9 +649,6 @@ func (t *Endpoint) editPrefs(sshEnabled bool) error {
 		RunSSHSet:                     true,
 		RelayServerPortSet:            true,
 		RelayServerStaticEndpointsSet: true,
-	}
-	if t.advertiseExitNode {
-		perfs.AdvertiseRoutes = append(perfs.AdvertiseRoutes, tsaddr.ExitRoutes()...)
 	}
 	if t.relayServerPort != nil {
 		perfs.RelayServerPort = t.relayServerPort
@@ -663,23 +663,45 @@ func (t *Endpoint) editPrefs(sshEnabled bool) error {
 	return nil
 }
 
-// Changing the accepted subnets must not reset the selected exit, SSH or
-// advertised routes. Keep the bootstrap value in sync for the next login.
-func (t *Endpoint) setAcceptRoutes(enabled bool) error {
+func (t *Endpoint) routesToAdvertise(subnets []netip.Prefix) []netip.Prefix {
+	if t.advertiseExitNode {
+		return slices.Concat(subnets, tsaddr.ExitRoutes())
+	}
+	return subnets
+}
+
+// Update only the changed route preferences. The bootstrap values are also used on login.
+func (t *Endpoint) setRoutePrefs(options option.TailscaleEndpointOptions, acceptChanged, advertiseChanged bool) error {
 	t.suspendAccess.Lock()
 	defer t.suspendAccess.Unlock()
 	backend := t.localBackend.Load()
 	if backend == nil {
 		return E.New("Tailscale is not ready yet")
 	}
-	prefs, err := backend.EditPrefs(&ipn.MaskedPrefs{RouteAll: enabled, RouteAllSet: true})
-	if err != nil {
-		return E.Cause(err, "update Tailscale subnet preference")
+	edit := &ipn.MaskedPrefs{
+		RouteAll:           options.AcceptRoutes,
+		RouteAllSet:        acceptChanged,
+		AdvertiseRoutesSet: advertiseChanged,
 	}
-	if prefs.RouteAll() != enabled {
-		return E.New("Tailscale subnet preference was not applied")
+	if advertiseChanged {
+		edit.AdvertiseRoutes = t.routesToAdvertise(options.AdvertiseRoutes)
 	}
-	t.acceptRoutes = enabled
+	if _, err := backend.EditPrefs(edit); err != nil {
+		return E.Cause(err, "update Tailscale route preferences")
+	}
+	prefs := backend.Prefs()
+	if acceptChanged && prefs.RouteAll() != options.AcceptRoutes {
+		return E.New("Tailscale accepted routes preference was not applied")
+	}
+	if advertiseChanged && !slices.Equal(prefs.AdvertiseRoutes().AsSlice(), edit.AdvertiseRoutes) {
+		return E.New("Tailscale advertised routes preference was not applied")
+	}
+	if acceptChanged {
+		t.acceptRoutes = options.AcceptRoutes
+	}
+	if advertiseChanged {
+		t.advertiseRoutes = options.AdvertiseRoutes
+	}
 	return nil
 }
 
