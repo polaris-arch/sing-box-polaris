@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/certificate"
@@ -56,6 +57,7 @@ type runtimeView struct {
 	sourceRefreshError atomic.Pointer[runtimeSourceRefreshFailure]
 	router             adapter.Router
 	dns                adapter.DNSRouter
+	dnsQueryTimeout    time.Duration
 	inbounds           adapter.InboundManager
 	outbounds          adapter.OutboundManager
 	endpoints          adapter.EndpointManager
@@ -71,6 +73,7 @@ type runtimeView struct {
 
 func (v *runtimeView) Identity() adapter.RuntimeRevision                { return v.identity }
 func (v *runtimeView) Router() adapter.Router                           { return v.router }
+func (v *runtimeView) RuntimeDNSQueryTimeout() time.Duration            { return v.dnsQueryTimeout }
 func (v *runtimeView) DNSRouter() adapter.DNSRouter                     { return v.dns }
 func (v *runtimeView) InboundManager() adapter.InboundManager           { return v.inbounds }
 func (v *runtimeView) OutboundManager() adapter.OutboundManager         { return v.outbounds }

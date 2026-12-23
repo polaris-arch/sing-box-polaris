@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/certificate"
@@ -870,6 +871,10 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		return prepared, err
 	}
 	view := &runtimeView{platform: prepared.platform, histories: make(map[string]*urltest.HistoryStorage), identity: identity.graphRevision(), router: leaf, dns: dnsLeaf, inbounds: inboundManager, outbounds: outboundManager, endpoints: endpointManager, transports: transportManager, httpClients: httpManager, dashboardHTTP: httpComponent.dashboardHTTP, network: network, ports: make(map[tun.Port]adapter.RuntimeResourceID), componentIDs: make(map[string]adapter.RuntimeResourceID)}
+	view.dnsQueryTimeout = time.Duration(dnsOptions.Timeout)
+	if view.dnsQueryTimeout == 0 {
+		view.dnsQueryTimeout = C.DNSTimeout
+	}
 	for _, source := range sources {
 		if view.sourceDigests == nil {
 			view.sourceDigests = make(map[string]string, len(sources))

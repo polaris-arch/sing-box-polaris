@@ -668,6 +668,8 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		dnsDeps = append(dnsDeps, "dns-transport:"+dnsOptions.Final)
 	}
 	// Compare the client's effective cache policy without rewriting saved options.
+	// The timeout belongs to the admitted query, not the lifetime of the resolver.
+	dnsOptions.Timeout = 0
 	dnsOptions.IndependentCache = false
 	dnsOptions.CacheCapacity = max(dnsOptions.CacheCapacity, dns.MinCacheCapacity)
 	dnsNode, err := makeNode("dns-router", dnsOptions, dnsDeps, false)

@@ -1457,7 +1457,7 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 
 func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, error) {
 	ctx = context.WithValue(ctx, fakeIPRouterAdmissionKey{}, true)
-	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx)
+	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
@@ -1502,7 +1502,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 
 func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions, callback func(response *mDNS.Msg, err error)) {
 	ctx = context.WithValue(ctx, fakeIPRouterAdmissionKey{}, true)
-	ctx, releaseCall, runtimeErr := r.acquireRuntimeOperation(ctx)
+	ctx, releaseCall, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		callback(nil, runtimeErr)
 		return
@@ -1561,7 +1561,7 @@ func (r *Router) finishExchangeAsync(ctx context.Context, message *mDNS.Msg, opt
 }
 
 func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
-	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx)
+	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
@@ -1781,7 +1781,8 @@ func (r *Router) ruleSetRouter(ctx context.Context) adapter.Router {
 
 // acquireRuntimeOperation first admits current for a caller without a graph,
 // so late-bound transports resolve in the generation this router serves.
-func (r *Router) acquireRuntimeOperation(ctx context.Context) (context.Context, func(), error) {
+func (r *Router) acquireRuntimeOperation(ctx context.Context, options *adapter.DNSQueryOptions) (context.Context, func(), error) {
+	var admitted adapter.RuntimeView
 	if previous, loaded := adapter.RuntimeLeaseFromContext(ctx); loaded {
 		if previous.View().DNSRouter() == adapter.DNSRouter(r) {
 			// Transport and rule-set selection can reach beyond this router's
@@ -1791,6 +1792,7 @@ func (r *Router) acquireRuntimeOperation(ctx context.Context) (context.Context, 
 				return nil, nil, err
 			}
 			defer full.Release()
+			admitted = full.View()
 			ctx = adapter.ContextWithRuntimeLease(ctx, full)
 		}
 	} else if r.admission != nil {
@@ -1798,8 +1800,15 @@ func (r *Router) acquireRuntimeOperation(ctx context.Context) (context.Context, 
 			// The operation forks its own continuation before this one is released.
 			defer current.Release()
 			if current.View().DNSRouter() == adapter.DNSRouter(r) {
+				admitted = current.View()
 				ctx = adapter.ContextWithRuntimeLease(ctx, current)
 			}
+		}
+	}
+	// The same resolver may serve an older lease and a new timeout concurrently.
+	if options.Timeout == 0 {
+		if view, ok := admitted.(interface{ RuntimeDNSQueryTimeout() time.Duration }); ok {
+			options.Timeout = view.RuntimeDNSQueryTimeout()
 		}
 	}
 	return adapter.AcquireRuntimeOperation(ctx, r.runtimeResource)

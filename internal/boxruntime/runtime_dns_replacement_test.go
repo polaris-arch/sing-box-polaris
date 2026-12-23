@@ -49,6 +49,56 @@ func TestRuntimeDNSOptionsReplaceActualTargetAndRetainOldLease(t *testing.T) {
 	}
 }
 
+type runtimeDNSDeadline struct {
+	adapter.DNSTransport
+	deadline time.Time
+}
+
+func (d *runtimeDNSDeadline) Exchange(ctx context.Context, query *mdns.Msg) (*mdns.Msg, error) {
+	d.deadline, _ = ctx.Deadline()
+	return dns.FixedResponse(query.Id, query.Question[0], []netip.Addr{netip.MustParseAddr("192.0.2.60")}, 60), nil
+}
+
+func TestRuntimeDNSTimeoutKeepsReverseMapping(t *testing.T) {
+	config := func(timeout string) []byte {
+		return []byte(strings.Replace(string(runtimeTestConfig(1080, "resolver.test")), `"dns":{`, `"dns":{"reverse_mapping":true,`+timeout, 1))
+	}
+	f, options := newRuntimeTestConstruction(t, config(`"timeout":"3s",`), nil)
+	runtimeResourceNew(t, f, options)
+	f.start(t)
+	before, old := f.acquire(t)
+	query := func(lease adapter.RuntimeLease, override, want time.Duration) {
+		t.Helper()
+		wire := &runtimeDNSDeadline{DNSTransport: lease.View().DNSTransportManager().Default()}
+		ctx := adapter.ContextWithRuntimeLease(t.Context(), lease)
+		start := time.Now()
+		_, err := lease.View().DNSRouter().Exchange(ctx, new(mdns.Msg).SetQuestion("before.test.", mdns.TypeA), adapter.DNSQueryOptions{
+			Transport: wire, Timeout: override, DisableCache: true,
+		})
+		require.NoError(t, err)
+		require.WithinRange(t, wire.deadline, start.Add(want), time.Now().Add(want))
+	}
+	check := func(view *runtimeView) {
+		t.Helper()
+		domain, ok := view.DNSRouter().LookupReverseMapping(netip.MustParseAddr("192.0.2.60"))
+		require.True(t, ok)
+		require.Equal(t, "before.test", domain)
+	}
+	query(before, 0, 3*time.Second)
+	check(old)
+	_, change := f.plan(t, config(`"timeout":"4s",`))
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), change))
+	after, current := f.acquire(t)
+	check(current) // No fresh answer yet.
+	query(after, 0, 4*time.Second)
+	query(before, 0, 3*time.Second)
+	query(after, 2*time.Second, 2*time.Second)
+	_, reset := f.plan(t, config(""))
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), reset))
+	restored, _ := f.acquire(t)
+	query(restored, 0, C.DNSTimeout)
+}
+
 // Keep the cache file and DNS transport identical across isolated instances.
 // The selected proxy is a transitive dependency of the DNS client.
 func TestRuntimeDNSCacheBindsCapturedDetourAcrossInstances(t *testing.T) {
