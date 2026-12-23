@@ -153,12 +153,12 @@ func (s *URLTest) AttachConnection(closer io.Closer) func() {
 
 func (s *URLTest) AttachNetworkConnection(network string, closer io.Closer) func() {
 	s.group.Touch()
-	return s.group.interrupts.forNetwork(N.NetworkName(network)).Add(closer, true)
+	return s.group.interrupts.AddNetwork(interrupt.ForNetwork(N.NetworkName(network)), closer, true)
 }
 
 func (s *URLTest) AttachNetworkConnectionForSelection(network string, closer io.Closer, member, leaf adapter.Outbound) (func(), bool) {
 	detach := s.AttachNetworkConnection(network, closer)
-	if s.group.interrupts.forNetwork(network).rejects(true) || s.interruptExternalConnections && changedSelection(s.Selected(network), member, leaf.Tag(), network) {
+	if s.group.interrupts.rejects(interrupt.ForNetwork(network), true) || s.interruptExternalConnections && changedSelection(s.Selected(network), member, leaf.Tag(), network) {
 		detach()
 		return nil, false
 	}
@@ -244,9 +244,9 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	conn, err := selected.DialContext(ctx, network, destination)
 	if err == nil {
 		external := interrupt.IsExternalConnectionFromContext(ctx)
-		connections := s.group.interrupts.forNetwork(networkName)
-		registered := outbound.NewRuntimeInterruptConn(&connections.Group, conn, external)
-		if connections.rejects(external) || (!external || s.interruptExternalConnections) && s.selectionChanged(networkName, selected, selectedTag, version) {
+		networks := interrupt.ForNetwork(networkName)
+		registered := outbound.NewRuntimeInterruptConn(&s.group.interrupts.Group, networks, conn, external)
+		if s.group.interrupts.rejects(networks, external) || (!external || s.interruptExternalConnections) && s.selectionChanged(networkName, selected, selectedTag, version) {
 			return nil, closeRejectedGroupConnection(net.ErrClosed, registered, conn)
 		}
 		return registered, nil
@@ -269,9 +269,8 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	conn, err := selected.ListenPacket(ctx, destination)
 	if err == nil {
 		external := interrupt.IsExternalConnectionFromContext(ctx)
-		connections := &s.group.interrupts.udp
-		registered := outbound.NewRuntimeInterruptPacketConn(&connections.Group, conn, external)
-		if connections.rejects(external) || (!external || s.interruptExternalConnections) && s.selectionChanged(N.NetworkUDP, selected, selectedTag, version) {
+		registered := outbound.NewRuntimeInterruptPacketConn(&s.group.interrupts.Group, conn, external)
+		if s.group.interrupts.rejects(interrupt.UDP, external) || (!external || s.interruptExternalConnections) && s.selectionChanged(N.NetworkUDP, selected, selectedTag, version) {
 			return nil, closeRejectedGroupConnection(net.ErrClosed, registered, conn)
 		}
 		return registered, nil
@@ -643,11 +642,8 @@ func (g *URLTestGroup) performUpdateCheckEpochContext(ctx context.Context, epoch
 		return !g.pause.IsDevicePaused() && !g.pause.IsNetworkPaused() && urlTestCanPublish(ctx) &&
 			g.history.PublishIfCurrent(epoch, func() { g.selection.Store(&next) })
 	}
-	// Lock registration only for the changed networks before publishing both
-	// selections together. The history callback never acquires those locks.
-	var interruptPrevious []func()
+	var interruptPrevious func()
 	var interruptRetired []func()
-	var published bool
 	if next != *previous && !g.closed {
 		if g.publishSelection != nil {
 			publishLocal := publish
@@ -657,17 +653,15 @@ func (g *URLTestGroup) performUpdateCheckEpochContext(ctx context.Context, epoch
 				return accepted
 			}
 		}
-		interruptPrevious, published = g.interrupts.transition(publish, g.interruptExternalConnections,
-			next.tcpVersion != previous.tcpVersion, next.udpVersion != previous.udpVersion)
+		interruptPrevious = g.interrupts.Transition(publish, g.interruptExternalConnections,
+			changedNetworks(next.tcpVersion != previous.tcpVersion, next.udpVersion != previous.udpVersion))
 	}
 	g.access.Unlock()
 	g.updateAccess.Unlock()
-	if !published {
+	if interruptPrevious == nil {
 		return
 	}
-	for _, effect := range interruptPrevious {
-		effect()
-	}
+	interruptPrevious()
 	for _, effect := range interruptRetired {
 		effect()
 	}

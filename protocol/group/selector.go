@@ -189,14 +189,14 @@ func (s *Selector) ScopePoolProbeSelection(ctx context.Context, revision uint64)
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
-	return s.interrupts.unclassified.Add(closer, true)
+	return s.interrupts.Add(closer, true)
 }
 
 func (s *Selector) AttachNetworkConnectionForSelection(network string, closer io.Closer, member, leaf adapter.Outbound) (func(), bool) {
-	connections := s.interrupts.forNetwork(network)
-	detach := connections.Add(closer, true)
+	networks := interrupt.ForNetwork(network)
+	detach := s.interrupts.AddNetwork(networks, closer, true)
 	// A switch before registration may already have interrupted the old selection.
-	if connections.rejects(true) || s.interruptExternalConnections && changedSelection(s.selectedOutbound(), member, leaf.Tag(), network) {
+	if s.interrupts.rejects(networks, true) || s.interruptExternalConnections && changedSelection(s.selectedOutbound(), member, leaf.Tag(), network) {
 		detach()
 		return nil, false
 	}
@@ -240,7 +240,7 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 	previous := s.selectedOutbound()
 	tcpChanged := RealTag(previous, N.NetworkTCP) != RealTag(detour, N.NetworkTCP)
 	udpChanged := RealTag(previous, N.NetworkUDP) != RealTag(detour, N.NetworkUDP)
-	interruptPrevious, changed := s.interrupts.transition(func() bool {
+	interruptPrevious := s.interrupts.Transition(func() bool {
 		for {
 			current := s.selected.Load()
 			if current != nil {
@@ -253,8 +253,8 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 				return true
 			}
 		}
-	}, s.interruptExternalConnections, tcpChanged, udpChanged)
-	if !changed {
+	}, s.interruptExternalConnections, changedNetworks(tcpChanged, udpChanged))
+	if interruptPrevious == nil {
 		return false, true, nil
 	}
 	return true, true, func() {
@@ -266,9 +266,7 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 				}
 			}
 		}
-		for _, closePrevious := range interruptPrevious {
-			closePrevious()
-		}
+		interruptPrevious()
 		if s.history != nil {
 			s.history.NotifyUpdated()
 		}
@@ -316,13 +314,13 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 		return nil, err
 	}
 	isExternal := interrupt.IsExternalConnectionFromContext(ctx)
-	connections := s.interrupts.forNetwork(networkName)
-	registered := outbound.NewRuntimeInterruptConn(&connections.Group, conn, isExternal)
+	networks := interrupt.ForNetwork(networkName)
+	registered := outbound.NewRuntimeInterruptConn(&s.interrupts.Group, networks, conn, isExternal)
 	// Register before checking so a concurrent switch cannot miss this dial.
 	if scoped && s.selected.Load() != selection {
 		return nil, closeRejectedGroupConnection(urltest.ErrProbeNotRun, registered, conn)
 	}
-	if connections.rejects(isExternal) || (!isExternal || s.interruptExternalConnections) && changedSelection(s.selectedOutbound(), selected, selectedTag, networkName) {
+	if s.interrupts.rejects(networks, isExternal) || (!isExternal || s.interruptExternalConnections) && changedSelection(s.selectedOutbound(), selected, selectedTag, networkName) {
 		return nil, closeRejectedGroupConnection(net.ErrClosed, registered, conn)
 	}
 	return registered, nil
@@ -346,9 +344,8 @@ func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return nil, err
 	}
 	isExternal := interrupt.IsExternalConnectionFromContext(ctx)
-	connections := &s.interrupts.udp
-	registered := outbound.NewRuntimeInterruptPacketConn(&connections.Group, conn, isExternal)
-	if connections.rejects(isExternal) || (!isExternal || s.interruptExternalConnections) && changedSelection(s.selectedOutbound(), selected, selectedTag, N.NetworkUDP) {
+	registered := outbound.NewRuntimeInterruptPacketConn(&s.interrupts.Group, conn, isExternal)
+	if s.interrupts.rejects(interrupt.UDP, isExternal) || (!isExternal || s.interruptExternalConnections) && changedSelection(s.selectedOutbound(), selected, selectedTag, N.NetworkUDP) {
 		return nil, closeRejectedGroupConnection(net.ErrClosed, registered, conn)
 	}
 	return registered, nil
@@ -376,62 +373,27 @@ func (s *Selector) RuntimeActivate() {
 	s.runtimeAccess.Unlock()
 }
 
-type selectionInterrupt struct {
-	interrupt.Group
-	rejected atomic.Uint32
-}
-
-const (
-	rejectInternal = 1 << iota
-	rejectExternal
-)
-
-func (s *selectionInterrupt) rejects(external bool) bool {
-	if external {
-		return s.rejected.Load()&rejectExternal != 0
-	}
-	return s.rejected.Load()&rejectInternal != 0
-}
-
 type selectionInterrupts struct {
-	tcp, udp, unclassified selectionInterrupt
+	interrupt.Group
+	rejectedInternal atomic.Uint32
+	rejectedExternal atomic.Uint32
 }
 
-func (s *selectionInterrupts) forNetwork(network string) *selectionInterrupt {
-	switch network {
-	case N.NetworkTCP:
-		return &s.tcp
-	case N.NetworkUDP:
-		return &s.udp
-	default:
-		return &s.unclassified
+func (s *selectionInterrupts) rejects(networks interrupt.Networks, external bool) bool {
+	if external {
+		return s.rejectedExternal.Load()&uint32(networks) != 0
 	}
+	return s.rejectedInternal.Load()&uint32(networks) != 0
 }
 
-func (s *selectionInterrupts) transition(publish func() bool, external, tcp, udp bool) ([]func(), bool) {
-	var effects []func()
-	wrap := func(connections *selectionInterrupt) {
-		commit := publish
-		publish = func() bool {
-			effect := connections.Transition(commit, external)
-			if effect == nil {
-				return false
-			}
-			effects = append(effects, effect)
-			return true
-		}
-	}
+func changedNetworks(tcp, udp bool) (changed interrupt.Networks) {
 	if tcp {
-		wrap(&s.tcp)
+		changed |= interrupt.TCP
 	}
 	if udp {
-		wrap(&s.udp)
+		changed |= interrupt.UDP
 	}
-	if tcp || udp {
-		wrap(&s.unclassified)
-	}
-	changed := publish()
-	return effects, changed
+	return
 }
 
 // RetiredConnections retains no outbound or graph. Registered flows and calls
@@ -477,31 +439,18 @@ func (s *RetiredConnections) PrepareSelection(targets SelectionTargets) (activat
 	if connections == nil {
 		return nil, nil, false
 	}
-	tcpChanged, udpChanged := targets.TCP != s.tcpTag, targets.UDP != s.udpTag
-	if !tcpChanged && !udpChanged {
+	changed := changedNetworks(targets.TCP != s.tcpTag, targets.UDP != s.udpTag)
+	if changed == 0 {
 		return nil, nil, true
-	}
-	reject := uint32(rejectInternal)
-	if targets.InterruptExternal {
-		reject |= rejectExternal
 	}
 	activate = func() {
 		s.tcpTag, s.udpTag = targets.TCP, targets.UDP
-		if tcpChanged {
-			connections.tcp.rejected.Or(reject)
+		connections.rejectedInternal.Or(uint32(changed))
+		if targets.InterruptExternal {
+			connections.rejectedExternal.Or(uint32(changed))
 		}
-		if udpChanged {
-			connections.udp.rejected.Or(reject)
-		}
-		connections.unclassified.rejected.Or(reject)
 	}
 	return activate, func() {
-		if tcpChanged {
-			connections.tcp.Interrupt(targets.InterruptExternal)
-		}
-		if udpChanged {
-			connections.udp.Interrupt(targets.InterruptExternal)
-		}
-		connections.unclassified.Interrupt(targets.InterruptExternal)
+		connections.InterruptNetworks(changed, targets.InterruptExternal)
 	}, true
 }

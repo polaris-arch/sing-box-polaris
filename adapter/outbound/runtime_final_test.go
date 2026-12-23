@@ -99,7 +99,7 @@ func TestRuntimeFinalLegacyInterruptCloseRemainsSynchronous(t *testing.T) {
 			leaf = PreserveRuntimeTLSState(leaf, tls.ConnectionState{})
 		}
 		group := interrupt.NewGroup()
-		registered := NewRuntimeInterruptConn(group, runtimeLegacyConn(leaf), false)
+		registered := NewRuntimeInterruptConn(group, interrupt.TCP, runtimeLegacyConn(leaf), false)
 		if _, known := RuntimeConnectionCloseWaiter(registered); known {
 			t.Fatalf("legacy wrapper with TLS state %v changed its synchronous Close contract", withTLSState)
 		}

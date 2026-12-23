@@ -643,11 +643,8 @@ func runtimeCarrierState(conn io.Closer) *runtimeCarrier {
 
 // NewRuntimeInterruptConn carries the exact private completion through group
 // registration when the supplied connection has a deferred Close contract.
-func NewRuntimeInterruptConn(group *interrupt.Group, conn net.Conn, isExternal bool) net.Conn {
-	if runtimeConnCloseIsDeferred(conn) {
-		return group.NewConnWithCloseRequest(conn, isExternal)
-	}
-	return group.NewConn(conn, isExternal)
+func NewRuntimeInterruptConn(group *interrupt.Group, networks interrupt.Networks, conn net.Conn, isExternal bool) net.Conn {
+	return group.NewNetworkConn(networks, conn, isExternal, runtimeConnCloseIsDeferred(conn))
 }
 
 // NewRuntimeInterruptPacketConn carries the exact private completion through
