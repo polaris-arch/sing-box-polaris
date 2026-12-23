@@ -790,6 +790,121 @@ func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
 	}
 }
 
+func TestRuntimeSelectorRetirementImpactsFollowChangedOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name, beforeType, afterType string
+		rebuildURLTest              bool
+		wantLeaf                    string
+	}{
+		{"reused URLTest", C.TypeURLTest, C.TypeURLTest, false, "b"},
+		{"replaced URLTest", C.TypeURLTest, C.TypeURLTest, true, "a"},
+		{"leaf becomes selector", C.TypeSOCKS, C.TypeSelector, false, "b"},
+		{"selector becomes leaf", C.TypeSelector, C.TypeSOCKS, false, "member"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.com"), func(o *runtimeTestSocks) error {
+				o.dialHook = func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return nil
+			})
+			group.RegisterURLTest(service.FromContext[adapter.OutboundRegistry](f.ctx).(*outbound.Registry))
+			memberOptions := func(outboundType string, tolerance uint16) option.Outbound {
+				member := option.Outbound{Tag: "member", Type: outboundType}
+				switch outboundType {
+				case C.TypeURLTest:
+					member.Options = &option.URLTestOutboundOptions{
+						Outbounds: []string{"a", "b"}, URL: "http://127.0.0.1:1",
+						Tolerance: tolerance, InterruptExistConnections: true,
+					}
+				case C.TypeSelector:
+					member.Options = &option.SelectorOutboundOptions{Outbounds: []string{"b"}}
+				default:
+					member.Options = options.Outbounds[0].Options
+				}
+				return member
+			}
+			options.Outbounds[2].Options = &option.SelectorOutboundOptions{Outbounds: []string{"member"}, InterruptExistConnections: true}
+			options.Outbounds = append(options.Outbounds, memberOptions(tc.beforeType, 0))
+			runtimeResourceNew(t, f, options)
+			f.start(t)
+			runtimeTestPublishBootstrapPlatformClosure(t, f)
+			lease, view := f.acquire(t)
+			previous, _ := view.outbounds.Outbound("select")
+			member, _ := view.outbounds.Outbound("member")
+			if auto, ok := member.(*group.URLTest); ok {
+				history, _, _ := view.RuntimeURLTestHistory("member")
+				history.StoreURLTestHistory("b", &adapter.URLTestHistory{Delay: 10})
+				auto.PerformUpdateCheck()
+			}
+			networks := []string{N.NetworkTCP, N.NetworkUDP}
+			registered := make(map[string]net.Conn)
+			for _, network := range networks {
+				leaf, _ := view.outbounds.Outbound(group.RealTag(previous, network))
+				conn, peer := net.Pipe()
+				defer conn.Close()
+				defer peer.Close()
+				detach, attached := previous.(*group.Selector).AttachNetworkConnectionForSelection(network, conn, member, leaf)
+				if !attached {
+					t.Fatalf("failed to attach old %s connection", network)
+				}
+				defer detach()
+				registered[network] = conn
+			}
+			willSwitch := group.RealTag(previous, N.NetworkTCP) != tc.wantLeaf
+			lease.Release()
+
+			candidate := options.Options
+			candidate.Outbounds = slices.Clone(candidate.Outbounds)
+			candidate.Outbounds[2].Options = &option.SelectorOutboundOptions{Outbounds: []string{"member", "a"}, InterruptExistConnections: true}
+			if tc.rebuildURLTest {
+				candidate.Outbounds[3] = memberOptions(tc.afterType, 65)
+			} else if tc.afterType != tc.beforeType {
+				candidate.Outbounds[3] = memberOptions(tc.afterType, 0)
+			}
+			content := runtimeResourceEncode(t, f, candidate)
+			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
+			if err != nil || !plan.Applicable {
+				t.Fatalf("plan rejected: %+v, %v", plan, err)
+			}
+			warnings := make(map[string][]string)
+			for _, impact := range plan.Impacts {
+				warnings[impact.Path] = impact.AffectedSessionClasses
+			}
+			var wantClasses []string
+			if willSwitch {
+				wantClasses = []string{"internal TCP connections on a changed leaf", "internal UDP associations on a changed leaf", "inbound TCP connections on a changed leaf", "inbound UDP associations on a changed leaf"}
+			}
+			if classes := warnings["outbounds.select"]; !slices.Equal(classes, wantClasses) {
+				t.Errorf("parent impact = %v; want %v", classes, wantClasses)
+			}
+			if classes := warnings["outbounds.member"]; (len(classes) != 0) != tc.rebuildURLTest {
+				t.Errorf("member impact = %v; want impact %t", classes, tc.rebuildURLTest)
+			}
+			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+				t.Fatalf("candidate not published: %+v, %v", operation, err)
+			}
+			active, activeView := f.acquire(t)
+			defer active.Release()
+			activeParent, _ := activeView.outbounds.Outbound("select")
+			activeMember, _ := activeView.outbounds.Outbound("member")
+			if activeParent == previous || (activeMember == member) != (tc.beforeType == tc.afterType && !tc.rebuildURLTest) {
+				t.Fatal("unexpected owner reuse")
+			}
+			for _, network := range networks {
+				if leaf := group.RealTag(activeParent, network); leaf != tc.wantLeaf {
+					t.Errorf("active %s leaf = %s; want %s", network, leaf, tc.wantLeaf)
+				}
+				if closed := errors.Is(registered[network].SetDeadline(time.Time{}), io.ErrClosedPipe); closed != willSwitch {
+					t.Errorf("old %s connection closed = %t; want %t", network, closed, willSwitch)
+				}
+			}
+		})
+	}
+}
+
 func TestRuntimeURLTestWinnerInterruptsRetiredFlows(t *testing.T) {
 	for _, interruptExternal := range []bool{true, false} {
 		t.Run(fmt.Sprintf("interrupt_exist_connections=%t", interruptExternal), func(t *testing.T) {

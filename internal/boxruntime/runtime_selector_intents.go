@@ -168,7 +168,7 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 			continue
 		}
 		interrupt, switched := selectionInterrupts[tag]
-		if !switched && (len(intents) == 0 || !runtimeSelectorPathUsesURLTest(previous)) {
+		if !switched && !runtimeSelectorPathMayChange(previous, configs, replaced) {
 			continue
 		}
 		var external bool
@@ -225,16 +225,29 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 	return impacts
 }
 
-// An automatic group can select a different fallback when its owner changes.
-func runtimeSelectorPathUsesURLTest(outbound adapter.Outbound) bool {
+// Retaining member tags can change the leaf if a member's role changes or
+// a replacement automatic group falls back before it has measurements.
+func runtimeSelectorPathMayChange(outbound adapter.Outbound, configs map[string]runtimeNodeOptions, replaced map[string]bool) bool {
 	for outbound != nil {
-		switch group := outbound.(type) {
+		name := "outbound:" + outbound.Tag()
+		configured := configs[name].outbound
+		switch previous := outbound.(type) {
 		case *group.URLTest:
-			return true
+			return configured == nil || replaced[name]
 		case *group.Selector:
-			outbound = group.Selected(N.NetworkTCP)
+			if configured == nil {
+				return true
+			}
+			options, selector := configured.Options.(*option.SelectorOutboundOptions)
+			if !selector || previous.EphemeralPoolProbe() != options.EphemeralPoolProbe {
+				return true
+			}
+			if !replaced[name] {
+				return false
+			}
+			outbound = previous.Selected(N.NetworkTCP)
 		default:
-			return false
+			return configured != nil && (configured.Type == C.TypeSelector || configured.Type == C.TypeURLTest)
 		}
 	}
 	return false
