@@ -43,7 +43,6 @@ type runtimePlanRecord struct {
 	rootDigest                   [32]byte
 	consumed                     bool
 	operation                    *RuntimeConfigOperation
-	fingerprint                  string
 	inFlight                     bool
 	storageCharge                int
 	receiptExpires               int64

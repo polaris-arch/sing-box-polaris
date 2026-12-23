@@ -54,17 +54,3 @@ func (c *runtimeCoordinator) runtimeNoOpDependenciesCurrent(ctx context.Context,
 	defer c.access.Unlock()
 	return !c.stopped && c.active == expected && digest == c.rootDigest
 }
-
-// File and root snapshots can block. Read them outside the commit lock, then
-// let Apply bind a rejection to the same authenticated ticket as any conflict.
-func (c *runtimeCoordinator) runtimeNoOpInputsChanged(ctx context.Context, actor string, request RuntimeConfigApply) bool {
-	c.access.Lock()
-	record := c.plans[request.TransactionID]
-	if record == nil || record.actor != actor || record.plan.PlanID != request.PlanID || !record.plan.NoOp || record.consumed {
-		c.access.Unlock()
-		return false
-	}
-	sources := record.sources
-	c.access.Unlock()
-	return !c.runtimeNoOpDependenciesCurrent(ctx, request.Expected, sources)
-}

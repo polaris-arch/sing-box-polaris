@@ -304,11 +304,7 @@ func (p *runtimeSourceProducer) refreshSources(expected RuntimeIdentity, content
 		p.box.cacheRuntimeSources(previous, record.sources)
 		return false
 	}
-	operation, err := p.box.applyRuntimeConfig(p.ctx, runtimeSourceProducerActor, RuntimeConfigApply{
-		ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID,
-		TransactionID: plan.TransactionID, Expected: expected,
-		CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
-	})
+	operation, err := p.box.applyRuntimeConfig(p.ctx, runtimeSourceProducerActor, plan.applyRequest())
 	if err != nil {
 		return p.refreshBlocked(expected)
 	}

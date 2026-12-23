@@ -15,7 +15,6 @@ import (
 	"github.com/sagernet/sing-box/log"
 	protocolGroup "github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-openconnect"
-	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
 
@@ -38,6 +37,37 @@ func (s *Box) ApplyRuntimeConfig(ctx context.Context, actor string, request Runt
 	return s.applyRuntimeConfig(ctx, actor, request)
 }
 
+func (p *RuntimeConfigPlan) applyRequest() RuntimeConfigApply {
+	return RuntimeConfigApply{
+		ContractVersion: RuntimeConfigContractVersion,
+		PlanID:          p.PlanID, TransactionID: p.TransactionID, Expected: p.Expected,
+		CandidateDigest: p.CandidateDigest, AcceptedImpactDigest: p.ImpactDigest,
+	}
+}
+
+// The accepted fields are already stored on the immutable plan. Replay uses
+// the same comparison, even after the live revision or the plan TTL changes.
+func (c *runtimeCoordinator) applyRecordLocked(ctx context.Context, actor string, request RuntimeConfigApply) (*runtimePlanRecord, error) {
+	record := c.plans[request.TransactionID]
+	if record == nil || record.actor != actor || record.plan.PlanID != request.PlanID {
+		return nil, errors.New("unknown or expired runtime plan")
+	}
+	matches := record.plan.applyRequest() == request
+	if record.consumed {
+		if !matches {
+			return nil, errors.New("runtime transaction fingerprint conflict")
+		}
+		if record.operation == nil {
+			return nil, errors.New("runtime outcome unavailable; reconcile active revision")
+		}
+		return record, nil
+	}
+	if !matches || c.stopped || c.initialPhase != 2 && c.startupOptions == nil || c.now().UnixMilli() >= record.plan.ExpiresAtUnixMilli {
+		return nil, errors.New("runtime plan precondition changed")
+	}
+	return record, ctx.Err()
+}
+
 func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request RuntimeConfigApply) (result RuntimeConfigOperation, resultErr error) {
 	if request.ContractVersion != RuntimeConfigContractVersion {
 		return RuntimeConfigOperation{}, errors.New("unsupported runtime contract version")
@@ -46,40 +76,28 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	if coordinator == nil {
 		return RuntimeConfigOperation{}, errors.New("runtime configuration adapter unavailable")
 	}
-	encoded, err := json.Marshal(request)
+	coordinator.access.Lock()
+	record, err := coordinator.applyRecordLocked(ctx, actor, request)
+	var inputsChanged bool
+	if err == nil && record.plan.NoOp && !record.consumed && !coordinator.preparing && coordinator.active == request.Expected {
+		// File and root reads can block. Check the ticket before doing I/O and
+		// again on return in case another caller completed the same transaction.
+		sources := record.sources
+		coordinator.access.Unlock()
+		inputsChanged = !coordinator.runtimeNoOpDependenciesCurrent(ctx, request.Expected, sources)
+		coordinator.access.Lock()
+		record, err = coordinator.applyRecordLocked(ctx, actor, request)
+	}
 	if err != nil {
+		coordinator.access.Unlock()
 		return RuntimeConfigOperation{}, err
 	}
-	fingerprint := runtimeDigest(encoded)
-	inputsChanged := coordinator.runtimeNoOpInputsChanged(ctx, actor, request)
-	coordinator.access.Lock()
-	record := coordinator.plans[request.TransactionID]
-	if record == nil || record.actor != actor || record.plan.PlanID != request.PlanID {
-		coordinator.access.Unlock()
-		return RuntimeConfigOperation{}, errors.New("unknown or expired runtime plan")
-	}
 	if record.consumed {
-		if record.fingerprint != fingerprint {
-			coordinator.access.Unlock()
-			return RuntimeConfigOperation{}, errors.New("runtime transaction fingerprint conflict")
-		}
-		if record.operation == nil {
-			coordinator.access.Unlock()
-			return RuntimeConfigOperation{}, errors.New("runtime outcome unavailable; reconcile active revision")
-		}
 		operation := cloneRuntimeOperation(*record.operation)
 		coordinator.access.Unlock()
 		return operation, nil
 	}
 	startup := coordinator.startupOptions != nil
-	if coordinator.initialPhase != 2 && !startup || coordinator.stopped || record.plan.Expected != request.Expected || coordinator.now().UnixMilli() >= record.plan.ExpiresAtUnixMilli || request.CandidateDigest != record.plan.CandidateDigest || request.AcceptedImpactDigest != record.plan.ImpactDigest {
-		coordinator.access.Unlock()
-		return RuntimeConfigOperation{}, errors.New("runtime plan precondition changed")
-	}
-	if err := ctx.Err(); err != nil {
-		coordinator.access.Unlock()
-		return RuntimeConfigOperation{}, err
-	}
 	if coordinator.preparing || coordinator.active != request.Expected || inputsChanged {
 		if record.sourceProof != nil {
 			coordinator.access.Unlock()
@@ -89,7 +107,6 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		// cannot apply it after a competing operation finishes preparing.
 		// Status reports the live identity separately from these receipt identities.
 		record.consumed = true
-		record.fingerprint = fingerprint
 		record.operation = &RuntimeConfigOperation{
 			ContractVersion: RuntimeConfigContractVersion,
 			TransactionID:   request.TransactionID,
@@ -135,7 +152,6 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	}
 	if record.plan.NoOp {
 		record.consumed = true
-		record.fingerprint = fingerprint
 		state := "COMMITTED_DURABILITY_PENDING"
 		durable := coordinator.durableIdentity == coordinator.active
 		desiredDigest, desiredRevision := "", ""
@@ -160,7 +176,6 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	}
 	record.consumed = true
 	record.inFlight = true
-	record.fingerprint = fingerprint
 	record.operation = &RuntimeConfigOperation{ContractVersion: RuntimeConfigContractVersion, TransactionID: request.TransactionID, State: "PREPARING", PersistenceMode: coordinator.persistenceMode, Before: coordinator.active, Active: coordinator.active, CandidateDigest: record.plan.CandidateDigest, ImpactDigest: record.plan.ImpactDigest, Impacts: cloneRuntimeImpacts(record.plan.Impacts)}
 	coordinator.pendingPrepared = nil
 	coordinator.preparing = true
@@ -183,11 +198,12 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	}()
 	published := false
 	var replacedSources []runtimeSourceSnapshot
-	sources := slices.Clone(record.sources)
+	sources := record.sources
 	if !startup && record.sourceProof == nil {
 		// Between Plan and Apply a scheduled refresh can accept identical
 		// bytes without advancing the revision. Keep its download metadata
 		// for the next deadline and cache write, leaving the ticket intact.
+		sources = slices.Clone(sources)
 		for i := range sources {
 			src := &sources[i]
 			if src.remoteURL == "" {
