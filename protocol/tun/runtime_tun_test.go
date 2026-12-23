@@ -1322,8 +1322,8 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 				}
 				replacer.activeFlow = true
 				replacer.cleanupErr = errors.New("conntrack deletion denied during rollback")
-				if err := transaction.Compensate(context.Background()); !errors.Is(err, replacer.cleanupErr) {
-					t.Fatal("rollback lost flow cleanup error", err)
+				if err := transaction.Compensate(context.Background()); err != nil || !errors.Is(transaction.ReclassificationError(), replacer.cleanupErr) {
+					t.Fatal("rollback lost flow cleanup error", err, transaction.ReclassificationError())
 				}
 				if full.activeRuntimePhysical() != physical || physical.queueReady.Load() != nil || len(device.applied[len(device.applied)-1].ExcludeMACAddress) != 0 {
 					t.Fatal("rollback did not restore the old routes and resume admission")
@@ -1331,7 +1331,7 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 				if !transaction.AffectedSessionsReset() {
 					t.Fatal("rollback lost the targeted flow reset")
 				}
-				if err := transaction.Compensate(context.Background()); !errors.Is(err, replacer.cleanupErr) || replacer.replaced != 2 {
+				if err := transaction.Compensate(context.Background()); err != nil || !errors.Is(transaction.ReclassificationError(), replacer.cleanupErr) || replacer.replaced != 2 {
 					t.Fatal("repeated compensation did not preserve the original result", err)
 				}
 				return

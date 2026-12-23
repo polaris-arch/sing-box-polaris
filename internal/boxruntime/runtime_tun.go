@@ -114,6 +114,8 @@ func (s *Box) recordRuntimeTunRestoration(record *runtimePlanRecord, g *prepared
 	defer s.runtime.access.Unlock()
 	if g.tunRestorationError != nil {
 		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "TUN_RESTORATION_INCOMPLETE", Path: "inbounds", Message: "candidate unpublished; previous TUN physical state could not be confirmed restored"})
+	} else if g.tunTransaction.ReclassificationError() != nil {
+		record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "TUN_FLOW_CLEANUP_INCOMPLETE", Path: "inbounds", Message: "previous TUN policy restored; cleanup of reclassified flows remains unconfirmed"})
 	}
 	record.operation.tunSessionReset = g.tunTransaction.SessionResetStatus()
 }

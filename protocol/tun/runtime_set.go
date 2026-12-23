@@ -159,10 +159,7 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 			return err
 		}
 		publication.Publish()
-		// The old routing policy can admit traffic even if retiring flows
-		// reclassified by the rollback remains unconfirmed.
-		t.compensationError = t.reclassifyErr
-		return t.compensationError
+		return nil
 	}
 	// Do not reopen old devices while a new/uncertain owner may still own the
 	// interface, routes or platform VPN handle.
@@ -204,7 +201,7 @@ func (t *RuntimeSetTransaction) AffectedSessionsReset() bool {
 }
 
 // ReclassificationError reports flow-cleanup uncertainty after a successful
-// Stage. The installed policy and the result of staging are independent.
+// Stage or Compensate. Failed flow cleanup does not undo the policy switch.
 func (t *RuntimeSetTransaction) ReclassificationError() error {
 	return t.reclassifyErr
 }
