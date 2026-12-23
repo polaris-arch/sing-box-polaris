@@ -81,12 +81,8 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 		if next, ok := value.(*protocolOC.Endpoint); ok {
 			handoff := t.handoffs[next.Tag()]
 			if previous := handoff.previous; previous != nil && handoff.serial {
-				// A system device handoff has already stopped this client.
-				if !slices.Contains(t.system.previous, runtimeSystemHandoffEndpoint(previous)) {
-					t.stopped = append(t.stopped, previous)
-					if err := previous.RuntimeSuspendPhysical(ctx); err != nil {
-						return err
-					}
+				if err := t.suspendSystem(ctx, []runtimeSystemHandoffEndpoint{previous}); err != nil {
+					return err
 				}
 				wait = next.RuntimeWaitHandoff
 			} else if previous != nil {
