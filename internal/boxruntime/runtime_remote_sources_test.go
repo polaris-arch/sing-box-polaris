@@ -192,6 +192,18 @@ func TestRuntimeRemoteSourceScheduledReuseDoesNotRedownloadNonDueSource(t *testi
 	if requests.Load() != 1 || len(reused) != 1 {
 		t.Fatal("non-due source redownloaded")
 	}
+	src := &options.Route.RuleSet[0]
+	src.RemoteOptions.InitialPath = filepath.Join(t.TempDir(), "seed.json")
+	r3SourceWrite(t, src.RemoteOptions.InitialPath, runtimeTestSourceBytes("seed.example"))
+	digest = runtimeRemoteTestDigest(t, options)
+	session = runtimeRemoteTestSession(digest, transport, func() error { return nil })
+	session.previous, err = runtimeInitialRemoteSources(t.Context(), options, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtimePrepareRemoteSources(ctx, options, digest, session); err != nil || requests.Load() != 1 {
+		t.Fatal("an unrelated refresh tried to download a non-due seeded source", requests.Load(), err)
+	}
 }
 
 func TestRuntimeRemoteSourceLimitClosesOriginalBody(t *testing.T) {
@@ -336,6 +348,12 @@ func TestRuntimeRemoteSourceUsesEachSelectedTransport(t *testing.T) {
 	if selected["a"].Load() != 1 || selected["b"].Load() != 1 || len(batch) != 2 {
 		t.Fatal("per-rule selected egress was conflated")
 	}
+	realm := runtimeRealmDependencyOptions()
+	realm.Outbounds[2].Options.(*option.Hysteria2OutboundOptions).Realm.HTTPClient = &option.HTTPClientOptions{Tag: "rule-set"}
+	realm.HTTPClients = []option.HTTPClient{{Tag: "rule-set"}}
+	if _, err := runtimeDownloadClientDigest(t.Context(), realm, option.HTTPClientOptions{Version: 1}); err != nil {
+		t.Fatal("a user HTTP client tag collided with the download client", err)
+	}
 }
 
 func runtimeDueSourceFixture(t *testing.T, handler http.HandlerFunc) (*runtimeTestFixture, *runtimeSourceProducer) {
@@ -421,8 +439,9 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 		_, _ = w.Write(runtimeTestSourceBytes("example.net"))
 	}))
 	t.Cleanup(server.Close)
-	initial := filepath.Join(t.TempDir(), "sites.json")
-	if err := os.WriteFile(initial, runtimeTestSourceBytes("example.org"), 0o600); err != nil {
+	dir := t.TempDir()
+	initial := filepath.Join(dir, C.RuleSetTagPlaceholder+".json")
+	if err := os.WriteFile(filepath.Join(dir, "sites.json"), runtimeTestSourceBytes("example.org"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	set := func(tag, client string) string {
@@ -433,6 +452,7 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 	config := func(port int, dns string, added ...string) []byte {
 		inline := `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.org"]}]}`
 		sites := strings.Replace(set("sites", "direct"), "{", fmt.Sprintf(`{"initial_path":%q,`, initial), 1)
+		sites = strings.Replace(sites, server.URL, server.URL+"/"+C.RuleSetTagPlaceholder, 1)
 		content := strings.Replace(string(runtimeTestConfig(port, "example.org")), inline, strings.Join(append([]string{sites}, added...), ","), 1)
 		content = strings.Replace(content, "192.0.2.53", dns, 1)
 		return []byte(strings.Replace(content, `"outbounds":`, `"http_clients":[{"tag":"direct"},{"tag":"proxied","detour":"a"}],"outbounds":`, 1))
@@ -447,6 +467,7 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 		restart   bool
 	}{
 		{name: "node", content: config(1081, "192.0.2.53")},
+		{name: "extend tags", content: bytes.Replace(config(1080, "192.0.2.53"), []byte(`"tag":"sites"`), []byte(`"tag":["added","sites"]`), 1), downloads: 1},
 		{name: "DNS", content: config(1080, "192.0.2.54")},
 		{name: "node and source through another client", content: config(1081, "192.0.2.53", set("added", "direct")), downloads: 1},
 		{name: "node and source with an inline client", content: config(1081, "192.0.2.53", inlineClient), downloads: 1},

@@ -15,7 +15,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 	R "github.com/sagernet/sing-box/route/rule"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
 
@@ -138,10 +137,6 @@ func (s *Box) cachedRuntimeSources(options option.Options) ([]runtimeSourceSnaps
 		if source.Type != C.RuleSetTypeRemote {
 			continue
 		}
-		encoded, err := json.Marshal(source)
-		if err != nil {
-			return nil, err
-		}
 		for _, tag := range source.Tag {
 			saved := cacheFile.LoadRuleSet(tag, runtimeSourceInputLimit(source.ResourceLimits))
 			if saved == nil {
@@ -157,7 +152,11 @@ func (s *Box) cachedRuntimeSources(options option.Options) ([]runtimeSourceSnaps
 				s.logger.Info("ignore cached rule-set downloaded from another URL")
 				continue
 			}
-			result = append(result, runtimeSourceSnapshot{identity: runtimeDigest(encoded) + ":" + tag, digest: runtimeDigest(saved.Content), content: saved.Content, remoteURL: address, downloadDependencyDigest: runtimeSourceCacheFile, updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: saved.LastUpdated})
+			identity, err := runtimeSourceIdentity(source, tag)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(saved.Content), content: saved.Content, remoteURL: address, downloadDependencyDigest: runtimeSourceCacheFile, updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: saved.LastUpdated})
 		}
 	}
 	return result, nil

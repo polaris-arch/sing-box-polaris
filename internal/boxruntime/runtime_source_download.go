@@ -141,7 +141,8 @@ func runtimeDownloadClientDigest(ctx context.Context, options option.Options, cl
 			realm[hysteria.Realm.HTTPClient.Tag] = true
 		}
 	}
-	client.Tag = "rule-set"
+	// The resolved download client is private, so it cannot shadow a Realm tag.
+	client.Tag = ""
 	options.HTTPClients = append(common.Filter(options.HTTPClients, func(it option.HTTPClient) bool { return realm[it.Tag] }), option.HTTPClient(client))
 	routeOptions.DefaultHTTPClient = client.Tag
 	routeOptions.Rules, routeOptions.RuleSet = nil, nil

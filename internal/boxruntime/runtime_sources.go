@@ -46,6 +46,17 @@ type runtimeSourceSnapshot struct {
 	ruleSet                  option.RuleSet
 }
 
+// A tag is an independent materialized source. Its siblings still belong
+// to the full candidate digest, not to its download or refresh identity.
+func runtimeSourceIdentity(source option.RuleSet, tag string) (string, error) {
+	source.Tag = []string{tag}
+	encoded, err := json.Marshal(source)
+	if err != nil {
+		return "", err
+	}
+	return runtimeDigest(encoded) + ":" + tag, nil
+}
+
 func runtimeSourceInputLimit(limits *option.RuleSetResourceLimits) int64 {
 	if limits != nil && limits.InputBytes > 0 {
 		return min(runtimeSourceByteLimit, limits.InputBytes)
@@ -94,11 +105,10 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 		}
 		inputLimit := runtimeSourceInputLimit(source.ResourceLimits)
 		for _, tag := range source.Tag {
-			identityBytes, err := json.Marshal(source)
+			identity, err := runtimeSourceIdentity(source, tag)
 			if err != nil {
 				return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE", Path: "route.rule_set"}}
 			}
-			identity := runtimeDigest(identityBytes) + ":" + tag
 			path := ""
 			var content []byte
 			var prepared runtimeSourceSnapshot
@@ -319,26 +329,23 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 	var access sync.Mutex
 	var downloads task.Group
 	downloading := false
+	due, _ := request.Value(runtimeSourceRefreshKey{}).(map[string]bool)
 	for i, source := range options.Route.RuleSet {
 		if source.Type != C.RuleSetTypeRemote {
 			continue
-		}
-		encoded, err := json.Marshal(source)
-		if err != nil {
-			return nil, errors.New("remote source identity is invalid")
 		}
 		inputLimit := runtimeSourceInputLimit(source.ResourceLimits)
 		for _, tag := range source.Tag {
 			if len(result) >= 256 {
 				return nil, errors.New("remote source count exceeds budget")
 			}
-			identity := runtimeDigest(encoded) + ":" + tag
+			identity, err := runtimeSourceIdentity(source, tag)
+			if err != nil {
+				return nil, errors.New("remote source identity is invalid")
+			}
 			if _, duplicate := result[identity]; duplicate {
 				return nil, errors.New("duplicate remote source identity")
 			}
-			// An edit keeps accepted bytes and no longer reads initial_path. The
-			// producer fetches due sources and those whose initial file changed.
-			due, scheduled := request.Value(runtimeSourceRefreshKey{}).(map[string]bool)
 			old, ok := session.previous[identity]
 			if session.keepInitialPaths {
 				if ok && old.downloadDependencyDigest == runtimeSourceCacheFile {
@@ -354,7 +361,7 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 					return nil, err
 				}
 			}
-			if ok && !due[identity] && (!scheduled || old.path == "") {
+			if ok && !due[identity] {
 				if !session.keepInitialPaths {
 					old.path = ""
 				}
@@ -493,16 +500,15 @@ func runtimeInitialRemoteSources(ctx context.Context, options option.Options, ca
 		if source.Type != C.RuleSetTypeRemote {
 			continue
 		}
-		encoded, err := json.Marshal(source)
-		if err != nil {
-			return nil, errors.New("remote source identity is invalid")
-		}
 		inputLimit := runtimeSourceInputLimit(source.ResourceLimits)
 		for _, tag := range source.Tag {
 			if len(result) >= 256 {
 				return nil, errors.New("remote source count exceeds budget")
 			}
-			identity := runtimeDigest(encoded) + ":" + tag
+			identity, err := runtimeSourceIdentity(source, tag)
+			if err != nil {
+				return nil, errors.New("remote source identity is invalid")
+			}
 			if _, duplicate := result[identity]; duplicate {
 				return nil, errors.New("duplicate remote source identity")
 			}

@@ -251,13 +251,6 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 		}
 		return nil, false
 	}
-	// A scheduled refresh also fetches remote sources that still use an
-	// initial file. Use the same set when deciding if a failure was retried.
-	for _, source := range previous {
-		if source.remoteURL != "" && source.path != "" {
-			due[source.identity] = true
-		}
-	}
 	if p.refreshSources(expected, content, previous, due) {
 		return nil, true
 	}
@@ -403,15 +396,13 @@ func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []ru
 	for _, source := range sources {
 		if source.remoteURL != "" {
 			interval := source.updateInterval
-			if interval <= 0 {
-				interval = 24 * time.Hour
-			}
 			remoteIntervals[source.identity] = interval
 			remoteNext[source.identity] = source.updated.Add(interval)
 			if remoteTick == 0 || interval < remoteTick {
 				remoteTick = interval
 			}
 			identity = append(identity, []byte(fmt.Sprintf("remote:%d:%s:%d", len(source.identity), source.identity, interval))...)
+			continue // initial_path seeds startup only; remote sources use their schedule.
 		}
 		if source.path == "" {
 			continue
