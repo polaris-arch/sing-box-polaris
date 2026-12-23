@@ -19,6 +19,34 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestRedirectReclassificationNeedsNeighborRead(t *testing.T) {
+	previous := &Options{IncludeInterface: []string{"lan0"}}
+	routeOnly := *previous
+	routeOnly.StrictRoute = true
+	routeOnly.Inet4RouteExcludeAddress = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	r := &autoRedirect{tunOptions: &routeOnly}
+	if changed, needed := r.neighborReclassification(previous); changed || needed {
+		t.Fatal("prefix exclusion or strict routing scheduled a neighbor scan")
+	}
+	r.joinedAddresses = map[string]reclassifiedNeighbor{"old": {}}
+	if changed, needed := r.neighborReclassification(previous); changed || !needed {
+		t.Fatal("remembered reclassification must check whether its IP moved")
+	}
+	r.joinedAddresses = nil
+	if changed, needed := r.neighborReclassification(nil); !changed || !needed {
+		t.Fatal("enabling auto-redirect must check existing flows")
+	}
+	routeOnly.IncludeInterface = []string{"lan1"}
+	if changed, needed := r.neighborReclassification(previous); !changed || !needed {
+		t.Fatal("changing the included interface must check existing flows")
+	}
+	routeOnly.IncludeInterface = previous.IncludeInterface
+	routeOnly.ExcludeMACAddress = []net.HardwareAddr{{2, 0, 0, 0, 0, 1}}
+	if changed, needed := r.neighborReclassification(previous); !changed || !needed {
+		t.Fatal("changing the excluded MAC must check existing flows")
+	}
+}
+
 func TestRedirectReclassifiedNeighbors(t *testing.T) {
 	a, b, c := net.HardwareAddr{2, 0, 0, 0, 0, 0x0a}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0b}, net.HardwareAddr{2, 0, 0, 0, 0, 0x0c}
 	neighbors := []netlink.Neigh{

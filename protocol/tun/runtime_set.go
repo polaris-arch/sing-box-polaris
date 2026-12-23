@@ -159,7 +159,10 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 			return err
 		}
 		publication.Publish()
-		return nil
+		// The old routing policy can admit traffic even if retiring flows
+		// reclassified by the rollback remains unconfirmed.
+		t.compensationError = t.reclassifyErr
+		return t.compensationError
 	}
 	// Do not reopen old devices while a new/uncertain owner may still own the
 	// interface, routes or platform VPN handle.

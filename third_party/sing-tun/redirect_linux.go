@@ -377,6 +377,22 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 	return replaced, err
 }
 
+func (r *autoRedirect) neighborReclassification(previous *Options) (policyChanged, needed bool) {
+	sameMAC := func(a, b net.HardwareAddr) bool { return bytes.Equal(a, b) }
+	current := r.tunOptions
+	if previous == nil || !slices.Equal(previous.IncludeInterface, current.IncludeInterface) ||
+		!slices.Equal(previous.ExcludeInterface, current.ExcludeInterface) ||
+		!slices.EqualFunc(previous.IncludeMACAddress, current.IncludeMACAddress, sameMAC) ||
+		!slices.EqualFunc(previous.ExcludeMACAddress, current.ExcludeMACAddress, sameMAC) {
+		return true, true
+	}
+	// A recorded IP may now belong to another MAC or link even when the
+	// policy is unchanged. Such records still need a neighbor read.
+	r.nftAccess.Lock()
+	defer r.nftAccess.Unlock()
+	return false, len(r.joinedAddresses) != 0 || len(r.leftAddresses) != 0
+}
+
 // ResetReclassified resets the forwarded flows of the LAN clients that the
 // current options redirect differently from previous, nil when nothing was
 // redirected: an established flow keeps the verdict of its first packet. It
@@ -387,6 +403,10 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // current options bear it out. Report the cleanup error separately from
 // whether any session was targeted. The current rules are already in place.
 func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) (bool, error) {
+	policyChanged, needed := r.neighborReclassification(previous)
+	if !needed {
+		return false, nil
+	}
 	reset := false
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
@@ -408,12 +428,16 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) (bool, 
 			}
 			neighbors = append(neighbors, linkNeighbors...)
 		}
-		joined, left := reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
-		// A live userspace mapping can outlast its conntrack entry and can
-		// belong to a LAN source whose reply has never needed a neighbor lookup.
-		r.closeAccess.Lock()
-		queue := r.nfqueueHandler
-		r.closeAccess.Unlock()
+		var joined, left []netlink.Neigh
+		var queue *nfqueueHandler
+		if policyChanged {
+			joined, left = reclassifiedNeighbors(neighbors, linkNames, previous, r.tunOptions)
+			// A live userspace mapping can outlast its conntrack entry and can
+			// belong to a LAN source whose reply has never needed a neighbor lookup.
+			r.closeAccess.Lock()
+			queue = r.nfqueueHandler
+			r.closeAccess.Unlock()
+		}
 		owner, tracksUDP := stack.(interface{ resetUDPClients(udpClients) int })
 		hasSources := tracksUDP && previous != nil && queue != nil && queue.udpSources != nil && queue.udpSources.Len() != 0
 		changedNeighbors := len(joined)+len(left) != 0
