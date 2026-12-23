@@ -338,6 +338,50 @@ func TestRuntimeRemoteSourceUsesEachSelectedTransport(t *testing.T) {
 	}
 }
 
+func TestRuntimeRemoteSourceDueAcrossSelection(t *testing.T) {
+	var requests atomic.Int32
+	first := newRuntimeTestBarrier()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			first.block()
+		}
+		_, _ = w.Write(runtimeTestSourceBytes("updated.example"))
+	}))
+	t.Cleanup(server.Close)
+	initial := filepath.Join(t.TempDir(), "sites.json")
+	r3SourceWrite(t, initial, runtimeTestSourceBytes("seed.example"))
+	set := fmt.Sprintf(`{"type":"remote","tag":"sites","format":"source","url":%q,"initial_path":%q,"http_client":"direct"}`, server.URL, initial)
+	content := strings.Replace(string(runtimeTestConfig(1080, "example.org")), `{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.org"]}]}`, set, 1)
+	config := []byte(strings.Replace(content, `"outbounds":`, `"http_clients":[{"tag":"direct"}],"outbounds":`, 1))
+	f := r3SourceFixture(t, config, nil, nil, false, func(f *runtimeTestFixture) { r3SourceHoldWorkerActivation(t, f) })
+	producer := runtimeTestProducer(t, f)
+	for id := range producer.remoteNext {
+		producer.remoteNext[id] = time.Now().Add(-time.Second)
+	}
+	retry := make(chan bool, 1)
+	go func() {
+		_, again := producer.refresh()
+		retry <- again
+	}()
+	defer first.open()
+	runtimeTestWait(t, first.entered, "scheduled source download")
+	_, view := f.acquire(t)
+	if !f.box.runtime.SelectRuntimeOutbound(view.componentIDs["outbound:select"], "select", "b") {
+		t.Fatal("could not switch during the download")
+	}
+	active := f.identity()
+	first.open()
+	if !<-retry || f.identity() != active {
+		t.Fatal("the stale download must defer to the new selection")
+	}
+	_, again := producer.refresh()
+	_, current := f.acquire(t)
+	setNow, ok := current.router.RuleSet("sites")
+	if again || requests.Load() != 2 || !ok || !setNow.Match(&adapter.InboundContext{Domain: "updated.example"}) || f.identity().ControlRevision != active.ControlRevision {
+		t.Fatalf("the due refresh did not publish on retry, fetches=%d retry=%t", requests.Load(), again)
+	}
+}
+
 func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

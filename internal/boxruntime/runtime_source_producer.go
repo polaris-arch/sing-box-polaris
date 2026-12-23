@@ -238,11 +238,9 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	}
 	due := make(map[string]bool)
 	now := time.Now()
-	for identity, interval := range p.remoteIntervals {
-		if next := p.remoteNext[identity]; !now.Before(next) {
+	for identity, next := range p.remoteNext {
+		if !now.Before(next) {
 			due[identity] = true
-			// Counting from now would put the deadline just after the next tick.
-			p.remoteNext[identity] = now.Add(interval - now.Sub(next)%interval)
 		}
 	}
 	if len(due) == 0 && rootsCurrent && runtimeCheckSources(p.ctx, previous) == nil {
@@ -258,23 +256,28 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 			due[source.identity] = true
 		}
 	}
+	if p.refreshSources(expected, content, previous, due) {
+		return nil, true
+	}
+	// Only consume a tick once its attempt has settled. Count from the
+	// original deadline so a download cannot push us past the next tick.
+	for identity := range due {
+		if next := p.remoteNext[identity]; !now.Before(next) {
+			interval := p.remoteIntervals[identity]
+			p.remoteNext[identity] = now.Add(interval - now.Sub(next)%interval)
+		}
+	}
+	return nil, false
+}
+
+func (p *runtimeSourceProducer) refreshSources(expected RuntimeIdentity, content []byte, previous []runtimeSourceSnapshot, due map[string]bool) (retry bool) {
+	c := p.box.runtime
 	planContext := context.WithValue(p.ctx, runtimeSourceRefreshKey{}, due)
 	plan, err := p.planSourceRefresh(planContext, expected, content)
-	if err != nil {
-		c.access.Lock()
-		retry := false
-		if !c.stopped && p.ctx.Err() == nil {
-			for _, resource := range c.resources {
-				if resource.sourceProducer == p {
-					retry = true
-					break
-				}
-			}
+	if err != nil || !plan.Applicable {
+		if p.refreshBlocked(expected) {
+			return true
 		}
-		c.access.Unlock()
-		return nil, retry
-	}
-	if !plan.Applicable {
 		// Codes are bounded and do not echo credentials or mutable source bytes.
 		for _, problem := range plan.Errors {
 			p.box.logger.Warn("runtime source refresh rejected: ", problem.Code)
@@ -282,7 +285,7 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 		if len(plan.Errors) != 0 {
 			p.setRefreshError(expected, plan.Errors[0].Code, due)
 		}
-		return nil, false
+		return false
 	}
 	// An unchanged successful download does not consume a graph revision or
 	// accumulate executable no-op plans. Only this producer's unused plan is
@@ -299,7 +302,7 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	if unchanged {
 		p.box.cacheRuntimeSources(previous, record.sources)
 		p.setRefreshError(expected, "", due)
-		return nil, false
+		return false
 	}
 	operation, err := p.box.applyRuntimeConfig(p.ctx, runtimeSourceProducerActor, RuntimeConfigApply{
 		ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID,
@@ -307,21 +310,30 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 		CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
 	})
 	if err != nil {
-		// A competing accepted update may have won, or may still be in flight.
-		// Reconcile using that graph once it settles, never publish this
-		// watcher's stale captured configuration.
-		c.access.Lock()
-		changed := c.active != expected || c.preparing
-		c.access.Unlock()
-		return nil, changed
+		return p.refreshBlocked(expected)
 	}
 	if !plan.NoOp && operation.Active == expected {
+		// A control change can also win while Apply is preparing the graph.
+		c.access.Lock()
+		changed := c.active != expected
+		c.access.Unlock()
+		if changed {
+			return true
+		}
 		p.box.logger.Warn("runtime source refresh candidate was not published; current closure retained")
 		if len(operation.Errors) != 0 {
 			p.setRefreshError(expected, operation.Errors[0].Code, due)
 		}
 	}
-	return nil, false
+	return false
+}
+
+func (p *runtimeSourceProducer) refreshBlocked(expected RuntimeIdentity) bool {
+	c := p.box.runtime
+	c.access.Lock()
+	changed := c.active != expected || c.preparing || c.runtimeSourcePersistencePendingLocked()
+	c.access.Unlock()
+	return changed || p.box.runtimeAPIHandoffPending()
 }
 
 func (p *runtimeSourceProducer) setRefreshError(expected RuntimeIdentity, code string, checkedRemote map[string]bool) {
