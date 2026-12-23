@@ -102,15 +102,13 @@ func runtimeTorHandoffs(policy RuntimeClientImpactPolicyVersion, options option.
 	return result
 }
 
-// The replacement must bootstrap before publication; otherwise the apply is
-// aborted and the original process is restored.
-func (g *preparedRuntimeGraph) waitRuntimeTorHandoffs(ctx context.Context) error {
+func waitRuntimeTorBootstraps(ctx context.Context, outbounds []*protocolTor.Outbound) error {
 	// Cached state bootstraps within seconds; a temporary directory first
 	// downloads the consensus.
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	for _, next := range g.runtimeTorReplacements() {
-		if err := next.RuntimeWaitBootstrap(ctx); err != nil {
+	for _, outbound := range outbounds {
+		if err := outbound.RuntimeWaitBootstrap(ctx); err != nil {
 			return err
 		}
 	}
@@ -131,7 +129,12 @@ func (g *preparedRuntimeGraph) restoreRuntimeTorHandoffs() error {
 	for _, previous := range g.torSuspended {
 		result = errors.Join(result, previous.RuntimeRestoreProcess())
 	}
-	return result
+	if result != nil {
+		return result
+	}
+	// The original graph stays published during abort. Restart all of its
+	// suspended processes before confirming they can carry streams again.
+	return waitRuntimeTorBootstraps(context.Background(), g.torSuspended)
 }
 
 func (g *preparedRuntimeGraph) runtimeTorReplacements() []*protocolTor.Outbound {

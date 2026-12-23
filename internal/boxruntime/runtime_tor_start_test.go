@@ -190,6 +190,20 @@ func torGraphPort(t *testing.T) int {
 	return port
 }
 
+func torGraphExecutable(t *testing.T, directory string) string {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(directory, "tor-helper")
+	script := "#!/bin/sh\nPOLARIS_TOR_TEST_HELPER=1 exec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run '^TestRuntimeTorNativeHelper$' -- \"$@\"\n"
+	if err = os.WriteFile(launcher, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return launcher
+}
+
 func TestRuntimeTorGraphManagedStartAndReadiness(t *testing.T) {
 	for _, scenario := range []string{"direct-baseline", "unselected", "selected", "bootstrap-error", "blocked-control", "start-close-race"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -209,15 +223,7 @@ func TestRuntimeTorGraphManagedStartAndReadiness(t *testing.T) {
 			if err := os.WriteFile(stateFile, []byte(state), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			executable, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
-			launcher := filepath.Join(directory, "tor-helper")
-			script := "#!/bin/sh\nPOLARIS_TOR_TEST_HELPER=1 exec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run '^TestRuntimeTorNativeHelper$' -- \"$@\"\n"
-			if err = os.WriteFile(launcher, []byte(script), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			launcher := torGraphExecutable(t, directory)
 			mixedPort, apiPort := torGraphPort(t), torGraphPort(t)
 			outbounds := []map[string]any{{"type": "direct", "tag": "direct"}}
 			if scenario != "direct-baseline" {
@@ -237,7 +243,7 @@ func TestRuntimeTorGraphManagedStartAndReadiness(t *testing.T) {
 			defer cancel()
 			registry := include.Context(ctx)
 			var options option.Options
-			if err = singJSON.UnmarshalContext(registry, content, &options); err != nil {
+			if err := singJSON.UnmarshalContext(registry, content, &options); err != nil {
 				t.Fatal(err)
 			}
 			instance, err := box.New(box.Options{Context: registry, Options: options})
@@ -410,6 +416,96 @@ func TestRuntimeTorGraphManagedStartAndReadiness(t *testing.T) {
 						t.Fatal("process listener survived actual Wait")
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestRuntimeTorRollbackReadiness(t *testing.T) {
+	for _, test := range []struct {
+		bootstrap string
+		state     string
+	}{
+		{"100", "ABORTED_UNAPPLIED"},
+		{"error", "ABORTED_DEGRADED"},
+	} {
+		t.Run(test.state, func(t *testing.T) {
+			directory := t.TempDir()
+			launcher := torGraphExecutable(t, directory)
+			previousReadiness := filepath.Join(directory, "previous")
+			nextReadiness := filepath.Join(directory, "next")
+			for path, state := range map[string]string{previousReadiness: "100", nextReadiness: "error"} {
+				if err := os.WriteFile(path, []byte(state), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			config := func(readiness string) []byte {
+				return fmt.Appendf(nil, `{
+					"log":{"disabled":true},
+					"outbounds":[{"type":"tor","tag":"tor","executable_path":%q,"extra_args":["--TestReadiness",%q]}],
+					"route":{"final":"tor"}
+				}`, launcher, readiness)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			registry := include.Context(ctx)
+			var options option.Options
+			if err := singJSON.UnmarshalContext(registry, config(previousReadiness), &options); err != nil {
+				t.Fatal(err)
+			}
+			instance, err := box.New(box.Options{Context: registry, Options: options})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := instance.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := instance.Start(); err != nil {
+				t.Fatal(err)
+			}
+			selected, ok := instance.Outbound().Outbound("tor")
+			if !ok {
+				t.Fatal("original Tor outbound unavailable")
+			}
+			origin := httptest.NewServer(http.NotFoundHandler())
+			defer origin.Close()
+			conn, err := selected.DialContext(ctx, "tcp", M.ParseSocksaddr(origin.Listener.Addr().String()))
+			if err != nil {
+				t.Fatal("original Tor failed to bootstrap:", err)
+			}
+			_ = conn.Close()
+			if err := os.WriteFile(previousReadiness, []byte(test.bootstrap), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			const actor = "tor-rollback-test"
+			before := instance.RuntimeCapabilities().Identity
+			plan, err := instance.PlanRuntimeConfigWithClientImpactPolicy(ctx, actor, before, config(nextReadiness), nil, box.RuntimeClientImpactPolicyExplicit)
+			if err != nil || !plan.Applicable || !plan.ImpactConfirmationRequired {
+				t.Fatalf("serial replacement did not plan: %+v, %v", plan, err)
+			}
+			op, err := instance.ApplyRuntimeConfig(ctx, actor, box.RuntimeConfigApply{
+				ContractVersion: plan.ContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID,
+				Expected: before, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for op.State == "ABORTING_UNAPPLIED" {
+				select {
+				case <-ctx.Done():
+					t.Fatal("rollback did not settle")
+				case <-time.After(10 * time.Millisecond):
+				}
+				status, err := instance.GetRuntimeConfigStatus(actor, before.Incarnation, plan.TransactionID)
+				if err != nil || status.Operation == nil {
+					t.Fatalf("rollback receipt unavailable: %+v, %v", status, err)
+				}
+				op = *status.Operation
+			}
+			if op.Active != before || op.State != test.state {
+				t.Fatalf("rollback state=%q, want %q, active graph retained=%t, errors=%+v", op.State, test.state, op.Active == before, op.Errors)
 			}
 		})
 	}

@@ -65,7 +65,7 @@ func (s *Box) prepareRuntimeGraphWithSelections(request context.Context, identit
 			return prepared, err
 		}
 	}
-	if err := prepared.waitRuntimeTorHandoffs(request); err != nil {
+	if err := waitRuntimeTorBootstraps(request, prepared.runtimeTorReplacements()); err != nil {
 		return prepared, err
 	}
 	if err := s.prepareRuntimeAPI(request, prepared); err != nil {
