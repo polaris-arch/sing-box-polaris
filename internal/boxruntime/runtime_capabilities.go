@@ -284,11 +284,12 @@ func (s *Box) RuntimeCapabilities() RuntimeConfigCapabilities {
 			result.Fields[i].UpdateClass = tunClass
 		}
 	}
+	started := s.runtime.initialPhase == 2 && s.started.Load()
 	stopped := s.runtime.stopped || s.closeStarted.Load()
-	result.Enabled = s.runtime.initialPhase == 2 && !stopped && s.runtime.active.Incarnation != "" && s.runtime.active.Revision != 0 && s.runtime.active.EffectiveDigest != ""
+	result.Enabled = started && !stopped && s.runtime.active.Incarnation != "" && s.runtime.active.Revision != 0 && s.runtime.active.EffectiveDigest != ""
 	if stopped {
 		reason("RUNTIME_STOPPED", "runtime")
-	} else if s.runtime.initialPhase != 2 {
+	} else if !started {
 		reason("RUNTIME_STARTING", "runtime")
 	}
 	if s.runtime.persist == nil {

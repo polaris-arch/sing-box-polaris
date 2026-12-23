@@ -21,6 +21,7 @@ type runtimeAPIIngressFixture struct {
 	boxService.Adapter
 	owner    *Box
 	outbound adapter.OutboundManager
+	startup  *runtimeTestBarrier
 	started  bool
 	joined   chan struct{}
 	once     sync.Once
@@ -34,6 +35,7 @@ func (s *runtimeAPIIngressFixture) Start(stage adapter.StartStage, scope *adapte
 	if err != nil || !connected {
 		return err
 	}
+	s.startup.block()
 	s.started = true
 	// Model a stalled admitted streaming RPC: ingress cancellation must run
 	// before stable resource drain, and cleanup must join the lease owner.
@@ -53,11 +55,13 @@ func TestRuntimeStableAPICoexistsAndClosesBeforeGraphDrain(t *testing.T) {
 	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "before.example"), nil)
 	registry := service.FromContext[adapter.ServiceRegistry](f.ctx).(*boxService.Registry)
 	var created []*runtimeAPIIngressFixture
+	startup := newRuntimeTestBarrier()
 	boxService.Register[option.APIServiceOptions](registry, C.TypeAPI, func(ctx context.Context, _ log.ContextLogger, tag string, _ option.APIServiceOptions) (adapter.Service, error) {
 		api := &runtimeAPIIngressFixture{
 			Adapter:  boxService.NewAdapter(C.TypeAPI, tag),
 			owner:    service.PtrFromContext[Box](ctx),
 			outbound: service.FromContext[adapter.OutboundManager](ctx),
+			startup:  startup,
 			joined:   make(chan struct{}),
 		}
 		created = append(created, api)
@@ -76,7 +80,24 @@ func TestRuntimeStableAPICoexistsAndClosesBeforeGraphDrain(t *testing.T) {
 	if instance.runtime == nil || len(created) != 1 || created[0].owner != instance {
 		t.Fatal("API did not capture the one stable connected Box owner")
 	}
-	f.start(t)
+	started := make(chan error, 1)
+	go func() { started <- instance.Start() }()
+	defer startup.open()
+	runtimeTestWait(t, startup.entered, "stable API ingress startup")
+	starting := instance.RuntimeCapabilities()
+	if starting.Enabled || starting.Identity.Revision != 1 {
+		t.Errorf("unstarted ingress advertised public hot application or lost graph identity: %+v", starting.Identity)
+	}
+	if plan, err := instance.PlanRuntimeConfig(runtimeTestContext(t), "actor-a", starting.Identity, instance.runtime.canonical); err == nil || plan.Applicable {
+		t.Error("public planning began before stable ingress finished")
+	}
+	startup.open()
+	select {
+	case err := <-started:
+		f.checkStart(t, err)
+	case <-runtimeTestContext(t).Done():
+		t.Fatal("stable ingress startup did not finish")
+	}
 	if !created[0].started {
 		t.Fatal("API ingress did not start after graph publication")
 	}

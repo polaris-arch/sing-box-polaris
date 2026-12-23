@@ -223,6 +223,11 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		coordinator.access.Unlock()
 		return plan, errors.New("stale or stopped runtime")
 	}
+	// The graph is published before the stable ingress finishes starting.
+	if !s.started.Load() {
+		coordinator.access.Unlock()
+		return plan, errors.New("runtime is still starting")
+	}
 	base := append([]byte(nil), coordinator.canonical...)
 	parseContext := coordinator.ctx
 	provisioned := coordinator.platformRequirements
