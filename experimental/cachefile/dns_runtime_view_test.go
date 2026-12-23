@@ -179,4 +179,14 @@ func TestDNSRuntimeViewFinalFlushFailureRetainsWrites(t *testing.T) {
 	if again := v.Close(); again != err {
 		t.Fatal("close lost sticky failure")
 	}
+	done := make(chan struct{})
+	go func() {
+		_ = c.closeRuntimeDatabase()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("failed DNS flush prevented the physical cache from closing")
+	}
 }

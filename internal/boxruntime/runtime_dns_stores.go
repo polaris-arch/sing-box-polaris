@@ -37,7 +37,14 @@ func (s *Box) prepareRuntimeDNSStores(ctx context.Context, graph *preparedRuntim
 	if err != nil {
 		return dns.RouterClientDependencies{}, err
 	}
-	resource.scope.Add(func() error { return runtimeCleanupResult(view.Close()) })
+	resource.scope.Add(func() error {
+		// The view always drains and releases the database reference. A failed
+		// final cache write should stay visible without quarantining the graph.
+		if err := view.Close(); err != nil {
+			s.logger.Warn(err)
+		}
+		return nil
+	})
 	graph.dnsStores = append(graph.dnsStores, view)
 	return dns.PrivateClientDependencies(physical, view)
 }

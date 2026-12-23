@@ -379,6 +379,8 @@ func (v *DNSRuntimeView) cleanup() error {
 	})
 }
 
+// Close drains the view and releases its physical cache reference even if the
+// final flush of rebuildable DNS cache entries fails.
 func (v *DNSRuntimeView) Close() error {
 	v.closeOnce.Do(func() {
 		v.mu.Lock()
@@ -388,13 +390,12 @@ func (v *DNSRuntimeView) Close() error {
 		v.workers.Wait()
 		v.operations.Wait()
 		v.store.flushTimer.Stop()
+		defer v.release()
 		if v.prepared {
 			if err := v.flush(); err != nil {
-				v.closeErr = fmt.Errorf("DNS runtime view retained after failed final flush: %v", err)
-				return
+				v.closeErr = fmt.Errorf("flush DNS runtime view on close: %w", err)
 			}
 		}
-		v.release()
 	})
 	return v.closeErr
 }
