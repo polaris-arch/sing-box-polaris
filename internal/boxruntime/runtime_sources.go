@@ -480,7 +480,10 @@ func runtimeEqualSourceSnapshots(first, second []runtimeSourceSnapshot) bool {
 	}
 	for index, a := range first {
 		b := second[index]
-		if a.identity != b.identity || a.path != b.path || a.digest != b.digest || a.remoteURL != b.remoteURL || !bytes.Equal(a.content, b.content) {
+		// A remote initial_path proves the startup read. Once admitted, the
+		// scheduled download owns the bytes and no longer depends on that file.
+		if a.identity != b.identity || a.remoteURL != b.remoteURL || (a.remoteURL == "" && a.path != b.path) ||
+			a.digest != b.digest || !bytes.Equal(a.content, b.content) {
 			return false
 		}
 	}

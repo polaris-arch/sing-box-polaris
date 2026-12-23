@@ -460,6 +460,9 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 	f := newRuntimeTestFixture(t, config(1080, "192.0.2.53"), nil)
 	f.start(t)
 	next := runtimeTestProducer(t, f).remoteNext
+	if plan, _ := f.plan(t, config(1080, "192.0.2.53")); !plan.NoOp || requests.Load() != 0 {
+		t.Fatal("reapplying a seeded remote source must preserve the active graph without a download")
+	}
 	for _, test := range []struct {
 		name      string
 		content   []byte
