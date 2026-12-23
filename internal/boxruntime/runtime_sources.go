@@ -19,7 +19,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
-	R "github.com/sagernet/sing-box/route/rule"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/task"
@@ -28,6 +27,7 @@ import (
 
 const runtimeSourceByteLimit = 16 << 20
 const runtimeSourceCacheFile = "cache-file"
+const runtimeSourceInitialFile = "initial-file:"
 
 var errRuntimeInitialSourcePreparation = errors.New("initial runtime source preparation failed")
 var errRuntimeRemoteSourceBytes = errors.New("remote source bytes exceed budget")
@@ -101,6 +101,7 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			identity := runtimeDigest(identityBytes) + ":" + tag
 			path := ""
 			var content []byte
+			var prepared runtimeSourceSnapshot
 			switch source.Type {
 			case "", C.RuleSetTypeInline:
 				inline := source
@@ -123,6 +124,7 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 						return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE_PROVENANCE", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
 					}
 					content = append([]byte(nil), snapshot.content...)
+					prepared = snapshot
 				} else {
 					return options, nil, "", []RuntimePlanError{{Code: "SOURCE_PREPARATION_REQUIRED", Path: fmt.Sprintf("route.rule_set[%d]", i), Message: "verified immutable remote bytes are not available"}}
 				}
@@ -154,63 +156,23 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 				runtimegraph.HashField(hash, digest)
 				continue
 			}
-			var compatible option.PlainRuleSetCompat
-			var limits srs.ReadLimits
-			if source.ResourceLimits != nil {
-				limits = *source.ResourceLimits
-			}
-			switch source.Format {
-			case C.RuleSetFormatSource, "":
-				compatible, err = srs.ReadSourceContextWithLimits(request, content, limits)
-			case C.RuleSetFormatBinary:
-				limits, err = srs.ResolveReadLimits(limits)
-				if err != nil {
-					break
+			inline := prepared.ruleSet
+			if inline.Type != C.RuleSetTypeInline {
+				var code string
+				inline, code = runtimeFreezeSource(request, source, tag, content)
+				if code == "CANCELED" {
+					return options, nil, "", []RuntimePlanError{{Code: code, Path: "route.rule_set"}}
 				}
-				// The decoder leaves container trailers unread. Budget the entire artifact.
-				if int64(len(content)) > limits.InputBytes {
-					err = srs.ErrResourceLimit
-					break
-				}
-				compatible, err = srs.ReadContextWithLimits(request, bytes.NewReader(content), false, limits)
-			default:
-				err = fmt.Errorf("unsupported source format")
-			}
-			if request.Err() != nil {
-				return options, nil, "", []RuntimePlanError{{Code: "CANCELED", Path: "route.rule_set"}}
-			}
-			if err != nil {
-				return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
-			}
-			plain, err := compatible.Upgrade()
-			if err != nil {
-				return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE_VERSION", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
-			}
-			// Cache decoding alone does not validate matcher values. Reject a new
-			// cached rule while startup can still try the configured initial file.
-			if source.Type == C.RuleSetTypeRemote && source.RemoteOptions.InitialPath != "" && trusted[identity].downloadDependencyDigest == runtimeSourceCacheFile && !slices.ContainsFunc(current, func(previous runtimeSourceSnapshot) bool {
-				return previous.identity == identity && previous.digest == digest
-			}) {
-				for _, rule := range plain.Rules {
-					if _, err := R.NewHeadlessRule(registry, rule); err != nil {
-						return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
-					}
+				if code != "" {
+					return options, nil, "", []RuntimePlanError{{Code: code, Path: fmt.Sprintf("route.rule_set[%d]", i)}}
 				}
 			}
-			inline := source
-			inline.Type = C.RuleSetTypeInline
-			inline.Tag = []string{tag}
-			inline.Format = ""
-			inline.InlineOptions = plain
-			inline.LocalOptions = option.LocalRuleSet{}
-			inline.RemoteOptions = option.RemoteRuleSet{}
 			frozen = append(frozen, inline)
 			snapshot := runtimeSourceSnapshot{identity: identity, tag: tag, path: path, digest: digest, content: append([]byte(nil), content...)}
 			switch source.Type {
 			case C.RuleSetTypeLocal:
 				snapshot.ruleSet = inline
 			case C.RuleSetTypeRemote:
-				prepared := trusted[identity]
 				snapshot.path = prepared.path
 				snapshot.remoteURL = prepared.remoteURL
 				snapshot.candidateDigest = prepared.candidateDigest
@@ -227,6 +189,50 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 	}
 	options.Route.RuleSet = frozen
 	return options, snapshots, hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func runtimeFreezeSource(ctx context.Context, source option.RuleSet, tag string, content []byte) (option.RuleSet, string) {
+	var compatible option.PlainRuleSetCompat
+	var limits srs.ReadLimits
+	var err error
+	if source.ResourceLimits != nil {
+		limits = *source.ResourceLimits
+	}
+	switch source.Format {
+	case C.RuleSetFormatSource, "":
+		compatible, err = srs.ReadSourceContextWithLimits(ctx, content, limits)
+	case C.RuleSetFormatBinary:
+		limits, err = srs.ResolveReadLimits(limits)
+		if err != nil {
+			break
+		}
+		// The decoder leaves container trailers unread. Budget the entire artifact.
+		if int64(len(content)) > limits.InputBytes {
+			err = srs.ErrResourceLimit
+			break
+		}
+		compatible, err = srs.ReadContextWithLimits(ctx, bytes.NewReader(content), false, limits)
+	default:
+		err = fmt.Errorf("unsupported source format")
+	}
+	if ctx.Err() != nil {
+		return option.RuleSet{}, "CANCELED"
+	}
+	if err != nil {
+		return option.RuleSet{}, "INVALID_SOURCE"
+	}
+	plain, err := compatible.Upgrade()
+	if err != nil {
+		return option.RuleSet{}, "INVALID_SOURCE_VERSION"
+	}
+	inline := source
+	inline.Type = C.RuleSetTypeInline
+	inline.Tag = []string{tag}
+	inline.Format = ""
+	inline.InlineOptions = plain
+	inline.LocalOptions = option.LocalRuleSet{}
+	inline.RemoteOptions = option.RemoteRuleSet{}
+	return inline, ""
 }
 
 func runtimeCheckSources(ctx context.Context, snapshots []runtimeSourceSnapshot) error {
@@ -334,12 +340,19 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			// producer fetches due sources and those whose initial file changed.
 			due, scheduled := request.Value(runtimeSourceRefreshKey{}).(map[string]bool)
 			old, ok := session.previous[identity]
-			if !ok && session.keepInitialPaths && source.RemoteOptions.InitialPath != "" {
-				old, err = runtimeReadInitialRemote(ctx, source, tag, identity, inputLimit)
-				if err != nil {
+			if session.keepInitialPaths {
+				if ok && old.downloadDependencyDigest == runtimeSourceCacheFile {
+					old.ruleSet, ok = runtimeFreezeStartupSource(ctx, source, tag, old.content)
+				}
+				if !ok && source.RemoteOptions.InitialPath != "" {
+					old, err = runtimeReadInitialRemote(ctx, source, tag, identity, inputLimit)
+					if err == nil {
+						old.ruleSet, ok = runtimeFreezeStartupSource(ctx, source, tag, old.content)
+					}
+				}
+				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				ok = true
 			}
 			if ok && !due[identity] && (!scheduled || old.path == "") {
 				if !session.keepInitialPaths {
@@ -521,5 +534,5 @@ func runtimeReadInitialRemote(ctx context.Context, source option.RuleSet, tag, i
 		}
 		return runtimeSourceSnapshot{}, errors.New("remote initial source is unavailable")
 	}
-	return runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), downloadDependencyDigest: "initial-file:" + runtimeDigest([]byte(path)), updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: time.Now()}, nil
+	return runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), downloadDependencyDigest: runtimeSourceInitialFile + runtimeDigest([]byte(path)), updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: time.Now()}, nil
 }

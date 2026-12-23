@@ -2,6 +2,7 @@ package boxruntime
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
@@ -72,12 +74,12 @@ func (s *Box) loadStartupRuleSets() error {
 	var frozen option.Options
 	var sources []runtimeSourceSnapshot
 	for {
-		c.access.Lock()
-		c.currentSources = slices.Concat(available, cached)
-		c.access.Unlock()
 		session, problem := s.prepareRuntimeSourceDownload(expected, c.canonical, options)
 		if problem != nil {
 			return errors.New(problem.Message)
+		}
+		for _, source := range cached {
+			session.previous[source.identity] = source
 		}
 		session.keepInitialPaths = true
 		trusted, err := runtimePrepareRemoteSources(c.ctx, options, expected.EffectiveDigest, session)
@@ -94,10 +96,10 @@ func (s *Box) loadStartupRuleSets() error {
 		if len(problems) == 0 {
 			break
 		}
-		if len(cached) == 0 {
+		if len(cached) == 0 || problems[0].Code != "SOURCE_BUDGET_EXHAUSTED" {
 			return E.New("initial rule-set: ", problems[0].Code, " ", problems[0].Path)
 		}
-		s.logger.Warn("restore cached rule-set, retrying with initial files or downloads: ", problems[0].Code, " ", problems[0].Path)
+		s.logger.Warn("cached rule-sets exceed source budget, retrying with initial files or downloads")
 		cached = nil
 	}
 	rootDigest, err := c.runtimeCaptureRootDigest(c.ctx, expected)
@@ -161,6 +163,24 @@ func (s *Box) cachedRuntimeSources(options option.Options) ([]runtimeSourceSnaps
 	return result, nil
 }
 
+// Decode and check matcher construction while this source can still fall
+// back. Carry the frozen rule forward so startup does not decode it again.
+func runtimeFreezeStartupSource(ctx context.Context, source option.RuleSet, tag string, content []byte) (option.RuleSet, bool) {
+	inline, code := runtimeFreezeSource(ctx, source, tag, content)
+	if code != "" {
+		return option.RuleSet{}, false
+	}
+	for _, rule := range inline.InlineOptions.Rules {
+		if ctx.Err() != nil {
+			return option.RuleSet{}, false
+		}
+		if _, err := R.NewHeadlessRule(ctx, rule); err != nil {
+			return option.RuleSet{}, false
+		}
+	}
+	return inline, true
+}
+
 // cacheRuntimeSources saves the downloaded sources for the next start.
 func (source *runtimeSourceSnapshot) reusedDownload(previous []runtimeSourceSnapshot) bool {
 	return slices.ContainsFunc(previous, func(it runtimeSourceSnapshot) bool {
@@ -174,7 +194,8 @@ func (s *Box) cacheRuntimeSources(previous, sources []runtimeSourceSnapshot) {
 		return
 	}
 	for _, source := range sources {
-		if source.remoteURL == "" || source.reusedDownload(previous) {
+		if source.remoteURL == "" || source.downloadDependencyDigest == runtimeSourceCacheFile ||
+			strings.HasPrefix(source.downloadDependencyDigest, runtimeSourceInitialFile) || source.reusedDownload(previous) {
 			continue
 		}
 		_, tag, _ := strings.Cut(source.identity, ":")
