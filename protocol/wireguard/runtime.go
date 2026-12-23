@@ -40,6 +40,8 @@ type (
 		once      sync.Once
 		done      chan struct{}
 		err       error
+
+		systemDeviceName string
 	}
 )
 
@@ -206,6 +208,10 @@ func (r *runtimeEndpointState) run(ctx context.Context, fn func() error) error {
 }
 
 func (w *Endpoint) RuntimeStagePhysical(ctx context.Context) error {
+	return w.stageRuntimePhysical(ctx, "")
+}
+
+func (w *Endpoint) stageRuntimePhysical(ctx context.Context, systemDeviceName string) error {
 	if err := w.RuntimeValidate(); err != nil {
 		return err
 	}
@@ -227,7 +233,15 @@ func (w *Endpoint) RuntimeStagePhysical(ctx context.Context) error {
 		physicalContext, cancel := context.WithCancel(w.ctx)
 		callbacks := outbound.NewRuntimeIOFence(nil)
 		scope := adapter.NewScope(physicalContext, outbound.WrapRuntimeLogger(w.logger, callbacks))
-		p := &runtimeEndpointPhysical{scope: scope, callbacks: callbacks, carriers: outbound.NewRuntimeIOFenceSet(), source: r.source, cancel: cancel, done: make(chan struct{})}
+		p := &runtimeEndpointPhysical{
+			scope:            scope,
+			callbacks:        callbacks,
+			carriers:         outbound.NewRuntimeIOFenceSet(),
+			source:           r.source,
+			cancel:           cancel,
+			done:             make(chan struct{}),
+			systemDeviceName: systemDeviceName,
+		}
 		p.ctx = adapter.ContextWithConstructionScope(context.WithValue(scope.Context(), runtimePhysicalEndpointKey{}, p), scope)
 		// Keep the failed child before any device constructor, resolver or socket.
 		r.mu.Lock()
@@ -277,7 +291,9 @@ func (w *Endpoint) RuntimeRestorePhysical(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	if err := w.RuntimeStagePhysical(ctx); err != nil {
+	// Reopen the exact system name the previous child owned, even when the
+	// logical endpoint was configured to select its name automatically.
+	if err := w.stageRuntimePhysical(ctx, w.RuntimeSystemDeviceName()); err != nil {
 		return err
 	}
 	publication, err := PrepareRuntimeEndpointPublication([]*Endpoint{w})
@@ -289,7 +305,11 @@ func (w *Endpoint) RuntimeRestorePhysical(ctx context.Context) error {
 }
 
 func (w *Endpoint) openRuntimePhysical(p *runtimeEndpointPhysical) error {
-	raw, err := NewEndpoint(p.ctx, w.router, outbound.WrapRuntimeLogger(w.logger, p.callbacks), w.Tag(), w.runtime.options)
+	options := w.runtime.options
+	if p.systemDeviceName != "" {
+		options.Name = p.systemDeviceName
+	}
+	raw, err := NewEndpoint(p.ctx, w.router, outbound.WrapRuntimeLogger(w.logger, p.callbacks), w.Tag(), options)
 	if err != nil {
 		return err
 	}
@@ -518,6 +538,9 @@ func (w *Endpoint) RuntimePhysicalIdentity() (system bool, name string, port uin
 	p, operation := r.physical, r.operation
 	r.mu.Unlock()
 	if p != nil {
+		if p.systemDeviceName != "" {
+			name = p.systemDeviceName
+		}
 		select {
 		case <-p.done:
 			released = p.err == nil

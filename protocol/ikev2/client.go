@@ -84,7 +84,11 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 	if C.RuntimeClientHandoff(runtime.GOOS, C.TypeIKEv2Client, options.System) && client.RuntimeClient != nil {
 		err = client.EnableHandoff(func(ctx context.Context) (*device.RuntimeClient, error) {
-			restored, err := newPhysicalClient(ctx, router, logger, tag, options)
+			restoredOptions := options
+			if name := client.RuntimeSystemDeviceName(); name != "" {
+				restoredOptions.Name = name
+			}
+			restored, err := newPhysicalClient(ctx, router, logger, tag, restoredOptions)
 			if err != nil {
 				return nil, err
 			}

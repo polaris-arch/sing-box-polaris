@@ -93,7 +93,11 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if C.RuntimeClientHandoff(runtime.GOOS, C.TypeOpenConnect, options.System) && openConnectEndpoint.runtime != nil {
 		openConnectEndpoint.handoff = &runtimeClientHandoff{
 			open: func(ctx context.Context) (*Endpoint, error) {
-				return newPhysicalEndpoint(ctx, router, logger, tag, options)
+				restoredOptions := options
+				if name := openConnectEndpoint.RuntimeSystemDeviceName(); name != "" {
+					restoredOptions.Name = name
+				}
+				return newPhysicalEndpoint(ctx, router, logger, tag, restoredOptions)
 			},
 		}
 		if err := adapter.DeferConstructionCleanup(ctx, openConnectEndpoint.RuntimeCloseAndWait); err != nil {
