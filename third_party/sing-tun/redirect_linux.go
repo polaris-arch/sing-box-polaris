@@ -384,10 +384,9 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 // or to them, so their next packets meet the current rules as new flows; the
 // reclassified sets reset the flows that a server or the tun device resumes.
 // The sets follow the latest classification of each neighbor while the
-// current options bear it out. Failures are only logged: the rules are
-// already in place. Report whether any session was targeted, not just
-// whether a neighbor changed classification.
-func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) bool {
+// current options bear it out. Report the cleanup error separately from
+// whether any session was targeted. The current rules are already in place.
+func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) (bool, error) {
 	reset := false
 	err := runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 		links, err := netlink.LinkList()
@@ -527,7 +526,7 @@ func (r *autoRedirect) ResetReclassified(previous *Options, stack Stack) bool {
 	if err != nil {
 		r.logger.Warn("reset flows of reclassified neighbors: ", err)
 	}
-	return reset
+	return reset, err
 }
 
 // Only supplement missing neighbors for UDP. A client may switch back to

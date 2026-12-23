@@ -26,6 +26,7 @@ type RuntimeSetTransaction struct {
 	stageComplete     bool
 	compensated       bool
 	compensationError error
+	reclassifyErr     error
 }
 
 func NewRuntimeSetTransaction(previous, next []*Inbound) *RuntimeSetTransaction {
@@ -197,6 +198,12 @@ func (t *RuntimeSetTransaction) Compensate(ctx context.Context) error {
 
 func (t *RuntimeSetTransaction) AffectedSessionsReset() bool {
 	return t.sessionsReset.Load()
+}
+
+// ReclassificationError reports flow-cleanup uncertainty after a successful
+// Stage. The installed policy and the result of staging are independent.
+func (t *RuntimeSetTransaction) ReclassificationError() error {
+	return t.reclassifyErr
 }
 
 // SessionResetStatus keeps only the reset flag alive. The physical handover

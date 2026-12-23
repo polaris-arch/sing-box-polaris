@@ -745,9 +745,13 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope, tran
 		t.logger.Warn("release forwarded flow tracking: ", err)
 	}
 	if resetter, ok := t.autoRedirect.(interface {
-		ResetReclassified(*tun.Options, tun.Stack) bool
-	}); ok && resetter.ResetReclassified(redirected, t.tunStack) {
-		transaction.sessionsReset.Store(true)
+		ResetReclassified(*tun.Options, tun.Stack) (bool, error)
+	}); ok {
+		reset, err := resetter.ResetReclassified(redirected, t.tunStack)
+		if reset {
+			transaction.sessionsReset.Store(true)
+		}
+		transaction.reclassifyErr = err
 	}
 	return nil
 }

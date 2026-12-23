@@ -1265,11 +1265,12 @@ type runtimeTunReplacerFixture struct {
 	fail       string
 	previous   []*nativeTun.Options
 	activeFlow bool
+	cleanupErr error
 }
 
-func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options, _ nativeTun.Stack) bool {
+func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options, _ nativeTun.Stack) (bool, error) {
 	r.previous = append(r.previous, previous)
-	return r.activeFlow
+	return r.activeFlow, r.cleanupErr
 }
 
 func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
@@ -1284,8 +1285,8 @@ func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
 }
 
 func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
-	for _, fail := range []string{"", "rules", "routes", "rollback"} {
-		t.Run(map[string]string{"": "replaced", "rules": "failed rules", "routes": "failed routes", "rollback": "failed compensation"}[fail], func(t *testing.T) {
+	for _, fail := range []string{"", "rules", "routes", "rollback", "conntrack"} {
+		t.Run(map[string]string{"": "replaced", "rules": "failed rules", "routes": "failed routes", "rollback": "failed compensation", "conntrack": "unconfirmed flow cleanup"}[fail], func(t *testing.T) {
 			taken, _ := runtimeTunNATHoldFixture(t)
 			current, device, platform, newOwner := runtimeTunRouteOwners(t)
 			physical := current.activeRuntimePhysical()
@@ -1300,7 +1301,10 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			}
 			publication.Publish()
 			// Both full owners use the nftables backend.
-			replacer := &runtimeTunReplacerFixture{AutoRedirect: physical.inbound.autoRedirect, fail: fail, activeFlow: fail == "routes" || fail == "rollback"}
+			replacer := &runtimeTunReplacerFixture{AutoRedirect: physical.inbound.autoRedirect, fail: fail, activeFlow: fail == "routes" || fail == "rollback" || fail == "conntrack"}
+			if fail == "conntrack" {
+				replacer.cleanupErr = errors.New("conntrack deletion denied")
+			}
 			physical.inbound.autoRedirect = replacer
 			physical.inbound.usePlatformAutoRedirect, full.usePlatformAutoRedirect = false, false
 			next, _ := newOwner(true)
@@ -1330,7 +1334,8 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 				}
 				return
 			}
-			if fail != "" {
+			publishable := fail == "" || fail == "conntrack"
+			if !publishable {
 				if err == nil {
 					t.Fatal("expected rule replacement failure")
 				}
@@ -1342,7 +1347,7 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			wantMAC := map[string]int{"": 1}[fail]
+			wantMAC := map[bool]int{true: 1}[publishable]
 			if replacer.replaced != 1+map[string]int{"rules": 1, "routes": 1}[fail] || physical.inbound.autoRedirect != replacer || len(physical.inbound.tunOptions.ExcludeMACAddress) != wantMAC {
 				t.Fatalf("rules not replaced in place: replaced=%d excluded=%d", replacer.replaced, len(physical.inbound.tunOptions.ExcludeMACAddress))
 			}
@@ -1361,7 +1366,10 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			if len(replacer.previous) != 1 || len(replacer.previous[0].ExcludeMACAddress) != map[string]int{"routes": 1}[fail] {
 				t.Fatalf("resets compared with %d previous options, excluded %v", len(replacer.previous), replacer.previous)
 			}
-			if fail == "" {
+			if publishable {
+				if got := transaction.ReclassificationError(); got != replacer.cleanupErr {
+					t.Fatalf("conntrack cleanup error got %v, want %v", got, replacer.cleanupErr)
+				}
 				publication, err = transaction.PreparePublication()
 				if err != nil {
 					t.Fatal(err)
