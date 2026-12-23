@@ -478,7 +478,8 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 		{"switch on, changed", true, false, "b", true},
 		{"switch off, changed", false, false, "b", false},
 		{"switch on, unchanged", true, false, "a", false},
-		{"nested switch off, parent on", false, true, "b", true},
+		{"nested switch off, parent on", false, true, "b", false},
+		{"nested switch on, parent off", true, true, "b", true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			content := runtimeTestConfig(1080, "example.com")
@@ -487,7 +488,7 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			intentGroup := "select"
 			if testCase.nested {
 				intentGroup = "inner"
-				selector = `{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a"},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":true}`
+				selector = fmt.Sprintf(`{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t}`, testCase.interrupt, !testCase.interrupt)
 			}
 			content = bytes.Replace(content, defaultSelector, []byte(selector), 1)
 			f := newRuntimeTestFixture(t, content, nil)
@@ -520,8 +521,10 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			defer delivery.Release()
 			peer, upstream, externalClosed := f.routeTCPPipe(t, delivery.BindContext(t.Context()), oldLeaf.(*runtimeTestSocks))
 			delivery.Release()
-			content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
-			content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
+			if !testCase.nested {
+				content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
+				content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
+			}
 			intent := RuntimeSelectorIntent{Group: intentGroup, Selected: testCase.selected, ExpectedSelectionPath: []string{intentGroup, "a"}}
 			plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
 			if err != nil || !plan.Applicable {
@@ -550,8 +553,10 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
 				t.Fatalf("intent not published: %+v, %v", operation, err)
 			}
-			if err = dnsResource.owner.WaitClosed(runtimeTestContext(t)); err != nil {
-				t.Fatalf("retired DNS transport was retained by a TUN verdict: %v", err)
+			if !testCase.nested {
+				if err = dnsResource.owner.WaitClosed(runtimeTestContext(t)); err != nil {
+					t.Fatalf("retired DNS transport was retained by a TUN verdict: %v", err)
+				}
 			}
 			if testCase.closed {
 				runtimeTestWait(t, externalClosed, "retired external flow interruption")
@@ -568,7 +573,7 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 				go func() { _, err := peer.Write([]byte("x")); sent <- err }()
 				var payload [1]byte
 				if _, err = io.ReadFull(upstream, payload[:]); err != nil || payload[0] != 'x' {
-					t.Fatalf("old flow could not forward after DNS retirement: %q, %v", payload, err)
+					t.Fatalf("old flow could not forward after publication: %q, %v", payload, err)
 				}
 				if err = <-sent; err != nil {
 					t.Fatal(err)
@@ -585,8 +590,10 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 				t.Fatalf("retired internal flow closed=%t; want %t", closed, testCase.selected != "a")
 			}
 			verdict.Release()
-			if err = leaf.owner.WaitClosed(runtimeTestContext(t)); err != nil {
-				t.Fatalf("retired leaf did not drain after the flow and verdict released: %v", err)
+			if !testCase.nested {
+				if err = leaf.owner.WaitClosed(runtimeTestContext(t)); err != nil {
+					t.Fatalf("retired leaf did not drain after the flow and verdict released: %v", err)
+				}
 			}
 		})
 	}
@@ -618,6 +625,16 @@ func TestRuntimeSelectorPinReportsUDPOnlyWhenTCPLeafIsUnchanged(t *testing.T) {
 	auto, _ := view.outbounds.Outbound("auto")
 	outboundBefore, _ := view.outbounds.Outbound("select")
 	selector := outboundBefore.(*group.Selector)
+	intent := RuntimeSelectorIntent{Group: "select", Selected: "a", ExpectedSelectionPath: []string{"select", "auto", "a"}, PinCurrentTCP: true}
+	plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
+	if err != nil || plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "STALE_SELECTION" {
+		t.Fatalf("unmeasured URLTest fallback accepted as a confirmed winner: %+v, %v", plan, err)
+	}
+	intent.PinCurrentTCP = false
+	plan, err = f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
+	if err != nil || !plan.Applicable {
+		t.Errorf("the actual URLTest fallback could not be used by a regular intent: %+v, %v", plan, err)
+	}
 	history, _, _ := view.RuntimeURLTestHistory("auto")
 	history.StoreURLTestHistory("a", &adapter.URLTestHistory{Delay: 10})
 	history.StoreURLTestHistory("b", &adapter.URLTestHistory{Delay: 10})
@@ -642,8 +659,8 @@ func TestRuntimeSelectorPinReportsUDPOnlyWhenTCPLeafIsUnchanged(t *testing.T) {
 			}
 		}()
 	}
-	intent := RuntimeSelectorIntent{Group: "select", Selected: "a", ExpectedSelectionPath: []string{"select", "auto", "a"}, PinCurrentTCP: true}
-	plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
+	intent.PinCurrentTCP = true
+	plan, err = f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
 	if err != nil || !plan.Applicable || plan.ImpactConfirmationRequired {
 		t.Fatalf("unexpected pin plan: %+v, %v", plan, err)
 	}
@@ -693,8 +710,8 @@ func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
 				// The retired flow still uses a. The replacement now reaches a
 				// through a child selector with its own interruption policy.
 				target = "inner"
-				item := fmt.Sprintf(`{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t}`, interrupt, !interrupt)
-				content = bytes.Replace(content, []byte(fmt.Sprintf(`{"type":"selector","tag":"select","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t}`, interrupt)), []byte(item), 1)
+				prefix := fmt.Sprintf(`{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t},{"type":"selector","tag":"inner",`, !interrupt)
+				content = bytes.Replace(content, []byte(`{"type":"selector","tag":"select",`), []byte(prefix), 1)
 			}
 			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
 			if err != nil || !plan.Applicable {

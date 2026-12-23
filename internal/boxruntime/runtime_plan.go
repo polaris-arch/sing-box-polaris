@@ -282,11 +282,15 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_SELECTOR_INTENT", Path: "outbounds", Message: "selector target or member is invalid"}}
 		return plan, nil
 	}
+	var intentInterrupts map[string]bool
 	if len(selectorIntents) > 0 {
 		if err := coordinator.controlEffects.LockContext(ctx); err != nil {
 			return plan, err
 		}
 		release, selectionErr := coordinator.lockRuntimeSelectorIntents(ctx, expected, selectorIntents)
+		if selectionErr == nil {
+			intentInterrupts = runtimeSelectorIntentInterrupts(selectorIntents, options, current)
+		}
 		if release != nil {
 			release()
 		}
@@ -464,7 +468,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 			}
 			plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: "outbounds", UpdateClass: "LOCAL_REPLACE", Reason: reason, AffectedSessionClasses: []string{"new admissions"}})
 		}
-		plan.Impacts = append(plan.Impacts, runtimeSelectorRetirementImpacts(selectorIntents, configs, replaced, current)...)
+		plan.Impacts = append(plan.Impacts, runtimeSelectorRetirementImpacts(selectorIntents, configs, replaced, current, intentInterrupts)...)
 	}
 	plan.NoOp = plannedRootDigest == baseRootDigest && len(selectorIntents) == 0 && bytes.Equal(base, canonical) && runtimeEqualSourceSnapshots(currentSources, sources) && coordinator.runtimeNoOpDependenciesCurrent(ctx, expected, sources)
 	if plan.NoOp {

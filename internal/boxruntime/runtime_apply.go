@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"time"
 
 	"github.com/sagernet/sing-box/common/urltest"
@@ -328,7 +329,8 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			retired := coordinator.retiringGroups(previous, current)
 			if len(retired) != 0 {
 				var mark func()
-				mark, groupRetirementEffects = coordinator.prepareRetiredSelections(prepared.view, retired, "")
+				intentInterrupts := runtimeSelectorIntentInterrupts(record.selectorIntents, record.options, previous)
+				mark, groupRetirementEffects = coordinator.prepareRetiredSelections(prepared.view, retired, "", intentInterrupts)
 				publication.selections = append(publication.selections, mark)
 			}
 			_, prepareErr = publication.publish(coordinator.store, request.Expected.graphRevision(), prepared.graph)
@@ -509,7 +511,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 }
 
 func (c *runtimeCoordinator) retiringGroups(previous []*runtimeResource, current map[*runtimeResource]bool) []runtimeRetiredSelector {
-	retired := c.retiredSelectors[:len(c.retiredSelectors):len(c.retiredSelectors)]
+	retired := slices.Clip(c.retiredSelectors)
 	for _, resource := range previous {
 		if current[resource] {
 			continue
@@ -529,7 +531,7 @@ func (c *runtimeCoordinator) retiringGroups(previous []*runtimeResource, current
 
 // Prepare before publishing. Only the infallible marks run at the admission
 // boundary. A child switch may also change the leaf of a retired parent.
-func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candidates []runtimeRetiredSelector, changed string) (func(), []func()) {
+func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candidates []runtimeRetiredSelector, changed string, intentInterrupts map[string]bool) (func(), []func()) {
 	var marks, effects []func()
 	var source protocolGroup.SelectionTargets
 	if changed != "" {
@@ -548,6 +550,8 @@ func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candida
 		}
 		if changed != "" {
 			targets.InterruptExternal = source.InterruptExternal
+		} else if interrupt, ok := intentInterrupts[retired.Tag()]; ok {
+			targets.InterruptExternal = interrupt
 		}
 		mark, closePrevious, live := retired.PrepareSelection(targets)
 		if mark != nil {

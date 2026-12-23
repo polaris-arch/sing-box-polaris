@@ -88,7 +88,7 @@ func (c *runtimeCoordinator) switchRetiredSelections(view *runtimeView, changed 
 	if len(c.retiredSelectors) == 0 {
 		return nil
 	}
-	mark, effects := c.prepareRetiredSelections(view, c.retiredSelectors, changed)
+	mark, effects := c.prepareRetiredSelections(view, c.retiredSelectors, changed, nil)
 	mark()
 	return effects
 }

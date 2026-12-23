@@ -12,13 +12,12 @@ import (
 // dependency receipt. Binding trust roots changes fingerprints, not edges.
 func runtimeReplacementNames(nodes []runtimegraph.DependencyNode, configs map[string]runtimeNodeOptions, intents []RuntimeSelectorIntent, rootDigest [32]byte, current []*runtimeResource) (map[string]bool, error) {
 	runtimeBindRootFingerprints(nodes, configs, rootDigest)
-	runtimeBindSelectorIntentFingerprints(nodes, intents)
 	cohorts, err := runtimegraph.DependencyCohorts(nodes)
 	if err != nil {
 		return nil, err
 	}
-	// Explicit selector intents always create a fresh selection generation. Do
-	// not claim its downstream closure can reuse an existing physical resource.
+	// Explicit intents replace their cohorts regardless of fingerprint. The
+	// dependency reuse check propagates that replacement to their consumers.
 	selected := make(map[string]bool)
 	for _, intent := range intents {
 		selected["outbound:"+intent.Group] = true

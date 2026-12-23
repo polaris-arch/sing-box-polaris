@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"strconv"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -16,8 +17,8 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-// An explicit intent pins one confirmed TCP winner for both network types.
-// The entire current path is a CAS condition, not a request to rerank a group.
+// An explicit intent selects a member after comparing the current TCP path.
+// PinCurrentTCP requires a confirmed winner for both network types.
 type RuntimeSelectorIntent struct {
 	Group                 string   `json:"group"`
 	Selected              string   `json:"selected"`
@@ -105,7 +106,58 @@ func runtimeBindSelectorIntentFingerprints(nodes []runtimegraph.DependencyNode, 
 	}
 }
 
-func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs map[string]runtimeNodeOptions, replaced map[string]bool, current []*runtimeResource) []RuntimeImpact {
+// A selector that retains its immediate member delegates the switch to the
+// changed child, just as it does for an ordinary in-place selection.
+// Caller holds the control gate for the current selection.
+func runtimeSelectorIntentInterrupts(intents []RuntimeSelectorIntent, options option.Options, current []*runtimeResource) map[string]bool {
+	if len(intents) == 0 {
+		return nil
+	}
+	configured := make(map[string]*option.SelectorOutboundOptions)
+	for index, outbound := range withAppProbeSelectionScope(options).Outbounds {
+		if selector, ok := outbound.Options.(*option.SelectorOutboundOptions); ok && !selector.EphemeralPoolProbe {
+			tag := outbound.Tag
+			if tag == "" {
+				tag = strconv.Itoa(index)
+			}
+			configured[tag] = selector
+		}
+	}
+	changed := make(map[string]bool, len(intents))
+	for _, intent := range intents {
+		if len(intent.ExpectedSelectionPath) > 1 && intent.ExpectedSelectionPath[1] != intent.Selected {
+			changed[intent.Group] = configured[intent.Group].InterruptExistConnections
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	interrupts := make(map[string]bool)
+	for _, resource := range current {
+		for _, component := range resource.components {
+			outbound := component.outbound
+			for outbound != nil {
+				tag := outbound.Tag()
+				if external, switched := changed[tag]; switched {
+					interrupts[component.outbound.Tag()] = external
+					break
+				}
+				selector, ok := outbound.(*group.Selector)
+				candidate := configured[tag]
+				if !ok || candidate == nil || selector.EphemeralPoolProbe() {
+					break
+				}
+				outbound = selector.Selected(N.NetworkTCP)
+				if outbound == nil || !slices.Contains(candidate.Outbounds, outbound.Tag()) {
+					break
+				}
+			}
+		}
+	}
+	return interrupts
+}
+
+func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs map[string]runtimeNodeOptions, replaced map[string]bool, current []*runtimeResource, intentInterrupts map[string]bool) []RuntimeImpact {
 	previousGroups := make(map[string]string)
 	for _, resource := range current {
 		for _, component := range resource.components {
@@ -138,6 +190,9 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 			external = options.InterruptExistConnections
 		default:
 			continue
+		}
+		if interrupt, ok := intentInterrupts[tag]; ok {
+			external = interrupt
 		}
 		tcp, udp := true, true
 		if intent, exists := byGroup[tag]; exists {
@@ -252,7 +307,7 @@ func (c *runtimeCoordinator) lockRuntimeSelectorIntents(ctx context.Context, exp
 				release()
 				return nil, errors.New("selector CAS path exceeds physical node")
 			}
-			if snapshot, ok := current.(interface{ RuntimeSelectionSnapshot() adapter.Outbound }); ok {
+			if snapshot, ok := current.(interface{ RuntimeSelectionSnapshot() adapter.Outbound }); intent.PinCurrentTCP && ok {
 				current = snapshot.RuntimeSelectionSnapshot()
 			} else {
 				current = group.Selected(N.NetworkTCP)
