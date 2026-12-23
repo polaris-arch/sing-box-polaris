@@ -87,17 +87,51 @@ func TestRuntimeDNSTimeoutKeepsReverseMapping(t *testing.T) {
 	}
 	query(before, 0, 3*time.Second)
 	check(old)
-	_, change := f.plan(t, config(`"timeout":"4s",`))
-	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), change))
+	lookup := func(ctx context.Context, router adapter.DNSRouter, override, want time.Duration) {
+		t.Helper()
+		wire := &runtimeDNSDeadline{DNSTransport: old.DNSTransportManager().Default()}
+		start := time.Now()
+		_, err := router.Lookup(ctx, "candidate.test", adapter.DNSQueryOptions{
+			Transport: wire, Timeout: override, Strategy: C.DomainStrategyIPv4Only, DisableCache: true,
+		})
+		require.NoError(t, err)
+		require.WithinRange(t, wire.deadline, start.Add(want), time.Now().Add(want))
+	}
+	domainConfig := func(timeout string) []byte {
+		return []byte(strings.Replace(string(config(timeout)), `"server":"192.0.2.1"`, `"server":"gateway.test"`, 1))
+	}
+	var componentCtx context.Context
+	f.setConstructorHook(func(member *runtimeTestSocks) error {
+		if member.Tag() != "a" {
+			return nil
+		}
+		componentCtx = member.ctx
+		dialDNS := service.FromContext[adapter.DNSRouter](componentCtx)
+		directDNS := service.FromContext[adapter.DNSRuleSetUpdateValidator](componentCtx).(*dns.Router)
+		require.Same(t, old.DNSRouter(), directDNS)
+		lookup(componentCtx, directDNS, 0, 4*time.Second)
+		lookup(t.Context(), dialDNS, 0, 4*time.Second)
+		lookup(t.Context(), dialDNS, 2*time.Second, 2*time.Second)
+		lookup(adapter.ContextWithRuntimeLease(componentCtx, before), directDNS, 0, 3*time.Second)
+		lookup(t.Context(), directDNS, 0, 3*time.Second)
+		return nil
+	})
+	_, change := f.plan(t, domainConfig(`"timeout":"4s",`))
+	applied, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", change)
+	require.NoError(t, err)
+	require.Equal(t, old.Identity().Revision+1, applied.Active.Revision)
+	require.NotNil(t, componentCtx)
+	f.setConstructorHook(nil)
 	after, current := f.acquire(t)
 	check(current) // No fresh answer yet.
 	query(after, 0, 4*time.Second)
 	query(before, 0, 3*time.Second)
 	query(after, 2*time.Second, 2*time.Second)
-	_, reset := f.plan(t, config(""))
+	_, reset := f.plan(t, domainConfig(""))
 	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), reset))
 	restored, _ := f.acquire(t)
 	query(restored, 0, C.DNSTimeout)
+	lookup(componentCtx, old.DNSRouter(), 0, C.DNSTimeout)
 }
 
 // Keep the cache file and DNS transport identical across isolated instances.

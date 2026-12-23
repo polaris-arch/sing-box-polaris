@@ -1783,7 +1783,12 @@ func (r *Router) ruleSetRouter(ctx context.Context) adapter.Router {
 // so late-bound transports resolve in the generation this router serves.
 func (r *Router) acquireRuntimeOperation(ctx context.Context, options *adapter.DNSQueryOptions) (context.Context, func(), error) {
 	var admitted adapter.RuntimeView
-	if previous, loaded := adapter.RuntimeLeaseFromContext(ctx); loaded {
+	previous, loaded := adapter.RuntimeLeaseFromContext(ctx)
+	// A staged query can share the published resolver before its own view exists.
+	if !loaded && options.Timeout == 0 {
+		options.Timeout = adapter.RuntimePreparationDNSQueryTimeout(ctx)
+	}
+	if loaded {
 		if previous.View().DNSRouter() == adapter.DNSRouter(r) {
 			// Transport and rule-set selection can reach beyond this router's
 			// captured resources. Pin the admitted view for the whole query.

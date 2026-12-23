@@ -280,7 +280,7 @@ func TestRuntimeDialDNSFollowsContinuationOrCurrent(t *testing.T) {
 	if _, err := store.Publish(oldID, newGraph); err != nil {
 		t.Fatal(err)
 	}
-	gateway := NewRuntimeDialDNSRouter(store, nil)
+	gateway := NewRuntimeDialDNSRouter(store, nil, nil)
 	message := new(mDNS.Msg)
 	message.SetQuestion("example.org.", mDNS.TypeA)
 	for _, row := range []struct {

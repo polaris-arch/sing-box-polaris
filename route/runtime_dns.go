@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	D "github.com/sagernet/sing-box/dns"
@@ -137,11 +138,12 @@ var _ adapter.DNSRouter = (*RuntimeDNSRouter)(nil)
 // resolver-policy validation.
 type RuntimeDialDNSRouter struct {
 	RuntimeDNSRouter
-	candidate atomic.Pointer[D.Router]
+	candidate        atomic.Pointer[D.Router]
+	candidateTimeout func() time.Duration
 }
 
-func NewRuntimeDialDNSRouter(admission adapter.RuntimeAdmission, candidate *D.Router) *RuntimeDialDNSRouter {
-	r := &RuntimeDialDNSRouter{RuntimeDNSRouter: RuntimeDNSRouter{admission: admission}}
+func NewRuntimeDialDNSRouter(admission adapter.RuntimeAdmission, candidate *D.Router, candidateTimeout func() time.Duration) *RuntimeDialDNSRouter {
+	r := &RuntimeDialDNSRouter{RuntimeDNSRouter: RuntimeDNSRouter{admission: admission}, candidateTimeout: candidateTimeout}
 	r.candidate.Store(candidate)
 	return r
 }
@@ -149,25 +151,25 @@ func NewRuntimeDialDNSRouter(admission adapter.RuntimeAdmission, candidate *D.Ro
 // ReleaseCandidate drops the preparing leaf so reused dialers do not retain it.
 func (r *RuntimeDialDNSRouter) ReleaseCandidate() { r.candidate.Store(nil) }
 
-func (r *RuntimeDialDNSRouter) leaf(ctx context.Context) adapter.DNSRouter {
+func (r *RuntimeDialDNSRouter) leaf(ctx context.Context) (context.Context, adapter.DNSRouter) {
 	if candidate := r.candidate.Load(); candidate != nil {
-		return candidate
+		return adapter.ContextWithRuntimePreparationDNSQueryTimeout(ctx, r.candidateTimeout), candidate
 	}
 	if lease, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
-		return lease.View().DNSRouter()
+		return ctx, lease.View().DNSRouter()
 	}
-	return nil
+	return ctx, nil
 }
 
 func (r *RuntimeDialDNSRouter) Exchange(ctx context.Context, message *dns.Msg, options adapter.DNSQueryOptions) (*dns.Msg, error) {
-	if leaf := r.leaf(ctx); leaf != nil {
+	if ctx, leaf := r.leaf(ctx); leaf != nil {
 		return leaf.Exchange(ctx, message, options)
 	}
 	return r.RuntimeDNSRouter.Exchange(ctx, message, options)
 }
 
 func (r *RuntimeDialDNSRouter) ExchangeAsync(ctx context.Context, message *dns.Msg, options adapter.DNSQueryOptions, callback func(*dns.Msg, error)) {
-	if leaf := r.leaf(ctx); leaf != nil {
+	if ctx, leaf := r.leaf(ctx); leaf != nil {
 		leaf.ExchangeAsync(ctx, message, options, callback)
 		return
 	}
@@ -175,7 +177,7 @@ func (r *RuntimeDialDNSRouter) ExchangeAsync(ctx context.Context, message *dns.M
 }
 
 func (r *RuntimeDialDNSRouter) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
-	if leaf := r.leaf(ctx); leaf != nil {
+	if ctx, leaf := r.leaf(ctx); leaf != nil {
 		return leaf.Lookup(ctx, domain, options)
 	}
 	return r.RuntimeDNSRouter.Lookup(ctx, domain, options)

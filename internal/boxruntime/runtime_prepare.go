@@ -310,6 +310,16 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	componentPreparation := new(atomic.Pointer[preparedRuntimeGraph])
 	componentPreparation.Store(prepared)
 	prepared.componentPreparation = componentPreparation
+	preparationDNSTimeout := func() time.Duration {
+		staging := componentPreparation.Load()
+		if staging == nil {
+			return 0
+		}
+		if dnsOptions := staging.options.DNS; dnsOptions != nil && dnsOptions.Timeout != 0 {
+			return time.Duration(dnsOptions.Timeout)
+		}
+		return C.DNSTimeout
+	}
 	componentContext := func(name string) (context.Context, error) {
 		resource := bindings[name]
 		networkOwner := adapter.NetworkManager(s.network)
@@ -329,6 +339,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		resource.scope.Add(func() error { snapshot.Release(); return nil })
 		service.MustRegister[adapter.CertificateStore](ctx, snapshot)
 		ctx = adapter.ContextWithRuntimePreparation(ctx)
+		ctx = adapter.ContextWithRuntimePreparationDNSQueryTimeout(ctx, preparationDNSTimeout)
 		ctx = certificate.ContextWithRuntimeStorageBinding(ctx, func(info os.FileInfo) error {
 			prepared := componentPreparation.Load()
 			if prepared == nil {
@@ -521,7 +532,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	} else {
 		dnsLeaf = dnsComponent.dns
 	}
-	prepared.dialDNS = route.NewRuntimeDialDNSRouter(c.store, dnsLeaf)
+	prepared.dialDNS = route.NewRuntimeDialDNSRouter(c.store, dnsLeaf, preparationDNSTimeout)
 	routeComponent := getComponent("route-router")
 	if owned[bindings["route-router"]] {
 		ctx, contextErr := componentContext("route-router")
@@ -878,10 +889,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		return prepared, err
 	}
 	view := &runtimeView{platform: prepared.platform, histories: make(map[string]*urltest.HistoryStorage), identity: identity.graphRevision(), router: leaf, dns: dnsLeaf, inbounds: inboundManager, outbounds: outboundManager, endpoints: endpointManager, transports: transportManager, httpClients: httpManager, dashboardHTTP: httpComponent.dashboardHTTP, network: network, ports: make(map[tun.Port]adapter.RuntimeResourceID), componentIDs: make(map[string]adapter.RuntimeResourceID)}
-	view.dnsQueryTimeout = time.Duration(dnsOptions.Timeout)
-	if view.dnsQueryTimeout == 0 {
-		view.dnsQueryTimeout = C.DNSTimeout
-	}
+	view.dnsQueryTimeout = preparationDNSTimeout()
 	for _, source := range sources {
 		if view.sourceDigests == nil {
 			view.sourceDigests = make(map[string]string, len(sources))
