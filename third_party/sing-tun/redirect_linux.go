@@ -377,6 +377,13 @@ func (r *autoRedirect) ReplaceRules() (bool, error) {
 	return replaced, err
 }
 
+// RulesOwnerClosed reports whether the nftables table owner can no longer be reused.
+func (r *autoRedirect) RulesOwnerClosed() bool {
+	r.nftAccess.Lock()
+	defer r.nftAccess.Unlock()
+	return r.useNFTables && r.nftClosed
+}
+
 func (r *autoRedirect) neighborReclassification(previous *Options) (policyChanged, needed bool) {
 	sameMAC := func(a, b net.HardwareAddr) bool { return bytes.Equal(a, b) }
 	current := r.tunOptions

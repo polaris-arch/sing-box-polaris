@@ -714,16 +714,19 @@ func (t *Inbound) applyRuntimeRoutes(source *Inbound, scope *adapter.Scope, tran
 	}
 	t.storeRouteAddressSet(nil, nil)
 	if keep {
-		// Rules that fail are not current: a rejected transaction leaves the
-		// previous ones, while a table that fails to assemble stops the
-		// nftables owner and takes them with its socket. The previous options
-		// stay, so compensation resets no device. Rules replaced before a
-		// failure are current, and compensation resets the devices they
-		// reclassified.
-		replaced, err := t.autoRedirect.(interface{ ReplaceRules() (bool, error) }).ReplaceRules()
+		replacer := t.autoRedirect.(interface {
+			ReplaceRules() (bool, error)
+			RulesOwnerClosed() bool
+		})
+		replaced, err := replacer.ReplaceRules()
 		if err != nil {
 			if !replaced {
 				t.tunOptions = *redirected
+			}
+			// A rejected batch keeps its owner. If the owner closed, let
+			// compensation rebuild the previous redirect on the same TUN.
+			if replacer.RulesOwnerClosed() {
+				return E.Errors(err, closeAutoRedirect())
 			}
 			return err
 		}

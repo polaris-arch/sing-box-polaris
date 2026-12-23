@@ -1279,11 +1279,12 @@ func TestRuntimeTunRoutesOnlyHoldsNATOnlyForKeptFlows(t *testing.T) {
 // the previous ones, or at the fallback routes, after replacing the rules.
 type runtimeTunReplacerFixture struct {
 	nativeTun.AutoRedirect
-	replaced   int
-	fail       string
-	previous   []*nativeTun.Options
-	activeFlow bool
-	cleanupErr error
+	replaced    int
+	fail        string
+	ownerClosed bool
+	previous    []*nativeTun.Options
+	activeFlow  bool
+	cleanupErr  error
 }
 
 func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Options, _ nativeTun.Stack) (bool, error) {
@@ -1291,9 +1292,19 @@ func (r *runtimeTunReplacerFixture) ResetReclassified(previous *nativeTun.Option
 	return r.activeFlow, r.cleanupErr
 }
 
+func (r *runtimeTunReplacerFixture) RulesOwnerClosed() bool {
+	return r.ownerClosed
+}
+
 func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
 	r.replaced++
+	if r.ownerClosed {
+		return false, errors.New("nftables owner is closed")
+	}
 	switch r.fail {
+	case "build":
+		r.ownerClosed = true
+		return false, errors.New("nftables table construction failed")
 	case "rules":
 		return false, errors.New("rule replacement failure")
 	case "routes":
@@ -1303,8 +1314,8 @@ func (r *runtimeTunReplacerFixture) ReplaceRules() (bool, error) {
 }
 
 func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
-	for _, fail := range []string{"", "rules", "routes", "rollback", "conntrack", "rollback conntrack"} {
-		t.Run(map[string]string{"": "replaced", "rules": "failed rules", "routes": "failed routes", "rollback": "failed compensation", "conntrack": "unconfirmed flow cleanup", "rollback conntrack": "unconfirmed rollback flow cleanup"}[fail], func(t *testing.T) {
+	for _, fail := range []string{"", "build", "rules", "routes", "rollback", "conntrack", "rollback conntrack"} {
+		t.Run(map[string]string{"": "replaced", "build": "failed table build closes owner", "rules": "failed rules", "routes": "failed routes", "rollback": "failed compensation", "conntrack": "unconfirmed flow cleanup", "rollback conntrack": "unconfirmed rollback flow cleanup"}[fail], func(t *testing.T) {
 			taken, _ := runtimeTunNATHoldFixture(t)
 			current, device, platform, newOwner := runtimeTunRouteOwners(t)
 			physical := current.activeRuntimePhysical()
@@ -1333,6 +1344,26 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			wait := physical.queueReady.Load()
 			if wait == nil {
 				t.Fatal("reclassified flow would reach an unpublished graph")
+			}
+			if fail == "build" {
+				if err == nil || !replacer.ownerClosed {
+					t.Fatal("table build did not fail and close its nftables owner", err)
+				}
+				if physical.inbound.autoRedirect != nil || platform.closed != 1 {
+					t.Fatal("closed nftables owner would be reused during compensation")
+				}
+				// Use the existing in-memory constructor for the restored redirect.
+				full.usePlatformAutoRedirect = true
+				if err := transaction.Compensate(context.Background()); err != nil {
+					t.Fatal("compensation did not rebuild the previous redirect", err)
+				}
+				applied := device.applied[len(device.applied)-1]
+				if full.activeRuntimePhysical() != physical || physical.inbound.autoRedirect == nil ||
+					platform.created != 2 || platform.closed != 1 || len(applied.ExcludeMACAddress) != 0 ||
+					physical.queueReady.Load() != nil || replacer.replaced != 1 {
+					t.Fatal("compensation did not restore the previous policy on the same device")
+				}
+				return
 			}
 			if fail == "rollback conntrack" {
 				if err != nil || transaction.ReclassificationError() != nil {
