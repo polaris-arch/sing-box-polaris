@@ -455,7 +455,7 @@ func TestRuntimeStartupPrefersSameURLCacheOverInitialPath(t *testing.T) {
 				})
 			}
 			var dials atomic.Int32
-			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "seed.example"), func(outbound *runtimeTestSocks) error {
+			f, options := newRuntimeTestConstruction(t, runtimeWithIdleBoundOutbound(runtimeTestConfig(1080, "seed.example")), func(outbound *runtimeTestSocks) error {
 				outbound.dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) {
 					dials.Add(1)
 					return nil, errors.New("startup download is unexpected")

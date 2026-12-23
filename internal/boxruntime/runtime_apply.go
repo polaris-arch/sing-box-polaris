@@ -223,7 +223,9 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	if prepareErr == nil {
 		prepareErr = ctx.Err()
 	}
-	if prepareErr == nil && len(runtimeValidateBoundInterfaces(coordinator.ctx, record.options, record.idleBoundOutbounds)) > 0 {
+	// Startup completes its initial rule sets before accepting traffic.
+	// Only a live plan needs to recheck bindings that were up at Plan.
+	if prepareErr == nil && !startup && len(runtimeValidateBoundInterfaces(coordinator.ctx, record.options, record.idleBoundOutbounds)) > 0 {
 		prepareErr = errors.New("requested outbound interface became unavailable")
 	}
 	var resumeReferences func()

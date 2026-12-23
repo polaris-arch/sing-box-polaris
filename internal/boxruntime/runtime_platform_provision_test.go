@@ -24,13 +24,15 @@ import (
 	mdns "github.com/miekg/dns"
 )
 
+func runtimeWithIdleBoundOutbound(content []byte) []byte {
+	return bytes.Replace(content, []byte(`{"type":"selector"`), []byte(`{"type":"socks","tag":"idle","server":"192.0.2.3","server_port":1080,"bind_interface":"fixture-offline"}, {"type":"selector"`), 1)
+}
+
 func TestRuntimeRuleEditsWithOfflineBoundOutbound(t *testing.T) {
 	if !C.IsLinux || C.IsAndroid {
 		t.Skip("isolated desktop interface inventory")
 	}
-	withIdle := func(content []byte) []byte {
-		return bytes.Replace(content, []byte(`{"type":"selector"`), []byte(`{"type":"socks","tag":"idle","server":"192.0.2.3","server_port":1080,"bind_interface":"fixture-offline"}, {"type":"selector"`), 1)
-	}
+	withIdle := runtimeWithIdleBoundOutbound
 	original := runtimeTestConfig(1080, "before.test")
 	ruleEdit := withIdle(runtimeTestConfig(1080, "after.test"))
 	seed := filepath.Join(t.TempDir(), "seed.json")
