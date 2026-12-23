@@ -276,9 +276,16 @@ func TestRuntimeNoOpLocalSourceDriftDoesNotCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := f.identity()
-	_, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
-	if err == nil {
-		t.Fatal("source drift accepted a stale no-op receipt")
+	rejected, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
+	if err != nil || rejected.State != "REJECTED_UNAPPLIED" || len(rejected.Errors) != 1 || rejected.Errors[0].Code != "PLAN_PRECONDITION_CHANGED" {
+		t.Fatalf("source drift did not reject the stale no-op: %+v %v", rejected, err)
+	}
+	if err := os.WriteFile(path, accepted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", request)
+	if err != nil || replay.State != rejected.State {
+		t.Fatalf("source restoration changed the rejected receipt: %+v %v", replay, err)
 	}
 	if f.identity() != before {
 		t.Fatal("failed no-op changed active identity")

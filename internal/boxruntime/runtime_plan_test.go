@@ -26,6 +26,7 @@ func TestRuntimePlanPreconditionsRejectBeforeAnyConstruction(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, competing := f.plan(t, runtimeTestLocalConfig(path))
+	_, unchanged := f.plan(t, runtimeTestConfig(1080, "example.org"))
 	for name, mutate := range map[string]func(*RuntimeConfigApply){
 		"contract":         func(v *RuntimeConfigApply) { v.ContractVersion++ },
 		"incarnation":      func(v *RuntimeConfigApply) { v.Expected.Incarnation = "foreign" },
@@ -53,39 +54,43 @@ func TestRuntimePlanPreconditionsRejectBeforeAnyConstruction(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := f.box.applyRuntimeConfig(canceled, "actor-a", valid); !errors.Is(err, context.Canceled) {
-		t.Fatalf("pre-admission cancellation = %v", err)
-	}
-	f.box.runtime.access.Lock()
-	consumed := f.box.runtime.plans[valid.TransactionID].consumed
-	f.box.runtime.access.Unlock()
-	if consumed {
-		t.Fatal("rejected requests consumed the still-valid one-to-one plan")
+	for _, request := range []RuntimeConfigApply{valid, unchanged} {
+		if _, err := f.box.applyRuntimeConfig(canceled, "actor-a", request); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-admission cancellation = %v", err)
+		}
+		f.box.runtime.access.Lock()
+		consumed := f.box.runtime.plans[request.TransactionID].consumed
+		f.box.runtime.access.Unlock()
+		if consumed {
+			t.Fatal("rejected requests consumed the still-valid one-to-one plan")
+		}
 	}
 	operation, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", valid)
 	if err != nil || operation.Active.Revision != 2 {
 		t.Fatalf("valid original request no longer executable: %+v %v", operation, err)
 	}
-	rejected, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", competing)
-	if err != nil || rejected.State != "REJECTED_UNAPPLIED" || rejected.Before != competing.Expected ||
-		rejected.Active != competing.Expected || len(rejected.Errors) != 1 || rejected.Errors[0].Code != "PLAN_PRECONDITION_CHANGED" {
-		t.Fatalf("stale Apply did not return an unapplied receipt: %+v %v", rejected, err)
-	}
-	f.box.runtime.access.Lock()
-	record := f.box.runtime.plans[competing.TransactionID]
-	retained := record.options.Outbounds != nil || record.sources != nil
-	f.box.runtime.access.Unlock()
-	if retained {
-		t.Fatal("rejected receipt retained Apply-only options or sources")
-	}
-	status, err := f.box.GetRuntimeConfigStatus("actor-a", competing.Expected.Incarnation, competing.TransactionID)
-	if err != nil || status.Active != operation.Active || status.LookupState != "FOUND" || status.Operation == nil ||
-		status.Operation.State != rejected.State || status.Operation.TransactionID != competing.TransactionID {
-		t.Fatalf("stale Apply receipt could not be reconciled: %+v %v", status, err)
-	}
-	competing.CandidateDigest = "changed"
-	if _, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", competing); err == nil {
-		t.Fatal("consumed rejection ticket accepted a different request")
+	for _, competing := range []RuntimeConfigApply{competing, unchanged} {
+		rejected, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", competing)
+		if err != nil || rejected.State != "REJECTED_UNAPPLIED" || rejected.Before != competing.Expected ||
+			rejected.Active != competing.Expected || len(rejected.Errors) != 1 || rejected.Errors[0].Code != "PLAN_PRECONDITION_CHANGED" {
+			t.Fatalf("stale Apply did not return an unapplied receipt: %+v %v", rejected, err)
+		}
+		f.box.runtime.access.Lock()
+		record := f.box.runtime.plans[competing.TransactionID]
+		retained := record.options.Outbounds != nil || record.sources != nil
+		f.box.runtime.access.Unlock()
+		if retained {
+			t.Fatal("rejected receipt retained Apply-only options or sources")
+		}
+		status, err := f.box.GetRuntimeConfigStatus("actor-a", competing.Expected.Incarnation, competing.TransactionID)
+		if err != nil || status.Active != operation.Active || status.LookupState != "FOUND" || status.Operation == nil ||
+			status.Operation.State != rejected.State || status.Operation.TransactionID != competing.TransactionID {
+			t.Fatalf("stale Apply receipt could not be reconciled: %+v %v", status, err)
+		}
+		competing.CandidateDigest = "changed"
+		if _, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", competing); err == nil {
+			t.Fatal("consumed rejection ticket accepted a different request")
+		}
 	}
 	if f.identity() != operation.Active {
 		t.Fatal("the rejected ticket changed the published identity")

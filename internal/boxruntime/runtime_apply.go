@@ -49,9 +49,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		return RuntimeConfigOperation{}, err
 	}
 	fingerprint := runtimeDigest(encoded)
-	if err := coordinator.checkRuntimeNoOpApply(ctx, actor, request); err != nil {
-		return RuntimeConfigOperation{}, err
-	}
+	inputsChanged := coordinator.runtimeNoOpInputsChanged(ctx, actor, request)
 	coordinator.access.Lock()
 	record := coordinator.plans[request.TransactionID]
 	if record == nil || record.actor != actor || record.plan.PlanID != request.PlanID {
@@ -76,7 +74,11 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		coordinator.access.Unlock()
 		return RuntimeConfigOperation{}, errors.New("runtime plan precondition changed")
 	}
-	if coordinator.preparing || coordinator.active != request.Expected {
+	if err := ctx.Err(); err != nil {
+		coordinator.access.Unlock()
+		return RuntimeConfigOperation{}, err
+	}
+	if coordinator.preparing || coordinator.active != request.Expected || inputsChanged {
 		if record.sourceProof != nil {
 			coordinator.access.Unlock()
 			return RuntimeConfigOperation{}, errors.New("runtime plan precondition changed")
@@ -128,10 +130,6 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	if !record.plan.NoOp && coordinator.active.Revision == math.MaxUint64 {
 		coordinator.access.Unlock()
 		return RuntimeConfigOperation{}, errors.New("runtime graph revision exhausted")
-	}
-	if err := ctx.Err(); err != nil {
-		coordinator.access.Unlock()
-		return RuntimeConfigOperation{}, err
 	}
 	if record.plan.NoOp {
 		record.consumed = true
