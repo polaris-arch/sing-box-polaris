@@ -9,7 +9,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing/common/json"
@@ -93,17 +92,6 @@ func runtimeValidateSelectorIntents(options option.Options, intents []RuntimeSel
 		}
 	}
 	return nil
-}
-
-func runtimeBindSelectorIntentFingerprints(nodes []runtimegraph.DependencyNode, intents []RuntimeSelectorIntent) {
-	for _, intent := range intents {
-		encoded, _ := json.Marshal(intent)
-		for index := range nodes {
-			if nodes[index].Name == "outbound:"+intent.Group {
-				nodes[index].Fingerprint = runtimeDigest(append(append([]byte(nodes[index].Fingerprint), 0), encoded...))
-			}
-		}
-	}
 }
 
 // A selector that retains its immediate member delegates the switch to the

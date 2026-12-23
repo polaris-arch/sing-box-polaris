@@ -150,7 +150,8 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		return prepared, err
 	}
 	runtimeBindRootFingerprints(nodes, configs, prepared.rootDigest)
-	runtimeBindSelectorIntentFingerprints(nodes, intents)
+	// Explicit intents require private candidate owners even when the
+	// configuration and selection match a previous transaction.
 	for _, intent := range intents {
 		for index := range nodes {
 			if nodes[index].Name == "outbound:"+intent.Group {
