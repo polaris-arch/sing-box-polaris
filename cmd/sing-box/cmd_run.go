@@ -210,6 +210,37 @@ func create(options option.Options, persist func(box.RuntimeIdentity, []byte) er
 	return instance, cancel, nil
 }
 
+type runConfiguration struct {
+	options         option.Options
+	persist         func(box.RuntimeIdentity, []byte) error
+	persistenceMode string
+}
+
+func prepareReload() (*runConfiguration, error) {
+	entries, err := readConfig()
+	if err != nil {
+		return nil, err
+	}
+	options, err := mergeOptionsList(entries)
+	if err != nil {
+		return nil, err
+	}
+	// Reparse the captured JSON so defaults filled by validation constructors
+	// cannot mutate the options used to start the replacement.
+	var validationOptions option.Options
+	if err := validationOptions.UnmarshalJSONContext(globalCtx, options.RawMessage); err != nil {
+		return nil, err
+	}
+	if err := checkOptions(validationOptions); err != nil {
+		return nil, err
+	}
+	persist, persistenceMode, err := cliRuntimePersistence(entries)
+	if err != nil {
+		return nil, err
+	}
+	return &runConfiguration{options: options, persist: persist, persistenceMode: persistenceMode}, nil
+}
+
 func run() error {
 	optionsList, err := readConfig()
 	if err != nil {
@@ -226,41 +257,33 @@ func run() error {
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(osSignals)
+	persist, persistenceMode, err := cliRuntimePersistence(optionsList)
+	if err != nil {
+		return err
+	}
+	config := &runConfiguration{options: options, persist: persist, persistenceMode: persistenceMode}
 	for {
-		persist, persistenceMode, persistErr := cliRuntimePersistence(optionsList)
-		if persistErr != nil {
-			return persistErr
-		}
-		instance, cancel, createErr := create(options, persist, persistenceMode)
+		instance, cancel, createErr := create(config.options, config.persist, config.persistenceMode)
 		if createErr != nil {
 			return createErr
 		}
 		runtimeDebug.FreeOSMemory()
-		reload, closeErr := runUntilSignal(osSignals, check, cancel, instance.Close, func() any { return instance.RuntimeCleanupSnapshot() })
-		if closeErr != nil {
-			return closeErr
-		}
-		if !reload {
-			return nil
-		}
-
-		optionsList, err = readConfig()
-		if err != nil {
-			return err
-		}
-		options, err = mergeOptionsList(optionsList)
-		if err != nil {
+		config, err = runUntilSignal(osSignals, prepareReload, cancel, instance.Close, func() any { return instance.RuntimeCleanupSnapshot() })
+		if err != nil || config == nil {
 			return err
 		}
 	}
 }
 
 // A failed close never permits the caller to create a replacement owner.
-func runUntilSignal(signals <-chan os.Signal, checkReload func() error, cancel context.CancelFunc, closeInstance func() error, snapshot func() any) (bool, error) {
+func runUntilSignal(signals <-chan os.Signal, prepareReload func() (*runConfiguration, error), cancel context.CancelFunc, closeInstance func() error, snapshot func() any) (*runConfiguration, error) {
 	for {
 		osSignal := <-signals
+		var replacement *runConfiguration
 		if osSignal == syscall.SIGHUP {
-			if err := checkReload(); err != nil {
+			var err error
+			replacement, err = prepareReload()
+			if err != nil {
 				log.Error(E.Cause(err, "reload service"))
 				continue
 			}
@@ -272,9 +295,9 @@ func runUntilSignal(signals <-chan os.Signal, checkReload func() error, cancel c
 		closed()
 		if err != nil {
 			log.Error(runtimeCleanupDiagnosticMessage(snapshot))
-			return false, E.Cause(err, "sing-box did not close properly")
+			return nil, E.Cause(err, "sing-box did not close properly")
 		}
-		return osSignal == syscall.SIGHUP, nil
+		return replacement, nil
 	}
 }
 
