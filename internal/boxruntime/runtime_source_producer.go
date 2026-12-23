@@ -29,7 +29,6 @@ type runtimeSourceProducer struct {
 	paths           map[string]bool
 	remoteIntervals map[string]time.Duration
 	remoteNext      map[string]time.Time
-	remoteTick      time.Duration
 	eventsDone      chan struct{}
 	changed         chan struct{}
 	active          chan struct{}
@@ -116,12 +115,6 @@ func (p *runtimeSourceProducer) events() {
 		events = p.watcher.Events
 		failures = p.watcher.Errors
 	}
-	var ticks <-chan time.Time
-	if p.remoteTick > 0 {
-		timer := time.NewTicker(p.remoteTick)
-		defer timer.Stop()
-		ticks = timer.C
-	}
 	for {
 		select {
 		case <-p.ctx.Done():
@@ -132,8 +125,6 @@ func (p *runtimeSourceProducer) events() {
 			} else {
 				p.signal()
 			}
-		case <-ticks:
-			p.signal()
 		case event, ok := <-events:
 			if !ok {
 				return
@@ -158,42 +149,51 @@ func (p *runtimeSourceProducer) run() {
 		return
 	}
 	for {
+		// A replacement producer can inherit a deadline sooner than one full
+		// update interval. The refresh loop owns both the deadline and the timer.
+		var next time.Time
+		for _, deadline := range p.remoteNext {
+			if next.IsZero() || deadline.Before(next) {
+				next = deadline
+			}
+		}
+		var scheduled <-chan time.Time
+		if !next.IsZero() {
+			scheduled = time.After(time.Until(next))
+		}
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-p.changed:
+		case <-scheduled:
 		}
 		for {
 			wait, retry := p.refresh()
 			if !retry {
 				break
 			}
+			var delayedRetry <-chan time.Time
 			if wait == nil {
 				// A persistence or API handoff owner may still be pending.
 				// Retry this producer without requiring another file event.
-				timer := time.NewTimer(250 * time.Millisecond)
-				select {
-				case <-p.ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-				continue
+				delayedRetry = time.After(250 * time.Millisecond)
 			}
 			select {
 			case <-p.ctx.Done():
 				return
 			case <-wait:
+			case <-delayedRetry:
 			}
 		}
 	}
 }
 
-func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
+func (p *runtimeSourceProducer) refresh() (_ <-chan struct{}, retry bool) {
 	c := p.box.runtime
 	c.access.Lock()
 	if c.stopped || p.ctx.Err() != nil {
 		c.access.Unlock()
+		p.stop()
 		return nil, false
 	}
 	if c.runtimeSourcePersistencePendingLocked() {
@@ -220,12 +220,32 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	}
 	c.access.Unlock()
 	if !active || p.ctx.Err() != nil {
+		p.stop()
 		return nil, false
 	}
 	// Startup may publish the source graph before stable ingress is ready.
 	if !p.box.started.Load() || p.box.runtimeAPIHandoffPending() {
 		return nil, true
 	}
+	due := make(map[string]bool)
+	now := time.Now()
+	for identity, next := range p.remoteNext {
+		if !now.Before(next) {
+			due[identity] = true
+		}
+	}
+	defer func() {
+		if retry {
+			return
+		}
+		// Only consume a deadline once its attempt has settled. Count from
+		// the original deadline so a download cannot push past the next one.
+		for identity := range due {
+			next := p.remoteNext[identity]
+			interval := p.remoteIntervals[identity]
+			p.remoteNext[identity] = now.Add(interval - now.Sub(next)%interval)
+		}
+	}()
 	// Avoid spending plan/receipt capacity on watcher noise or startup's
 	// reconciliation signal when the captured bytes are still current.
 	rootsCurrent := true
@@ -237,31 +257,13 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 		rootsCurrent = snapshot.Digest() == rootDigest
 		snapshot.Release()
 	}
-	due := make(map[string]bool)
-	now := time.Now()
-	for identity, next := range p.remoteNext {
-		if !now.Before(next) {
-			due[identity] = true
-		}
-	}
 	if len(due) == 0 && rootsCurrent && runtimeCheckSources(p.ctx, previous) == nil {
 		if len(p.paths) != 0 {
 			p.setRefreshError(expected, "", nil)
 		}
 		return nil, false
 	}
-	if p.refreshSources(expected, content, previous, due) {
-		return nil, true
-	}
-	// Only consume a tick once its attempt has settled. Count from the
-	// original deadline so a download cannot push us past the next tick.
-	for identity := range due {
-		if next := p.remoteNext[identity]; !now.Before(next) {
-			interval := p.remoteIntervals[identity]
-			p.remoteNext[identity] = now.Add(interval - now.Sub(next)%interval)
-		}
-	}
-	return nil, false
+	return nil, p.refreshSources(expected, content, previous, due)
 }
 
 func (p *runtimeSourceProducer) refreshSources(expected RuntimeIdentity, content []byte, previous []runtimeSourceSnapshot, due map[string]bool) (retry bool) {
@@ -395,15 +397,11 @@ func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []ru
 	remoteIntervals := make(map[string]time.Duration)
 	// Deadlines outlive this producer: adding a source must not postpone others.
 	remoteNext := make(map[string]time.Time)
-	var remoteTick time.Duration
 	for _, source := range sources {
 		if source.remoteURL != "" {
 			interval := source.updateInterval
 			remoteIntervals[source.identity] = interval
 			remoteNext[source.identity] = source.updated.Add(interval)
-			if remoteTick == 0 || interval < remoteTick {
-				remoteTick = interval
-			}
 			identity = append(identity, []byte(fmt.Sprintf("remote:%d:%s:%d", len(source.identity), source.identity, interval))...)
 			continue // initial_path seeds startup only; remote sources use their schedule.
 		}
@@ -467,7 +465,7 @@ func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []ru
 		c.catalog[id] = resource
 		c.access.Unlock()
 		ctx, cancel := context.WithCancel(resource.scope.Context())
-		p := &runtimeSourceProducer{box: s, ctx: ctx, cancel: cancel, changed: make(chan struct{}, 1), active: make(chan struct{}), done: make(chan struct{}), eventsDone: make(chan struct{}), fingerprint: fingerprint, paths: make(map[string]bool), remoteIntervals: remoteIntervals, remoteNext: remoteNext, remoteTick: remoteTick}
+		p := &runtimeSourceProducer{box: s, ctx: ctx, cancel: cancel, changed: make(chan struct{}, 1), active: make(chan struct{}), done: make(chan struct{}), eventsDone: make(chan struct{}), fingerprint: fingerprint, paths: make(map[string]bool), remoteIntervals: remoteIntervals, remoteNext: remoteNext}
 		if g.rootResource != nil {
 			p.rootStore = g.rootResource.rootStore
 			p.rootChanges = p.rootStore.RuntimeChanges()

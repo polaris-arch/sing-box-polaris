@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -242,6 +243,49 @@ func TestRuntimeSourceProducerDefersRemoteScheduleDuringAPIHandoff(t *testing.T)
 	if p.refresh(); !p.remoteNext["remote"].Equal(scheduled.Add(2 * time.Minute)) {
 		t.Fatal("source work did not keep its schedule after handoff")
 	}
+}
+
+func TestRuntimeSourceProducerWakesAtRetainedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		deadline := time.Now().Add(time.Minute)
+		p := &runtimeSourceProducer{
+			ctx: ctx, cancel: cancel, active: make(chan struct{}), changed: make(chan struct{}, 1),
+			done: make(chan struct{}), eventsDone: make(chan struct{}),
+			remoteIntervals: map[string]time.Duration{"retained": time.Hour},
+			remoteNext:      map[string]time.Time{"retained": deadline},
+		}
+		c := &runtimeCoordinator{resources: []*runtimeResource{{sourceProducer: p}}, canonical: []byte("{}")}
+		p.box = &Box{service: boxService.NewManager(boxService.NewRegistry()), runtime: c}
+		p.box.started.Store(true)
+		defer p.close()
+		if err := p.start(); err != nil {
+			t.Fatal(err)
+		}
+		p.activate()
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		if !p.remoteNext["retained"].Equal(deadline) {
+			t.Fatal("retained source refreshed before its deadline")
+		}
+		c.access.Lock()
+		c.preparing = true
+		c.workDone = make(chan struct{})
+		c.access.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !p.remoteNext["retained"].Equal(deadline) {
+			t.Fatal("pending configuration skipped the retained deadline")
+		}
+		c.access.Lock()
+		c.preparing = false
+		close(c.workDone)
+		c.access.Unlock()
+		synctest.Wait()
+		if !p.remoteNext["retained"].Equal(deadline.Add(time.Hour)) {
+			t.Fatal("producer did not wake at the retained deadline and retry after apply")
+		}
+	})
 }
 
 func TestRuntimeSameConfigLocalContentChangeIsNotNoOp(t *testing.T) {
