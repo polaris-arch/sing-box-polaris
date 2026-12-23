@@ -399,6 +399,38 @@ func TestRuntimeRemoteSourceErrorSurvivesUnrelatedEdit(t *testing.T) {
 	}
 }
 
+func TestRuntimeRemoteSourceRefreshBetweenPlanAndApply(t *testing.T) {
+	var requests atomic.Int32
+	f, producer := runtimeDueSourceFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(runtimeTestSourceBytes("seed.example"))
+	})
+	edit := bytes.Replace(f.content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	_, request := f.plan(t, edit)
+	snapshot := func() runtimeSourceSnapshot {
+		c := f.box.runtime
+		c.access.Lock()
+		defer c.access.Unlock()
+		return c.currentSources[0]
+	}
+	seed := snapshot()
+	before := f.identity()
+	if _, retry := producer.refresh(); retry || f.identity() != before || requests.Load() != 1 {
+		t.Fatal("same-byte download changed the graph or retried")
+	}
+	refreshed := snapshot()
+	if !refreshed.updated.After(seed.updated) || refreshed.downloadDependencyDigest == seed.downloadDependencyDigest {
+		t.Fatal("successful refresh kept the initial file's timestamp or provenance")
+	}
+	if op, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request); err != nil || op.Active == op.Before {
+		t.Fatal(op, err)
+	}
+	active := snapshot()
+	if !active.updated.Equal(refreshed.updated) || active.downloadDependencyDigest != refreshed.downloadDependencyDigest || requests.Load() != 1 {
+		t.Fatal("applying the earlier edit undid the scheduled refresh")
+	}
+}
+
 func TestRuntimeRemoteSourceDueAcrossSelection(t *testing.T) {
 	var requests atomic.Int32
 	first := newRuntimeTestBarrier()

@@ -164,6 +164,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	record.operation = &RuntimeConfigOperation{ContractVersion: RuntimeConfigContractVersion, TransactionID: request.TransactionID, State: "PREPARING", PersistenceMode: coordinator.persistenceMode, Before: coordinator.active, Active: coordinator.active, CandidateDigest: record.plan.CandidateDigest, ImpactDigest: record.plan.ImpactDigest, Impacts: cloneRuntimeImpacts(record.plan.Impacts)}
 	coordinator.pendingPrepared = nil
 	coordinator.preparing = true
+	currentSources := coordinator.currentSources
 	coordinator.workDone = make(chan struct{})
 	next := coordinator.active
 	next.Revision++
@@ -182,7 +183,25 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	}()
 	published := false
 	var replacedSources []runtimeSourceSnapshot
-	sources := record.sources
+	sources := slices.Clone(record.sources)
+	if !startup && record.sourceProof == nil {
+		// Between Plan and Apply a scheduled refresh can accept identical
+		// bytes without advancing the revision. Keep its download metadata
+		// for the next deadline and cache write, leaving the ticket intact.
+		for i := range sources {
+			src := &sources[i]
+			if src.remoteURL == "" {
+				continue
+			}
+			for _, live := range currentSources {
+				if src.identity == live.identity && src.digest == live.digest {
+					src.updated = live.updated
+					src.downloadDependencyDigest = live.downloadDependencyDigest
+					break
+				}
+			}
+		}
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			coordinator.access.Lock()
@@ -215,12 +234,12 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	}()
 	// Only preparation work observes request cancellation. Committed component
 	// contexts are constructed under coordinator.ctx by prepareRuntimeGraphWithSelections.
-	prepared, prepareErr := s.prepareRuntimeGraphWithSelections(runtimeContextWithClientImpactPolicy(ctx, record.plan.ClientImpactPolicyVersion), next, record.options, record.selectorIntents, record.canonical, record.sources...)
+	prepared, prepareErr := s.prepareRuntimeGraphWithSelections(runtimeContextWithClientImpactPolicy(ctx, record.plan.ClientImpactPolicyVersion), next, record.options, record.selectorIntents, record.canonical, sources...)
 	if prepareErr == nil && prepared.rootDigest != record.rootDigest {
 		prepareErr = errors.New("root content changed after planning")
 	}
 	if prepareErr == nil {
-		prepareErr = runtimeCheckSources(coordinator.ctx, record.sources)
+		prepareErr = runtimeCheckSources(coordinator.ctx, sources)
 	}
 	if prepareErr == nil {
 		prepareErr = ctx.Err()
@@ -346,7 +365,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 				coordinator.tunDependencies = prepared.tunDependencies
 				coordinator.options = record.options
 				replacedSources = coordinator.currentSources
-				coordinator.currentSources = append([]runtimeSourceSnapshot(nil), record.sources...)
+				coordinator.currentSources = sources
 				coordinator.canonical = append([]byte(nil), record.canonical...)
 				coordinator.active = next
 				coordinator.pendingPersistence = nil

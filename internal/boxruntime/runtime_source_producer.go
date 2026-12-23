@@ -1,7 +1,6 @@
 package boxruntime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -282,21 +281,25 @@ func (p *runtimeSourceProducer) refreshSources(expected RuntimeIdentity, content
 		}
 		return false
 	}
-	// An unchanged successful download does not consume a graph revision or
-	// accumulate executable no-op plans. Only this producer's unused plan is
-	// removed, under the same coordinator guard used for plan admission.
-	c.access.Lock()
-	record := c.plans[plan.TransactionID]
-	unchanged := plan.NoOp && c.active == expected && bytes.Equal(c.canonical, content) && record != nil && record.actor == runtimeSourceProducerActor && !record.consumed && !record.inFlight && runtimeEqualSourceSnapshots(previous, record.sources)
-	if unchanged {
+	if plan.NoOp {
+		// Plan already compared the bytes. Reuse the same admission check
+		// before updating download metadata without publishing a revision.
+		c.access.Lock()
+		record := c.plans[plan.TransactionID]
+		if record == nil || record.consumed || record.sourceProof == nil || record.sourceProof.producer != p {
+			c.access.Unlock()
+			return false
+		}
 		c.planStorage -= record.storageCharge
 		delete(c.plans, plan.TransactionID)
-		c.currentSources = record.sources // same bytes, later download time
-	}
-	c.access.Unlock()
-	if unchanged {
-		p.box.cacheRuntimeSources(previous, record.sources)
+		if err := c.checkRuntimeSourcePlanLocked(p, expected, content); err != nil {
+			c.access.Unlock()
+			return true
+		}
+		c.currentSources = record.sources
 		p.setRefreshError(expected, "", due)
+		c.access.Unlock()
+		p.box.cacheRuntimeSources(previous, record.sources)
 		return false
 	}
 	operation, err := p.box.applyRuntimeConfig(p.ctx, runtimeSourceProducerActor, RuntimeConfigApply{
@@ -307,7 +310,7 @@ func (p *runtimeSourceProducer) refreshSources(expected RuntimeIdentity, content
 	if err != nil {
 		return p.refreshBlocked(expected)
 	}
-	if !plan.NoOp && operation.Active == expected {
+	if operation.Active == expected {
 		// A control change can also win while Apply is preparing the graph.
 		c.access.Lock()
 		changed := c.active != expected
