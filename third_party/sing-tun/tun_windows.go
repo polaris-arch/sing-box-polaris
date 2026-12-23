@@ -194,7 +194,7 @@ func (t *NativeTun) Start() error {
 	})
 	t.enforceInterfaceOptions(luid)
 	t.autoRoutes = make(windowsAutoRoutes, len(routeRanges))
-	err = t.autoRoutes.replace(&t.options, routeRanges, luid.AddRoute, luid.DeleteRoute)
+	err = t.replaceAutoRoutes(luid, &t.options, routeRanges)
 	if err != nil {
 		return err
 	}
@@ -709,13 +709,32 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		return err
 	}
 	luid := winipcfg.LUID(t.adapter.LUID())
-	if err = t.autoRoutes.replace(&tunOptions, routeRanges, luid.AddRoute, luid.DeleteRoute); err != nil {
+	if err = t.replaceAutoRoutes(luid, &tunOptions, routeRanges); err != nil {
 		return err
 	}
 	t.interfaceAccess.Lock()
 	t.routeFamilies = routeFamilies(routeRanges)
 	t.interfaceAccess.Unlock()
 	return windnsapi.FlushResolverCache()
+}
+
+func (t *NativeTun) replaceAutoRoutes(luid winipcfg.LUID, options *Options, routes []netip.Prefix) error {
+	return t.autoRoutes.replace(options, routes, func(prefix netip.Prefix, gateway netip.Addr) (bool, error) {
+		row, err := luid.Route(prefix, gateway)
+		if errors.Is(err, windows.ERROR_NOT_FOUND) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return row.Metric == 0, nil
+	}, luid.AddRoute, func(prefix netip.Prefix, gateway netip.Addr) error {
+		err := luid.DeleteRoute(prefix, gateway)
+		if errors.Is(err, windows.ERROR_NOT_FOUND) {
+			return nil
+		}
+		return err
+	})
 }
 
 func generateGUIDByDeviceName(name string) *windows.GUID {

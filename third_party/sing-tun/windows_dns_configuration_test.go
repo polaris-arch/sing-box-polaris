@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -32,6 +33,7 @@ func TestWindowsAutoRoutesCompensatePartialChange(t *testing.T) {
 	keep := netip.MustParsePrefix("192.0.2.0/24")
 	busy := errors.New("busy")
 	var ops []string
+	present := func(netip.Prefix, netip.Addr) (bool, error) { return true, nil }
 	add := func(p netip.Prefix, via netip.Addr, metric uint32) error {
 		if p.Addr().Is4() != via.Is4() || metric != 0 {
 			t.Fatal(p, via, metric)
@@ -47,18 +49,45 @@ func TestWindowsAutoRoutesCompensatePartialChange(t *testing.T) {
 		return nil
 	}
 	previous := []netip.Prefix{keep, v4}
-	if err := owned.replace(&o, previous, add, remove); err != nil {
+	if err := owned.replace(&o, previous, present, add, remove); err != nil {
 		t.Fatal(err)
 	}
 	ops = nil
-	if err := owned.replace(&o, []netip.Prefix{keep, v6}, add, remove); !errors.Is(err, busy) {
+	if err := owned.replace(&o, []netip.Prefix{keep, v6}, present, add, remove); !errors.Is(err, busy) {
 		t.Fatalf("lost partial failure: %v", err)
 	}
-	if err := owned.replace(&o, previous, add, remove); err != nil {
+	if err := owned.replace(&o, previous, present, add, remove); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(ops, []string{"+" + v6.String(), "-" + v4.String(), "-" + v6.String()}) {
 		t.Fatalf("unchanged or unowned routes touched: %v", ops)
+	}
+}
+
+func TestWindowsAutoRoutesReconcileMissingRows(t *testing.T) {
+	options := dualDNSOptions()
+	keep := netip.MustParsePrefix("0.0.0.0/0")
+	restore := netip.MustParsePrefix("::/0")
+	removed := netip.MustParsePrefix("100.64.0.0/10")
+	foreign := netip.MustParsePrefix("192.0.2.0/24")
+	owned := windowsAutoRoutes{keep: {}, restore: {}, removed: {}}
+	kernel := map[netip.Prefix]bool{keep: true, foreign: true}
+	var added []netip.Prefix
+	err := owned.replace(&options, []netip.Prefix{keep, restore}, func(prefix netip.Prefix, _ netip.Addr) (bool, error) {
+		return kernel[prefix], nil
+	}, func(prefix netip.Prefix, _ netip.Addr, _ uint32) error {
+		added = append(added, prefix)
+		kernel[prefix] = true
+		return nil
+	}, func(prefix netip.Prefix, _ netip.Addr) error {
+		t.Errorf("deleted an absent or foreign system route %v", prefix)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(added, []netip.Prefix{restore}) || !reflect.DeepEqual(owned, windowsAutoRoutes{keep: {}, restore: {}}) {
+		t.Fatalf("reconciliation added %v and remembers %v", added, owned)
 	}
 }
 

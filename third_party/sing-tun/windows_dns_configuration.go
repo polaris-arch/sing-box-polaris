@@ -32,13 +32,27 @@ func (o *Options) windowsScopedRoute() bool {
 // so the TUN transaction can compensate even after a partial failure.
 type windowsAutoRoutes map[netip.Prefix]struct{}
 
-func (owned windowsAutoRoutes) replace(options *Options, prefixes []netip.Prefix, add func(netip.Prefix, netip.Addr, uint32) error, remove func(netip.Prefix, netip.Addr) error) error {
+func (owned windowsAutoRoutes) replace(options *Options, prefixes []netip.Prefix,
+	present func(netip.Prefix, netip.Addr) (bool, error),
+	add func(netip.Prefix, netip.Addr, uint32) error,
+	remove func(netip.Prefix, netip.Addr) error,
+) error {
 	v4, v6 := options.Inet4GatewayAddr(), options.Inet6GatewayAddr()
 	gateway := func(prefix netip.Prefix) netip.Addr {
 		if prefix.Addr().Is4() {
 			return v4
 		}
 		return v6
+	}
+	// A receipt proves who added the route, not that the row is still there.
+	for prefix := range owned {
+		found, err := present(prefix, gateway(prefix))
+		if err != nil {
+			return E.Cause(err, "read TUN route ", prefix)
+		}
+		if !found {
+			delete(owned, prefix)
+		}
 	}
 	wanted := make(map[netip.Prefix]struct{}, len(prefixes))
 	for _, prefix := range prefixes {
