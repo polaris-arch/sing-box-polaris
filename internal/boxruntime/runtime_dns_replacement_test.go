@@ -103,20 +103,29 @@ func TestRuntimeDNSTimeoutKeepsReverseMapping(t *testing.T) {
 // Keep the cache file and DNS transport identical across isolated instances.
 // The selected proxy is a transitive dependency of the DNS client.
 func TestRuntimeDNSCacheBindsCapturedDetourAcrossInstances(t *testing.T) {
+	t.Run("captured", func(t *testing.T) { runtimeTestDNSCacheDetour(t, "a", false) })
+	t.Run("late-bound", func(t *testing.T) { runtimeTestDNSCacheDetour(t, "select", true) })
+}
+
+func runtimeTestDNSCacheDetour(t *testing.T, detour string, lateBound bool) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "cache.db")
 	rootPath := filepath.Join(t.TempDir(), "roots.pem")
 	r3SourceWrite(t, rootPath, r3SourceRootPEM(t, 1))
 	for _, test := range []struct {
 		name         string
 		port         int
+		unusedPort   uint16
 		rotateRoots  bool
+		hotApply     bool
 		answer, want string
 	}{
-		{"initial", 1080, false, "192.0.2.10", "192.0.2.10"},
-		{"same detour and roots reuse answer", 1080, false, "192.0.2.11", "192.0.2.10"},
-		{"changed detour refreshes answer", 1081, false, "192.0.2.12", "192.0.2.12"},
-		{"changed roots refresh answer", 1081, true, "192.0.2.13", "192.0.2.13"},
-		{"same rotated roots reuse answer", 1081, false, "192.0.2.14", "192.0.2.13"},
+		{"initial", 1080, 2080, false, false, "192.0.2.10", "192.0.2.10"},
+		{"same detour and roots reuse answer", 1080, 2080, false, false, "192.0.2.11", "192.0.2.10"},
+		{"unreferenced outbound change reuses answer", 1080, 2081, false, false, "192.0.2.15", "192.0.2.10"},
+		{"changed detour refreshes answer", 1081, 2081, false, false, "192.0.2.12", "192.0.2.12"},
+		{"changed roots refresh answer", 1081, 2081, true, false, "192.0.2.13", "192.0.2.13"},
+		{"same rotated roots reuse answer", 1081, 2081, false, true, "192.0.2.14", "192.0.2.13"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.rotateRoots {
@@ -126,21 +135,53 @@ func TestRuntimeDNSCacheBindsCapturedDetourAcrossInstances(t *testing.T) {
 			config := r3SourceRootConfig(t, runtimeTestConfig(test.port, "resolver.test"), rootPath)
 			f, options := newRuntimeTestConstruction(t, config, func(o *runtimeTestSocks) error {
 				o.dialHook = func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+					if o.Tag() != "a" {
+						return nil, fmt.Errorf("unexpected DNS detour: %s", o.Tag())
+					}
 					return server.dial(ctx, test.answer)
 				}
 				return nil
 			})
 			options.Experimental = &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, Path: path, StoreDNS: true}}
-			options.DNS.Servers[0].Type = "tcp"
-			options.DNS.Servers[0].Options = &option.RemoteDNSServerOptions{Server: "192.0.2.53", Detour: "a"}
+			var serverOptions option.RemoteDNSServerOptions
+			serverOptions.Server = "192.0.2.53"
+			serverOptions.Detour = detour
+			options.DNS.Servers[0].Type = C.DNSTypeTCP
+			options.DNS.Servers[0].Options = &serverOptions
+			options.Outbounds = append(options.Outbounds, option.Outbound{Type: C.TypeSOCKS, Tag: "unused", Options: &option.SOCKSOutboundOptions{
+				ServerOptions: option.ServerOptions{Server: "192.0.2.3", ServerPort: test.unusedPort}, Version: "5",
+			}})
+			if lateBound {
+				other := serverOptions
+				other.Server = "192.0.2.54"
+				options.DNS.Servers = append(options.DNS.Servers, option.DNSServerOptions{Type: C.DNSTypeTCP, Tag: "other", Options: &other})
+			}
 			runtimeResourceNew(t, f, options)
 			f.start(t)
+			checkAnswer := func(lease adapter.RuntimeLease, want string) {
+				t.Helper()
+				ctx := adapter.ContextWithRuntimeLease(runtimeTestContext(t), lease)
+				response, err := lease.View().DNSRouter().Exchange(ctx, new(mdns.Msg).SetQuestion("cached.test.", mdns.TypeA), adapter.DNSQueryOptions{})
+				require.NoError(t, err)
+				require.Len(t, response.Answer, 1)
+				require.Equal(t, want, response.Answer[0].(*mdns.A).A.String())
+			}
 			lease, view := f.acquire(t)
-			ctx := adapter.ContextWithRuntimeLease(runtimeTestContext(t), lease)
-			response, err := view.DNSRouter().Exchange(ctx, new(mdns.Msg).SetQuestion("cached.test.", mdns.TypeA), adapter.DNSQueryOptions{})
-			require.NoError(t, err)
-			require.Len(t, response.Answer, 1)
-			require.Equal(t, test.want, response.Answer[0].(*mdns.A).A.String())
+			checkAnswer(lease, test.want)
+			if lateBound && test.hotApply {
+				options.Outbounds[len(options.Outbounds)-1].Options.(*option.SOCKSOutboundOptions).ServerPort++
+				_, unrelated := f.plan(t, runtimeResourceEncode(t, f, options.Options))
+				runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), unrelated))
+				unchanged, unchangedView := f.acquire(t)
+				require.Equal(t, view.componentIDs["dns-router"], unchangedView.componentIDs["dns-router"])
+				checkAnswer(unchanged, test.want)
+				options.Outbounds[0].Options.(*option.SOCKSOutboundOptions).ServerPort++
+				_, apply := f.plan(t, runtimeResourceEncode(t, f, options.Options))
+				runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), apply))
+				current, _ := f.acquire(t)
+				checkAnswer(current, test.answer)
+				checkAnswer(lease, test.want)
+			}
 		})
 	}
 }

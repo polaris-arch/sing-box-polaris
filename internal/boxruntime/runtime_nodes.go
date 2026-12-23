@@ -820,7 +820,61 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		}
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
+	if configs["dns-router"].dnsCache {
+		runtimeBindDNSCacheDependencies(nodes, configs, lateDeps, soleResolver)
+	}
 	return nodes, configs, nil
+}
+
+// The DNS client's persistent data depends on the transports in its admitted
+// view, even when it does not own them. Keep those edges out of the startup
+// graph, but bind the DNS router and its on-disk namespace to their content.
+func runtimeBindDNSCacheDependencies(nodes []runtimegraph.DependencyNode, configs map[string]runtimeNodeOptions, lateDeps []string, soleResolver string) {
+	pending := slices.Clone(lateDeps)
+	if configs[soleResolver].selectorDNS {
+		pending = append(pending, soleResolver)
+	}
+	if len(pending) == 0 {
+		return
+	}
+	seen := map[string]bool{"dns-router": true}
+	for len(pending) > 0 {
+		name := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		config := configs[name]
+		pending = append(pending, config.node.Dependencies...)
+		if config.selectorDNS {
+			// HTTPS can resolve its selector in the admitted view itself.
+			https := config.transport.Options.(*option.RemoteHTTPSDNSServerOptions)
+			pending = append(pending, "outbound:"+https.Detour)
+		}
+	}
+	delete(seen, "dns-router")
+	hash := sha256.New()
+	for _, node := range nodes {
+		if seen[node.Name] {
+			runtimegraph.HashField(hash, node.Name)
+			runtimegraph.HashField(hash, node.Fingerprint)
+			runtimegraph.HashField(hash, fmt.Sprint(len(node.Dependencies)))
+			for _, dependency := range slices.Sorted(slices.Values(node.Dependencies)) {
+				runtimegraph.HashField(hash, dependency)
+			}
+		}
+	}
+	for i, node := range nodes {
+		if node.Name == "dns-router" {
+			runtimegraph.HashField(hash, node.Fingerprint)
+			nodes[i].Fingerprint = hex.EncodeToString(hash.Sum(nil))
+			config := configs[node.Name]
+			config.node = nodes[i]
+			configs[node.Name] = config
+			break
+		}
+	}
 }
 
 // Only router-owned HTTPS transports have a full admitted view at request
