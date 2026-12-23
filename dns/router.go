@@ -68,6 +68,9 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 }
 
 func newRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions, explicitDependencies *RouterClientDependencies) (*Router, error) {
+	if err := options.ValidateOptimisticCache(); err != nil {
+		return nil, err
+	}
 	runtimeResource, _ := adapter.RuntimeResourceSourceFromContext(ctx)
 	router := &Router{
 		runtimeResource:       runtimeResource,
@@ -95,12 +98,6 @@ func newRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 	var optimisticTimeout time.Duration
 	optimisticOptions := common.PtrValueOrDefault(options.DNSClientOptions.Optimistic)
 	if optimisticOptions.Enabled {
-		if options.DNSClientOptions.DisableCache {
-			return nil, E.New("`optimistic` is conflict with `disable_cache`")
-		}
-		if options.DNSClientOptions.DisableExpire {
-			return nil, E.New("`optimistic` is conflict with `disable_expire`")
-		}
 		optimisticTimeout = time.Duration(optimisticOptions.Timeout)
 		if optimisticTimeout == 0 {
 			optimisticTimeout = 3 * 24 * time.Hour

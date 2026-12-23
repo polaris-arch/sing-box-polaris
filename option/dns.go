@@ -72,6 +72,20 @@ type DNSClientOptions struct {
 	ClientSubnet     *badoption.Prefixable `json:"client_subnet,omitempty"`
 }
 
+// ValidateOptimisticCache checks the options needed to serve expired cache entries.
+func (o DNSClientOptions) ValidateOptimisticCache() error {
+	if o.Optimistic == nil || !o.Optimistic.Enabled {
+		return nil
+	}
+	if o.DisableCache {
+		return E.New("`optimistic` is conflict with `disable_cache`")
+	}
+	if o.DisableExpire {
+		return E.New("`optimistic` is conflict with `disable_expire`")
+	}
+	return nil
+}
+
 type _OptimisticDNSOptions struct {
 	Enabled bool               `json:"enabled,omitempty"`
 	Timeout badoption.Duration `json:"timeout,omitempty"`

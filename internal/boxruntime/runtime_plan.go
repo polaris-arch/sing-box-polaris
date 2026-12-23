@@ -258,6 +258,12 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_CONFIG", Message: "configuration failed schema validation"}}
 		return plan, nil
 	}
+	if options.DNS != nil {
+		if err := options.DNS.ValidateOptimisticCache(); err != nil {
+			plan.Errors = []RuntimePlanError{{Code: "INVALID_CONFIG", Path: "dns.optimistic", Message: err.Error()}}
+			return plan, nil
+		}
+	}
 	if _, err := localEndpointInboundTags(options); err != nil {
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_CONFIG", Path: "route.local_endpoint_inbound", Message: err.Error()}}
 		return plan, nil

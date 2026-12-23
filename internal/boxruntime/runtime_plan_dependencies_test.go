@@ -66,3 +66,25 @@ func TestRuntimePlanRejectsMissingDefaultBeforeConstruction(t *testing.T) {
 		t.Fatal("planning constructed a candidate")
 	}
 }
+
+func TestRuntimePlanRejectsConflictingDNSOptimisticCache(t *testing.T) {
+	base := runtimeTestConfig(1080, "example.org")
+	f := newRuntimeTestFixture(t, base, nil)
+	f.start(t)
+	for _, flag := range []string{"disable_cache", "disable_expire"} {
+		t.Run(flag, func(t *testing.T) {
+			content := strings.Replace(string(base), `"final":"resolver"}`, `"final":"resolver","optimistic":true,"`+flag+`":true}`, 1)
+			plan, err := f.box.planRuntimeConfig(runtimeTestContext(t), "actor-a", f.identity(), []byte(content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.Applicable || plan.PlanID != "" || plan.DependencyDigest != "" || len(plan.Errors) != 1 {
+				t.Fatalf("conflicting DNS cache options reached apply: %+v", plan)
+			}
+			problem := plan.Errors[0]
+			if problem.Code != "INVALID_CONFIG" || problem.Path != "dns.optimistic" || !strings.Contains(problem.Message, flag) {
+				t.Fatalf("expected DNS cache conflict, got %+v", problem)
+			}
+		})
+	}
+}
