@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -62,75 +63,31 @@ func operationTestPending(t *testing.T, owner *runtimegraph.ResourceOwner) {
 	}
 }
 
-type cacheWaitContext struct {
-	context.Context
-	waiting chan<- struct{}
-}
-
-func (c cacheWaitContext) Done() <-chan struct{} {
-	c.waiting <- struct{}{}
-	return c.Context.Done()
-}
-
-func TestClientCacheWaitersCoalesceAfterUncachedResult(t *testing.T) {
-	client := NewClient(ClientOptions{Context: t.Context(), Logger: log.NewNOPFactory().Logger()})
-	transport := &fakeDNSTransport{tag: "final"}
-	message := new(mDNS.Msg).SetQuestion("node.example.", mDNS.TypeA)
-	first, _, status, err := client.beginExchange(t.Context(), transport, message, adapter.DNSQueryOptions{}, nil, true)
-	if err != nil || status != exchangeReady {
-		t.Fatalf("first exchange was not admitted: %v, %v", status, err)
-	}
-	defer first.release()
-
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	waiting := make(chan struct{}, 3)
-	results := make(chan *exchangeOperation, 2)
-	for range 2 {
-		go func() {
-			operation, _, _, _ := client.beginExchange(cacheWaitContext{ctx, waiting}, transport, message.Copy(), adapter.DNSQueryOptions{}, nil, true)
-			results <- operation
-		}()
-	}
-	for range 2 {
-		select {
-		case <-waiting:
-		case <-ctx.Done():
-			t.Fatal("query did not wait for the first exchange")
+func TestClientCacheWaitersDoNotSerializeZeroTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient(ClientOptions{Context: t.Context(), Logger: log.NewNOPFactory().Logger()})
+		transport := &fakeDNSTransport{tag: "final", address: netip.MustParseAddr("192.0.2.1"), delay: time.Second}
+		// All requests have time to wait for the first lookup and do their own
+		// lookup on a miss. They cannot complete if queued one after another.
+		options := adapter.DNSQueryOptions{Timeout: 2500 * time.Millisecond, RewriteTTL: new(uint32)}
+		var queries sync.WaitGroup
+		for range 3 {
+			queries.Go(func() {
+				answer, err := client.Exchange(t.Context(), transport, new(mDNS.Msg).SetQuestion("node.example.", mDNS.TypeA), options, nil)
+				if err != nil || answer == nil || len(answer.Answer) != 1 || answer.Answer[0].Header().Ttl != 0 {
+					t.Errorf("zero-TTL lookup failed: %v, %v", answer, err)
+				}
+			})
 		}
-	}
-	// The first exchange finishes without a cacheable answer.
-	first.release()
-	var retry *exchangeOperation
-	select {
-	case retry = <-results:
-		if retry == nil {
-			t.Fatal("no waiter took over the exchange")
+		synctest.Wait()
+		if n := transport.queryCount.Load(); n != 1 {
+			t.Errorf("first lookup did not coalesce: %d", n)
 		}
-		defer retry.release()
-	case <-ctx.Done():
-		t.Fatal("no waiter was admitted to retry")
-	}
-	select {
-	case <-waiting:
-	case operation := <-results:
-		if operation != nil {
-			operation.release()
+		queries.Wait()
+		if n := transport.queryCount.Load(); n != 3 {
+			t.Errorf("zero-TTL response reused: %d lookups", n)
 		}
-		t.Fatal("both waiters retried the same question concurrently")
-	case <-ctx.Done():
-		t.Fatal("second waiter did not join the retry")
-	}
-	retry.release()
-	select {
-	case operation := <-results:
-		if operation == nil {
-			t.Fatal("second waiter could not retry after release")
-		}
-		operation.release()
-	case <-ctx.Done():
-		t.Fatal("second waiter did not proceed after release")
-	}
+	})
 }
 
 func TestReceivingClientForeignLineageActualBodyAndCallback(t *testing.T) {
