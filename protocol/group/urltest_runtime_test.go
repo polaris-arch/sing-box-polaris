@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/log"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 )
@@ -132,6 +133,18 @@ func TestRuntimeManualGroupRetainsAfterWaiterAndFacadeReturn(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer probe.Release()
+			hook := observable.NewSubscriber[struct{}](8)
+			history.AddUpdateHook(hook)
+			updates, _ := hook.Subscription()
+			batch := urlTestBatch{ctx: probe.Context(), epoch: probe.Epoch(), history: history, owner: group}
+			if !batch.storeHistory("node", &adapter.URLTestHistory{Delay: 33}) || !batch.storeHistory("node", nil) {
+				t.Fatal("group history write did not commit")
+			}
+			if count := len(updates); count != 2 {
+				t.Errorf("1 result + 1 removal produced %d group notifications", count)
+			}
+			history.RemoveUpdateHook(hook)
+			hook.Close()
 			waiter := make(chan struct{})
 			go func() {
 				if facade {

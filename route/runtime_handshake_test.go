@@ -31,6 +31,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 type handshakeWireConn struct {
@@ -260,6 +261,42 @@ func (l handshakeRouterLease) Fork() (adapter.RuntimeLease, error) {
 	return handshakeRouterLease{RuntimeLease: lease, view: l.view}, nil
 }
 
+func TestRouteDialFailureUpdatesCapturedURLTestHistory(t *testing.T) {
+	root := urltest.NewHistoryStorage()
+	old, active := urltest.NewIncarnationHistory(root), urltest.NewIncarnationHistory(root)
+	t.Cleanup(func() { _ = old.Close(); _ = active.Close(); _ = root.Close() })
+	leaf := &routeSelectionTestOutbound{referenceTestOutbound: referenceTestOutbound{tag: "exit"}}
+	ctx := t.Context()
+	outbounds := &referenceTestOutbounds{values: []adapter.Outbound{leaf}}
+	auto := newHandshakeTestURLTest(t, outbounds, old, "old", option.URLTestOutboundOptions{Outbounds: []string{"exit"}})
+	chain := []adapter.Outbound{auto, leaf}
+	seed := func() {
+		old.StoreURLTestHistory("exit", &adapter.URLTestHistory{Delay: 10})
+		active.StoreURLTestHistory("exit", &adapter.URLTestHistory{Delay: 20})
+	}
+	failure := errors.New("dial failed")
+	seed()
+	checks := captureURLTestDialFailure(chain)
+	reportURLTestDialFailure(ctx, checks, failure)
+	if old.LoadURLTestHistory("exit") != nil || active.LoadURLTestHistory("exit") == nil {
+		t.Fatal("routed failure must invalidate only the captured graph's measurement")
+	}
+	seed()
+	checks = captureURLTestDialFailure(chain)
+	old.StoreURLTestHistory("exit", &adapter.URLTestHistory{Delay: 15})
+	reportURLTestDialFailure(ctx, checks, failure)
+	if got := old.LoadURLTestHistory("exit"); got == nil || got.Delay != 15 {
+		t.Fatal("a late routed failure invalidated a newer measurement of the same exit")
+	}
+	checks = captureURLTestDialFailure(chain)
+	root.MarkReady(root.AdvanceNetworkEpoch())
+	seed()
+	reportURLTestDialFailure(ctx, checks, failure)
+	if old.LoadURLTestHistory("exit") == nil || active.LoadURLTestHistory("exit") == nil {
+		t.Fatal("a late routed failure invalidated a newer network measurement")
+	}
+}
+
 type handshakeRouterLeaf struct {
 	adapter.Router
 	conn   net.Conn
@@ -442,6 +479,7 @@ func (t routeSelectionTestTracker) RoutedPacketConnection(_ context.Context, con
 type routeSelectionTestOutbound struct {
 	referenceTestOutbound
 	calls   int
+	tcpOnly bool
 	udpOnly bool
 }
 
@@ -459,11 +497,83 @@ func newHandshakeTestSelector(t *testing.T, outbounds adapter.OutboundManager, t
 	return selector
 }
 
+func newHandshakeTestURLTest(t *testing.T, outbounds adapter.OutboundManager, history *urltest.HistoryStorage, tag string, options option.URLTestOutboundOptions) *group.URLTest {
+	t.Helper()
+	ctx := service.ContextWith[adapter.OutboundManager](pause.WithDefaultManager(t.Context()), outbounds)
+	ctx = service.ContextWithPtr(ctx, history)
+	logger := log.NewNOPFactory().Logger()
+	candidate, err := group.NewURLTest(ctx, nil, logger, tag, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auto := candidate.(*group.URLTest)
+	scope := adapter.NewScope(ctx, logger)
+	t.Cleanup(func() { _ = scope.Close() })
+	if err = auto.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatal(err)
+	}
+	return auto
+}
+
 func (o *routeSelectionTestOutbound) Network() []string {
+	if o.tcpOnly {
+		return []string{N.NetworkTCP}
+	}
 	if o.udpOnly {
 		return []string{N.NetworkUDP}
 	}
 	return []string{N.NetworkTCP, N.NetworkUDP}
+}
+
+type handshakeFlowHandle struct {
+	close func()
+}
+
+func (h handshakeFlowHandle) CloseFlow() { h.close() }
+
+func TestRouteForwardedFlowTracksOnlyItsSelectedNetwork(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	t.Cleanup(func() { _ = history.Close() })
+	tcp := &routeSelectionTestOutbound{referenceTestOutbound: referenceTestOutbound{tag: "tcp"}, tcpOnly: true}
+	udpA := &routeSelectionTestOutbound{referenceTestOutbound: referenceTestOutbound{tag: "udp-a"}, udpOnly: true}
+	udpB := &routeSelectionTestOutbound{referenceTestOutbound: referenceTestOutbound{tag: "udp-b"}, udpOnly: true}
+	outbounds := &referenceTestOutbounds{values: []adapter.Outbound{tcp, udpA, udpB}}
+	a := newHandshakeTestURLTest(t, outbounds, history, "a", option.URLTestOutboundOptions{Outbounds: []string{"tcp", "udp-a"}})
+	b := newHandshakeTestURLTest(t, outbounds, history, "b", option.URLTestOutboundOptions{Outbounds: []string{"tcp", "udp-b"}})
+	outbounds.values = append(outbounds.values, a, b)
+	selector := newHandshakeTestSelector(t, outbounds, "selector", option.SelectorOutboundOptions{
+		Outbounds: []string{"a", "b"}, InterruptExistConnections: true,
+	})
+	attach := func(chain []adapter.Outbound, network string) (*multiFlowTracker, chan struct{}) {
+		tracker := &multiFlowTracker{trackers: []tun.FlowTracker{newFlowInterrupter(chain, network)}}
+		closed := make(chan struct{})
+		handle := handshakeFlowHandle{close: sync.OnceFunc(func() {
+			tracker.CloseFlow(tun.FlowCloseReset)
+			close(closed)
+		})}
+		done := make(chan struct{})
+		go func() { tracker.AttachFlow(handle); close(done) }()
+		managerAwait(t, done)
+		return tracker, closed
+	}
+	tcpTracker, tcpClosed := attach([]adapter.Outbound{selector, a, tcp}, N.NetworkTCP)
+	defer tcpTracker.CloseFlow(tun.FlowCloseFinished)
+	udpChain := []adapter.Outbound{selector, a, udpA}
+	_, udpClosed := attach(udpChain, N.NetworkUDP)
+	selected := make(chan struct{})
+	go func() {
+		selector.SelectOutbound("b")
+		close(selected)
+	}()
+	managerAwait(t, selected)
+	managerAwait(t, udpClosed)
+	_, lateUDP := attach(udpChain, N.NetworkUDP)
+	managerAwait(t, lateUDP)
+	select {
+	case <-tcpClosed:
+		t.Fatal("a UDP winner change closed the unchanged TCP flow")
+	default:
+	}
 }
 
 func (o *routeSelectionTestOutbound) NewConnection(_ context.Context, conn net.Conn, _ adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -487,10 +597,10 @@ type routeSelectionTestInterrupt struct {
 	afterAttach func()
 }
 
-func (s routeSelectionTestInterrupt) AttachConnectionForSelection(closer io.Closer, selected adapter.Outbound) (func(), bool) {
-	detach, current := s.Selector.AttachConnectionForSelection(closer, selected)
+func (s routeSelectionTestInterrupt) AttachNetworkConnectionForSelection(network string, closer io.Closer, member, leaf adapter.Outbound) (func(), bool) {
+	detach, current := s.Selector.AttachNetworkConnectionForSelection(network, closer, member, leaf)
 	s.afterAttach()
-	if current && s.Selected(N.NetworkTCP) != selected {
+	if current && s.Selected(network) != member {
 		detach()
 		return nil, false
 	}
@@ -499,7 +609,7 @@ func (s routeSelectionTestInterrupt) AttachConnectionForSelection(closer io.Clos
 
 func TestRouteSelectorChangesBeforeLeafDispatch(t *testing.T) {
 	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
-		for _, mode := range []string{"static", "managed", "non-interrupting", "retained-replacement", "interrupt-during-registration", "late-captured-interrupt"} {
+		for _, mode := range []string{"static", "managed", "non-interrupting", "non-interrupting-nested", "same-leaf", "retained-replacement", "replacement-interrupt", "replacement-preserve", "replacement-unchanged", "interrupt-during-registration", "late-captured-interrupt"} {
 			t.Run(network+"/"+mode, func(t *testing.T) {
 				ctx := t.Context()
 				newSelector := func(interrupt bool) (*group.Selector, *referenceTestOutbounds, *routeSelectionTestOutbound) {
@@ -513,7 +623,18 @@ func TestRouteSelectorChangesBeforeLeafDispatch(t *testing.T) {
 					outbounds.values = append(outbounds.values, selector)
 					return selector, outbounds, first
 				}
-				selector, outbounds, first := newSelector(mode != "non-interrupting")
+				selector, outbounds, first := newSelector(mode != "non-interrupting" && mode != "non-interrupting-nested")
+				selected := "b"
+				if mode == "non-interrupting-nested" || mode == "same-leaf" {
+					outer := newHandshakeTestSelector(t, outbounds, "outer", option.SelectorOutboundOptions{
+						Outbounds: []string{"selector", "a"}, InterruptExistConnections: true,
+					})
+					outbounds.values = append(outbounds.values, outer)
+					outbounds.defaultTag = "outer"
+					if mode == "same-leaf" {
+						selector, selected = outer, "a"
+					}
+				}
 				var afterAttach, releaseCapturedInterrupt func()
 				var interruptDone chan struct{}
 				if mode == "interrupt-during-registration" {
@@ -527,12 +648,12 @@ func TestRouteSelectorChangesBeforeLeafDispatch(t *testing.T) {
 					releaseCapturedInterrupt = sync.OnceFunc(func() { close(resume) })
 					defer releaseCapturedInterrupt()
 					interruptDone = make(chan struct{})
-					selector.AttachConnection(socketOriginalCloser(func() error {
+					selector.AttachNetworkConnectionForSelection(network, socketOriginalCloser(func() error {
 						// Interrupt takes out the entire group before closing its first member.
 						close(captured)
 						<-resume
 						return nil
-					}))
+					}), first, first)
 					afterAttach = func() {
 						go func() {
 							selector.SelectOutbound("b")
@@ -548,7 +669,8 @@ func TestRouteSelectorChangesBeforeLeafDispatch(t *testing.T) {
 				var router adapter.Router = leaf
 				var active, original adapter.RuntimeLease
 				var graph *referenceTestGraph
-				if mode == "managed" || mode == "retained-replacement" || afterAttach != nil {
+				replaced := mode == "retained-replacement" || mode == "replacement-interrupt" || mode == "replacement-preserve" || mode == "replacement-unchanged"
+				if mode == "managed" || replaced || afterAttach != nil {
 					graph = newReferenceTestGraph(1, outbounds.values, nil)
 					original = handshakeRouterLease{RuntimeLease: graph.acquire(), view: handshakeRouterView{router: leaf}}
 					defer original.Release()
@@ -556,16 +678,23 @@ func TestRouteSelectorChangesBeforeLeafDispatch(t *testing.T) {
 					router = NewRuntimeRouter(routeSelectionTestAdmission(func() (adapter.RuntimeLease, error) { return active.Fork() }), RuntimeRouterStructure{})
 				}
 				leaf.trackers = []adapter.ConnectionTracker{routeSelectionTestTracker{afterSelection: func() {
-					if mode == "retained-replacement" {
-						replacement, replacementOutbounds, _ := newSelector(true)
-						if !replacement.SelectOutbound("b") {
+					if replaced {
+						replacement, replacementOutbounds, _ := newSelector(mode != "replacement-preserve")
+						if mode != "replacement-unchanged" && !replacement.SelectOutbound("b") {
 							t.Fatal("could not pin replacement selector")
 						}
 						replacementLeaf := &Router{ctx: ctx, outbound: replacementOutbounds, logger: leaf.logger}
 						replacementGraph := newReferenceTestGraph(2, replacementOutbounds.values, nil)
 						active = handshakeRouterLease{RuntimeLease: replacementGraph.acquire(), view: handshakeRouterView{router: replacementLeaf}}
 						t.Cleanup(active.Release)
-					} else if afterAttach == nil && !selector.SelectOutbound("b") {
+						if mode != "retained-replacement" {
+							targets, _ := group.RuntimeSelectionTargets(replacement)
+							if mark, effect, _ := selector.RuntimeRetiredConnections().PrepareSelection(targets); effect != nil {
+								mark()
+								effect()
+							}
+						}
+					} else if afterAttach == nil && !selector.SelectOutbound(selected) {
 						t.Fatal("could not change captured selector")
 					}
 				}}}
@@ -591,7 +720,7 @@ func TestRouteSelectorChangesBeforeLeafDispatch(t *testing.T) {
 				if closeCalls.Load() != 1 || terminals != 1 {
 					t.Fatalf("physical close calls=%d terminal calls=%d leaf calls=%d", closeCalls.Load(), terminals, first.calls)
 				}
-				if mode == "static" || mode == "managed" || afterAttach != nil {
+				if mode == "static" || mode == "managed" || mode == "replacement-interrupt" || afterAttach != nil {
 					if first.calls != 0 || failures != 1 || !errors.Is(reported, net.ErrClosed) || !errors.Is(terminal, net.ErrClosed) {
 						t.Fatalf("stale dispatch=%d handshake=%d/%v terminal=%v", first.calls, failures, reported, terminal)
 					}
@@ -602,6 +731,59 @@ func TestRouteSelectorChangesBeforeLeafDispatch(t *testing.T) {
 					if graphRefs, _ := graph.counts(); graphRefs != 1 {
 						t.Fatalf("route retained %d graph references", graphRefs)
 					}
+				}
+			})
+		}
+	}
+}
+
+func TestRouteURLTestChangesBeforeLeafDispatch(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		for _, interrupt := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/interrupt=%t", network, interrupt), func(t *testing.T) {
+				history := urltest.NewHistoryStorage()
+				t.Cleanup(func() { _ = history.Close() })
+				first := &routeSelectionTestOutbound{referenceTestOutbound: referenceTestOutbound{tag: "a"}}
+				second := &routeSelectionTestOutbound{referenceTestOutbound: referenceTestOutbound{tag: "b"}}
+				outbounds := &referenceTestOutbounds{values: []adapter.Outbound{first, second}, defaultTag: "auto"}
+				ctx := t.Context()
+				logger := log.NewNOPFactory().Logger()
+				auto := newHandshakeTestURLTest(t, outbounds, history, "auto", option.URLTestOutboundOptions{
+					Outbounds: []string{"a", "b"}, InterruptExistConnections: interrupt,
+				})
+				outbounds.values = append(outbounds.values, auto)
+				router := &Router{ctx: ctx, outbound: outbounds, logger: logger}
+				router.trackers = []adapter.ConnectionTracker{routeSelectionTestTracker{afterSelection: func() {
+					history.StoreURLTestHistory("b", &adapter.URLTestHistory{Delay: 10})
+					auto.PerformUpdateCheck()
+					if auto.Selected(network) != second {
+						t.Fatal("the next winner was not published")
+					}
+				}}}
+				metadata := adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "example.test", Port: 443}, Domain: "example.test"}
+				var reported, terminal error
+				failures, terminals := 0, 0
+				failure := func(err error) error { reported = err; failures++; return nil }
+				onClose := func(err error) { terminal = err; terminals++ }
+				var closes int32
+				if network == N.NetworkUDP {
+					conn := &handshakePacketReporter{failure: failure}
+					router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+					closes = conn.closeCalls.Load()
+				} else {
+					conn := &handshakeConnReporter{failure: failure}
+					router.RouteConnectionEx(ctx, conn, metadata, onClose)
+					closes = conn.closeCalls.Load()
+				}
+				if closes != 1 || terminals != 1 || second.calls != 0 {
+					t.Fatalf("closes=%d terminals=%d second calls=%d", closes, terminals, second.calls)
+				}
+				if interrupt {
+					if first.calls != 0 || failures != 1 || !errors.Is(reported, net.ErrClosed) || !errors.Is(terminal, net.ErrClosed) {
+						t.Fatalf("stale dispatch=%d handshake=%d/%v terminal=%v", first.calls, failures, reported, terminal)
+					}
+				} else if first.calls != 1 || failures != 0 || terminal != nil {
+					t.Fatalf("captured dispatch=%d handshake=%d terminal=%v", first.calls, failures, terminal)
 				}
 			})
 		}

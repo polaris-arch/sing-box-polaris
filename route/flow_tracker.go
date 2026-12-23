@@ -6,7 +6,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common"
 )
 
 var (
@@ -20,10 +19,18 @@ type multiFlowTracker struct {
 }
 
 func (t *multiFlowTracker) AttachFlow(handle tun.FlowHandle) {
+	var arm func()
 	t.access.Lock()
-	defer t.access.Unlock()
 	for _, tracker := range t.trackers {
-		tracker.AttachFlow(handle)
+		if interrupter, ok := tracker.(*flowInterrupter); ok {
+			arm = interrupter.attachFlow(handle)
+		} else {
+			tracker.AttachFlow(handle)
+		}
+	}
+	t.access.Unlock()
+	if arm != nil {
+		arm()
 	}
 }
 
@@ -68,21 +75,16 @@ func (t *runtimePortFlowTracker) AttachFlow(handle tun.FlowHandle) {
 }
 
 type flowInterrupter struct {
-	groups   []adapter.OutboundGroup
-	network  string
-	removers []func()
-	closed   bool
+	chain   []adapter.Outbound
+	network string
+	detach  func()
 }
 
 func newFlowInterrupter(chain []adapter.Outbound, network string) *flowInterrupter {
-	groups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.OutboundGroup, bool) {
-		group, isGroup := it.(adapter.OutboundGroup)
-		return group, isGroup
-	})
-	if len(groups) == 0 {
+	if len(chain) < 2 {
 		return nil
 	}
-	return &flowInterrupter{groups: groups, network: network}
+	return &flowInterrupter{chain: chain, network: network}
 }
 
 type flowCloser struct {
@@ -95,12 +97,24 @@ func (c flowCloser) Close() error {
 }
 
 func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
-	if t.closed {
-		return
+	if arm := t.attachFlow(handle); arm != nil {
+		arm()
+	}
+}
+
+func (t *flowInterrupter) attachFlow(handle tun.FlowHandle) func() {
+	if t.chain == nil {
+		return nil
 	}
 	closer := flowCloser{handle}
-	for _, group := range t.groups {
-		t.removers = append(t.removers, adapter.AttachOutboundGroupConnection(group, t.network, closer))
+	guard := &routeInterruptCloser{closer: closer}
+	detach, current := attachRouteGroups(t.chain, t.network, guard)
+	t.detach, t.chain = detach, nil
+	// CloseFlow can call back into the tracker synchronously.
+	return func() {
+		if !current || !guard.state.CompareAndSwap(routeInterruptPending, routeInterruptArmed) {
+			_ = closer.Close()
+		}
 	}
 }
 
@@ -114,8 +128,8 @@ func (t *flowInterrupter) FlowEstablished() {
 }
 
 func (t *flowInterrupter) CloseFlow(reason tun.FlowCloseReason) {
-	t.closed = true
-	for _, remove := range t.removers {
-		remove()
+	if t.detach != nil {
+		t.detach()
 	}
+	t.detach, t.chain = nil, nil
 }

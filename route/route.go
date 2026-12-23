@@ -244,6 +244,11 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
+	manager, _ := r.connection.(*ConnectionManager)
+	var health []func(context.Context)
+	if manager != nil {
+		health = captureURLTestDialFailure(chain)
+	}
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
@@ -262,18 +267,25 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if !attached {
 		return nil
 	}
+	// A bound legacy probe measures an exact member, even when another
+	// member resolves to the same leaf. Ticket probes use a pinned member.
+	if boundProbe && probeMember == nil {
+		slot, ok := selectedOutbound.(adapter.OutboundGroup)
+		if !ok || slot.Selected(N.NetworkTCP) != chain[1] {
+			closeRouteHandshakeFailure(conn, onClose, adapter.ErrProbeBindingMismatch)
+			return nil
+		}
+	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
 		return nil
 	}
-	if probeBinding.OnVerified != nil {
-		if manager, ok := r.connection.(*ConnectionManager); ok {
-			manager.newConnection(ctx, outbound, conn, metadata, onClose, probeBinding.OnVerified)
-			return nil
-		}
+	if manager != nil {
+		manager.newConnection(ctx, outbound, conn, metadata, onClose, probeBinding.OnVerified, health)
+	} else {
+		r.connection.NewConnection(ctx, outbound, conn, metadata, onClose)
 	}
-	r.connection.NewConnection(ctx, outbound, conn, metadata, onClose)
 	return nil
 }
 
@@ -332,34 +344,39 @@ func registerInterrupt(chain []adapter.Outbound, network string, closer io.Close
 		return onClose, true
 	}
 	interruptCloser := &routeInterruptCloser{closer: closer}
-	var removers []func()
-	current := true
-	for index, outbound := range chain[:len(chain)-1] {
-		group := outbound.(adapter.OutboundGroup)
-		if selector, ok := group.(interface {
-			AttachConnectionForSelection(io.Closer, adapter.Outbound) (func(), bool)
-		}); ok {
-			var detach func()
-			detach, current = selector.AttachConnectionForSelection(interruptCloser, chain[index+1])
-			if !current {
-				break
-			}
-			removers = append(removers, detach)
-		} else {
-			removers = append(removers, adapter.AttachOutboundGroupConnection(group, network, interruptCloser))
-		}
-	}
-	removeAll := func(error) {
-		for _, remove := range removers {
-			remove()
-		}
-	}
+	detach, current := attachRouteGroups(chain, network, interruptCloser)
 	if !current || !interruptCloser.state.CompareAndSwap(routeInterruptPending, routeInterruptArmed) {
-		removeAll(nil)
+		detach()
 		closeRouteHandshakeFailure(closer, onClose, staleSelection)
 		return nil, false
 	}
-	return N.AppendClose(onClose, removeAll), true
+	return N.AppendClose(onClose, func(error) { detach() }), true
+}
+
+func attachRouteGroups(chain []adapter.Outbound, network string, closer *routeInterruptCloser) (func(), bool) {
+	var removers []func()
+	current := true
+	leaf := chain[len(chain)-1]
+	for i, outbound := range chain[:len(chain)-1] {
+		group := outbound.(adapter.OutboundGroup)
+		var detach func()
+		if guarded, ok := group.(interface {
+			AttachNetworkConnectionForSelection(string, io.Closer, adapter.Outbound, adapter.Outbound) (func(), bool)
+		}); ok {
+			detach, current = guarded.AttachNetworkConnectionForSelection(network, closer, chain[i+1], leaf)
+		} else {
+			detach = adapter.AttachOutboundGroupConnection(group, network, closer)
+		}
+		if !current {
+			break
+		}
+		removers = append(removers, detach)
+	}
+	return func() {
+		for _, remove := range removers {
+			remove()
+		}
+	}, current
 }
 
 func closeRouteHandshakeFailure(closer io.Closer, onClose N.CloseHandlerFunc, cause error) {
@@ -489,6 +506,11 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
+	manager, _ := r.connection.(*ConnectionManager)
+	var health []func(context.Context)
+	if manager != nil {
+		health = captureURLTestDialFailure(chain)
+	}
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
@@ -504,6 +526,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
+	} else if manager != nil {
+		manager.newPacketConnection(ctx, outbound, conn, metadata, onClose, health)
 	} else {
 		r.connection.NewPacketConnection(ctx, outbound, conn, metadata, onClose)
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	protocolGroup "github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/route"
 	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing/common"
@@ -80,7 +81,7 @@ type runtimeCoordinator struct {
 	sourceIntentEpoch       uint64
 	sourceDriver            *runtimeSourcePersistenceDriver
 	resources               []*runtimeResource
-	retiredSelectors        []runtimeRetiredSelector // guarded by access; only publication writes it
+	retiredSelectors        []runtimeRetiredSelector // guarded by access
 	plans                   map[string]*runtimePlanRecord
 	planStorage             int
 	sequence                uint64
@@ -117,10 +118,10 @@ type runtimeCoordinator struct {
 	now                     func() time.Time
 }
 
-// runtimeRetiredSelector keeps flows that outlive the retired selector's resource.
+// runtimeRetiredSelector reaches registrations that outlive a replaced group's resource.
 type runtimeRetiredSelector interface {
-	adapter.Outbound
-	RuntimeInterruptReplaced(adapter.Outbound) bool
+	Tag() string
+	PrepareSelection(protocolGroup.SelectionTargets) (func(), func(), bool)
 }
 
 func newRuntimeCoordinator(ctx context.Context) (*runtimeCoordinator, error) {

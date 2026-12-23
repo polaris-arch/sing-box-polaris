@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -35,8 +36,6 @@ var (
 type Selector struct {
 	runtimeAccess sync.Mutex
 	runtimeActive bool
-	// retiredSelection is the selection retained flows were last aligned to.
-	retiredSelection string
 	outbound.Adapter
 	ctx                          context.Context
 	outbound                     adapter.OutboundManager
@@ -47,7 +46,7 @@ type Selector struct {
 	selected                     atomic.Pointer[selectorSelection]
 	poolProbeDefault             adapter.Outbound
 	history                      *urltest.HistoryStorage
-	interruptGroup               *interrupt.Group
+	interrupts                   *selectionInterrupts
 	interruptExternalConnections bool
 	ephemeralPoolProbe           bool
 }
@@ -74,7 +73,7 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		defaultTag:                   options.Default,
 		outbounds:                    make(map[string]adapter.Outbound),
 		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
-		interruptGroup:               interrupt.NewGroup(),
+		interrupts:                   new(selectionInterrupts),
 		interruptExternalConnections: options.InterruptExistConnections,
 		ephemeralPoolProbe:           options.EphemeralPoolProbe,
 	}
@@ -190,13 +189,14 @@ func (s *Selector) ScopePoolProbeSelection(ctx context.Context, revision uint64)
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
-	return s.interruptGroup.Add(closer, true)
+	return s.interrupts.unclassified.Add(closer, true)
 }
 
-func (s *Selector) AttachConnectionForSelection(closer io.Closer, selected adapter.Outbound) (func(), bool) {
-	detach := s.AttachConnection(closer)
+func (s *Selector) AttachNetworkConnectionForSelection(network string, closer io.Closer, member, leaf adapter.Outbound) (func(), bool) {
+	connections := s.interrupts.forNetwork(network)
+	detach := connections.Add(closer, true)
 	// A switch before registration may already have interrupted the old selection.
-	if s.interruptExternalConnections && s.selectedOutbound() != selected {
+	if connections.rejects(true) || s.interruptExternalConnections && changedSelection(s.selectedOutbound(), member, leaf.Tag(), network) {
 		detach()
 		return nil, false
 	}
@@ -234,8 +234,13 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 	if !loaded {
 		return false, false, nil
 	}
+	s.runtimeAccess.Lock()
+	defer s.runtimeAccess.Unlock()
 	next := selectorSelection{outbound: detour}
-	interruptPrevious := s.interruptGroup.Transition(func() bool {
+	previous := s.selectedOutbound()
+	tcpChanged := RealTag(previous, N.NetworkTCP) != RealTag(detour, N.NetworkTCP)
+	udpChanged := RealTag(previous, N.NetworkUDP) != RealTag(detour, N.NetworkUDP)
+	interruptPrevious, changed := s.interrupts.transition(func() bool {
 		for {
 			current := s.selected.Load()
 			if current != nil {
@@ -248,8 +253,8 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 				return true
 			}
 		}
-	}, s.interruptExternalConnections)
-	if interruptPrevious == nil {
+	}, s.interruptExternalConnections, tcpChanged, udpChanged)
+	if !changed {
 		return false, true, nil
 	}
 	return true, true, func() {
@@ -261,7 +266,9 @@ func (s *Selector) RuntimeSelect(tag string) (changed bool, accepted bool, effec
 				}
 			}
 		}
-		interruptPrevious()
+		for _, closePrevious := range interruptPrevious {
+			closePrevious()
+		}
 		if s.history != nil {
 			s.history.NotifyUpdated()
 		}
@@ -284,26 +291,11 @@ func (s *Selector) RuntimeSelectInitial(tag string) bool {
 	return true
 }
 
-// RuntimeInterruptReplaced applies a published replacement's selection to flows
-// retained by this retired selector when it differs from the selection they were
-// last aligned to; the replacement's switch decides external flows, as
-// SelectOutbound does, so a switch only acts at the selection it governs. It
-// reports whether flows remain.
-func (s *Selector) RuntimeInterruptReplaced(next adapter.Outbound) bool {
-	replacement, ok := next.(*Selector)
-	if !ok || s.ephemeralPoolProbe {
-		return false
+func (s *Selector) RuntimeRetiredConnections() *RetiredConnections {
+	if s.ephemeralPoolProbe {
+		return nil
 	}
-	s.runtimeAccess.Lock()
-	defer s.runtimeAccess.Unlock()
-	if s.retiredSelection == "" {
-		s.retiredSelection = s.selectedOutbound().Tag()
-	}
-	if selected := replacement.selectedOutbound().Tag(); selected != s.retiredSelection {
-		s.interruptGroup.Interrupt(replacement.interruptExternalConnections)
-		s.retiredSelection = selected
-	}
-	return s.interruptGroup.Len() > 0
+	return s.interrupts.retire(s)
 }
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -317,19 +309,21 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 		}
 	}
 	selected := selection.outbound
+	networkName := N.NetworkName(network)
+	selectedTag := RealTag(selected, networkName)
 	conn, err := selected.DialContext(ctx, network, destination)
 	if err != nil {
 		return nil, err
 	}
 	isExternal := interrupt.IsExternalConnectionFromContext(ctx)
-	registered := outbound.NewRuntimeInterruptConn(s.interruptGroup, conn, isExternal)
+	connections := s.interrupts.forNetwork(networkName)
+	registered := outbound.NewRuntimeInterruptConn(&connections.Group, conn, isExternal)
 	// Register before checking so a concurrent switch cannot miss this dial.
 	if scoped && s.selected.Load() != selection {
 		return nil, closeRejectedGroupConnection(urltest.ErrProbeNotRun, registered, conn)
 	}
-	if s.selectedOutbound() != selected && (!isExternal || s.interruptExternalConnections) {
-		registered.Close()
-		return nil, net.ErrClosed
+	if connections.rejects(isExternal) || (!isExternal || s.interruptExternalConnections) && changedSelection(s.selectedOutbound(), selected, selectedTag, networkName) {
+		return nil, closeRejectedGroupConnection(net.ErrClosed, registered, conn)
 	}
 	return registered, nil
 }
@@ -346,34 +340,168 @@ func closeRejectedGroupConnection(cause error, registered, conn io.Closer) error
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	selected := s.selectedOutbound()
+	selectedTag := RealTag(selected, N.NetworkUDP)
 	conn, err := selected.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
 	isExternal := interrupt.IsExternalConnectionFromContext(ctx)
-	conn = outbound.NewRuntimeInterruptPacketConn(s.interruptGroup, conn, isExternal)
-	if s.selectedOutbound() != selected && (!isExternal || s.interruptExternalConnections) {
-		conn.Close()
-		return nil, net.ErrClosed
+	connections := &s.interrupts.udp
+	registered := outbound.NewRuntimeInterruptPacketConn(&connections.Group, conn, isExternal)
+	if connections.rejects(isExternal) || (!isExternal || s.interruptExternalConnections) && changedSelection(s.selectedOutbound(), selected, selectedTag, N.NetworkUDP) {
+		return nil, closeRejectedGroupConnection(net.ErrClosed, registered, conn)
 	}
-	return conn, nil
+	return registered, nil
 }
 
 func RealTag(detour adapter.Outbound, network string) string {
-	for {
+	for detour != nil {
 		group, isGroup := detour.(adapter.OutboundGroup)
 		if !isGroup {
 			return detour.Tag()
 		}
 		detour = group.Selected(network)
-		if detour == nil {
-			return ""
-		}
 	}
+	return ""
+}
+
+func changedSelection(current, member adapter.Outbound, leaf, network string) bool {
+	// If this group kept its member, the nested group owns its own switch.
+	return current != member && RealTag(current, network) != leaf
 }
 
 func (s *Selector) RuntimeActivate() {
 	s.runtimeAccess.Lock()
 	s.runtimeActive = true
 	s.runtimeAccess.Unlock()
+}
+
+type selectionInterrupt struct {
+	interrupt.Group
+	rejected atomic.Uint32
+}
+
+const (
+	rejectInternal = 1 << iota
+	rejectExternal
+)
+
+func (s *selectionInterrupt) rejects(external bool) bool {
+	if external {
+		return s.rejected.Load()&rejectExternal != 0
+	}
+	return s.rejected.Load()&rejectInternal != 0
+}
+
+type selectionInterrupts struct {
+	tcp, udp, unclassified selectionInterrupt
+}
+
+func (s *selectionInterrupts) forNetwork(network string) *selectionInterrupt {
+	switch network {
+	case N.NetworkTCP:
+		return &s.tcp
+	case N.NetworkUDP:
+		return &s.udp
+	default:
+		return &s.unclassified
+	}
+}
+
+func (s *selectionInterrupts) transition(publish func() bool, external, tcp, udp bool) ([]func(), bool) {
+	var effects []func()
+	wrap := func(connections *selectionInterrupt) {
+		commit := publish
+		publish = func() bool {
+			effect := connections.Transition(commit, external)
+			if effect == nil {
+				return false
+			}
+			effects = append(effects, effect)
+			return true
+		}
+	}
+	if tcp {
+		wrap(&s.tcp)
+	}
+	if udp {
+		wrap(&s.udp)
+	}
+	if tcp || udp {
+		wrap(&s.unclassified)
+	}
+	changed := publish()
+	return effects, changed
+}
+
+// RetiredConnections retains no outbound or graph. Registered flows and calls
+// that can still register keep their own interrupt groups alive.
+type RetiredConnections struct {
+	tag            string
+	interrupts     weak.Pointer[selectionInterrupts]
+	tcpTag, udpTag string
+}
+
+func (s *selectionInterrupts) retire(outbound adapter.Outbound) *RetiredConnections {
+	return &RetiredConnections{
+		tag: outbound.Tag(), interrupts: weak.Make(s),
+		tcpTag: RealTag(outbound, N.NetworkTCP), udpTag: RealTag(outbound, N.NetworkUDP),
+	}
+}
+
+func (s *RetiredConnections) Tag() string { return s.tag }
+
+type SelectionTargets struct {
+	TCP, UDP          string
+	InterruptExternal bool
+}
+
+func RuntimeSelectionTargets(outbound adapter.Outbound) (SelectionTargets, bool) {
+	var targets SelectionTargets
+	switch outbound := outbound.(type) {
+	case *Selector:
+		targets.InterruptExternal = outbound.interruptExternalConnections
+	case *URLTest:
+		targets.InterruptExternal = outbound.interruptExternalConnections
+	default:
+		return targets, false
+	}
+	targets.TCP, targets.UDP = RealTag(outbound, N.NetworkTCP), RealTag(outbound, N.NetworkUDP)
+	return targets, true
+}
+
+// PrepareSelection fences late registrations at publication. Socket closes
+// run separately after the publisher has released its locks.
+func (s *RetiredConnections) PrepareSelection(targets SelectionTargets) (activate, closePrevious func(), live bool) {
+	connections := s.interrupts.Value()
+	if connections == nil {
+		return nil, nil, false
+	}
+	tcpChanged, udpChanged := targets.TCP != s.tcpTag, targets.UDP != s.udpTag
+	if !tcpChanged && !udpChanged {
+		return nil, nil, true
+	}
+	reject := uint32(rejectInternal)
+	if targets.InterruptExternal {
+		reject |= rejectExternal
+	}
+	activate = func() {
+		s.tcpTag, s.udpTag = targets.TCP, targets.UDP
+		if tcpChanged {
+			connections.tcp.rejected.Or(reject)
+		}
+		if udpChanged {
+			connections.udp.rejected.Or(reject)
+		}
+		connections.unclassified.rejected.Or(reject)
+	}
+	return activate, func() {
+		if tcpChanged {
+			connections.tcp.Interrupt(targets.InterruptExternal)
+		}
+		if udpChanged {
+			connections.udp.Interrupt(targets.InterruptExternal)
+		}
+		connections.unclassified.Interrupt(targets.InterruptExternal)
+	}, true
 }

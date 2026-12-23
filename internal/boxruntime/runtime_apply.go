@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	protocolGroup "github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -238,6 +239,8 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		}
 	}
 	var previous []*runtimeResource
+	var groupRetirementEffects []func()
+	current := make(map[*runtimeResource]bool)
 	var operation RuntimeConfigOperation
 	// Drain an already-admitted control effect before publishing. Waiting takes
 	// no coordinator/admission guard; once held, publication and the effect's
@@ -279,7 +282,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		}()
 		if prepared != nil {
 			publication.apiHandoffs = prepared.apiHandoffs
-			publication.probeResets = prepared.probeResets
+			publication.selections = prepared.probeResets
 			publication.logPublication = prepared.logPublication
 			publication.dnsStores = prepared.dnsStores
 			publication.endpoints = prepared.endpointTransaction
@@ -317,11 +320,20 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			prepareErr = coordinator.checkSourcePersistenceBaseLocked(record.sourceProof.closure.persistenceBase)
 		}
 		if prepareErr == nil {
+			previous = coordinator.resources
+			for _, resource := range prepared.resources {
+				current[resource] = true
+			}
+			retired := coordinator.retiringGroups(previous, current)
+			if len(retired) != 0 {
+				var mark func()
+				mark, groupRetirementEffects = coordinator.prepareRetiredSelections(prepared.view, retired, "")
+				publication.selections = append(publication.selections, mark)
+			}
 			_, prepareErr = publication.publish(coordinator.store, request.Expected.graphRevision(), prepared.graph)
 			if prepareErr == nil {
 				published = true
 				prepared.published = true
-				previous = coordinator.resources
 				coordinator.resources = append([]*runtimeResource(nil), prepared.resources...)
 				for _, resource := range prepared.resources {
 					resource.networkReady = true
@@ -425,14 +437,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	for _, activate := range prepared.activate {
 		activate()
 	}
-	current := make(map[*runtimeResource]bool, len(prepared.resources))
-	for _, resource := range prepared.resources {
-		current[resource] = true
-	}
 	var retired []*runtimeResource
-	coordinator.access.Lock()
-	replaced := coordinator.retiredSelectors
-	coordinator.access.Unlock()
 	for _, resource := range previous {
 		if current[resource] {
 			continue
@@ -442,26 +447,10 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		}
 		resource.owner.Seal()
 		retired = append(retired, resource)
-		for _, component := range resource.components {
-			if selector, ok := component.outbound.(runtimeRetiredSelector); ok {
-				replaced = append(replaced, selector)
-			}
-		}
 	}
-	// Retired flows follow the published selection, and later selections,
-	// until they end. A selection waits for the list to carry the selectors
-	// retired here; one made since publication is read from the replacement.
-	coordinator.controlEffects.Lock()
-	var retainedSelectors []runtimeRetiredSelector
-	for _, selector := range replaced {
-		if next, exists := prepared.view.outbounds.Outbound(selector.Tag()); exists && selector.RuntimeInterruptReplaced(next) {
-			retainedSelectors = append(retainedSelectors, selector)
-		}
+	for _, closePrevious := range groupRetirementEffects {
+		closePrevious()
 	}
-	coordinator.access.Lock()
-	coordinator.retiredSelectors = retainedSelectors
-	coordinator.access.Unlock()
-	coordinator.controlEffects.Unlock()
 	s.logger.Info("runtime candidate published: revision=", next.Revision, " created=", len(prepared.created), " reused=", len(prepared.resources)-len(prepared.created), " retired=", len(retired), " ", runtimeMemoryReport())
 	coordinator.access.Lock()
 	persist := coordinator.persist
@@ -512,6 +501,66 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	operation = cloneRuntimeOperation(*record.operation)
 	coordinator.access.Unlock()
 	return operation, nil
+}
+
+func (c *runtimeCoordinator) retiringGroups(previous []*runtimeResource, current map[*runtimeResource]bool) []runtimeRetiredSelector {
+	retired := c.retiredSelectors[:len(c.retiredSelectors):len(c.retiredSelectors)]
+	for _, resource := range previous {
+		if current[resource] {
+			continue
+		}
+		for _, component := range resource.components {
+			if outbound, ok := component.outbound.(interface {
+				RuntimeRetiredConnections() *protocolGroup.RetiredConnections
+			}); ok {
+				if connections := outbound.RuntimeRetiredConnections(); connections != nil {
+					retired = append(retired, connections)
+				}
+			}
+		}
+	}
+	return retired
+}
+
+// Prepare before publishing. Only the infallible marks run at the admission
+// boundary. A child switch may also change the leaf of a retired parent.
+func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candidates []runtimeRetiredSelector, changed string) (func(), []func()) {
+	var marks, effects []func()
+	var source protocolGroup.SelectionTargets
+	if changed != "" {
+		outbound, _ := view.outbounds.Outbound(changed)
+		source, _ = protocolGroup.RuntimeSelectionTargets(outbound)
+	}
+	var retained []runtimeRetiredSelector
+	for _, retired := range candidates {
+		outbound, exists := view.outbounds.Outbound(retired.Tag())
+		if !exists {
+			continue
+		}
+		targets, ok := protocolGroup.RuntimeSelectionTargets(outbound)
+		if !ok {
+			continue
+		}
+		if changed != "" {
+			targets.InterruptExternal = source.InterruptExternal
+		}
+		mark, closePrevious, live := retired.PrepareSelection(targets)
+		if mark != nil {
+			marks = append(marks, mark)
+		}
+		if live {
+			retained = append(retained, retired)
+		}
+		if closePrevious != nil {
+			effects = append(effects, closePrevious)
+		}
+	}
+	return func() {
+		for _, mark := range marks {
+			mark()
+		}
+		c.retiredSelectors = retained
+	}, effects
 }
 
 func (s *Box) observeRuntimeAbort(record *runtimePlanRecord, prepared *preparedRuntimeGraph) {

@@ -54,7 +54,6 @@ type ConnectionManager struct {
 	closeOnce       sync.Once
 	closeErr        error
 	logger          logger.ContextLogger
-	urlTestHistory  *urltest.HistoryStorage
 	trafficStats    *trafficcontrol.Manager
 	access          sync.Mutex
 	connections     list.List[io.Closer]
@@ -63,9 +62,8 @@ type ConnectionManager struct {
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
 	m := &ConnectionManager{
-		logger:         logger,
-		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
-		dialing:        make(chan struct{}, connectionDialLimit),
+		logger:  logger,
+		dialing: make(chan struct{}, connectionDialLimit),
 	}
 	if (C.IsAndroid || C.IsIos) && !C.IsTvOS {
 		m.trafficStats = service.PtrFromContext[trafficcontrol.Manager](ctx)
@@ -163,10 +161,10 @@ func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn 
 }
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	m.newConnection(ctx, this, conn, metadata, onClose, nil)
+	m.newConnection(ctx, this, conn, metadata, onClose, nil, captureURLTestDialFailure(metadata.OutboundChain))
 }
 
-func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, verifyProbe func()) {
+func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, verifyProbe func(), health []func(context.Context)) {
 	ctx, flow, taskDone, taskErr := m.reserveFlow(ctx, conn)
 	if taskErr != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, taskErr)
@@ -216,7 +214,7 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 			dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 		}
 		err = E.Cause(err, "open connection to ", remoteString, dialerString)
-		m.deleteURLTestHistory(metadata.OutboundChain, err)
+		reportURLTestDialFailure(ctx, health, err)
 		N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, err)
 		m.logger.ErrorContext(ctx, err)
 		return
@@ -305,6 +303,10 @@ func (m *ConnectionManager) newConnection(ctx context.Context, this N.Dialer, co
 }
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	m.newPacketConnection(ctx, this, conn, metadata, onClose, captureURLTestDialFailure(metadata.OutboundChain))
+}
+
+func (m *ConnectionManager) newPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, health []func(context.Context)) {
 	ctx, flow, taskDone, taskErr := m.reserveFlow(ctx, conn)
 	if taskErr != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, taskErr)
@@ -345,7 +347,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain, err)
+			reportURLTestDialFailure(ctx, health, err)
 			N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -377,7 +379,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "listen packet connection using ", dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain, err)
+			reportURLTestDialFailure(ctx, health, err)
 			N.CloseOnHandshakeFailure(m.closer(ctx, conn), onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -525,20 +527,30 @@ func anchorManagedFlow(ctx context.Context, dialer N.Dialer) {
 	anchorRuntimeFlow(ctx, outbound)
 }
 
-func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
-	if m.urlTestHistory == nil || E.IsClosedOrCanceled(err) {
+func captureURLTestDialFailure(chain []adapter.Outbound) []func(context.Context) {
+	if len(chain) < 2 {
+		return nil
+	}
+	leaf := chain[len(chain)-1].Tag()
+	var checks []func(context.Context)
+	for _, outbound := range slices.Backward(chain[:len(chain)-1]) {
+		if auto, ok := outbound.(interface {
+			CaptureDialFailure(string) func(context.Context)
+		}); ok {
+			if check := auto.CaptureDialFailure(leaf); check != nil {
+				checks = append(checks, check)
+			}
+		}
+	}
+	return checks
+}
+
+func reportURLTestDialFailure(ctx context.Context, checks []func(context.Context), err error) {
+	if E.IsClosedOrCanceled(err) {
 		return
 	}
-	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
-		group, isURLTestGroup := it.(adapter.URLTestGroup)
-		return group, isURLTestGroup
-	})
-	if len(urlTestGroups) == 0 {
-		return
-	}
-	m.urlTestHistory.DeleteURLTestHistory(chain[len(chain)-1].Tag())
-	for _, group := range slices.Backward(urlTestGroups) {
-		group.PerformUpdateCheck()
+	for _, check := range checks {
+		check(ctx)
 	}
 }
 

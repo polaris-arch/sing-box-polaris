@@ -28,6 +28,44 @@ type epochTestOutbound struct {
 	tag string
 }
 
+type epochFailingOutbound struct {
+	*epochTestOutbound
+	err error
+}
+
+func (o *epochFailingOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, o.err
+}
+
+func (o *epochFailingOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, o.err
+}
+
+func TestURLTestDialFailureUsesPhysicalLeafHistory(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		t.Run(network, func(t *testing.T) {
+			g, history, _ := epochTestGroup(t)
+			failure := errors.New("physical dial failed")
+			leaf := &epochFailingOutbound{epochTestOutbound: &epochTestOutbound{tag: "leaf"}, err: failure}
+			member := &Selector{Adapter: outbound.NewAdapter(C.TypeSelector, "member", nil, []string{"leaf"})}
+			member.selected.Store(&selectorSelection{outbound: leaf})
+			g.selection.Store(&urlTestSelection{tcp: member, udp: member})
+			s := &URLTest{group: g, logger: log.NewNOPFactory().Logger()}
+			history.StoreURLTestHistory("leaf", &adapter.URLTestHistory{Delay: 10})
+			history.StoreURLTestHistory("member", &adapter.URLTestHistory{Delay: 20})
+			var err error
+			if network == N.NetworkUDP {
+				_, err = s.ListenPacket(t.Context(), M.Socksaddr{})
+			} else {
+				_, err = s.DialContext(t.Context(), network, M.Socksaddr{})
+			}
+			if !errors.Is(err, failure) || history.LoadURLTestHistory("leaf") != nil || history.LoadURLTestHistory("member") == nil {
+				t.Fatalf("nested failure did not invalidate only the selected physical measurement: %v", err)
+			}
+		})
+	}
+}
+
 func (o *epochTestOutbound) Tag() string       { return o.tag }
 func (o *epochTestOutbound) Network() []string { return []string{N.NetworkTCP, N.NetworkUDP} }
 

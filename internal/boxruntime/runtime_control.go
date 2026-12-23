@@ -48,7 +48,9 @@ func (c *runtimeCoordinator) selectRuntimeOutbound(ctx context.Context, expected
 		return false, ctx.Err()
 	}
 	changed, accepted, effect := selector.RuntimeSelect(selected)
+	var effects []func()
 	if changed {
+		effects = c.switchRetiredSelections(view, group)
 		c.cancelRuntimeExitIPProbeLocked()
 		c.active.ControlRevision++
 		c.pendingPersistence = nil
@@ -75,16 +77,41 @@ func (c *runtimeCoordinator) selectRuntimeOutbound(ctx context.Context, expected
 	c.access.Unlock()
 	if current {
 		effect()
-		c.access.Lock()
-		retiredSelectors := c.retiredSelectors
-		c.access.Unlock()
-		for _, retired := range retiredSelectors {
-			if retired.Tag() == group {
-				retired.RuntimeInterruptReplaced(outbound)
-			}
-		}
+	}
+	for _, closePrevious := range effects {
+		closePrevious()
 	}
 	return accepted, nil
+}
+
+func (c *runtimeCoordinator) switchRetiredSelections(view *runtimeView, changed string) []func() {
+	if len(c.retiredSelectors) == 0 {
+		return nil
+	}
+	mark, effects := c.prepareRetiredSelections(view, c.retiredSelectors, changed)
+	mark()
+	return effects
+}
+
+func (c *runtimeCoordinator) PublishRuntimeURLTestSelection(expected adapter.RuntimeResourceID, tag string, publish func() bool) (bool, []func()) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.stopped || !publish() {
+		return false, nil
+	}
+	if len(c.retiredSelectors) == 0 {
+		return true, nil
+	}
+	lease, err := c.store.Acquire()
+	if err != nil {
+		return true, nil
+	}
+	defer lease.Release()
+	view, ok := lease.View().(*runtimeView)
+	if ok && view.componentIDs["outbound:"+tag] == expected {
+		return true, c.switchRetiredSelections(view, tag)
+	}
+	return true, nil
 }
 
 func (c *runtimeCoordinator) SetRuntimeClashMode(mode string) bool {

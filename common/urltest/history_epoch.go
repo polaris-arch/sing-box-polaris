@@ -140,6 +140,33 @@ func (s *HistoryStorage) DeleteIfCurrent(epoch *HistoryEpoch, tag string) bool {
 	return true
 }
 
+// CaptureDialFailure binds a failure to the exact stored measurement that was
+// available when the dial began.
+func (s *HistoryStorage) CaptureDialFailure(tag string) (*HistoryEpoch, func() bool) {
+	s.access.RLock()
+	epoch, expected := s.epoch, s.delayHistory[tag]
+	available := expected != nil && s.currentLocked(epoch) && s.writableLocked()
+	s.access.RUnlock()
+	if !available {
+		return nil, nil
+	}
+	return epoch, func() bool {
+		s.access.Lock()
+		defer s.access.Unlock()
+		if !s.currentLocked(epoch) || !s.writableLocked() {
+			return false
+		}
+		current := s.delayHistory[tag]
+		if current == expected {
+			delete(s.delayHistory, tag)
+			s.notifyUpdated()
+		}
+		// Multiple groups on one route may share a legacy history. Each
+		// may refresh its selection after the first one removes the entry.
+		return current == expected || current == nil
+	}
+}
+
 // PublishIfCurrent only admits a short in-memory publication. publish must not
 // re-enter history, acquire a group lock, call external code, or wait. Group
 // callers already hold their own admission lock before entering this method.

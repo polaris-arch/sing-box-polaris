@@ -17,6 +17,8 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
@@ -563,8 +565,11 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 }
 
 func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
-	for _, interrupt := range []bool{true, false} {
-		t.Run(fmt.Sprintf("interrupt_exist_connections=%t", interrupt), func(t *testing.T) {
+	for _, test := range []struct {
+		interrupt, nested bool
+	}{{true, false}, {false, false}, {true, true}, {false, true}} {
+		interrupt := test.interrupt
+		t.Run(fmt.Sprintf("interrupt=%t/nested=%t", interrupt, test.nested), func(t *testing.T) {
 			content := runtimeTestConfig(1080, "example.com")
 			content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(fmt.Sprintf(`"default":"a","interrupt_exist_connections":%t}`, interrupt)), 1)
 			f := newRuntimeTestFixture(t, content, nil)
@@ -584,6 +589,14 @@ func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
 			defer internal.Close()
 			peer, upstream, externalClosed := f.routeTCPPipe(t, t.Context(), oldLeaf.(*runtimeTestSocks))
 			content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
+			target := "select"
+			if test.nested {
+				// The retired flow still uses a. The replacement now reaches a
+				// through a child selector with its own interruption policy.
+				target = "inner"
+				item := fmt.Sprintf(`{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t}`, interrupt, !interrupt)
+				content = bytes.Replace(content, []byte(fmt.Sprintf(`{"type":"selector","tag":"select","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t}`, interrupt)), []byte(item), 1)
+			}
 			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
 			if err != nil || !plan.Applicable {
 				t.Fatalf("plan rejected: %+v, %v", plan, err)
@@ -594,13 +607,19 @@ func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
 			}
 			active, activeView := f.acquire(t)
 			current, _ := activeView.OutboundManager().Outbound("select")
-			id := activeView.componentIDs["outbound:select"]
+			id := activeView.componentIDs["outbound:"+target]
 			active.Release()
 			if current == previous {
 				t.Fatal("selector was not replaced")
 			}
-			if !f.box.runtime.SelectRuntimeOutbound(id, "select", "b") {
+			if err := remote.SetDeadline(time.Time{}); err != nil {
+				t.Fatal("same destination interrupted the retired connection", err)
+			}
+			if !f.box.runtime.SelectRuntimeOutbound(id, target, "b") {
 				t.Fatal("selection rejected")
+			}
+			if remote.SetDeadline(time.Time{}) == nil {
+				t.Fatal("retired internal flow still open after switching the active path")
 			}
 			deadline, _ := runtimeTestContext(t).Deadline()
 			_ = internalPeer.SetDeadline(deadline)
@@ -629,6 +648,93 @@ func TestRuntimeSelectionInterruptsRetiredSelectorFlows(t *testing.T) {
 	}
 }
 
+func TestRuntimeURLTestWinnerInterruptsRetiredFlows(t *testing.T) {
+	for _, interruptExternal := range []bool{true, false} {
+		t.Run(fmt.Sprintf("interrupt_exist_connections=%t", interruptExternal), func(t *testing.T) {
+			remote, peer := net.Pipe()
+			defer remote.Close()
+			defer peer.Close()
+			target := M.ParseSocksaddr("198.51.100.5:443")
+			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.com"), func(o *runtimeTestSocks) error {
+				o.dialHook = func(ctx context.Context, _ string, destination M.Socksaddr) (net.Conn, error) {
+					if destination == target && o.Tag() == "a" {
+						return remote, nil
+					}
+					// The native background probe cannot reach a real network or
+					// race this case's explicitly controlled measurements.
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return nil
+			})
+			group.RegisterURLTest(service.FromContext[adapter.OutboundRegistry](f.ctx).(*outbound.Registry))
+			options.Outbounds = append(options.Outbounds, option.Outbound{Tag: "auto", Type: C.TypeURLTest, Options: &option.URLTestOutboundOptions{
+				Outbounds: []string{"a", "b"}, URL: "http://127.0.0.1:1", InterruptExistConnections: interruptExternal,
+			}})
+			initial := runtimeResourceEncode(t, f, options.Options)
+			runtimeResourceNew(t, f, options)
+			f.start(t)
+			runtimeTestPublishBootstrapPlatformClosure(t, f)
+			lease, view := f.acquire(t)
+			previous, _ := view.outbounds.Outbound("auto")
+			if previous.(*group.URLTest).Selected(N.NetworkTCP).Tag() != "a" {
+				t.Fatal("expected initial fallback to a")
+			}
+			externalCtx := interrupt.ContextWithIsExternalConnection(t.Context(), true)
+			conn, err := previous.DialContext(externalCtx, N.NetworkTCP, target)
+			lease.Release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			content := bytes.Replace(initial, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
+			if bytes.Equal(initial, content) {
+				t.Fatal("fixture did not update the initial winner's resource")
+			}
+			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content)
+			if err != nil || !plan.Applicable {
+				t.Fatalf("plan rejected: %+v, %v", plan, err)
+			}
+			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+				t.Fatalf("candidate not published: %+v, %v", operation, err)
+			}
+			active, activeView := f.acquire(t)
+			defer active.Release()
+			current, _ := activeView.outbounds.Outbound("auto")
+			if current == previous || current.(*group.URLTest).Selected(N.NetworkTCP).Tag() != "a" {
+				t.Fatal("expected a replacement with the same initial winner")
+			}
+			if err = remote.SetDeadline(time.Time{}); err != nil {
+				t.Fatalf("old flow closed while the winner remained a: %v", err)
+			}
+			history, _, _ := activeView.RuntimeURLTestHistory("auto")
+			f.box.runtime.controlEffects.Lock()
+			defer f.box.runtime.controlEffects.Unlock()
+			history.StoreURLTestHistory("b", &adapter.URLTestHistory{Delay: 10})
+			first := make(chan string, 1)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ctx, cancel := context.WithCancel(adapter.ContextWithRuntimeLease(t.Context(), active))
+				group.PerformRuntimeUpdateChecks(ctx, history.Epoch(), "b")
+				first <- current.(*group.URLTest).Selected(N.NetworkTCP).Tag()
+				cancel()
+				history.DeleteURLTestHistory("b")
+				history.StoreURLTestHistory("a", &adapter.URLTestHistory{Delay: 10})
+				current.(*group.URLTest).PerformUpdateCheck()
+			}()
+			runtimeTestWait(t, done, "automatic a to b to a without using the manual control gate")
+			if <-first != "b" || current.(*group.URLTest).Selected(N.NetworkTCP).Tag() != "a" {
+				t.Fatal("expected the replacement to publish both physical winners")
+			}
+			if closed := errors.Is(remote.SetDeadline(time.Time{}), io.ErrClosedPipe); closed != interruptExternal {
+				t.Fatalf("old flow closed=%t, want %t", closed, interruptExternal)
+			}
+		})
+	}
+}
+
 // runtimeTestRetiredSelector is a selector retired earlier, which
 // publication checks before those it retires.
 type runtimeTestRetiredSelector struct {
@@ -636,13 +742,12 @@ type runtimeTestRetiredSelector struct {
 	checked func()
 }
 
-func (s *runtimeTestRetiredSelector) RuntimeInterruptReplaced(adapter.Outbound) bool {
-	s.checked()
-	return false
+func (s *runtimeTestRetiredSelector) PrepareSelection(group.SelectionTargets) (func(), func(), bool) {
+	return nil, s.checked, false
 }
 
-// A selection made while publication retires a selector waits for the list of
-// retired selectors to carry it, and interrupts the flows it keeps.
+// Publication records retired selections before the socket close effects. A
+// new selection can act on those registrations as the previous effects drain.
 func TestRuntimeSelectionDuringRetirementInterruptsRetiredFlows(t *testing.T) {
 	content := runtimeTestConfig(1080, "example.com")
 	content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(`"default":"a","interrupt_exist_connections":true}`), 1)
@@ -652,7 +757,6 @@ func TestRuntimeSelectionDuringRetirementInterruptsRetiredFlows(t *testing.T) {
 	lease, view := f.acquire(t)
 	previous, _ := view.OutboundManager().Outbound("select")
 	oldLeaf, _ := view.OutboundManager().Outbound("a")
-	other, _ := view.OutboundManager().Outbound("b")
 	lease.Release()
 	remote, internalPeer := net.Pipe()
 	defer internalPeer.Close()
@@ -666,18 +770,12 @@ func TestRuntimeSelectionDuringRetirementInterruptsRetiredFlows(t *testing.T) {
 	selected := make(chan bool, 1)
 	var once sync.Once
 	coordinator.access.Lock()
-	coordinator.retiredSelectors = []runtimeRetiredSelector{&runtimeTestRetiredSelector{Outbound: other, checked: func() {
+	coordinator.retiredSelectors = []runtimeRetiredSelector{&runtimeTestRetiredSelector{Outbound: previous, checked: func() {
 		once.Do(func() {
 			active, activeView := f.acquire(t)
 			id := activeView.componentIDs["outbound:select"]
 			active.Release()
-			go func() { selected <- coordinator.SelectRuntimeOutbound(id, "select", "b") }()
-			select {
-			case <-coordinator.controlEffects.token:
-				coordinator.controlEffects.Unlock()
-				t.Error("a selection can pass the retirement of the published selectors")
-			default:
-			}
+			selected <- coordinator.SelectRuntimeOutbound(id, "select", "b")
 		})
 	}}}
 	coordinator.access.Unlock()

@@ -20,10 +20,18 @@ import (
 
 type selectorDelayedOutbound struct {
 	adapter.Outbound
+	tag     string
 	entered chan struct{}
 	release chan struct{}
 	stream  net.Conn
 	packet  net.PacketConn
+}
+
+func (o *selectorDelayedOutbound) Tag() string {
+	if o.Outbound != nil {
+		return o.Outbound.Tag()
+	}
+	return o.tag
 }
 
 func (o *selectorDelayedOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
@@ -92,15 +100,15 @@ func TestSelectorLateDialAfterSwitch(t *testing.T) {
 				stream := &selectorTrackedConn{closeErr: tc.closeErr}
 				packet := &selectorTrackedPacketConn{closeErr: tc.closeErr}
 				old := &selectorDelayedOutbound{
-					entered: make(chan struct{}), release: make(chan struct{}),
+					tag: "old", entered: make(chan struct{}), release: make(chan struct{}),
 					stream: stream, packet: packet,
 				}
 				var release sync.Once
 				t.Cleanup(func() { release.Do(func() { close(old.release) }) })
 				s := &Selector{
 					ctx:                          context.Background(),
-					outbounds:                    map[string]adapter.Outbound{"new": &selectorDelayedOutbound{}},
-					interruptGroup:               interrupt.NewGroup(),
+					outbounds:                    map[string]adapter.Outbound{"new": &selectorDelayedOutbound{tag: "new"}},
+					interrupts:                   new(selectionInterrupts),
 					interruptExternalConnections: tc.interruptExternal,
 					ephemeralPoolProbe:           tc.scoped,
 				}
@@ -208,11 +216,11 @@ func TestSelectorOwnedCarrierCloseWaitsForTerminalResult(t *testing.T) {
 				parent, _ := outbound.WrapRuntimeOwnedConn(raw)
 				dialReady := make(chan struct{})
 				close(dialReady)
-				old := &selectorDelayedOutbound{entered: make(chan struct{}), release: dialReady}
+				old := &selectorDelayedOutbound{tag: "old", entered: make(chan struct{}), release: dialReady}
 				s := &Selector{
-					ctx:            context.Background(),
-					outbounds:      map[string]adapter.Outbound{"new": &selectorDelayedOutbound{}},
-					interruptGroup: interrupt.NewGroup(),
+					ctx:        context.Background(),
+					outbounds:  map[string]adapter.Outbound{"new": &selectorDelayedOutbound{tag: "new"}},
+					interrupts: new(selectionInterrupts),
 				}
 				s.selected.Store(&selectorSelection{outbound: old})
 				var registered io.Closer

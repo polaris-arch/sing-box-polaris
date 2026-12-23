@@ -166,6 +166,12 @@ func (p *RuntimeProbe) Release() {
 // captured consumers. Old work cannot discover a newer same-tag history. It
 // does not select an outbound; the existing native update owner does that.
 func PublishRuntimeResult(ctx context.Context, epoch *HistoryEpoch, tag string, result *adapter.URLTestHistory) bool {
+	return PublishRuntimeResultExcept(ctx, epoch, tag, result, nil)
+}
+
+// PublishRuntimeResultExcept skips the batch owner, which already committed
+// the result locally before forwarding it to the other captured consumers.
+func PublishRuntimeResultExcept(ctx context.Context, epoch *HistoryEpoch, tag string, result *adapter.URLTestHistory, owner *HistoryStorage) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -185,7 +191,7 @@ func PublishRuntimeResult(ctx context.Context, epoch *HistoryEpoch, tag string, 
 	committed := false
 	seen := make(map[*HistoryStorage]bool)
 	for _, history := range view.RuntimeURLTestConsumers(tag) {
-		if history == nil || seen[history] {
+		if history == nil || history == owner || seen[history] {
 			continue
 		}
 		seen[history] = true
