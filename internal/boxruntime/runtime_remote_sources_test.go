@@ -532,20 +532,26 @@ func TestRuntimeStartupPrefersSameURLCacheOverInitialPath(t *testing.T) {
 					}
 				})
 			}
-			var dials atomic.Int32
-			f, options := newRuntimeTestConstruction(t, runtimeWithIdleBoundOutbound(runtimeTestConfig(1080, "seed.example")), func(outbound *runtimeTestSocks) error {
-				outbound.dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) {
-					dials.Add(1)
-					return nil, errors.New("startup download is unexpected")
-				}
-				return nil
-			})
-			options.Route.RuleSet = runtimeRemoteTestOptions().Route.RuleSet
-			options.Route.RuleSet[0].RemoteOptions.URL = address + C.RuleSetTagPlaceholder
-			options.Route.RuleSet[0].RemoteOptions.InitialPath = initialPath
-			options.HTTPClients = []option.HTTPClient{{Tag: "fetch", Version: 1, Detour: "a"}}
-			options.Route.DefaultHTTPClient = "fetch"
+			construct := func(t *testing.T) (*runtimeTestFixture, Options, *atomic.Int32) {
+				t.Helper()
+				var dials atomic.Int32
+				f, options := newRuntimeTestConstruction(t, runtimeWithIdleBoundOutbound(runtimeTestConfig(1080, "seed.example")), func(outbound *runtimeTestSocks) error {
+					outbound.dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+						dials.Add(1)
+						return nil, errors.New("startup download is unexpected")
+					}
+					return nil
+				})
+				options.Route.RuleSet = runtimeRemoteTestOptions().Route.RuleSet
+				remote := &options.Route.RuleSet[0].RemoteOptions
+				remote.URL = address + C.RuleSetTagPlaceholder
+				remote.InitialPath = filepath.Join(dir, C.RuleSetTagPlaceholder+".json")
+				options.HTTPClients = []option.HTTPClient{{Tag: "fetch", Version: 1, Detour: "a"}}
+				options.Route.DefaultHTTPClient = "fetch"
+				return f, options, &dials
+			}
 			if test.constructionError != "" {
+				_, options, _ := construct(t)
 				instance, err := New(options)
 				if instance != nil {
 					t.Cleanup(func() { _ = instance.CloseWithResult() })
@@ -555,29 +561,65 @@ func TestRuntimeStartupPrefersSameURLCacheOverInitialPath(t *testing.T) {
 				}
 				return
 			}
-			options.Experimental = &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, Path: cachePath}}
-			runtimeResourceNew(t, f, options)
-			f.start(t)
-			_, view := f.acquire(t)
-			status, ok := view.RuntimeLocalRuleSetStatus("sites")
-			if !ok || status.ActiveDigest != runtimeDigest(test.want) {
-				t.Fatalf("got rule set %+v, want digest %s", status, runtimeDigest(test.want))
-			}
-			f.box.runtime.access.Lock()
-			sources := f.box.runtime.currentSources
-			f.box.runtime.access.Unlock()
-			if len(sources) != 1 {
-				t.Fatalf("got %d active sources, want one", len(sources))
-			}
-			if bytes.Equal(test.want, download) {
-				if sources[0].path != "" || !sources[0].updated.Equal(updated) {
-					t.Fatal("restored cache did not retain its download timestamp and independence from the initial file")
+
+			// This second tag can only use its own cache entry. Rejecting the
+			// first tag's cache must not force archive to read its missing seed.
+			archive := runtimeTestSourceBytes("archive.example")
+			t.Run("store archive", func(t *testing.T) {
+				hash := sha256.Sum256([]byte(address + "archive"))
+				if err := runtimeFakeIPCleanupReopen(t, cachePath).SaveRuleSet("archive", &adapter.SavedBinary{
+					Content: archive, URLHash: hash[:], LastUpdated: updated,
+				}); err != nil {
+					t.Fatal(err)
 				}
-			} else if sources[0].path != initialPath {
-				t.Fatal("selected initial file lost its source path")
+			})
+			start := func(t *testing.T, want []byte) {
+				t.Helper()
+				f, options, dials := construct(t)
+				options.Route.RuleSet[0].Tag = []string{"sites", "archive"}
+				options.Experimental = &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, Path: cachePath}}
+				runtimeResourceNew(t, f, options)
+				f.start(t)
+				_, view := f.acquire(t)
+				for _, expected := range []struct {
+					tag     string
+					content []byte
+				}{{"sites", want}, {"archive", archive}} {
+					status, ok := view.RuntimeLocalRuleSetStatus(expected.tag)
+					if !ok || status.ActiveDigest != runtimeDigest(expected.content) {
+						t.Fatalf("got rule set %s %+v, want digest %s", expected.tag, status, runtimeDigest(expected.content))
+					}
+				}
+				f.box.runtime.access.Lock()
+				sources := f.box.runtime.currentSources
+				f.box.runtime.access.Unlock()
+				if len(sources) != 2 {
+					t.Fatalf("got %d active sources, want two", len(sources))
+				}
+				for _, source := range sources {
+					if source.tag == "archive" || bytes.Equal(want, download) {
+						if source.path != "" || !source.updated.Equal(updated) {
+							t.Fatalf("%s cache did not retain its download timestamp and independence from the initial file", source.tag)
+						}
+					} else if source.path != initialPath {
+						t.Fatal("selected initial file lost its source path")
+					}
+				}
+				if dials.Load() != 0 {
+					t.Fatalf("startup fetched %d times", dials.Load())
+				}
 			}
-			if dials.Load() != 0 {
-				t.Fatalf("startup fetched %d times", dials.Load())
+			t.Run("start", func(t *testing.T) { start(t, test.want) })
+			if test.name == "no cache entry" || test.name == "same URL" {
+				changedSeed := runtimeTestSourceBytes("changed-seed.example")
+				if err := os.WriteFile(initialPath, changedSeed, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				want := changedSeed
+				if test.name == "same URL" {
+					want = download
+				}
+				t.Run("restart after changing seed", func(t *testing.T) { start(t, want) })
 			}
 		})
 	}
@@ -628,21 +670,23 @@ func TestRuntimeStartupLoadsRemoteSourcesBeforeTraffic(t *testing.T) {
 		return f
 	}
 	for _, test := range []struct {
-		name                      string
-		failing, corrupted, fails bool
-		downloads                 int32
+		name           string
+		failing, fails bool
+		badCache       []byte
+		downloads      int32
 	}{
 		{name: "failed download", failing: true, fails: true, downloads: 1},
 		{name: "download", downloads: 1},
 		{name: "cache", failing: true},
-		{name: "unreadable cache", corrupted: true, downloads: 1},
+		{name: "unreadable cache", badCache: []byte("{"), downloads: 1},
+		{name: "invalid cached rule", badCache: []byte(`{"version":3,"rules":[{"ip_cidr":["invalid"]}]}`), downloads: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests.Store(0)
 			failing.Store(test.failing)
-			if test.corrupted {
+			if test.badCache != nil {
 				t.Run("corrupt", func(t *testing.T) {
-					if err := runtimeFakeIPCleanupReopen(t, cachePath).SaveRuleSet("sites", &adapter.SavedBinary{Content: []byte("{"), LastUpdated: time.Now()}); err != nil {
+					if err := runtimeFakeIPCleanupReopen(t, cachePath).SaveRuleSet("sites", &adapter.SavedBinary{Content: test.badCache, LastUpdated: time.Now()}); err != nil {
 						t.Fatal(err)
 					}
 				})
