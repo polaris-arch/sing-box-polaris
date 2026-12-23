@@ -792,6 +792,30 @@ func TestRuntimeStartupLoadsRemoteSourcesBeforeTraffic(t *testing.T) {
 			}
 		})
 	}
+	t.Run("late cache write after URL replacement", func(t *testing.T) {
+		failing.Store(false)
+		f := create(t)
+		f.start(t)
+		switchURL := func(path string) []runtimeSourceSnapshot {
+			content := bytes.Replace(config(1080, inbounds), []byte(server.URL), []byte(server.URL+path), 1)
+			_, request := f.plan(t, content)
+			if op, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request); err != nil || op.Active == op.Before {
+				t.Fatalf("switch source: %+v / %v", op, err)
+			}
+			f.box.runtime.access.Lock()
+			defer f.box.runtime.access.Unlock()
+			return f.box.runtime.currentSources
+		}
+		old := switchURL("/one")
+		switchURL("/two")
+		// Resume a refresh paused between accepting the old download and saving it.
+		f.box.cacheRuntimeSources(nil, old)
+		cached := service.FromContext[adapter.CacheFile](f.box.runtime.ctx).LoadRuleSet("sites", runtimeSourceByteLimit)
+		want := sha256.Sum256([]byte(server.URL + "/two"))
+		if cached == nil || !bytes.Equal(cached.URLHash, want[:]) {
+			t.Fatal("the old download replaced the accepted source in the restart cache")
+		}
+	})
 }
 
 func TestRuntimeCloseInterruptsStartupDownload(t *testing.T) {

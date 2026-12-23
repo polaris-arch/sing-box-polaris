@@ -120,6 +120,7 @@ type runtimeCoordinator struct {
 	startupOptions          *option.Options // set while the graph lacks remote rule sets
 	startupRevision         uint64
 	currentSources          []runtimeSourceSnapshot
+	sourceCacheWrites       sync.Mutex
 	rootDigest              [32]byte
 	initialPhase            int
 	initialRouter           *route.Router

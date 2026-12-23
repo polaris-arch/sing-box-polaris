@@ -271,17 +271,7 @@ func (p *runtimeSourceProducer) refreshSources(expected RuntimeIdentity, content
 	planContext := context.WithValue(p.ctx, runtimeSourceRefreshKey{}, due)
 	plan, err := p.planSourceRefresh(planContext, expected, content)
 	if err != nil || !plan.Applicable {
-		if p.refreshBlocked(expected) {
-			return true
-		}
-		// Codes are bounded and do not echo credentials or mutable source bytes.
-		for _, problem := range plan.Errors {
-			p.box.logger.Warn("runtime source refresh rejected: ", problem.Code)
-		}
-		if len(plan.Errors) != 0 {
-			p.setRefreshError(expected, plan.Errors[0].Code, due)
-		}
-		return false
+		return p.refreshFailed(expected, due, plan.Errors)
 	}
 	if plan.NoOp {
 		// Plan already compared the bytes. Reuse the same admission check
@@ -305,31 +295,32 @@ func (p *runtimeSourceProducer) refreshSources(expected RuntimeIdentity, content
 		return false
 	}
 	operation, err := p.box.applyRuntimeConfig(p.ctx, runtimeSourceProducerActor, plan.applyRequest())
-	if err != nil {
-		return p.refreshBlocked(expected)
-	}
-	if operation.Active == expected {
-		// A control change can also win while Apply is preparing the graph.
-		c.access.Lock()
-		changed := c.active != expected
-		c.access.Unlock()
-		if changed {
-			return true
-		}
-		p.box.logger.Warn("runtime source refresh candidate was not published; current closure retained")
-		if len(operation.Errors) != 0 {
-			p.setRefreshError(expected, operation.Errors[0].Code, due)
-		}
+	if err != nil || operation.Active == expected {
+		return p.refreshFailed(expected, due, operation.Errors)
 	}
 	return false
 }
 
-func (p *runtimeSourceProducer) refreshBlocked(expected RuntimeIdentity) bool {
+// Report the failed attempt before a concurrent Apply captures diagnostics,
+// or leave it due for the worker owning the new view.
+func (p *runtimeSourceProducer) refreshFailed(expected RuntimeIdentity, due map[string]bool, problems []RuntimePlanError) bool {
+	if p.box.runtimeAPIHandoffPending() {
+		return true
+	}
 	c := p.box.runtime
 	c.access.Lock()
-	changed := c.active != expected || c.preparing || c.runtimeSourcePersistencePendingLocked()
+	if c.active != expected || c.preparing || c.runtimeSourcePersistencePendingLocked() {
+		c.access.Unlock()
+		return true
+	}
+	if len(problems) != 0 {
+		p.setRefreshError(expected, problems[0].Code, due)
+	}
 	c.access.Unlock()
-	return changed || p.box.runtimeAPIHandoffPending()
+	for _, problem := range problems {
+		p.box.logger.Warn("runtime source refresh rejected: ", problem.Code)
+	}
+	return false
 }
 
 // Republishing accepted bytes does not prove a failed download recovered.

@@ -180,7 +180,6 @@ func runtimeFreezeStartupSource(ctx context.Context, source option.RuleSet, tag 
 	return inline, true
 }
 
-// cacheRuntimeSources saves the downloaded sources for the next start.
 func (source *runtimeSourceSnapshot) reusedDownload(previous []runtimeSourceSnapshot) bool {
 	return slices.ContainsFunc(previous, func(it runtimeSourceSnapshot) bool {
 		return it.identity == source.identity && it.updated.Equal(source.updated)
@@ -188,13 +187,23 @@ func (source *runtimeSourceSnapshot) reusedDownload(previous []runtimeSourceSnap
 }
 
 func (s *Box) cacheRuntimeSources(previous, sources []runtimeSourceSnapshot) {
-	cacheFile := service.FromContext[adapter.CacheFile](s.runtime.ctx)
-	if cacheFile == nil {
+	c := s.runtime
+	cacheFile := service.FromContext[adapter.CacheFile](c.ctx)
+	if cacheFile == nil || len(sources) == 0 {
 		return
 	}
+	// A same-byte refresh can finish saving after another Apply switches a
+	// tag to a new URL. Order the writes and skip superseded downloads.
+	// No disk work runs under the coordinator lock.
+	c.sourceCacheWrites.Lock()
+	defer c.sourceCacheWrites.Unlock()
+	c.access.Lock()
+	current := c.currentSources
+	c.access.Unlock()
 	for _, source := range sources {
 		if source.remoteURL == "" || source.downloadDependencyDigest == runtimeSourceCacheFile ||
-			strings.HasPrefix(source.downloadDependencyDigest, runtimeSourceInitialFile) || source.reusedDownload(previous) {
+			strings.HasPrefix(source.downloadDependencyDigest, runtimeSourceInitialFile) ||
+			source.reusedDownload(previous) || !source.reusedDownload(current) {
 			continue
 		}
 		hash := sha256.Sum256([]byte(source.remoteURL))
