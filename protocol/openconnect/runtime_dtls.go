@@ -107,14 +107,14 @@ func (e *Endpoint) RuntimeMarkDTLSHandedOff() {
 func (e *Endpoint) RuntimeWaitDTLS(ctx context.Context) error {
 	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
-	if err := e.client.WaitReady(waitCtx); err != nil {
-		return err
-	}
 	for {
 		transportChanged := e.client.ActiveTransportUpdated()
 		e.statusAccess.Lock()
 		statusChanged, terminal := e.statusUpdated, e.terminalError
 		e.statusAccess.Unlock()
+		if err := e.waitClientReady(waitCtx); err != nil {
+			return err
+		}
 		if terminal != "" {
 			return errors.New("OpenConnect endpoint terminated before taking the fixed DTLS port")
 		}

@@ -328,6 +328,16 @@ func (c *Client) Resume() {
 }
 
 func (c *Client) WaitReady(ctx context.Context) error {
+	return c.waitReady(ctx, false)
+}
+
+// WaitReadyUnattended returns when the client needs an interactive response.
+// It leaves the challenge available for the normal authentication API.
+func (c *Client) WaitReadyUnattended(ctx context.Context) error {
+	return c.waitReady(ctx, true)
+}
+
+func (c *Client) waitReady(ctx context.Context, unattended bool) error {
 	for {
 		transportUpdated := c.ActiveTransportUpdated()
 		c.lifecycleAccess.Lock()
@@ -342,6 +352,17 @@ func (c *Client) WaitReady(ctx context.Context) error {
 		if closed {
 			return ErrClientClosed
 		}
+		var authUpdated <-chan struct{}
+		if unattended {
+			challenges := &c.auth.challenges
+			challenges.access.Lock()
+			authUpdated = challenges.updated
+			pending := challenges.pending != nil
+			challenges.access.Unlock()
+			if pending {
+				return ErrInteractiveAuthRequired
+			}
+		}
 		if ready {
 			return nil
 		}
@@ -350,6 +371,7 @@ func (c *Client) WaitReady(ctx context.Context) error {
 			return ctx.Err()
 		case <-stateChanged:
 		case <-transportUpdated:
+		case <-authUpdated:
 		}
 	}
 }

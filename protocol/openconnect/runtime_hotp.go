@@ -126,5 +126,5 @@ func (e *Endpoint) RuntimePauseHOTPHandoff(next *Endpoint) (commit func(), rollb
 func (e *Endpoint) RuntimeWaitHOTP(ctx context.Context) error {
 	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
-	return e.client.WaitReady(waitCtx)
+	return e.waitClientReady(waitCtx)
 }

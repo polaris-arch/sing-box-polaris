@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/wireguard"
+	"github.com/sagernet/sing-openconnect"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -22,6 +23,7 @@ type runtimeClientEndpointFixture struct {
 	events      *[]string
 	name        string
 	stageErr    error
+	waitErr     error
 	validateErr error
 	closeErr    error
 }
@@ -89,12 +91,43 @@ func TestRuntimeClientEndpointPublicationIsExplicit(t *testing.T) {
 
 type runtimeSystemHandoffFixture struct{ *runtimeClientEndpointFixture }
 
-func (*runtimeSystemHandoffFixture) RuntimeCanHandoffSystem() bool                { return true }
-func (*runtimeSystemHandoffFixture) RuntimeWaitHandoff(context.Context) error     { return nil }
+func (*runtimeSystemHandoffFixture) RuntimeCanHandoffSystem() bool { return true }
+func (f *runtimeSystemHandoffFixture) RuntimeWaitHandoff(context.Context) error {
+	*f.events = append(*f.events, f.name+":wait")
+	return f.waitErr
+}
 func (*runtimeSystemHandoffFixture) RuntimeSuspendPhysical(context.Context) error { return nil }
 func (f *runtimeSystemHandoffFixture) RuntimeRestorePhysical(context.Context) error {
 	*f.events = append(*f.events, f.name+":restore")
 	return nil
+}
+
+func TestRuntimeOpenConnectInteractiveCandidateCompensates(t *testing.T) {
+	var events []string
+	previous := &runtimeSystemHandoffFixture{&runtimeClientEndpointFixture{name: "vpn", events: &events}}
+	next := &runtimeSystemHandoffFixture{&runtimeClientEndpointFixture{name: "vpn", events: &events, waitErr: openconnect.ErrInteractiveAuthRequired}}
+	tx := runtimeClientEndpointTransaction{
+		next: []runtimePreparedClientEndpoint{next},
+		system: runtimeSystemHandoffs{
+			previous: []runtimeSystemHandoffEndpoint{previous},
+			wait:     map[string]bool{"vpn": true},
+		},
+	}
+	err := tx.stage(t.Context())
+	if restoreErr := tx.compensate(t.Context()); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	expected := []string{"vpn:validate", "vpn:stage", "vpn:wait", "vpn:close", "vpn:restore"}
+	if !reflect.DeepEqual(events, expected) {
+		t.Fatalf("candidate was not closed before restoring its owner: %v", events)
+	}
+	if !errors.Is(err, openconnect.ErrInteractiveAuthRequired) {
+		t.Fatalf("interactive candidate did not abort at its readiness check: %v", err)
+	}
+	var restart *runtimeEndpointRestartRequiredError
+	if errors.As(err, &restart) {
+		t.Fatal("interactive authentication was classified as a restart")
+	}
 }
 
 func TestRuntimeClientCleanupFailureOnlyBlocksConflictingRestore(t *testing.T) {

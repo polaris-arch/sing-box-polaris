@@ -636,9 +636,16 @@ func (e *Endpoint) waitReady(ctx context.Context) error {
 	return e.waitConfigured(waitCtx)
 }
 
+func (e *Endpoint) waitClientReady(ctx context.Context) error {
+	// Status and authentication responses require a published endpoint.
+	if e.runtime != nil && !e.runtime.gate.Load() {
+		return e.client.WaitReadyUnattended(ctx)
+	}
+	return e.client.WaitReady(ctx)
+}
+
 func (e *Endpoint) waitConfigured(ctx context.Context) error {
-	err := e.client.WaitReady(ctx)
-	if err != nil {
+	if err := e.waitClientReady(ctx); err != nil {
 		return err
 	}
 	for {

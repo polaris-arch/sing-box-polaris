@@ -11,6 +11,7 @@ var (
 	ErrNoPendingAuthChallenge       = E.New("no pending openconnect authentication challenge")
 	ErrAuthChallengeNotAnswerable   = E.New("authentication challenge does not accept a response")
 	ErrAuthChallengeCanceled        = E.New("authentication challenge canceled")
+	ErrInteractiveAuthRequired      = E.New("interactive OpenConnect authentication required")
 	ErrInvalidAuthResponse          = E.New("invalid openconnect authentication response")
 	ErrAuthenticationFailed         = E.New("authentication failed")
 	ErrSessionRejected              = E.New("session rejected")
