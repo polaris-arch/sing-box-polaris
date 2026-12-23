@@ -302,7 +302,8 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	// DisableColor is json:"-" and is never a new wire/canonical field.
 	runtimeResolveLogOverrides(parseContext, &options)
 	selectorIntents = cloneRuntimeSelectorIntents(selectorIntents)
-	if err := runtimeValidateSelectorIntents(options, selectorIntents); err != nil {
+	intentBytes, err := runtimeValidateSelectorIntents(options, selectorIntents)
+	if err != nil {
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_SELECTOR_INTENT", Path: "outbounds", Message: "selector target or member is invalid"}}
 		return plan, nil
 	}
@@ -483,8 +484,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Impacts = append(plan.Impacts, impacts...)
 	}
 	if len(selectorIntents) > 0 {
-		encoded, _ := json.Marshal(selectorIntents)
-		plan.DependencyDigest = runtimeDigest(append(append([]byte(plan.DependencyDigest), 0), encoded...))
+		plan.DependencyDigest = runtimeDigest(append(append([]byte(plan.DependencyDigest), 0), intentBytes...))
 		for _, intent := range selectorIntents {
 			reason := "apply explicit selector target in the new graph"
 			if intent.PinCurrentTCP {
@@ -549,7 +549,6 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 			delete(coordinator.plans, id)
 		}
 	}
-	intentBytes, _ := json.Marshal(selectorIntents)
 	charge := len(content) + 2*len(canonical) + 2*len(intentBytes)
 	charge += runtimePlanSourceCharge(sources)
 	if charge > runtimePlanStorageLimit-coordinator.planStorage {

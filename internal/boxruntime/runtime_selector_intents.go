@@ -33,30 +33,30 @@ func cloneRuntimeSelectorIntents(values []RuntimeSelectorIntent) []RuntimeSelect
 	return result
 }
 
-func runtimeValidateSelectorIntents(options option.Options, intents []RuntimeSelectorIntent) error {
-	if len(intents) == 0 {
-		return nil
-	}
+func runtimeValidateSelectorIntents(options option.Options, intents []RuntimeSelectorIntent) ([]byte, error) {
 	if len(intents) > 256 {
-		return errors.New("selector intent budget exceeded")
+		return nil, errors.New("selector intent budget exceeded")
 	}
 	encoded, err := json.Marshal(intents)
 	if err != nil || len(encoded) > 256<<10 {
-		return errors.New("selector intent byte budget exceeded")
+		return nil, errors.New("selector intent byte budget exceeded")
+	}
+	if len(intents) == 0 {
+		return encoded, nil
 	}
 	seen := make(map[string]bool)
 	probeSlots := appProbeSelectors(options)
 	for _, intent := range intents {
 		if intent.Group == "" || intent.Selected == "" || seen[intent.Group] || len(intent.ExpectedSelectionPath) > 64 {
-			return errors.New("invalid or duplicate selector intent")
+			return nil, errors.New("invalid or duplicate selector intent")
 		}
 		if probeSlots[intent.Group] {
-			return errors.New("selector intent cannot persist an ephemeral pool probe slot")
+			return nil, errors.New("selector intent cannot persist an ephemeral pool probe slot")
 		}
 		seen[intent.Group] = true
 		if intent.PinCurrentTCP {
 			if len(intent.ExpectedSelectionPath) < 2 || intent.Selected != intent.ExpectedSelectionPath[len(intent.ExpectedSelectionPath)-1] {
-				return errors.New("pin target differs from confirmed TCP winner")
+				return nil, errors.New("pin target differs from confirmed TCP winner")
 			}
 			physical := false
 			for _, outbound := range options.Outbounds {
@@ -70,7 +70,7 @@ func runtimeValidateSelectorIntents(options option.Options, intents []RuntimeSel
 				}
 			}
 			if !physical {
-				return errors.New("pin target is not a physical candidate node")
+				return nil, errors.New("pin target is not a physical candidate node")
 			}
 		}
 		found := false
@@ -79,19 +79,19 @@ func runtimeValidateSelectorIntents(options option.Options, intents []RuntimeSel
 				continue
 			}
 			if outbound.Type != C.TypeSelector {
-				return errors.New("selector intent target is not a selector")
+				return nil, errors.New("selector intent target is not a selector")
 			}
 			selector, ok := outbound.Options.(*option.SelectorOutboundOptions)
 			if !ok {
-				return errors.New("invalid selector options")
+				return nil, errors.New("invalid selector options")
 			}
 			found = found || slices.Contains(selector.Outbounds, intent.Selected)
 		}
 		if !found {
-			return errors.New("selector intent target or member missing")
+			return nil, errors.New("selector intent target or member missing")
 		}
 	}
-	return nil
+	return encoded, nil
 }
 
 // A selector that retains its immediate member delegates the switch to the

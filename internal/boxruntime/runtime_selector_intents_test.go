@@ -40,19 +40,19 @@ import (
 func TestSelectorIntentCandidateMembershipAndType(t *testing.T) {
 	options := option.Options{Outbounds: []option.Outbound{{Type: C.TypeSelector, Tag: "default", Options: &option.SelectorOutboundOptions{Outbounds: []string{"a", "b"}}}}}
 	intent := RuntimeSelectorIntent{Group: "default", Selected: "a", ExpectedSelectionPath: []string{"default", "auto", "a"}}
-	if err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err != nil {
+	if _, err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err != nil {
 		t.Fatal(err)
 	}
 	intent.Selected = "removed"
-	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+	if _, err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err == nil {
 		t.Fatal("removed member admitted")
 	}
 	intent.Selected = "a"
-	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent, intent}) == nil {
+	if _, err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent, intent}); err == nil {
 		t.Fatal("duplicate group admitted")
 	}
 	options.Outbounds[0].Type = C.TypeURLTest
-	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+	if _, err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err == nil {
 		t.Fatal("non-selector target admitted")
 	}
 }
@@ -73,15 +73,15 @@ func TestSelectorPinMustMatchConfirmedPhysicalWinner(t *testing.T) {
 		{Type: C.TypeURLTest, Tag: "auto", Options: &option.URLTestOutboundOptions{Outbounds: []string{"a"}}},
 	}}
 	intent := RuntimeSelectorIntent{Group: "rule", Selected: "auto", ExpectedSelectionPath: []string{"rule", "auto", "a"}, PinCurrentTCP: true}
-	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+	if _, err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err == nil {
 		t.Fatal("automatic group accepted as frozen physical winner")
 	}
 	intent.Selected = "a"
-	if err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err != nil {
+	if _, err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err != nil {
 		t.Fatal(err)
 	}
 	intent.ExpectedSelectionPath = nil
-	if runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}) == nil {
+	if _, err := runtimeValidateSelectorIntents(options, []RuntimeSelectorIntent{intent}); err == nil {
 		t.Fatal("new group claimed an observed winner")
 	}
 }
@@ -295,10 +295,10 @@ func TestRuntimeProbeSlotDisregardsImportedChoiceAndReplacementSnapshot(t *testi
 	if err := json.UnmarshalContext(f.ctx, config(1081), &typed); err != nil {
 		t.Fatal(err)
 	}
-	if err := runtimeValidateSelectorIntents(typed, []RuntimeSelectorIntent{{Group: slot, Selected: "b"}}); err == nil {
+	if _, err := runtimeValidateSelectorIntents(typed, []RuntimeSelectorIntent{{Group: slot, Selected: "b"}}); err == nil {
 		t.Fatal("durable intent accepted for an ephemeral pool slot")
 	}
-	if err := runtimeValidateSelectorIntents(typed, []RuntimeSelectorIntent{{Group: custom, Selected: "b"}}); err != nil {
+	if _, err := runtimeValidateSelectorIntents(typed, []RuntimeSelectorIntent{{Group: custom, Selected: "b"}}); err != nil {
 		t.Fatal("durable intent rejected for ordinary selector with reserve-like tag", err)
 	}
 	t.Run("ordinary_consumers", func(t *testing.T) {
