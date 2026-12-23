@@ -349,8 +349,8 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			retired := coordinator.retiringGroups(previous, current)
 			if len(retired) != 0 {
 				var mark func()
-				intentInterrupts := runtimeSelectorIntentInterrupts(record.selectorIntents, record.options, previous)
-				mark, groupRetirementEffects = coordinator.prepareRetiredSelections(prepared.view, retired, "", intentInterrupts)
+				selectionInterrupts := runtimeSelectorSwitchInterrupts(record.selectorIntents, record.options, previous)
+				mark, groupRetirementEffects = coordinator.prepareRetiredSelections(prepared.view, retired, "", selectionInterrupts)
 				publication.selections = append(publication.selections, mark)
 			}
 			_, prepareErr = publication.publish(coordinator.store, request.Expected.graphRevision(), prepared.graph)
@@ -557,7 +557,7 @@ func (c *runtimeCoordinator) retiringGroups(previous []*runtimeResource, current
 
 // Prepare before publishing. Only the infallible marks run at the admission
 // boundary. A child switch may also change the leaf of a retired parent.
-func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candidates []runtimeRetiredSelector, changed string, intentInterrupts map[string]bool) (func(), []func()) {
+func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candidates []runtimeRetiredSelector, changed string, selectionInterrupts map[string]bool) (func(), []func()) {
 	var marks, effects []func()
 	var source protocolGroup.SelectionTargets
 	if changed != "" {
@@ -576,7 +576,7 @@ func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candida
 		}
 		if changed != "" {
 			targets.InterruptExternal = source.InterruptExternal
-		} else if interrupt, ok := intentInterrupts[retired.Tag()]; ok {
+		} else if interrupt, ok := selectionInterrupts[retired.Tag()]; ok {
 			targets.InterruptExternal = interrupt
 		}
 		mark, closePrevious, live := retired.PrepareSelection(targets)

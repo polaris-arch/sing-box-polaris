@@ -96,11 +96,7 @@ func runtimeValidateSelectorIntents(options option.Options, intents []RuntimeSel
 
 // A selector that retains its immediate member delegates the switch to the
 // changed child, just as it does for an ordinary in-place selection.
-// Caller holds the control gate for the current selection.
-func runtimeSelectorIntentInterrupts(intents []RuntimeSelectorIntent, options option.Options, current []*runtimeResource) map[string]bool {
-	if len(intents) == 0 {
-		return nil
-	}
+func runtimeSelectorSwitchInterrupts(intents []RuntimeSelectorIntent, options option.Options, current []*runtimeResource) map[string]bool {
 	configured := make(map[string]*option.SelectorOutboundOptions)
 	for index, outbound := range withAppProbeSelectionScope(options).Outbounds {
 		if selector, ok := outbound.Options.(*option.SelectorOutboundOptions); ok && !selector.EphemeralPoolProbe {
@@ -116,9 +112,6 @@ func runtimeSelectorIntentInterrupts(intents []RuntimeSelectorIntent, options op
 		if len(intent.ExpectedSelectionPath) > 1 && intent.ExpectedSelectionPath[1] != intent.Selected {
 			changed[intent.Group] = configured[intent.Group].InterruptExistConnections
 		}
-	}
-	if len(changed) == 0 {
-		return nil
 	}
 	interrupts := make(map[string]bool)
 	for _, resource := range current {
@@ -136,7 +129,11 @@ func runtimeSelectorIntentInterrupts(intents []RuntimeSelectorIntent, options op
 					break
 				}
 				outbound = selector.Selected(N.NetworkTCP)
-				if outbound == nil || !slices.Contains(candidate.Outbounds, outbound.Tag()) {
+				if outbound == nil {
+					break
+				}
+				if !slices.Contains(candidate.Outbounds, outbound.Tag()) {
+					interrupts[component.outbound.Tag()] = candidate.InterruptExistConnections
 					break
 				}
 			}
@@ -145,7 +142,7 @@ func runtimeSelectorIntentInterrupts(intents []RuntimeSelectorIntent, options op
 	return interrupts
 }
 
-func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs map[string]runtimeNodeOptions, replaced map[string]bool, current []*runtimeResource, intentInterrupts map[string]bool) []RuntimeImpact {
+func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs map[string]runtimeNodeOptions, replaced map[string]bool, current []*runtimeResource, selectionInterrupts map[string]bool) []RuntimeImpact {
 	previousGroups := make(map[string]adapter.OutboundGroup)
 	for _, resource := range current {
 		for _, component := range resource.components {
@@ -170,7 +167,8 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 		if !replaced[name] || configured == nil {
 			continue
 		}
-		if len(intents) == 0 && !runtimeSelectorSelectionFallsBack(previous, configs) {
+		interrupt, switched := selectionInterrupts[tag]
+		if !switched && (len(intents) == 0 || !runtimeSelectorPathUsesURLTest(previous)) {
 			continue
 		}
 		var external bool
@@ -182,7 +180,7 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 		default:
 			continue
 		}
-		if interrupt, ok := intentInterrupts[tag]; ok {
+		if switched {
 			external = interrupt
 		}
 		tcp, udp := true, true
@@ -227,30 +225,19 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 	return impacts
 }
 
-// Migration preserves the active member of each manual selector that still
-// contains it. Losing a member along that path can change the effective leaf.
-func runtimeSelectorSelectionFallsBack(outbound adapter.Outbound, configs map[string]runtimeNodeOptions) bool {
-	for {
-		selector, ok := outbound.(*group.Selector)
-		if !ok || selector.EphemeralPoolProbe() {
-			return false
-		}
-		candidate := configs["outbound:"+selector.Tag()].outbound
-		if candidate == nil {
-			return false
-		}
-		options, ok := candidate.Options.(*option.SelectorOutboundOptions)
-		if !ok {
-			return false
-		}
-		outbound = selector.Selected(N.NetworkTCP)
-		if outbound == nil {
-			return false
-		}
-		if !slices.Contains(options.Outbounds, outbound.Tag()) {
+// An automatic group can select a different fallback when its owner changes.
+func runtimeSelectorPathUsesURLTest(outbound adapter.Outbound) bool {
+	for outbound != nil {
+		switch group := outbound.(type) {
+		case *group.URLTest:
 			return true
+		case *group.Selector:
+			outbound = group.Selected(N.NetworkTCP)
+		default:
+			return false
 		}
 	}
+	return false
 }
 
 // Caller holds controlEffects. Automatic URLTest publications are frozen as

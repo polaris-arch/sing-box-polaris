@@ -466,16 +466,19 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 		selected   string
 		closed     bool
 		configOnly bool
+		mixed      bool
 	}{
-		{"switch on, changed", true, false, "b", true, false},
-		{"switch off, changed", false, false, "b", false, false},
-		{"switch on, unchanged", true, false, "a", false, false},
-		{"nested switch off, parent on", false, true, "b", false, false},
-		{"nested switch on, parent off", true, true, "b", true, false},
-		{"config removes selected member, switch on", true, false, "b", true, true},
-		{"config removes selected member, switch off", false, false, "b", false, true},
-		{"config removes unselected member", true, false, "a", false, true},
-		{"config removes selected child member", true, true, "b", true, true},
+		{"switch on, changed", true, false, "b", true, false, false},
+		{"switch off, changed", false, false, "b", false, false, false},
+		{"switch on, unchanged", true, false, "a", false, false, false},
+		{"nested switch off, parent on", false, true, "b", false, false, false},
+		{"nested switch on, parent off", true, true, "b", true, false, false},
+		{"config removes selected member, switch on", true, false, "b", true, true, false},
+		{"config removes selected member, switch off", false, false, "b", false, true, false},
+		{"config removes unselected member", true, false, "a", false, true, false},
+		{"config removes selected child member, child on", true, true, "b", true, true, false},
+		{"config removes selected child member, child off", false, true, "b", false, true, false},
+		{"config removes unselected member with independent intent", true, false, "a", false, true, true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			content := runtimeTestConfig(1080, "example.com")
@@ -484,14 +487,13 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			intentGroup := "select"
 			if testCase.nested {
 				intentGroup = "inner"
-				parentInterrupt := !testCase.interrupt
-				if testCase.configOnly {
-					parentInterrupt = testCase.interrupt
-				}
-				selector = fmt.Sprintf(`{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t}`, testCase.interrupt, parentInterrupt)
+				selector = fmt.Sprintf(`{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t}`, testCase.interrupt, !testCase.interrupt)
 			}
 			if testCase.configOnly {
 				selector += `,{"type":"selector","tag":"unaffected","outbounds":["a","b"],"default":"a","interrupt_exist_connections":true}`
+			}
+			if testCase.mixed {
+				selector += `,{"type":"selector","tag":"independent","outbounds":["a","b"],"default":"a"}`
 			}
 			content = bytes.Replace(content, defaultSelector, []byte(selector), 1)
 			f := newRuntimeTestFixture(t, content, nil)
@@ -534,6 +536,9 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 				content = bytes.Replace(content, []byte(`"outbounds":["a","b"],"default":"a"`), []byte(remaining), 1)
 			} else {
 				intents = []RuntimeSelectorIntent{{Group: intentGroup, Selected: testCase.selected, ExpectedSelectionPath: []string{intentGroup, "a"}}}
+			}
+			if testCase.mixed {
+				intents = append(intents, RuntimeSelectorIntent{Group: "independent", Selected: "b", ExpectedSelectionPath: []string{"independent", "a"}})
 			}
 			plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intents...)
 			if err != nil || !plan.Applicable {
