@@ -8,9 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"reflect"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -778,13 +776,11 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		rules := t.rules()
 		t.options = previous
 		t.ruleAccess.Unlock()
-		// Reinstalling an identical part would only open a window without it,
-		// strict_route's unreachable rules included.
-		if !slices.EqualFunc(routes, t.ownedRoutes.routes, func(route, installed netlink.Route) bool { return reflect.DeepEqual(route, installed) }) {
-			err = t.ownedRoutes.replace(routes, netlink.RouteAdd, netlink.RouteDel)
-			if err != nil {
-				return err
-			}
+		restoreRoutes, err := t.ownedRoutes.replace(routes, func(table int) ([]netlink.Route, error) {
+			return netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+		}, netlink.RouteAdd, netlink.RouteDel)
+		if err != nil {
+			return err
 		}
 		// Publish only after a complete installation. A failed update leaves
 		// old options and any precise cleanup debt, not a claimed new state.
@@ -798,11 +794,7 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		}
 		t.ruleAccess.Unlock()
 		if err != nil {
-			previousRoutes, buildErr := routesForOptions(previous, tunLink)
-			if buildErr != nil {
-				return E.Errors(err, buildErr)
-			}
-			return E.Errors(err, t.ownedRoutes.replace(previousRoutes, netlink.RouteAdd, netlink.RouteDel))
+			return E.Errors(err, restoreRoutes())
 		}
 		return nil
 	})
