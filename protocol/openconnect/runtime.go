@@ -155,22 +155,6 @@ func (e *Endpoint) PrepareRuntime(adapter.StartStage, *adapter.Scope) error {
 	return e.RuntimeValidate()
 }
 
-func (e *Endpoint) RuntimeReservePhysical(context.Context) error {
-	if err := e.RuntimeValidate(); err != nil {
-		return err
-	}
-	e.runtime.mu.Lock()
-	defer e.runtime.mu.Unlock()
-	if e.runtime.closing {
-		return net.ErrClosed
-	}
-	return nil
-}
-
-func (e *Endpoint) RuntimeReleasePhysicalReservation(context.Context) error {
-	return e.RuntimeValidate()
-}
-
 func (e *Endpoint) RuntimeStagePhysical(ctx context.Context) error {
 	if err := e.RuntimeValidate(); err != nil {
 		return err

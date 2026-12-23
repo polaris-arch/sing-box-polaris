@@ -170,22 +170,6 @@ func (c *ClientEndpoint) PrepareRuntime(adapter.StartStage, *adapter.Scope) erro
 	return c.RuntimeValidate()
 }
 
-func (c *ClientEndpoint) RuntimeReservePhysical(context.Context) error {
-	if err := c.RuntimeValidate(); err != nil {
-		return err
-	}
-	c.runtime.mu.Lock()
-	defer c.runtime.mu.Unlock()
-	if c.runtime.closing {
-		return net.ErrClosed
-	}
-	return nil
-}
-
-func (c *ClientEndpoint) RuntimeReleasePhysicalReservation(context.Context) error {
-	return c.RuntimeValidate()
-}
-
 func (c *ClientEndpoint) RuntimeStagePhysical(ctx context.Context) error {
 	if err := c.RuntimeValidate(); err != nil {
 		return err

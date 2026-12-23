@@ -21,6 +21,9 @@ func TestRuntimePortRetiresWithPhysicalChild(t *testing.T) {
 		t.Fatal("logical port does not retire with its physical child")
 	}
 	retiring := port.RuntimePortRetiring()
+	if _, _, _, released := logical.RuntimePhysicalIdentity(); released {
+		t.Fatal("active physical child appeared to release ownership")
+	}
 	_ = first.close()
 	select {
 	case <-retiring:
@@ -30,10 +33,16 @@ func TestRuntimePortRetiresWithPhysicalChild(t *testing.T) {
 	if err := logical.DetachReturn(nil); err != nil {
 		t.Fatal("retired return path cannot detach from the closed child:", err)
 	}
+	if _, _, _, released := logical.RuntimePhysicalIdentity(); !released {
+		t.Fatal("logical retirement still holds the closed device")
+	}
 	logical.runtime.physical = second
 	select {
 	case <-port.RuntimePortRetiring():
 		t.Fatal("restored physical child inherited the retired return path")
 	default:
+	}
+	if _, _, _, released := logical.RuntimePhysicalIdentity(); released {
+		t.Fatal("restored physical child has no live ownership")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -20,8 +21,9 @@ type runtimeSystemHandoffEndpoint interface {
 }
 
 type runtimeSystemHandoffs struct {
-	previous []runtimeSystemHandoffEndpoint
-	wait     map[string]bool
+	previous  []runtimeSystemHandoffEndpoint
+	wait      map[string]bool
+	conflicts map[string][]string
 }
 
 // Recompute the same transition at Plan and Stage. The old carrier matters
@@ -46,7 +48,7 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 		}
 	}
 	slices.Sort(tags)
-	plan := runtimeSystemHandoffs{wait: make(map[string]bool)}
+	plan := runtimeSystemHandoffs{wait: make(map[string]bool), conflicts: make(map[string][]string)}
 	for _, tag := range tags {
 		previous, from := old[tag]
 		candidate, to := next[tag]
@@ -67,6 +69,16 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 				return plan, runtimeEndpointRestart(tag, "system device has no restorable owner")
 			}
 			plan.previous = append(plan.previous, client)
+			for candidateTag, device := range next {
+				if !replaced["endpoint:"+candidateTag] {
+					continue
+				}
+				if candidateTag == tag || previous.system && device.system && previous.name != "" &&
+					(device.name == "" || previous.name == device.name || goos == "windows" && strings.EqualFold(previous.name, device.name)) {
+					plan.conflicts[tag] = append(plan.conflicts[tag], candidateTag)
+				}
+			}
+			slices.Sort(plan.conflicts[tag])
 		}
 		if to {
 			plan.wait[tag] = true
@@ -78,6 +90,7 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 type runtimeSystemHandoffOption struct {
 	endpointType string
 	system       bool
+	name         string
 }
 
 // Maps IKEv2 client, OpenVPN client, OpenConnect and MASQUE client endpoint
@@ -86,15 +99,16 @@ func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]runtime
 	result := make(map[string]runtimeSystemHandoffOption)
 	for i, endpoint := range endpoints {
 		var system bool
+		var name string
 		switch options := endpoint.Options.(type) {
 		case *option.IKEv2ClientEndpointOptions:
-			system = options.System
+			system, name = options.System, options.Name
 		case *option.OpenVPNClientEndpointOptions:
-			system = options.System
+			system, name = options.System, options.Name
 		case *option.OpenConnectEndpointOptions:
-			system = options.System
+			system, name = options.System, options.Name
 		case *option.MASQUEClientEndpointOptions:
-			system = options.System
+			system, name = options.System, options.Name
 		default:
 			continue
 		}
@@ -102,7 +116,7 @@ func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]runtime
 		if tag == "" {
 			tag = fmt.Sprint(i)
 		}
-		result[tag] = runtimeSystemHandoffOption{endpointType: endpoint.Type, system: system}
+		result[tag] = runtimeSystemHandoffOption{endpointType: endpoint.Type, system: system, name: name}
 	}
 	return result
 }

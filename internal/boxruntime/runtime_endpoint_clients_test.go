@@ -10,6 +10,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/wireguard"
 	"github.com/sagernet/sing/common/json"
@@ -22,16 +23,14 @@ type runtimeClientEndpointFixture struct {
 	name        string
 	stageErr    error
 	validateErr error
+	closeErr    error
 }
+
+func (f *runtimeClientEndpointFixture) Tag() string { return f.name }
 
 func (f *runtimeClientEndpointFixture) RuntimeValidate() error {
 	*f.events = append(*f.events, f.name+":validate")
 	return f.validateErr
-}
-
-func (f *runtimeClientEndpointFixture) RuntimeReservePhysical(context.Context) error {
-	*f.events = append(*f.events, f.name+":reserve")
-	return nil
 }
 
 func (f *runtimeClientEndpointFixture) RuntimeStagePhysical(context.Context) error {
@@ -39,14 +38,9 @@ func (f *runtimeClientEndpointFixture) RuntimeStagePhysical(context.Context) err
 	return f.stageErr
 }
 
-func (f *runtimeClientEndpointFixture) RuntimeReleasePhysicalReservation(context.Context) error {
-	*f.events = append(*f.events, f.name+":release")
-	return nil
-}
-
 func (f *runtimeClientEndpointFixture) RuntimeCloseAndWait() error {
 	*f.events = append(*f.events, f.name+":close")
-	return nil
+	return f.closeErr
 }
 
 func (f *runtimeClientEndpointFixture) RuntimePreparePublication() (func(), error) {
@@ -68,7 +62,7 @@ func TestRuntimeClientEndpointStageFailureCompensatesWithoutPublishing(t *testin
 	if err := tx.compensate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	expected := []string{"a:validate", "b:validate", "a:reserve", "b:reserve", "a:stage", "b:stage", "b:close", "a:close", "b:release", "a:release"}
+	expected := []string{"a:validate", "b:validate", "a:stage", "b:stage", "b:close", "a:close"}
 	if !reflect.DeepEqual(events, expected) {
 		t.Fatalf("events %v", events)
 	}
@@ -90,6 +84,50 @@ func TestRuntimeClientEndpointPublicationIsExplicit(t *testing.T) {
 	tx.publish[0]()
 	if events[len(events)-1] != "a:publish" {
 		t.Fatal("missing explicit publication")
+	}
+}
+
+type runtimeSystemHandoffFixture struct{ *runtimeClientEndpointFixture }
+
+func (*runtimeSystemHandoffFixture) RuntimeCanHandoffSystem() bool                { return true }
+func (*runtimeSystemHandoffFixture) RuntimeWaitHandoff(context.Context) error     { return nil }
+func (*runtimeSystemHandoffFixture) RuntimeSuspendPhysical(context.Context) error { return nil }
+func (f *runtimeSystemHandoffFixture) RuntimeRestorePhysical(context.Context) error {
+	*f.events = append(*f.events, f.name+":restore")
+	return nil
+}
+
+func TestRuntimeClientCleanupFailureOnlyBlocksConflictingRestore(t *testing.T) {
+	var events []string
+	fixture := func(name string, closeErr error) *runtimeSystemHandoffFixture {
+		return &runtimeSystemHandoffFixture{&runtimeClientEndpointFixture{name: name, events: &events, closeErr: closeErr}}
+	}
+	closeErr := errors.New("candidate cleanup failed")
+	oldA, oldB := fixture("old-a", nil), fixture("old-b", nil)
+	nextA, nextC := fixture("new-a", closeErr), fixture("unrelated", closeErr)
+	before := []option.Endpoint{
+		{Type: C.TypeOpenVPNClient, Tag: oldA.Tag(), Options: &option.OpenVPNClientEndpointOptions{OpenVPNEndpointOptions: option.OpenVPNEndpointOptions{System: true, Name: "explicit-a"}}},
+		{Type: C.TypeIKEv2Client, Tag: oldB.Tag(), Options: &option.IKEv2ClientEndpointOptions{IKEv2EndpointOptions: option.IKEv2EndpointOptions{System: true, Name: "explicit-b"}}},
+	}
+	after := []option.Endpoint{
+		{Type: C.TypeOpenConnect, Tag: nextA.Tag(), Options: &option.OpenConnectEndpointOptions{System: true, Name: "explicit-a"}},
+		{Type: C.TypeMASQUEClient, Tag: nextC.Tag(), Options: &option.MASQUEClientEndpointOptions{}},
+	}
+	current := []*runtimeResource{{components: map[string]*runtimeComponent{
+		"endpoint:" + oldA.Tag(): {endpoint: oldA},
+		"endpoint:" + oldB.Tag(): {endpoint: oldB},
+	}}}
+	plan, err := planRuntimeSystemHandoffs("linux", RuntimeClientImpactPolicyExplicit, before, after,
+		map[string]bool{"endpoint:" + nextA.Tag(): true, "endpoint:" + nextC.Tag(): true}, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := runtimeClientEndpointTransaction{next: []runtimePreparedClientEndpoint{nextA, nextC}, stopped: plan.previous, system: plan}
+	if err := tx.compensate(t.Context()); !errors.Is(err, closeErr) || !errors.Is(tx.restoreErr, closeErr) {
+		t.Fatalf("cleanup conflict was lost: %v, %v", err, tx.restoreErr)
+	}
+	if expected := []string{"unrelated:close", "new-a:close", "old-b:restore"}; !reflect.DeepEqual(events, expected) {
+		t.Fatalf("independent endpoint did not restore: %v", events)
 	}
 }
 
@@ -269,6 +307,7 @@ func TestRuntimeWireGuardSharedPeerReplacementRequiresConfirmation(t *testing.T)
 		{name: "different local key", content: strings.Replace(changed, "AQAAAA", "AQEAAA", 1), policy: RuntimeClientImpactPolicyExplicit},
 		{name: "different remote key", content: strings.Replace(changed, "AwAAAA", "BAAAAA", 1), policy: RuntimeClientImpactPolicyExplicit},
 		{name: "same remote key at a different configured target", content: strings.Replace(changed, "127.0.0.1", "peer-alias.test", 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
+		{name: "renamed endpoint", content: strings.Replace(original, `"tag":"wg"`, `"tag":"renamed"`, 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
 		{name: "new userspace name", content: strings.Replace(original, `"tag":"wg"`, `"tag":"wg","name":"wg-new"`, 1), policy: RuntimeClientImpactPolicyExplicit},
 		{name: "new userspace name and tunnel address", content: strings.Replace(changed, `"tag":"wg"`, `"tag":"wg","name":"wg-new"`, 1), policy: RuntimeClientImpactPolicyExplicit, confirm: true},
 		{name: "other DNS server", content: strings.Replace(original, "192.0.2.53", "192.0.2.54", 1), policy: RuntimeClientImpactPolicyExplicit},
@@ -303,5 +342,41 @@ func TestRuntimeWireGuardSharedPeerReplacementRequiresConfirmation(t *testing.T)
 				t.Fatal("planning changed the active generation")
 			}
 		})
+	}
+}
+
+func TestRuntimeWireGuardHandoffReusesOnlyStoppedFixedPort(t *testing.T) {
+	ctx := adapter.ContextWithRuntimePreparation(t.Context())
+	scope := adapter.NewScope(ctx, nil)
+	owner, err := runtimegraph.NewResourceOwner(ctx, adapter.RuntimeResourceID{Incarnation: "wg", Sequence: 1}, nil, scope.Close)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		owner.Seal()
+		if err := scope.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx = adapter.ContextWithConstructionScope(ctx, scope)
+	ctx = adapter.ContextWithRuntimeResourceSource(ctx, owner)
+	options := option.WireGuardEndpointOptions{ListenPort: 51820}
+	prior, err := wireguard.NewEndpoint(ctx, nil, nil, "wg", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := []*runtimeResource{{components: map[string]*runtimeComponent{"endpoint:wg": {endpoint: prior}}}}
+	next := []option.Endpoint{{Type: C.TypeWireGuard, Tag: "renamed", Options: &options}}
+	replaced := map[string]bool{"endpoint:renamed": true}
+	plan, err := runtimeWireGuardDeviceHandoffs(RuntimeClientImpactPolicyExplicit, next, replaced, owners, owners, false)
+	if err != nil || len(plan) != 1 || plan[0].endpoint != prior || !reflect.DeepEqual(plan[0].candidates, []string{"renamed"}) {
+		t.Fatalf("fixed port could not move with its previous owner: %v %v", plan, err)
+	}
+	if _, err := runtimeWireGuardDeviceHandoffs(RuntimeClientImpactPolicyExplicit, next, replaced, nil, owners, false); err == nil {
+		t.Fatal("candidate can steal a retiring owner's port")
+	}
+	next = append(next, option.Endpoint{Type: C.TypeWireGuard, Tag: "wg", Options: &options})
+	if _, err := runtimeWireGuardDeviceHandoffs(RuntimeClientImpactPolicyExplicit, next, replaced, owners, owners, false); err == nil {
+		t.Fatal("candidate can steal a retained owner's port")
 	}
 }

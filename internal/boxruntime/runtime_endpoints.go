@@ -19,8 +19,7 @@ type runtimeEndpointTransaction struct {
 	clients     runtimeClientEndpointTransaction
 	tailscale   *runtimeTailscaleEndpointTransaction
 	next        []*protocolWG.Endpoint
-	reserved    []*protocolWG.Endpoint
-	suspended   []*protocolWG.Endpoint
+	suspended   []runtimeWireGuardHandoff
 	restoreErr  error
 	publication *protocolWG.RuntimeEndpointPublication
 	published   bool
@@ -123,7 +122,7 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 			return t, err
 		}
 		value := handoff.endpoint
-		t.suspended = append(t.suspended, value)
+		t.suspended = append(t.suspended, handoff)
 		if err := value.RuntimeSuspendPhysical(ctx); err != nil {
 			return t, err
 		}
@@ -132,13 +131,6 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 		if err := ctx.Err(); err != nil {
 			return t, err
 		}
-		// Record before entering the original reservation method, including a panic.
-		t.reserved = append(t.reserved, value)
-		if err := value.RuntimeReservePhysical(ctx); err != nil {
-			return t, err
-		}
-	}
-	for _, value := range t.next {
 		if err := value.RuntimeStagePhysical(ctx); err != nil {
 			return t, err
 		}
@@ -192,23 +184,25 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 	t.restoreErr = t.clients.restoreErr
 	// Terminal close joins an outstanding Stage operation, including a caller
 	// timeout. It cannot report completion merely because ctx was cancelled.
-	var wireGuardCloseErr error
+	closeFailed := make(map[string]error)
 	for _, value := range slices.Backward(t.next) {
-		wireGuardCloseErr = errors.Join(wireGuardCloseErr, value.RuntimeCloseAndWait())
-	}
-	for _, value := range slices.Backward(t.reserved) {
-		wireGuardCloseErr = errors.Join(wireGuardCloseErr, value.RuntimeReleasePhysicalReservation(ctx))
-	}
-	if len(t.suspended) != 0 {
-		if wireGuardCloseErr != nil {
-			t.restoreErr = errors.Join(t.restoreErr, wireGuardCloseErr)
-		} else {
-			for _, previous := range t.suspended {
-				t.restoreErr = errors.Join(t.restoreErr, previous.RuntimeRestorePhysical(ctx))
-			}
+		if err := value.RuntimeCloseAndWait(); err != nil {
+			closeFailed[value.Tag()] = err
+			result = errors.Join(result, err)
 		}
 	}
-	result = errors.Join(result, wireGuardCloseErr, t.restoreErr)
+	for _, previous := range slices.Backward(t.suspended) {
+		var conflict error
+		for _, tag := range previous.candidates {
+			conflict = errors.Join(conflict, closeFailed[tag])
+		}
+		if conflict != nil {
+			t.restoreErr = errors.Join(t.restoreErr, conflict)
+		} else {
+			t.restoreErr = errors.Join(t.restoreErr, previous.endpoint.RuntimeRestorePhysical(ctx))
+		}
+	}
+	result = errors.Join(result, t.restoreErr)
 	if result != nil {
 		return tls.NewRuntimeCleanupError(result)
 	}
@@ -222,13 +216,11 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	if err := s.preflightRuntimeTailscaleEndpoints(options, replacementNames); err != nil {
 		return nil, err
 	}
-	hasWireGuard, needsPortCensus := false, false
+	hasWireGuard := false
 	for _, input := range options.Endpoints {
 		if input.Type == C.TypeWireGuard {
 			hasWireGuard = true
-			if value, ok := input.Options.(*option.WireGuardEndpointOptions); ok && value.ListenPort != 0 {
-				needsPortCensus = true
-			}
+			break
 		}
 	}
 	c := s.runtime
@@ -238,7 +230,7 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	currentOptions := c.options.Endpoints
 	var retained []*runtimeResource
 	for _, resource := range c.catalog {
-		if !needsPortCensus {
+		if !hasWireGuard {
 			break
 		}
 		if !resource.networkReady {
@@ -268,9 +260,12 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	for _, previous := range handoffs {
 		path := "endpoints." + previous.endpoint.Tag() + ".system"
 		reason := "replacing the WireGuard device reconnects this endpoint"
-		if previous.sharedPeer {
+		if previous.sharedPeer || !previous.system {
 			path = "endpoints." + previous.endpoint.Tag()
-			reason = "the previous WireGuard device stops before its replacement uses the same peer"
+			reason = "the previous WireGuard device stops before its replacement reuses the listen port"
+			if previous.sharedPeer {
+				reason = "the previous WireGuard device stops before its replacement uses the same peer"
+			}
 		}
 		impacts = append(impacts, RuntimeImpact{
 			Path: path, UpdateClass: "AFFECTED_RECONNECT",

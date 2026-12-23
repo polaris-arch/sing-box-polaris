@@ -15,16 +15,13 @@ import (
 type runtimePreparedClientEndpoint interface {
 	adapter.Endpoint
 	RuntimeValidate() error
-	RuntimeReservePhysical(context.Context) error
 	RuntimeStagePhysical(context.Context) error
-	RuntimeReleasePhysicalReservation(context.Context) error
 	RuntimeCloseAndWait() error
 	RuntimePreparePublication() (func(), error)
 }
 
 type runtimeClientEndpointTransaction struct {
 	next       []runtimePreparedClientEndpoint
-	reserved   []runtimePreparedClientEndpoint
 	publish    []func()
 	handoffs   map[string]runtimeOpenConnectHandoff
 	paused     []runtimePausedOpenConnect
@@ -47,15 +44,6 @@ func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
 	// Validate every participant before any candidate is allowed to bind.
 	for _, value := range t.next {
 		if err := value.RuntimeValidate(); err != nil {
-			return err
-		}
-	}
-	for _, value := range t.next {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		t.reserved = append(t.reserved, value)
-		if err := value.RuntimeReservePhysical(ctx); err != nil {
 			return err
 		}
 	}
@@ -143,31 +131,31 @@ func (t *runtimeClientEndpointTransaction) preparePublication() error {
 
 func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error {
 	var result error
-	var systemCloseErr error
-	closeFailed := make(map[runtimePreparedClientEndpoint]bool)
+	closeFailed := make(map[string]error)
 	for _, value := range slices.Backward(t.next) {
 		if err := value.RuntimeCloseAndWait(); err != nil {
-			closeFailed[value] = true
+			closeFailed[value.Tag()] = err
 			result = errors.Join(result, err)
-			if _, ok := value.(runtimeSystemHandoffEndpoint); ok {
-				systemCloseErr = errors.Join(systemCloseErr, err)
-			}
 		}
 	}
-	for _, value := range slices.Backward(t.reserved) {
-		result = errors.Join(result, value.RuntimeReleasePhysicalReservation(ctx))
-	}
 	for _, handoff := range slices.Backward(t.paused) {
-		if handoff.restore == nil || closeFailed[handoff.next] {
+		if handoff.restore == nil || closeFailed[handoff.next.Tag()] != nil {
 			result = errors.Join(result, errors.New("OpenConnect credential or port handoff could not be rolled back"))
 			continue
 		}
 		result = errors.Join(result, handoff.restore(ctx))
 	}
 	for _, previous := range slices.Backward(t.stopped) {
-		if systemCloseErr != nil {
-			t.restoreErr = fmt.Errorf("system device candidate cleanup did not complete: %w", systemCloseErr)
-			break
+		tag := previous.Tag()
+		conflict := closeFailed[tag]
+		for _, candidateTag := range t.system.conflicts[tag] {
+			if candidateTag != tag {
+				conflict = errors.Join(conflict, closeFailed[candidateTag])
+			}
+		}
+		if conflict != nil {
+			t.restoreErr = errors.Join(t.restoreErr, fmt.Errorf("system device candidate cleanup did not complete: %w", conflict))
+			continue
 		}
 		t.restoreErr = errors.Join(t.restoreErr, previous.RuntimeRestorePhysical(ctx))
 	}

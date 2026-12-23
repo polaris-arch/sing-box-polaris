@@ -112,24 +112,6 @@ func (w *Endpoint) PrepareRuntime(adapter.StartStage, *adapter.Scope) error {
 	return w.RuntimeValidate()
 }
 
-// WireGuard reserves no native custody slots. This common transaction boundary
-// remains inert and checks that an existing owner has not begun terminal close.
-func (w *Endpoint) RuntimeReservePhysical(context.Context) error {
-	if err := w.RuntimeValidate(); err != nil {
-		return err
-	}
-	w.runtime.mu.Lock()
-	defer w.runtime.mu.Unlock()
-	if w.runtime.closing {
-		return net.ErrClosed
-	}
-	return nil
-}
-
-func (w *Endpoint) RuntimeReleasePhysicalReservation(context.Context) error {
-	return w.RuntimeValidate()
-}
-
 func (w *Endpoint) RuntimeStop() {
 	if w.runtime == nil {
 		return
@@ -524,13 +506,24 @@ func cloneRuntimeOptions(value option.WireGuardEndpointOptions) option.WireGuard
 
 var _ endpoint.RuntimePreparedEndpoint = (*Endpoint)(nil)
 
-// RuntimePhysicalIdentity is immutable constructor metadata for collision checks.
-func (w *Endpoint) RuntimePhysicalIdentity() (system bool, port uint16) {
+// RuntimePhysicalIdentity describes the device and whether its last carrier
+// has successfully closed. A retiring graph can outlive the native owner.
+func (w *Endpoint) RuntimePhysicalIdentity() (system bool, name string, port uint16, released bool) {
 	if w.runtime == nil {
-		return true, 0
+		return true, "", 0, false
 	}
-	o := w.runtime.options
-	return o.System, o.ListenPort
+	r := w.runtime
+	r.mu.Lock()
+	p := r.physical
+	r.mu.Unlock()
+	if p != nil {
+		select {
+		case <-p.done:
+			released = p.err == nil
+		default:
+		}
+	}
+	return r.options.System, r.options.Name, r.options.ListenPort, released
 }
 
 // RuntimeSharesPeer identifies a replacement that would use the same remote
