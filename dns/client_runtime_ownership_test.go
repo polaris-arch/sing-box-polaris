@@ -62,6 +62,77 @@ func operationTestPending(t *testing.T, owner *runtimegraph.ResourceOwner) {
 	}
 }
 
+type cacheWaitContext struct {
+	context.Context
+	waiting chan<- struct{}
+}
+
+func (c cacheWaitContext) Done() <-chan struct{} {
+	c.waiting <- struct{}{}
+	return c.Context.Done()
+}
+
+func TestClientCacheWaitersCoalesceAfterUncachedResult(t *testing.T) {
+	client := NewClient(ClientOptions{Context: t.Context(), Logger: log.NewNOPFactory().Logger()})
+	transport := &fakeDNSTransport{tag: "final"}
+	message := new(mDNS.Msg).SetQuestion("node.example.", mDNS.TypeA)
+	first, _, status, err := client.beginExchange(t.Context(), transport, message, adapter.DNSQueryOptions{}, nil, true)
+	if err != nil || status != exchangeReady {
+		t.Fatalf("first exchange was not admitted: %v, %v", status, err)
+	}
+	defer first.release()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	waiting := make(chan struct{}, 3)
+	results := make(chan *exchangeOperation, 2)
+	for range 2 {
+		go func() {
+			operation, _, _, _ := client.beginExchange(cacheWaitContext{ctx, waiting}, transport, message.Copy(), adapter.DNSQueryOptions{}, nil, true)
+			results <- operation
+		}()
+	}
+	for range 2 {
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			t.Fatal("query did not wait for the first exchange")
+		}
+	}
+	// The first exchange finishes without a cacheable answer.
+	first.release()
+	var retry *exchangeOperation
+	select {
+	case retry = <-results:
+		if retry == nil {
+			t.Fatal("no waiter took over the exchange")
+		}
+		defer retry.release()
+	case <-ctx.Done():
+		t.Fatal("no waiter was admitted to retry")
+	}
+	select {
+	case <-waiting:
+	case operation := <-results:
+		if operation != nil {
+			operation.release()
+		}
+		t.Fatal("both waiters retried the same question concurrently")
+	case <-ctx.Done():
+		t.Fatal("second waiter did not join the retry")
+	}
+	retry.release()
+	select {
+	case operation := <-results:
+		if operation == nil {
+			t.Fatal("second waiter could not retry after release")
+		}
+		operation.release()
+	case <-ctx.Done():
+		t.Fatal("second waiter did not proceed after release")
+	}
+}
+
 func TestReceivingClientForeignLineageActualBodyAndCallback(t *testing.T) {
 	ownerA, constructionA := operationTestOwner(t, 1, nil, nil)
 	ownerB, constructionB := operationTestOwner(t, 2, nil, nil)
