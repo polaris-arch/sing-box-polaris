@@ -23,9 +23,10 @@ func sameSourceConfigurationRevision(a, b RuntimeIdentity) bool {
 	return a.Incarnation == b.Incarnation && a.Revision == b.Revision && a.EffectiveDigest == b.EffectiveDigest
 }
 
-// Missing evidence alone is never a clean UNKNOWN provenance.
+// Independent controls do not invalidate the acknowledged configuration.
 func (c *runtimeCoordinator) cleanSourceConfigurationLocked() bool {
-	return c.initialPhase == 2 && (c.active.Revision <= max(1, c.startupRevision) || c.durableIdentity == c.active ||
+	return c.initialPhase == 2 && (c.active.Revision <= max(1, c.startupRevision) ||
+		sameSourceConfigurationRevision(c.durableIdentity, c.active) ||
 		c.sourceLineage != nil && sameSourceConfigurationRevision(c.sourceLineage.current, c.active))
 }
 

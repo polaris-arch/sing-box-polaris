@@ -982,6 +982,45 @@ func TestRuntimeRegenerationSourcePreservesHistoricalGenuineBase(t *testing.T) {
 	}
 }
 
+func TestRuntimeRegenerationFirstSourceRefreshAfterAcknowledgementAndControl(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sites.json")
+	r3SourceWrite(t, path, runtimeTestSourceBytes("first.example"))
+	var calls atomic.Int32
+	f := r5PublicationControlFixture(t, path, &calls, false)
+	candidate := bytes.Replace(r3SourceCanonical(f), []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	_, request := runtimeClientPlan(t, f, candidate)
+	op, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
+	if err != nil || !op.OwnerReloadAcknowledged {
+		t.Fatal(op, err)
+	}
+	ack := RuntimePersistenceAcknowledgement{
+		ContractVersion: 1, TransactionID: op.TransactionID, Active: op.Active,
+		PersistenceMode: "app_authoritative_regeneration", DesiredStateDigest: runtimeDigest([]byte("original durable desired state")),
+		DesiredStateRevision: "desired:original",
+	}
+	op, err = f.box.AcknowledgeRuntimePersistence(t.Context(), "actor-a", ack)
+	if err != nil || !op.Durable {
+		t.Fatal(op, err)
+	}
+	_, view := f.acquire(t)
+	if !f.box.runtime.SelectRuntimeOutbound(view.componentIDs["outbound:select"], "select", "b") {
+		t.Fatal("real selector did not apply the new selection")
+	}
+	afterControl := f.identity()
+	r3SourceWrite(t, path, runtimeTestSourceBytes("second.example"))
+	if wait, retry := runtimeTestProducer(t, f).refresh(); wait != nil || retry {
+		t.Fatal("first source refresh stalled after independent selector control")
+	}
+	r := r4SourceAtRevision(t, f, afterControl.Revision+1)
+	_, next := f.acquire(t)
+	ruleSet, found := next.router.RuleSet("sites")
+	if !found || !ruleSet.Match(&adapter.InboundContext{Domain: "second.example"}) ||
+		r.operation.Active.ControlRevision != afterControl.ControlRevision || r.operation.Durable ||
+		r.operation.OwnerReloadAcknowledged || calls.Load() != 1 {
+		t.Fatal("source refresh lost selection or claimed a new App acknowledgement", r.operation)
+	}
+}
+
 func TestRuntimeRegenerationCleanRejectedIntentDoesNotRevokeSourceLineage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sites.json")
 	r3SourceWrite(t, path, runtimeTestSourceBytes("first.example"))
