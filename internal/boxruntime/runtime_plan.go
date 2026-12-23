@@ -314,7 +314,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		}
 		release, selectionErr := coordinator.lockRuntimeSelectorIntents(ctx, expected, selectorIntents)
 		if selectionErr == nil {
-			selectionInterrupts = runtimeSelectorSwitchInterrupts(selectorIntents, options, current)
+			selectionInterrupts = runtimeSelectorSwitchInterrupts(selectorIntents, withAppProbeSelectionScope(options).Outbounds, current)
 		}
 		if release != nil {
 			release()
@@ -494,7 +494,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		}
 	}
 	if len(selectorIntents) == 0 {
-		selectionInterrupts = runtimeSelectorSwitchInterrupts(nil, options, current)
+		selectionInterrupts = runtimeSelectorSwitchInterrupts(nil, options.Outbounds, current)
 	}
 	plan.Impacts = append(plan.Impacts, runtimeSelectorRetirementImpacts(selectorIntents, configs, replaced, current, selectionInterrupts)...)
 	plan.NoOp = plannedRootDigest == baseRootDigest && len(selectorIntents) == 0 && bytes.Equal(base, canonical) && runtimeEqualSourceSnapshots(currentSources, sources) && coordinator.runtimeNoOpDependenciesCurrent(ctx, expected, sources)

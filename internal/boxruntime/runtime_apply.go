@@ -355,7 +355,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			retired := coordinator.retiringGroups(previous, current)
 			if len(retired) != 0 {
 				var mark func()
-				selectionInterrupts := runtimeSelectorSwitchInterrupts(record.selectorIntents, record.options, previous)
+				selectionInterrupts := runtimeSelectorSwitchInterrupts(record.selectorIntents, record.options.Outbounds, previous)
 				mark, groupRetirementEffects = coordinator.prepareRetiredSelections(prepared.view, retired, "", selectionInterrupts)
 				publication.selections = append(publication.selections, mark)
 			}

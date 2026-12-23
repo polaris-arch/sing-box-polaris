@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -301,6 +302,32 @@ func TestRuntimeProbeSlotDisregardsImportedChoiceAndReplacementSnapshot(t *testi
 	if _, err := runtimeValidateSelectorIntents(typed, []RuntimeSelectorIntent{{Group: custom, Selected: "b"}}); err != nil {
 		t.Fatal("durable intent rejected for ordinary selector with reserve-like tag", err)
 	}
+	t.Run("rule_download_owns_the_selector_after_freezing", func(t *testing.T) {
+		remote := typed
+		route := *typed.Route
+		remote.Route = &route
+		route.RuleSet = runtimeRemoteTestOptions().Route.RuleSet
+		route.RuleSet[0].RemoteOptions.HTTPClient = &option.HTTPClientOptions{DialerOptions: option.DialerOptions{Detour: slot}}
+		intent := []RuntimeSelectorIntent{{Group: slot, Selected: "b", ExpectedSelectionPath: []string{slot, "a"}}}
+		if _, err := runtimeValidateSelectorIntents(remote, intent); err != nil {
+			t.Fatal(err)
+		}
+		digest := runtimeRemoteTestDigest(t, remote)
+		transport := runtimeSourceTestTransport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(runtimeTestSourceBytes("example.org")))}, nil
+		})
+		batch, err := runtimePrepareRemoteSources(t.Context(), remote, digest, runtimeRemoteTestSession(digest, transport, func() error { return nil }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		frozen, _, _, problems := runtimeSnapshotSources(t.Context(), f.ctx, remote, batch)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		if !runtimeSelectorSwitchInterrupts(intent, frozen.Outbounds, f.box.runtime.resources)[slot] {
+			t.Fatal("inlining a rule set lost the selector's connection policy")
+		}
+	})
 	t.Run("ordinary_consumers", func(t *testing.T) {
 		isEphemeral := func(o option.Options) bool {
 			index := slices.IndexFunc(o.Outbounds, func(outbound option.Outbound) bool { return outbound.Tag == slot })

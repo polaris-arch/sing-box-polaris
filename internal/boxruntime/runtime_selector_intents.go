@@ -96,9 +96,10 @@ func runtimeValidateSelectorIntents(options option.Options, intents []RuntimeSel
 
 // A selector that retains its immediate member delegates the switch to the
 // changed child, just as it does for an ordinary in-place selection.
-func runtimeSelectorSwitchInterrupts(intents []RuntimeSelectorIntent, options option.Options, current []*runtimeResource) map[string]bool {
+// The outbounds already carry probe ownership from before rule sources were inlined.
+func runtimeSelectorSwitchInterrupts(intents []RuntimeSelectorIntent, outbounds []option.Outbound, current []*runtimeResource) map[string]bool {
 	configured := make(map[string]*option.SelectorOutboundOptions)
-	for index, outbound := range withAppProbeSelectionScope(options).Outbounds {
+	for index, outbound := range outbounds {
 		if selector, ok := outbound.Options.(*option.SelectorOutboundOptions); ok && !selector.EphemeralPoolProbe {
 			tag := outbound.Tag
 			if tag == "" {
