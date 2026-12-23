@@ -615,6 +615,65 @@ func TestUDPClientReclassificationKeepsOldRepliesOutOfNewFlow(t *testing.T) {
 	}
 }
 
+type closeOnAttachTracker struct{}
+
+func (closeOnAttachTracker) AttachFlow(handle FlowHandle) { handle.CloseFlow() }
+func (closeOnAttachTracker) CountForward(int)            {}
+func (closeOnAttachTracker) CountReverse(int)            {}
+func (closeOnAttachTracker) FlowEstablished()            {}
+func (closeOnAttachTracker) CloseFlow(FlowCloseReason)    {}
+
+func TestForwardFlowClosedDuringAttachConsumesFirstPacket(t *testing.T) {
+	for _, protocol := range []struct {
+		name   string
+		number uint8
+	}{{"TCP", uint8(header.TCPProtocolNumber)}, {"UDP", uint8(header.UDPProtocolNumber)}} {
+		t.Run(protocol.name, func(t *testing.T) {
+			fixture := newOwnershipFixture()
+			writes := 0
+			port := &ownershipPort{
+				fixture: fixture,
+				address: netip.MustParseAddr("192.0.2.1"),
+				mtu:     1500,
+				write: func(packets [][]byte) error {
+					writes += len(packets)
+					return nil
+				},
+			}
+			fixture.port = port
+			tracker := func() FlowTracker { return closeOnAttachTracker{} }
+			dispatcher, stage := ownershipDispatcher(&ownershipHandler{judge: func() FlowVerdict {
+				return FlowVerdict{Action: ActionFlow, Port: port, Ownership: fixture.flow(), NewTracker: tracker}
+			}}, &ownershipWriteback{})
+			t.Cleanup(func() {
+				dispatcher.Close()
+				fixture.retire()
+				waitOwnership(t, fixture.closed)
+			})
+			raw, packet := ownershipPacket(protocol.number)
+			if !stage.Dispatch(raw) {
+				t.Fatal("rejected packet fell back to the local stack")
+			}
+			stage.Flush()
+			stage.access.Lock()
+			published := stage.table[packet.flowKey()] != nil
+			stage.access.Unlock()
+			if writes != 0 || published {
+				t.Fatalf("rejected first packet published a flow or reached the old port: %d writes", writes)
+			}
+			tracker = nil
+			raw, _ = ownershipPacket(protocol.number)
+			if !stage.Dispatch(raw) {
+				t.Fatal("fresh packet did not establish a flow")
+			}
+			stage.Flush()
+			if writes != 1 {
+				t.Fatalf("fresh packet did not reach the port: %d writes", writes)
+			}
+		})
+	}
+}
+
 func TestUDPClientReclassificationCancelsInFlightReservation(t *testing.T) {
 	raw, packet := ownershipPacket(uint8(header.UDPProtocolNumber))
 	otherClient := netip.MustParseAddrPort("198.18.0.3:12346")

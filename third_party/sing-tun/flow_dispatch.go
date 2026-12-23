@@ -460,6 +460,9 @@ func (s *ForwardStage) judgeAndInstall(key flowKey, packet *forwardPacket, raw [
 		canceled = !active
 		delete(s.pendingUDP, pending)
 	}
+	if flow != nil && flow.closed.Load() {
+		canceled = true
+	}
 	if canceled || d.closed.Load() || s.table[key] != nil {
 		s.access.Unlock()
 		if flow != nil {

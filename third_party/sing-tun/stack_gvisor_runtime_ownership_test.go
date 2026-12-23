@@ -32,6 +32,43 @@ func TestGVisorICMPDuplicateInstallOwnsOneMapEntry(t *testing.T) {
 	}
 }
 
+func TestGVisorICMPClosedDuringAttachConsumesFirstPacket(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v6   bool
+	}{{"IPv4", false}, {"IPv6", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newOwnershipFixture()
+			writes := 0
+			port := &ownershipPort{fixture: fixture, address: netip.IPv4Unspecified(), write: func(packets [][]byte) error {
+				writes += len(packets)
+				return nil
+			}}
+			fixture.port = port
+			forwarder := NewICMPForwarder(nil, &ownershipHandler{}, logger.NOP())
+			t.Cleanup(func() {
+				forwarder.Close()
+				fixture.retire()
+				waitOwnership(t, fixture.closed)
+			})
+			verdict := FlowVerdict{Action: ActionFlow, Port: port, Ownership: fixture.flow(), NewTracker: func() FlowTracker { return closeOnAttachTracker{} }}
+			defer verdict.Release()
+			packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{1})})
+			defer packet.DecRef()
+			key := icmpFlowKey{v6: tc.v6, identifier: 7}
+			if !forwarder.installFlow(key, verdict, packet) {
+				t.Fatal("rejected packet fell back to a local echo reply")
+			}
+			forwarder.flowAccess.Lock()
+			flows := len(forwarder.flows)
+			forwarder.flowAccess.Unlock()
+			if flows != 0 || writes != 0 {
+				t.Fatalf("rejected first packet installed %d flows and wrote %d packets", flows, writes)
+			}
+		})
+	}
+}
+
 func TestGVisorLazyCloseBeforeHandshakeReleasesStructuralToken(t *testing.T) {
 	f:=newOwnershipFixture();conn:=&gLazyConn{ownership:flowOwnershipSlot{owner:f.flow()}}
 	launch,err:=conn.ownership.retain();if err!=nil{t.Fatal(err)}

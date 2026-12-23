@@ -273,6 +273,10 @@ func (f *ICMPForwarder) installFlow(key icmpFlowKey, verdict FlowVerdict, pkt *s
 	// No tracker or port call is allowed under flowAccess.
 	if flow.tracker != nil { flow.tracker.AttachFlow(flow) }
 	f.flowAccess.Lock()
+	if flow.closed.Load() {
+		f.flowAccess.Unlock()
+		return true // Attachment rejected the packet. Suppress the local reply.
+	}
 	if f.returnPath.closed.Load() {
 		f.flowAccess.Unlock()
 		flow.close(FlowCloseReset)
