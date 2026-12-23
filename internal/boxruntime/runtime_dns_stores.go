@@ -33,6 +33,10 @@ func (s *Box) prepareRuntimeDNSStores(ctx context.Context, graph *preparedRuntim
 			optimisticTimeout = 3 * 24 * time.Hour
 		}
 	}
+	// Keep the same on-disk partition for the same content across instances.
+	// A retained graph keeps the namespace of its own root snapshot.
+	roots := graph.rootSnapshot.ContentDigest()
+	namespace = runtimeDigest(append(append([]byte(namespace), 0), roots[:]...))
 	view, err := cache.NewDNSRuntimeView(ctx, cachefile.DNSRuntimeViewOptions{Namespace: namespace, DisableExpire: options.DisableExpire, OptimisticTimeout: optimisticTimeout})
 	if err != nil {
 		return dns.RouterClientDependencies{}, err

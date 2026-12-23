@@ -94,13 +94,13 @@ func (s *Box) prepareRuntimeRootStore(ctx context.Context, g *preparedRuntimeGra
 	return nil
 }
 
-// TLS-bearing constructors snapshot roots. Their reverse dependency closures
-// then rebuild through normal cohort hashing. Physical TUN inputs do not capture
-// certificate pools and must not be replaced merely for a trust-store refresh.
+// TLS-bearing constructors and the persistent DNS view capture roots. Rebuild
+// their reverse dependencies through normal cohort hashing. Physical TUN inputs
+// do not capture roots.
 func runtimeBindRootFingerprints(nodes []runtimegraph.DependencyNode, configs map[string]runtimeNodeOptions, digest [32]byte) {
 	for i := range nodes {
 		config := configs[nodes[i].Name]
-		consumes := nodes[i].Name == "http-manager" || config.service != nil || config.provider != nil || (config.endpoint != nil && config.endpoint.Type != C.TypeWireGuard) || config.outbound != nil || config.transport != nil
+		consumes := nodes[i].Name == "http-manager" || config.dnsCache || config.service != nil || config.provider != nil || (config.endpoint != nil && config.endpoint.Type != C.TypeWireGuard) || config.outbound != nil || config.transport != nil
 		if config.inbound != nil && config.inbound.Type != C.TypeTun {
 			consumes = true
 		}

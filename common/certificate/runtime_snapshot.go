@@ -23,14 +23,15 @@ type RootSnapshot struct {
 	state    *rootSnapshotState
 }
 type rootSnapshotState struct {
-	mu       sync.Mutex
-	refs     uint64
-	resource adapter.RuntimeResourceID
-	revision uint64
-	digest   [sha256.Size]byte
-	kind     string
-	pool     *x509.CertPool
-	platform snapshotPlatform
+	mu            sync.Mutex
+	refs          uint64
+	resource      adapter.RuntimeResourceID
+	revision      uint64
+	digest        [sha256.Size]byte
+	contentDigest [sha256.Size]byte
+	kind          string
+	pool          *x509.CertPool
+	platform      snapshotPlatform
 }
 
 var _ adapter.CertificateStore = (*RootSnapshot)(nil)
@@ -60,7 +61,12 @@ func newRootSnapshot(id adapter.RuntimeResourceID, revision uint64, kind string,
 	writePart(pemBytes)
 	var digest [sha256.Size]byte
 	copy(digest[:], hash.Sum(nil))
-	state := &rootSnapshotState{refs: 1, resource: id, revision: revision, digest: digest, kind: kind, pool: pool.Clone()}
+	hash.Reset()
+	writePart([]byte(kind))
+	writePart(pemBytes)
+	var contentDigest [sha256.Size]byte
+	copy(contentDigest[:], hash.Sum(nil))
+	state := &rootSnapshotState{refs: 1, resource: id, revision: revision, digest: digest, contentDigest: contentDigest, kind: kind, pool: pool.Clone()}
 	result := &RootSnapshot{state: state}
 	// Allocate all Go snapshot state before acquiring native anchor ownership.
 	platform, err := newSnapshotPlatform(pemBytes)
@@ -122,6 +128,11 @@ func (s *RootSnapshot) StoreKind() string                            { return s.
 func (s *RootSnapshot) Digest() [sha256.Size]byte                    { return s.state.digest }
 func (s *RootSnapshot) Revision() uint64                             { return s.state.revision }
 func (s *RootSnapshot) RuntimeResourceID() adapter.RuntimeResourceID { return s.state.resource }
+
+// ContentDigest identifies the configured trust store and the PEM loaded into
+// this snapshot across runtime instances. The host's system pool is opaque.
+func (s *RootSnapshot) ContentDigest() [sha256.Size]byte { return s.state.contentDigest }
+
 func (s *RootSnapshot) RuntimeValidate() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -103,18 +104,27 @@ func TestRuntimeDNSTimeoutKeepsReverseMapping(t *testing.T) {
 // The selected proxy is a transitive dependency of the DNS client.
 func TestRuntimeDNSCacheBindsCapturedDetourAcrossInstances(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
+	rootPath := filepath.Join(t.TempDir(), "roots.pem")
+	r3SourceWrite(t, rootPath, r3SourceRootPEM(t, 1))
 	for _, test := range []struct {
 		name         string
 		port         int
+		rotateRoots  bool
 		answer, want string
 	}{
-		{"initial", 1080, "192.0.2.10", "192.0.2.10"},
-		{"same detour reuses answer", 1080, "192.0.2.11", "192.0.2.10"},
-		{"changed detour refreshes answer", 1081, "192.0.2.12", "192.0.2.12"},
+		{"initial", 1080, false, "192.0.2.10", "192.0.2.10"},
+		{"same detour and roots reuse answer", 1080, false, "192.0.2.11", "192.0.2.10"},
+		{"changed detour refreshes answer", 1081, false, "192.0.2.12", "192.0.2.12"},
+		{"changed roots refresh answer", 1081, true, "192.0.2.13", "192.0.2.13"},
+		{"same rotated roots reuse answer", 1081, false, "192.0.2.14", "192.0.2.13"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if test.rotateRoots {
+				r3SourceWrite(t, rootPath, r3SourceRootPEM(t, 2))
+			}
 			server := newRuntimeDNSWireServer(t, nil)
-			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(test.port, "resolver.test"), func(o *runtimeTestSocks) error {
+			config := r3SourceRootConfig(t, runtimeTestConfig(test.port, "resolver.test"), rootPath)
+			f, options := newRuntimeTestConstruction(t, config, func(o *runtimeTestSocks) error {
 				o.dialHook = func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
 					return server.dial(ctx, test.answer)
 				}
@@ -131,6 +141,72 @@ func TestRuntimeDNSCacheBindsCapturedDetourAcrossInstances(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, response.Answer, 1)
 			require.Equal(t, test.want, response.Answer[0].(*mdns.A).A.String())
+		})
+	}
+}
+
+func TestRuntimeDNSCacheSeparatesRetainedRootWrites(t *testing.T) {
+	for _, detour := range []string{"a", "select"} {
+		t.Run(detour, func(t *testing.T) {
+			directory := t.TempDir()
+			rootPath := filepath.Join(directory, "roots.pem")
+			r3SourceWrite(t, rootPath, r3SourceRootPEM(t, 1))
+			config := func(domain string) []byte {
+				base := strings.Replace(string(runtimeTestConfig(1080, domain)),
+					`{"type":"udp","tag":"resolver","server":"192.0.2.53"}`,
+					fmt.Sprintf(`{"type":"tcp","tag":"resolver","server":"192.0.2.53","detour":%q},`+
+						`{"type":"tcp","tag":"other","server":"192.0.2.54","detour":%q}`, detour, detour), 1)
+				base = strings.Replace(base, `"log":`, fmt.Sprintf(`"experimental":{"cache_file":{"enabled":true,"path":%q,"store_dns":true}},"log":`, filepath.Join(directory, "cache.db")), 1)
+				return r3SourceRootConfig(t, []byte(base), rootPath)
+			}
+			server := newRuntimeDNSWireServer(t, nil)
+			setAnswer := func(outbound *runtimeTestSocks, answer string) {
+				outbound.dialHook = func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+					return server.dial(ctx, answer)
+				}
+			}
+			query := func(lease adapter.RuntimeLease, name, want string) {
+				t.Helper()
+				ctx := adapter.ContextWithRuntimeLease(runtimeTestContext(t), lease)
+				response, err := lease.View().DNSRouter().Exchange(ctx, new(mdns.Msg).SetQuestion(name, mdns.TypeA), adapter.DNSQueryOptions{})
+				require.NoError(t, err)
+				require.Len(t, response.Answer, 1)
+				require.Equal(t, want, response.Answer[0].(*mdns.A).A.String())
+			}
+			committed := make(chan RuntimeIdentity, 8)
+			f := r3SourceFixture(t, config("before.test"), nil, func(id RuntimeIdentity, _ []byte) error { committed <- id; return nil }, true)
+			setAnswer(f.object(t, "a", 0), "192.0.2.10")
+			initialLease, initial := f.acquire(t)
+			query(initialLease, "cached.test.", "192.0.2.10")
+			_, edit := f.plan(t, config("after.test"))
+			runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), edit))
+			initialLease.Release()
+			oldLease, old := f.acquire(t)
+			oldID := old.componentIDs["dns-router"]
+			require.Equal(t, initial.componentIDs["dns-router"], oldID, "unrelated routing edit must retain persistent DNS")
+			oldDNS := runtimeTestResource(t, f, oldID)
+
+			producer := runtimeTestProducer(t, f)
+			oldRevision := producer.rootStore.RuntimeRevision()
+			r3SourceWrite(t, rootPath, r3SourceRootPEM(t, 2))
+			waitRetryState(t, f.box.runtime, func() bool { return producer.rootStore.RuntimeRevision() > oldRevision })
+			producer.signal()
+			r3SourceCommit(t, committed, old.identity.Revision+1)
+			r3SourceSettled(t, f)
+			setAnswer(f.object(t, "a", 1), "192.0.2.20")
+			currentLease, current := f.acquire(t)
+
+			// Report both failures on the unchanged baseline: an aliased router
+			// and, when it was replaced, the old router flushing into its namespace.
+			query(oldLease, "retained.test.", "192.0.2.10")
+			oldLease.Release()
+			if current.componentIDs["dns-router"] == oldID {
+				t.Error("persistent DNS router was retained through a root refresh")
+			} else {
+				require.NoError(t, oldDNS.owner.WaitClosed(runtimeTestContext(t)))
+			}
+			query(currentLease, "retained.test.", "192.0.2.20")
+			query(currentLease, "cached.test.", "192.0.2.20")
 		})
 	}
 }

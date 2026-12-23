@@ -41,6 +41,7 @@ type runtimeNodeOptions struct {
 	naiveOptions *option.NaiveOutboundOptions
 	transport    *option.DNSServerOptions
 	selectorDNS  bool
+	dnsCache     bool
 	ruleSet      *option.RuleSet
 	provider     *option.CertificateProvider
 	index        int
@@ -679,7 +680,8 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	// Late-bound predicates still require their referenced tag to exist.
 	slices.Sort(dnsSets)
 	dnsNode.Fingerprint = runtimeDigest([]byte(dnsNode.Fingerprint + ":" + strings.Join(dnsSets, "\x00")))
-	configs["dns-router"] = runtimeNodeOptions{node: dnsNode}
+	cache := service.FromContext[adapter.CacheFile](ctx)
+	configs["dns-router"] = runtimeNodeOptions{node: dnsNode, dnsCache: cache != nil && (cache.StoreDNS() || cache.StoreRDRC())}
 	// FakeIP and resolve actions look up transports in the captured manager.
 	routeDeps := append(append(append(append([]string{"dns-router", "http-manager"}, sets...), outbounds...), inbounds...), lateDeps...)
 	if routeOptions.Final != "" {
