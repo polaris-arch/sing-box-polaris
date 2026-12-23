@@ -27,9 +27,11 @@ import (
 	"github.com/sagernet/sing-box/protocol/mixed"
 	protocolTun "github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/protocol/wireguard"
+	R "github.com/sagernet/sing-box/route/rule"
 	nativeTun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
 
@@ -684,17 +686,101 @@ func TestRuntimeMeshInboundPolicyHotWithOriginalTun(t *testing.T) {
 	invalidProjection := projection
 	invalidProjection.LocalEndpointInbound = []string{"unknown-mesh"}
 	unknown.Route = &invalidProjection
-	_, request := runtimeClientPlan(t, f, encode(unknown))
-	operation, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
-	if err != nil || operation.Active != request.Expected || hostPort(ctx) != nil || !isBlocked() ||
-		!slices.ContainsFunc(operation.Errors, func(problem RuntimePlanError) bool { return problem.Code == "PREPARATION_FAILED" }) {
-		t.Fatal("failed candidate changed the mesh policy", operation, err)
+	system := protected
+	system.Endpoints = slices.Clone(protected.Endpoints)
+	systemOptions := *system.Endpoints[0].Options.(*option.WireGuardEndpointOptions)
+	systemOptions.System = true
+	system.Endpoints[0].Options = &systemOptions
+	for _, tc := range []struct {
+		candidate option.Options
+		message   string
+	}{
+		{unknown, "endpoint does not exist"},
+		{system, "a system interface cannot use local_endpoint_inbound"},
+	} {
+		active := f.identity()
+		plan, err := f.box.PlanRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", active, encode(tc.candidate), nil, RuntimeClientImpactPolicyExplicit)
+		if err != nil || plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != "INVALID_CONFIG" ||
+			plan.Errors[0].Path != "route.local_endpoint_inbound" || !strings.Contains(plan.Errors[0].Message, tc.message) {
+			t.Fatal("candidate lacked a local endpoint configuration error", plan.Errors, err)
+		}
+		if f.identity() != active || hostPort(ctx) != nil || !isBlocked() {
+			t.Fatal("invalid candidate changed the mesh policy")
+		}
 	}
 
 	apply(base)
 	sessions := bridge.snapshot()
 	if hostPort(ctx) != original || isBlocked() || len(sessions) != 1 || !sessions[0].receipt.Published() {
 		t.Fatal("last policy removal did not restore the original TUN without reopening it")
+	}
+}
+
+type clientShapeHostPort struct{ nativeTun.Port }
+
+func (*clientShapeHostPort) RoutedPort() {}
+
+func (*clientShapeHostPort) PortAddresses() (netip.Addr, netip.Addr) {
+	return netip.MustParseAddr("172.19.0.1"), netip.MustParseAddr("fd00::1")
+}
+
+func TestLegacyMeshInboundPolicyWithHostTun(t *testing.T) {
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "legacy-mesh.test"), nil)
+	options.Certificate = &option.CertificateOptions{Store: C.CertificateStoreNone, CertificateDirectoryPath: []string{t.TempDir()}}
+	wireguard.RegisterEndpoint(service.FromContext[adapter.EndpointRegistry](f.ctx).(*endpoint.Registry))
+	if err := json.UnmarshalContext(f.ctx, []byte(`[
+		{"type":"wireguard","tag":"mesh","address":["192.0.2.17/32","2001:db8::17/128"],"private_key":"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+		{"type":"wireguard","tag":"other","address":["192.0.2.19/32"],"private_key":"AwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+	]`), &options.Endpoints); err != nil {
+		t.Fatal(err)
+	}
+	var block option.Rule
+	if err := json.UnmarshalContext(f.ctx, []byte(`{"inbound":"mesh","action":"reject","no_drop":true}`), &block); err != nil {
+		t.Fatal(err)
+	}
+	options.Route.LocalEndpointInbound = []string{"mesh"}
+	options.Route.Rules = append([]option.Rule{block}, options.Route.Rules...)
+	instance, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = instance.CloseWithResult() })
+	if instance.runtime != nil {
+		t.Fatal("fixture did not use the legacy constructor")
+	}
+	port := &clientShapeHostPort{}
+	instance.Network().RegisterHostPort(port)
+	for i, tc := range []struct {
+		tag, source, target string
+		want                nativeTun.FlowAction
+	}{
+		{"mesh", "192.0.2.18:1024", "192.0.2.17:80", nativeTun.ActionAccept},
+		{"mesh", "[2001:db8::18]:1024", "[2001:db8::17]:80", nativeTun.ActionAccept},
+		{"other", "192.0.2.18:1024", "192.0.2.19:80", nativeTun.ActionFlow},
+	} {
+		member, found := instance.Endpoint().Get(tc.tag)
+		if !found {
+			t.Fatal("missing fixture endpoint", tc.tag)
+		}
+		wg := member.(*wireguard.Endpoint)
+		source, target := netip.MustParseAddrPort(tc.source), netip.MustParseAddrPort(tc.target)
+		verdict := wg.JudgeFlow(uint8(header.TCPProtocolNumber), source, target, nil)
+		action, selectedPort := verdict.Action, verdict.Port
+		verdict.Release()
+		if action != tc.want || (tc.want == nativeTun.ActionFlow && selectedPort != port) {
+			t.Errorf("local flow %d: action = %d, want %d", i, action, tc.want)
+			continue
+		}
+		if tc.want == nativeTun.ActionAccept {
+			conn, peer := net.Pipe()
+			var rejected error
+			wg.NewConnectionEx(t.Context(), conn, M.SocksaddrFromNetIP(source), M.SocksaddrFromNetIP(target), func(err error) { rejected = err })
+			_ = conn.Close()
+			_ = peer.Close()
+			if !R.IsRejected(rejected) {
+				t.Errorf("local flow %d did not reach the reject rule", i)
+			}
+		}
 	}
 }
 

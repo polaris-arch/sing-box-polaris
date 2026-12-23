@@ -210,6 +210,10 @@ func newBox(options Options, constructionScope **adapter.Scope) (*Box, error) {
 	if certificateProviderRegistry == nil {
 		return nil, E.New("missing certificate provider registry in context")
 	}
+	localInboundTags, err := localEndpointInboundTags(options.Options)
+	if err != nil {
+		return nil, err
+	}
 
 	ctx = pause.WithDefaultManager(ctx)
 	experimentalOptions := common.PtrValueOrDefault(options.Experimental)
@@ -409,6 +413,9 @@ func newBox(options Options, constructionScope **adapter.Scope) (*Box, error) {
 			endpointCtx = adapter.WithContext(endpointCtx, &adapter.InboundContext{
 				Outbound: tag,
 			})
+		}
+		if localInboundTags[tag] {
+			endpointCtx = adapter.ContextWithLocalEndpointInbound(endpointCtx)
 		}
 		err = endpointManager.Create(
 			endpointCtx,

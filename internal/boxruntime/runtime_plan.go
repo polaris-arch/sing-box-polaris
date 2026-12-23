@@ -258,6 +258,10 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_CONFIG", Message: "configuration failed schema validation"}}
 		return plan, nil
 	}
+	if _, err := localEndpointInboundTags(options); err != nil {
+		plan.Errors = []RuntimePlanError{{Code: "INVALID_CONFIG", Path: "route.local_endpoint_inbound", Message: err.Error()}}
+		return plan, nil
+	}
 	// Preserve the same explicit, immutable CLI log override in stored options.
 	// DisableColor is json:"-" and is never a new wire/canonical field.
 	runtimeResolveLogOverrides(parseContext, &options)

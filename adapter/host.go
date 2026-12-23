@@ -13,6 +13,14 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+type localEndpointInboundKey struct{}
+
+// ContextWithLocalEndpointInbound keeps a legacy endpoint's own-address traffic
+// on its existing userspace routing path instead of forwarding it into the host TUN.
+func ContextWithLocalEndpointInbound(ctx context.Context) context.Context {
+	return context.WithValue(ctx, localEndpointInboundKey{}, true)
+}
+
 func JudgeHostFlow(ctx context.Context, router Router, networkManager NetworkManager, logger log.ContextLogger, network uint8, source netip.AddrPort, destination netip.AddrPort) tun.FlowVerdict {
 	if runtime, ok := router.(interface {
 		AcquireHostPort(context.Context) (tun.RoutedPort, RuntimeLease, error)
@@ -28,6 +36,9 @@ func JudgeHostFlow(ctx context.Context, router Router, networkManager NetworkMan
 			lease.Release()
 		}
 		return verdict
+	}
+	if ctx.Value(localEndpointInboundKey{}) == true {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
 	return judgeHostPort(ctx, networkManager.HostPort(), logger, network, source, destination)
 }
