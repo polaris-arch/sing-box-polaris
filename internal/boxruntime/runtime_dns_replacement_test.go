@@ -810,6 +810,30 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	if router([]byte(removed)).node.Fingerprint == current.node.Fingerprint {
 		t.Fatal("removing a late-bound set kept the DNS router fingerprint")
 	}
+
+	lookupOptions := adapter.DNSQueryOptions{UseRules: true, Strategy: C.DomainStrategyIPv4Only}
+	var preparedAddresses []netip.Addr
+	f.setConstructorHook(func(member *runtimeTestSocks) error {
+		if member.Tag() == "a" {
+			member.startHook = func(stage adapter.StartStage) error {
+				if stage != adapter.StartStatePostStart {
+					return nil
+				}
+				dialDNS := service.FromContext[adapter.DNSRouter](member.ctx)
+				var err error
+				preparedAddresses, err = dialDNS.Lookup(member.ctx, "a.staged.test", lookupOptions)
+				return err
+			}
+		}
+		return nil
+	})
+	_, staged := f.plan(t, config(1082, "old.test", sites("staged.test")))
+	runtimeTestReceiveApply(t, runtimeTestApplyAsync(f, t.Context(), staged))
+	publishedLease, publishedView := f.acquire(t)
+	require.Same(t, newView.DNSRouter(), publishedView.DNSRouter())
+	require.Equal(t, "198.51.100.2", answer(newLease, "a.staged.test."))
+	require.Equal(t, "198.51.100.1", answer(publishedLease, "a.staged.test."))
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("198.51.100.1")}, preparedAddresses, "candidate startup lookup used the previous rule set")
 }
 
 func TestRuntimeRoutedUDPSurvivesLateBoundDNSRetirement(t *testing.T) {
