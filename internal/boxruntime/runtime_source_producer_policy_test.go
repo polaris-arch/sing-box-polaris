@@ -27,6 +27,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/protocol/direct"
+	protocolTun "github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -225,7 +226,9 @@ func r3SourceFixtureAttempt(t *testing.T, content []byte, platform adapter.Platf
 	t.Helper()
 	// Build the registries before decoding the actual canary configuration.
 	f, options := newRuntimeTestConstruction(t, []byte("{}"), nil)
-	direct.RegisterInbound(service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry))
+	registry := service.FromContext[adapter.InboundRegistry](f.ctx).(*inbound.Registry)
+	direct.RegisterInbound(registry)
+	protocolTun.RegisterInbound(registry)
 	if platform != nil {
 		f.ctx = service.ContextWith[adapter.PlatformInterface](f.ctx, platform)
 		options.Context = f.ctx
@@ -300,8 +303,12 @@ func TestRuntimeSourceProducerPolicyCanarySRSRetainsImmutableLeases(t *testing.T
 	second := runtimeTestPrivateSRS(t, "domain", true, true, C.RuleSetVersion3)
 	r3SourceWrite(t, path, first)
 	config := r3SourceCanaryConfig(t, runtimeTestBinaryLocalConfig(path))
+	// Keep a published memory-backed TUN in the same owner set as the canary.
+	config = bytes.Replace(config, []byte(`"inbounds":[`), []byte(`"inbounds":[{"type":"tun","tag":"tun-in","address":"172.19.0.1/30","mtu":1500,"auto_route":true},`), 1)
+	bridge := &clientShapeNativeTunPlatform{clientShapeLegacyTunPlatform: &clientShapeLegacyTunPlatform{}}
+	bridge.version.Store(1)
 	committed := make(chan RuntimeIdentity, 8)
-	f := r3SourceFixture(t, config, nil, func(id RuntimeIdentity, _ []byte) error { committed <- id; return nil }, true)
+	f := r3SourceFixture(t, config, bridge, func(id RuntimeIdentity, _ []byte) error { committed <- id; return nil }, true)
 	before := f.identity()
 	oldLease, old := f.acquire(t)
 	oldSet, _ := old.router.RuleSet("sites")
@@ -323,6 +330,7 @@ func TestRuntimeSourceProducerPolicyCanarySRSRetainsImmutableLeases(t *testing.T
 		!oldSet.Match(&adapter.InboundContext{Domain: "a.example"}) || oldSet.Match(&adapter.InboundContext{Domain: "b.example"}) ||
 		nextSet.Match(&adapter.InboundContext{Domain: "a.example"}) || !nextSet.Match(&adapter.InboundContext{Domain: "b.example"}) ||
 		next.componentIDs["rule-set:sites"] == old.componentIDs["rule-set:sites"] || next.componentIDs["inbound:np-probe-in"] != old.componentIDs["inbound:np-probe-in"] ||
+		len(bridge.snapshot()) != 1 || next.componentIDs["inbound:tun-in"] != old.componentIDs["inbound:tun-in"] ||
 		next.componentIDs["outbound:a"] != old.componentIDs["outbound:a"] || runtimeTestProducer(t, f) != producer {
 		t.Fatal("source-only canary update broke immutable closure or replaced physical ingress")
 	}

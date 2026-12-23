@@ -128,11 +128,6 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	if err := s.prepareRuntimeRootStore(request, prepared, identity); err != nil {
 		return prepared, err
 	}
-	// This is the exact immutable root snapshot constructors will receive,
-	// not a later comparison after endpoint staging has already taken place.
-	if err := runtimeCheckSourcePreparedInputs(request, prepared); err != nil {
-		return prepared, err
-	}
 	nodes, configs, err := runtimeConfigNodes(c.ctx, options)
 	if err != nil {
 		return prepared, err
@@ -142,6 +137,10 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		return prepared, err
 	}
 	prepared.tunDependencies = runtimeTunSignaturesFromCohorts(unbound, configs)
+	// Compare both frozen inputs before constructing any dependent endpoints.
+	if err := runtimeCheckSourcePreparedInputs(request, prepared); err != nil {
+		return prepared, err
+	}
 	runtimeBindRootFingerprints(nodes, configs, prepared.rootDigest)
 	runtimeBindSelectorIntentFingerprints(nodes, intents)
 	for _, intent := range intents {
