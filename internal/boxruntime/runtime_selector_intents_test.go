@@ -471,16 +471,25 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 	for _, testCase := range []struct {
 		name      string
 		interrupt bool
+		nested    bool
 		selected  string
 		closed    bool
 	}{
-		{"switch on, changed", true, "b", true},
-		{"switch off, changed", false, "b", false},
-		{"switch on, unchanged", true, "a", false},
+		{"switch on, changed", true, false, "b", true},
+		{"switch off, changed", false, false, "b", false},
+		{"switch on, unchanged", true, false, "a", false},
+		{"nested switch off, parent on", false, true, "b", true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			content := runtimeTestConfig(1080, "example.com")
-			content = bytes.Replace(content, []byte(`"default":"a"}`), []byte(fmt.Sprintf(`"default":"a","interrupt_exist_connections":%t}`, testCase.interrupt)), 1)
+			defaultSelector := []byte(`{"type":"selector","tag":"select","outbounds":["a","b"],"default":"a"}`)
+			selector := fmt.Sprintf(`{"type":"selector","tag":"select","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t}`, testCase.interrupt)
+			intentGroup := "select"
+			if testCase.nested {
+				intentGroup = "inner"
+				selector = `{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a"},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":true}`
+			}
+			content = bytes.Replace(content, defaultSelector, []byte(selector), 1)
 			f := newRuntimeTestFixture(t, content, nil)
 			f.start(t)
 			runtimeTestPublishBootstrapPlatformClosure(t, f)
@@ -513,10 +522,29 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			delivery.Release()
 			content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
 			content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
-			intent := RuntimeSelectorIntent{Group: "select", Selected: testCase.selected, ExpectedSelectionPath: []string{"select", "a"}}
-			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), content, intent)
+			intent := RuntimeSelectorIntent{Group: intentGroup, Selected: testCase.selected, ExpectedSelectionPath: []string{intentGroup, "a"}}
+			plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
 			if err != nil || !plan.Applicable {
 				t.Fatalf("intent plan rejected: %+v, %v", plan, err)
+			}
+			if plan.ImpactConfirmationRequired {
+				t.Fatal("explicit selection unexpectedly requires separate confirmation")
+			}
+			var classes []string
+			for _, impact := range plan.Impacts {
+				if impact.Path == "outbounds.select" {
+					classes = impact.AffectedSessionClasses
+				}
+			}
+			var wantClasses []string
+			if testCase.selected != "a" {
+				wantClasses = []string{"internal TCP connections on a changed leaf", "internal UDP associations on a changed leaf"}
+			}
+			if testCase.closed {
+				wantClasses = append(wantClasses, "inbound TCP connections on a changed leaf", "inbound UDP associations on a changed leaf")
+			}
+			if !slices.Equal(classes, wantClasses) {
+				t.Errorf("selection impact session classes = %v; want %v", classes, wantClasses)
 			}
 			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
 			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
@@ -561,6 +589,77 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 				t.Fatalf("retired leaf did not drain after the flow and verdict released: %v", err)
 			}
 		})
+	}
+}
+
+func TestRuntimeSelectorPinReportsUDPOnlyWhenTCPLeafIsUnchanged(t *testing.T) {
+	f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "example.com"), func(o *runtimeTestSocks) error {
+		o.dialHook = func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return nil
+	})
+	group.RegisterURLTest(service.FromContext[adapter.OutboundRegistry](f.ctx).(*outbound.Registry))
+	options.Outbounds[0].Options.(*option.SOCKSOutboundOptions).Network = N.NetworkTCP
+	options.Outbounds[1].Options.(*option.SOCKSOutboundOptions).Network = N.NetworkUDP
+	options.Outbounds[2].Options = &option.SelectorOutboundOptions{
+		Outbounds: []string{"a", "auto"}, Default: "auto", InterruptExistConnections: true,
+	}
+	options.Outbounds = append(options.Outbounds, option.Outbound{Tag: "auto", Type: C.TypeURLTest, Options: &option.URLTestOutboundOptions{
+		Outbounds: []string{"a", "b"}, URL: "http://127.0.0.1:1",
+	}})
+	content := runtimeResourceEncode(t, f, options.Options)
+	runtimeResourceNew(t, f, options)
+	f.start(t)
+	runtimeTestPublishBootstrapPlatformClosure(t, f)
+	lease, view := f.acquire(t)
+	defer lease.Release()
+	auto, _ := view.outbounds.Outbound("auto")
+	outboundBefore, _ := view.outbounds.Outbound("select")
+	selector := outboundBefore.(*group.Selector)
+	history, _, _ := view.RuntimeURLTestHistory("auto")
+	history.StoreURLTestHistory("a", &adapter.URLTestHistory{Delay: 10})
+	history.StoreURLTestHistory("b", &adapter.URLTestHistory{Delay: 10})
+	auto.(*group.URLTest).PerformUpdateCheck()
+	tcpLeaf, _ := view.outbounds.Outbound("a")
+	udpLeaf, _ := view.outbounds.Outbound("b")
+	if auto.(*group.URLTest).Selected(N.NetworkTCP) != tcpLeaf || auto.(*group.URLTest).Selected(N.NetworkUDP) != udpLeaf {
+		t.Fatal("expected different current TCP and UDP leaves")
+	}
+	for network, leaf := range map[string]adapter.Outbound{N.NetworkTCP: tcpLeaf, N.NetworkUDP: udpLeaf} {
+		registered, peer := net.Pipe()
+		defer peer.Close()
+		defer registered.Close()
+		detach, ok := selector.AttachNetworkConnectionForSelection(network, registered, auto, leaf)
+		if !ok {
+			t.Fatalf("could not register %s flow", network)
+		}
+		defer detach()
+		defer func() {
+			if closed := errors.Is(registered.SetDeadline(time.Time{}), io.ErrClosedPipe); closed != (network == N.NetworkUDP) {
+				t.Errorf("retired %s flow closed = %t", network, closed)
+			}
+		}()
+	}
+	intent := RuntimeSelectorIntent{Group: "select", Selected: "a", ExpectedSelectionPath: []string{"select", "auto", "a"}, PinCurrentTCP: true}
+	plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
+	if err != nil || !plan.Applicable || plan.ImpactConfirmationRequired {
+		t.Fatalf("unexpected pin plan: %+v, %v", plan, err)
+	}
+	var classes []string
+	for _, impact := range plan.Impacts {
+		if impact.Path == "outbounds.select" {
+			classes = impact.AffectedSessionClasses
+		}
+	}
+	want := []string{"internal UDP associations on a changed leaf", "inbound UDP associations on a changed leaf"}
+	if !slices.Equal(classes, want) {
+		t.Errorf("pin impact session classes = %v; want %v", classes, want)
+	}
+	operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
+	if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
+		t.Fatalf("pin not published: %+v, %v", operation, err)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing/common/json"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -102,6 +103,81 @@ func runtimeBindSelectorIntentFingerprints(nodes []runtimegraph.DependencyNode, 
 			}
 		}
 	}
+}
+
+func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs map[string]runtimeNodeOptions, replaced map[string]bool, current []*runtimeResource) []RuntimeImpact {
+	previousGroups := make(map[string]string)
+	for _, resource := range current {
+		for _, component := range resource.components {
+			switch outbound := component.outbound.(type) {
+			case *group.Selector:
+				if !outbound.EphemeralPoolProbe() {
+					previousGroups[outbound.Tag()] = C.TypeSelector
+				}
+			case *group.URLTest:
+				previousGroups[outbound.Tag()] = C.TypeURLTest
+			}
+		}
+	}
+	byGroup := make(map[string]RuntimeSelectorIntent, len(intents))
+	for _, intent := range intents {
+		byGroup[intent.Group] = intent
+	}
+	var impacts []RuntimeImpact
+	for tag := range previousGroups {
+		name := "outbound:" + tag
+		configured := configs[name].outbound
+		if !replaced[name] || configured == nil {
+			continue
+		}
+		var external bool
+		switch options := configured.Options.(type) {
+		case *option.SelectorOutboundOptions:
+			external = options.InterruptExistConnections
+		case *option.URLTestOutboundOptions:
+			external = options.InterruptExistConnections
+		default:
+			continue
+		}
+		tcp, udp := true, true
+		if intent, exists := byGroup[tag]; exists {
+			selected := configs["outbound:"+intent.Selected].outbound
+			if selected == nil || (selected.Type != C.TypeSelector && selected.Type != C.TypeURLTest) {
+				// Apply rechecks the old TCP path. Only a path of manual
+				// selectors also fixes the old UDP leaf to the same target.
+				path := intent.ExpectedSelectionPath
+				if path[len(path)-1] == intent.Selected {
+					tcp = false
+					udp = slices.ContainsFunc(path[:len(path)-1], func(tag string) bool {
+						return previousGroups[tag] != C.TypeSelector
+					})
+				}
+			}
+		}
+		var classes []string
+		if tcp {
+			classes = append(classes, "internal TCP connections on a changed leaf")
+		}
+		if udp {
+			classes = append(classes, "internal UDP associations on a changed leaf")
+		}
+		if external && tcp {
+			classes = append(classes, "inbound TCP connections on a changed leaf")
+		}
+		if external && udp {
+			classes = append(classes, "inbound UDP associations on a changed leaf")
+		}
+		if len(classes) != 0 {
+			impacts = append(impacts, RuntimeImpact{
+				Path:                   "outbounds." + tag,
+				UpdateClass:            "LOCAL_REPLACE",
+				Reason:                 "connections registered with the retired group can be interrupted when their selected leaf changes",
+				AffectedSessionClasses: classes,
+			})
+		}
+	}
+	sort.Slice(impacts, func(i, j int) bool { return impacts[i].Path < impacts[j].Path })
+	return impacts
 }
 
 // Caller holds controlEffects. Automatic URLTest publications are frozen as
