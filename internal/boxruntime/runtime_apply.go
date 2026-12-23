@@ -368,7 +368,6 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 				record.operation.State = "COMMITTED_DURABILITY_PENDING"
 				record.operation.RetirementState = "PENDING"
 				if prepared.tunTransaction != nil && prepared.tunTransaction.ReclassificationError() != nil {
-					record.operation.RetirementState = "UNKNOWN"
 					record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "POST_COMMIT_FAILURE", Path: "inbounds", Message: "active configuration committed; cleanup of reclassified TUN flows remains unconfirmed"})
 				}
 				coordinator.cancelRuntimeExitIPProbeLocked()

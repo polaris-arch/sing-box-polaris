@@ -1304,6 +1304,57 @@ func TestRuntimeListenerRetirementObserverWaitsForActualOwnerBarrier(t *testing.
 	}
 }
 
+func TestRuntimeMACFlowWarningReceiptExpiresAfterOwnersDrain(t *testing.T) {
+	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "example.org"), nil)
+	f.start(t)
+	c := f.box.runtime
+	identity := f.identity()
+	now := time.Unix(1700000000, 0)
+	flowWarning := RuntimePlanError{Code: "POST_COMMIT_FAILURE", Path: "inbounds", Message: "reclassified flow cleanup is unconfirmed"}
+	record := &runtimePlanRecord{
+		actor: "actor-a", consumed: true, inFlight: true, storageCharge: 19,
+		operation: &RuntimeConfigOperation{
+			TransactionID: "mac", State: "COMMITTED", Active: identity, Durable: true,
+			RetirementState: "PENDING", Errors: []RuntimePlanError{flowWarning},
+		},
+	}
+	c.access.Lock()
+	c.now = func() time.Time { return now }
+	c.plans["mac"] = record
+	c.planStorage += record.storageCharge
+	c.access.Unlock()
+
+	assertWarning := func() {
+		t.Helper()
+		status, err := f.box.GetRuntimeConfigStatus("actor-a", identity.Incarnation, "mac")
+		if err != nil || status.Operation == nil || status.Operation.RetirementState != "UNKNOWN" ||
+			!status.Operation.Durable || status.Operation.Active != identity ||
+			len(status.Operation.Errors) != 1 || status.Operation.Errors[0].Code != flowWarning.Code {
+			t.Fatalf("flow warning or committed receipt changed: %+v %v", status, err)
+		}
+	}
+	assertWarning()
+	f.box.observeRuntimeRetirement(record, nil, nil, nil)
+	assertWarning()
+	c.access.Lock()
+	held, expiry, sourceBlocked := record.inFlight, record.receiptExpires, c.runtimeSourcePersistencePendingLocked()
+	c.access.Unlock()
+	if held || expiry != now.Add(runtimePlanLifetime).UnixMilli() || sourceBlocked {
+		t.Fatalf("drained owners left a permanent MAC warning: held=%t expiry=%d source refresh blocked=%t", held, expiry, sourceBlocked)
+	}
+	c.access.Lock()
+	now = now.Add(runtimePlanLifetime)
+	c.access.Unlock()
+	plan, _ := f.plan(t, runtimeTestConfig(1081, "example.org"))
+	c.access.Lock()
+	_, retained := c.plans["mac"]
+	chargeOK := c.planStorage == c.plans[plan.TransactionID].storageCharge
+	c.access.Unlock()
+	if retained || !chargeOK {
+		t.Fatalf("finished flow warning retained its expired plan charge: retained=%t chargeOK=%t", retained, chargeOK)
+	}
+}
+
 func TestRuntimeListenerRetirementOwnerFailureStaysInCatalog(t *testing.T) {
 	cause := errors.New("sticky listener completion fixture")
 	scope := adapter.NewScope(context.Background(), nil)

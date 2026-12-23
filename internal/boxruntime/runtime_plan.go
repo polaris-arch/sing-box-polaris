@@ -163,6 +163,16 @@ func cloneRuntimeImpacts(impacts []RuntimeImpact) []RuntimeImpact {
 }
 
 func cloneRuntimeOperation(operation RuntimeConfigOperation) RuntimeConfigOperation {
+	if operation.RetirementState == "PENDING" || operation.RetirementState == "DRAINED" {
+		for _, problem := range operation.Errors {
+			// In-place TUN flow cleanup can be uncertain after the old graph
+			// owners drain. Preserve the warning on the receipt.
+			if problem.Code == "POST_COMMIT_FAILURE" && problem.Path == "inbounds" {
+				operation.RetirementState = "UNKNOWN"
+				break
+			}
+		}
+	}
 	if operation.RetirementState == "DRAINED" {
 		for _, h := range operation.apiHandoffs {
 			done, err := h.Status()
