@@ -7,6 +7,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route"
 	"github.com/sagernet/sing/service"
@@ -43,7 +44,7 @@ func runtimeCanPrepareProcessSearcher() bool {
 // Named outbound interface policy is graph-private, but accepting an absent or
 // down interface would defer failure until after publication. Consult the live
 // monitor inventory without invoking an Update/callback from the planner.
-func runtimeValidateBoundInterfaces(ctx context.Context, options option.Options) []RuntimePlanError {
+func runtimeValidateBoundInterfaces(ctx context.Context, options option.Options, idleOutbounds map[string]bool) []RuntimePlanError {
 	manager := service.FromContext[adapter.NetworkManager](ctx)
 	present := make(map[string]bool)
 	if manager != nil && manager.InterfaceFinder() != nil {
@@ -61,6 +62,9 @@ func runtimeValidateBoundInterfaces(ctx context.Context, options option.Options)
 		check(options.Route.DefaultInterface, "route.default_interface")
 	}
 	for index, node := range options.Outbounds {
+		if idleOutbounds[runtimeBoundOutboundName(index, node)] {
+			continue
+		}
 		if value, ok := node.Options.(option.DialerOptionsWrapper); ok {
 			check(value.TakeDialerOptions().BindInterface, fmt.Sprintf("outbounds[%d].bind_interface", index))
 		}
@@ -78,4 +82,59 @@ func runtimeValidateBoundInterfaces(ctx context.Context, options option.Options)
 		}
 	}
 	return problems
+}
+
+func runtimeBoundOutboundName(index int, outbound option.Outbound) string {
+	if outbound.Tag != "" {
+		return "outbound:" + outbound.Tag
+	}
+	return fmt.Sprintf("outbound:%d", index)
+}
+
+// Only waive availability for reused bindings with no candidate references.
+// The router's all-outbound dependency keeps its inventory alive. Its actual
+// outbound references are its final outbound and the routing action targets.
+func runtimeIdleBoundOutbounds(options option.Options, nodes []runtimegraph.DependencyNode, replaces func(string) bool) map[string]bool {
+	var idle map[string]bool
+	for index, outbound := range options.Outbounds {
+		wrapper, bound := outbound.Options.(option.DialerOptionsWrapper)
+		if !bound || wrapper.TakeDialerOptions().BindInterface == "" {
+			continue
+		}
+		name := runtimeBoundOutboundName(index, outbound)
+		if !replaces(name) {
+			if idle == nil {
+				idle = make(map[string]bool)
+			}
+			idle[name] = true
+		}
+	}
+	if len(idle) == 0 {
+		return nil
+	}
+	for _, node := range nodes {
+		if node.Name != "route-router" {
+			for _, dependency := range node.Dependencies {
+				delete(idle, dependency)
+			}
+		}
+	}
+	delete(idle, "outbound:"+options.Route.Final)
+	for _, rule := range options.Route.Rules {
+		action := rule.DefaultOptions.RuleAction
+		if rule.Type == C.RuleTypeLogical {
+			action = rule.LogicalOptions.RuleAction
+		}
+		delete(idle, "outbound:"+runtimeRuleOutboundTag(action))
+	}
+	for _, ruleSet := range options.Route.RuleSet {
+		if ruleSet.Type == C.RuleSetTypeRemote {
+			client, err := runtimeSourceClient(options, ruleSet.RemoteOptions)
+			if err != nil {
+				return nil
+			}
+			delete(idle, "outbound:"+client.Detour)
+		}
+	}
+	return idle
 }

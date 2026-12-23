@@ -1,6 +1,7 @@
 package boxruntime
 
 import (
+	"bytes"
 	"context"
 	stdjson "encoding/json"
 	"errors"
@@ -16,11 +17,93 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 
 	mdns "github.com/miekg/dns"
 )
+
+func TestRuntimeRuleEditsWithOfflineBoundOutbound(t *testing.T) {
+	if !C.IsLinux || C.IsAndroid {
+		t.Skip("isolated desktop interface inventory")
+	}
+	withIdle := func(content []byte) []byte {
+		return bytes.Replace(content, []byte(`{"type":"selector"`), []byte(`{"type":"socks","tag":"idle","server":"192.0.2.3","server_port":1080,"bind_interface":"fixture-offline"}, {"type":"selector"`), 1)
+	}
+	original := runtimeTestConfig(1080, "before.test")
+	ruleEdit := withIdle(runtimeTestConfig(1080, "after.test"))
+	for _, tc := range []struct {
+		name       string
+		initial    []byte
+		next       []byte
+		downBefore bool
+		reject     bool
+	}{
+		{"unused before Plan", withIdle(original), ruleEdit, true, false},
+		{"unused before Apply", withIdle(original), ruleEdit, false, false},
+		{"new bound outbound", original, ruleEdit, true, true},
+		{"replaced bound outbound", withIdle(original), bytes.Replace(ruleEdit, []byte(`"server":"192.0.2.3","server_port":1080`), []byte(`"server":"192.0.2.3","server_port":1081`), 1), true, true},
+		{"selected before Plan", withIdle(original), bytes.Replace(ruleEdit, []byte(`"outbound":"select"`), []byte(`"outbound":"idle"`), 1), true, true},
+		{"selected before Apply", withIdle(original), bytes.Replace(ruleEdit, []byte(`"outbound":"select"`), []byte(`"outbound":"idle"`), 1), false, true},
+		{"selector member", withIdle(original), bytes.Replace(ruleEdit, []byte(`"outbounds":["a","b"]`), []byte(`"outbounds":["a","b","idle"]`), 1), true, true},
+		{"referenced detour", withIdle(original), bytes.Replace(ruleEdit, []byte(`"tag":"a"`), []byte(`"tag":"a","detour":"idle"`), 1), true, true},
+		{"invalid detour", withIdle(original), bytes.Replace(ruleEdit, []byte(`"tag":"a"`), []byte(`"tag":"a","detour":"missing"`), 1), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRuntimeTestFixture(t, tc.initial, nil)
+			f.start(t)
+			finder := f.box.network.InterfaceFinder().(*control.DefaultInterfaceFinder)
+			setUp := func(up bool) {
+				var flags net.Flags
+				if up {
+					flags = net.FlagUp
+				}
+				finder.UpdateInterfaces([]control.Interface{{Index: 41000, Name: "fixture-offline", Flags: flags}})
+			}
+			setUp(!tc.downBefore)
+			lease, view := f.acquire(t)
+			id := view.componentIDs["outbound:idle"]
+			lease.Release()
+			plan, err := f.box.planRuntimeConfig(t.Context(), "actor-a", f.identity(), tc.next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.downBefore && tc.reject {
+				code := "INTERFACE_UNAVAILABLE"
+				if tc.name == "invalid detour" {
+					code = "INVALID_DEPENDENCY_GRAPH"
+				}
+				if plan.Applicable || len(plan.Errors) != 1 || plan.Errors[0].Code != code {
+					t.Fatalf("expected binding rejection, got %+v", plan)
+				}
+				return
+			}
+			if !plan.Applicable {
+				t.Fatalf("unexpected plan rejection: %+v", plan.Errors)
+			}
+			setUp(false)
+			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{
+				ContractVersion: RuntimeConfigContractVersion, TransactionID: plan.TransactionID, PlanID: plan.PlanID,
+				Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if applied := operation.Active.Revision == plan.Expected.Revision+1; applied == tc.reject {
+				t.Fatalf("unexpected Apply outcome: %+v", operation)
+			}
+			if tc.reject && (len(operation.Errors) == 0 || operation.Errors[0].Code != "PREPARATION_FAILED") {
+				t.Fatalf("expected preparation failure: %+v", operation)
+			}
+			activeLease, active := f.acquire(t)
+			defer activeLease.Release()
+			if active.componentIDs["outbound:idle"] != id {
+				t.Fatal("unchanged binding resource was replaced")
+			}
+		})
+	}
+}
 
 type runtimeProvisionWIFIPlatform struct {
 	runtimeTestPlatform

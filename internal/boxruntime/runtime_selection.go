@@ -135,10 +135,7 @@ func appProbeSelectors(options option.Options) map[string]bool {
 		if action.Action == C.RuleActionTypeResolve {
 			markShared(action.ResolveOptions.Server, "dns-probe-exit-")
 		}
-		outbound := action.RouteOptions.Outbound
-		if action.Action == C.RuleActionTypeBypass {
-			outbound = action.BypassOptions.Outbound
-		}
+		outbound := runtimeRuleOutboundTag(action)
 		suffix, found := strings.CutPrefix(outbound, "probe-selector-")
 		slot := slots[suffix]
 		if !found || slot == nil {
@@ -209,6 +206,13 @@ func appProbeSelectors(options option.Options) map[string]bool {
 		}
 	}
 	return result
+}
+
+func runtimeRuleOutboundTag(action option.RuleAction) string {
+	if action.Action == C.RuleActionTypeBypass {
+		return action.BypassOptions.Outbound
+	}
+	return action.RouteOptions.Outbound
 }
 
 func withAppProbeSelectionScope(options option.Options) option.Options {

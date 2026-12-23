@@ -224,7 +224,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	if prepareErr == nil {
 		prepareErr = ctx.Err()
 	}
-	if prepareErr == nil && len(runtimeValidateBoundInterfaces(coordinator.ctx, record.options)) > 0 {
+	if prepareErr == nil && len(runtimeValidateBoundInterfaces(coordinator.ctx, record.options, prepared.idleBoundOutbounds)) > 0 {
 		prepareErr = errors.New("requested outbound interface became unavailable")
 	}
 	var resumeReferences func()

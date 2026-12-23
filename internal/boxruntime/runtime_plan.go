@@ -311,10 +311,6 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	if len(plan.Errors) != 0 {
 		return cloneRuntimePlan(plan), nil
 	}
-	if problems := runtimeValidateBoundInterfaces(parseContext, options); len(problems) > 0 {
-		plan.Errors = problems
-		return cloneRuntimePlan(plan), nil
-	}
 	if problems := s.runtimeClientFakeIPRangeProblems(options, uint32(version)); len(problems) > 0 {
 		plan.Errors = problems
 		plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: "dns.servers", UpdateClass: "RESTART_REQUIRED", Reason: "retained fake-IP range identity changes", ReconnectRequired: true})
@@ -346,6 +342,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	}
 	// Freeze sources before admitting an executable plan. The resulting options
 	// are private decoded values and constructors never reread mutable inputs.
+	sourceConfiguration := options
 	options, sources, sourceDigest, sourceErrors := runtimeSnapshotSources(ctx, parseContext, options, trusted, currentSources...)
 	if len(sourceErrors) != 0 {
 		plan.Errors = sourceErrors
@@ -404,6 +401,11 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	replaced, err := runtimeReplacementNames(nodes, configs, selectorIntents, plannedRootDigest, current)
 	if err != nil {
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Message: "replacement ownership could not be validated"}}
+		return cloneRuntimePlan(plan), nil
+	}
+	idleOutbounds := runtimeIdleBoundOutbounds(runtimeResolveGraphDefaults(sourceConfiguration), nodes, func(name string) bool { return replaced[name] })
+	if problems := runtimeValidateBoundInterfaces(parseContext, options, idleOutbounds); len(problems) > 0 {
+		plan.Errors = problems
 		return cloneRuntimePlan(plan), nil
 	}
 	if sourcePlan != nil {
