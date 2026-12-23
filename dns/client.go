@@ -68,8 +68,10 @@ type ClientOptions struct {
 	Logger            logger.ContextLogger
 }
 
+const MinCacheCapacity = 1024
+
 func NewClient(options ClientOptions) *Client {
-	cacheCapacity := max(options.CacheCapacity, 1024)
+	cacheCapacity := max(options.CacheCapacity, MinCacheCapacity)
 	runtimeResource, _ := adapter.RuntimeResourceSourceFromContext(options.Context)
 	client := &Client{
 		ctx:               options.Context,

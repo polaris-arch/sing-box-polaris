@@ -2,15 +2,12 @@ package boxruntime
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	stdjson "encoding/json"
 	"errors"
 	"runtime"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/json"
@@ -42,27 +39,8 @@ func runtimeTunDependencySignatures(ctx context.Context, options option.Options)
 	if err != nil {
 		return nil, err
 	}
-	return runtimeTunSignaturesFromCohorts(cohorts, configs), nil
-}
-
-func runtimeTunSignaturesFromCohorts(cohorts []runtimegraph.Cohort, configs map[string]runtimeNodeOptions) map[string]string {
-	hashes := make([]string, len(cohorts))
-	result := make(map[string]string)
-	for index, cohort := range cohorts {
-		hash := sha256.New()
-		runtimegraph.HashField(hash, cohort.Fingerprint)
-		for _, dependency := range cohort.Dependencies {
-			runtimegraph.HashField(hash, hashes[dependency])
-		}
-		hashes[index] = hex.EncodeToString(hash.Sum(nil))
-		for _, name := range cohort.Members {
-			config := configs[name]
-			if config.inbound != nil && config.inbound.Type == C.TypeTun {
-				result[name] = hashes[index]
-			}
-		}
-	}
-	return result
+	tun, _ := runtimeDependencySignatures(cohorts, configs)
+	return tun, nil
 }
 
 func runtimeTunDependencyChanges(before, after map[string]string) bool {

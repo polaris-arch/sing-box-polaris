@@ -224,7 +224,8 @@ func (s *Box) validateRuntimeSourcePreparation(ctx context.Context, identity Run
 	if err != nil {
 		return err
 	}
-	if runtimeTunDependencyChanges(proof.tunDependencies, runtimeTunSignaturesFromCohorts(cohorts, configs)) {
+	tun, _ := runtimeDependencySignatures(cohorts, configs)
+	if runtimeTunDependencyChanges(proof.tunDependencies, tun) {
 		return errors.New("source physical dependencies changed before construction")
 	}
 	replaced, err := runtimeReplacementNames(nodes, configs, nil, rootDigest, current.resources)

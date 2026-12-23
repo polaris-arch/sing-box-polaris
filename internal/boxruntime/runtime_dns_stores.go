@@ -16,7 +16,7 @@ import (
 // The cache file is a stable Box resource for the daily update scope. Only the
 // private DNS client's buffering/policy view changes; no duplicate physical
 // open, live cache-ID mutation or candidate-time clearing is permitted.
-func (s *Box) prepareRuntimeDNSStores(ctx context.Context, graph *preparedRuntimeGraph, resource *runtimeResource, options option.DNSOptions) (dns.RouterClientDependencies, error) {
+func (s *Box) prepareRuntimeDNSStores(ctx context.Context, graph *preparedRuntimeGraph, resource *runtimeResource, options option.DNSOptions, namespace string) (dns.RouterClientDependencies, error) {
 	physical := service.FromContext[adapter.CacheFile](s.runtime.ctx)
 	if physical == nil || (!physical.StoreDNS() && !physical.StoreRDRC()) {
 		return dns.PrivateClientDependencies(physical)
@@ -33,7 +33,7 @@ func (s *Box) prepareRuntimeDNSStores(ctx context.Context, graph *preparedRuntim
 			optimisticTimeout = 3 * 24 * time.Hour
 		}
 	}
-	view, err := cache.NewDNSRuntimeView(ctx, cachefile.DNSRuntimeViewOptions{Namespace: resource.fingerprint, DisableExpire: options.DisableExpire, OptimisticTimeout: optimisticTimeout})
+	view, err := cache.NewDNSRuntimeView(ctx, cachefile.DNSRuntimeViewOptions{Namespace: namespace, DisableExpire: options.DisableExpire, OptimisticTimeout: optimisticTimeout})
 	if err != nil {
 		return dns.RouterClientDependencies{}, err
 	}

@@ -136,7 +136,8 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	if err != nil {
 		return prepared, err
 	}
-	prepared.tunDependencies = runtimeTunSignaturesFromCohorts(unbound, configs)
+	var dnsNamespace string
+	prepared.tunDependencies, dnsNamespace = runtimeDependencySignatures(unbound, configs)
 	// Compare both frozen inputs before constructing any dependent endpoints.
 	if err := runtimeCheckSourcePreparedInputs(request, prepared); err != nil {
 		return prepared, err
@@ -498,7 +499,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		if contextErr != nil {
 			return prepared, contextErr
 		}
-		dependencies, dependencyErr := s.prepareRuntimeDNSStores(ctx, prepared, bindings["dns-router"], dnsOptions)
+		dependencies, dependencyErr := s.prepareRuntimeDNSStores(ctx, prepared, bindings["dns-router"], dnsOptions, dnsNamespace)
 		if dependencyErr != nil {
 			return prepared, dependencyErr
 		}

@@ -361,7 +361,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Path: "inbounds", Message: "candidate physical dependency graph could not be validated"}}
 		return plan, nil
 	}
-	candidateTun := runtimeTunSignaturesFromCohorts(cohorts, configs)
+	candidateTun, _ := runtimeDependencySignatures(cohorts, configs)
 	if runtimeTunDependencyChanges(tunDependencies, candidateTun) {
 		if sourcePlan != nil {
 			plan.Errors = []RuntimePlanError{runtimeSourceConfirmationProblem("inbounds", "source refresh cannot change captured TUN physical dependencies")}

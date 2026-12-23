@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"strconv"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 )
@@ -20,6 +21,31 @@ func runtimeDependencyCohorts(ctx context.Context, options option.Options) ([]ru
 		return nil, nil, err
 	}
 	return cohorts, configs, nil
+}
+
+// TUN ownership and persistent DNS data need stable dependency identities.
+// Resource sequence numbers only identify objects inside this process.
+func runtimeDependencySignatures(cohorts []runtimegraph.Cohort, configs map[string]runtimeNodeOptions) (map[string]string, string) {
+	hashes := make([]string, len(cohorts))
+	tun := make(map[string]string)
+	var dnsNamespace string
+	for index, cohort := range cohorts {
+		hash := sha256.New()
+		runtimegraph.HashField(hash, cohort.Fingerprint)
+		for _, dependency := range cohort.Dependencies {
+			runtimegraph.HashField(hash, hashes[dependency])
+		}
+		hashes[index] = hex.EncodeToString(hash.Sum(nil))
+		for _, name := range cohort.Members {
+			config := configs[name]
+			if name == "dns-router" {
+				dnsNamespace = hashes[index]
+			} else if config.inbound != nil && config.inbound.Type == C.TypeTun {
+				tun[name] = hashes[index]
+			}
+		}
+	}
+	return tun, dnsNamespace
 }
 
 // Frozen external source content is bound separately from the dependency

@@ -88,7 +88,7 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		sort.Strings(dependencies)
 		return runtimegraph.DependencyNode{Name: name, Fingerprint: runtimeDigest(encoded), Dependencies: dependencies}, nil
 	}
-	var sets, dnsDeps, transports, outbounds, inbounds []string
+	var sets, dnsSets, dnsDeps, transports, outbounds, inbounds []string
 	var endpointDNS runtimeconfig.EndpointDNS
 	// Inline provider HTTP clients are owned by the receiving HTTP manager.
 	// Its fingerprint must include them, rather than merely retaining a provider
@@ -159,9 +159,12 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 		configs[name] = runtimeNodeOptions{node: node, ruleSet: &set}
 		// platform-runtime tracks process and Wi-Fi requirements across all
 		// sets. A route-only set must not invalidate DNS and its endpoints.
-		if dnsRuleSets[set.Tag[0]] && (metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule ||
-			metadata.ContainsWIFIRule || metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule) {
-			dnsDeps = append(dnsDeps, name)
+		if dnsRuleSets[set.Tag[0]] {
+			dnsSets = append(dnsSets, name)
+			if metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule ||
+				metadata.ContainsWIFIRule || metadata.ContainsIPCIDRRule || metadata.ContainsDNSQueryTypeRule {
+				dnsDeps = append(dnsDeps, name)
+			}
 		}
 	}
 	for i := range dnsOptions.Servers {
@@ -664,13 +667,16 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 	if dnsOptions.Final != "" && !lateBound["dns-transport:"+dnsOptions.Final] {
 		dnsDeps = append(dnsDeps, "dns-transport:"+dnsOptions.Final)
 	}
+	// Compare the client's effective cache policy without rewriting saved options.
+	dnsOptions.IndependentCache = false
+	dnsOptions.CacheCapacity = max(dnsOptions.CacheCapacity, dns.MinCacheCapacity)
 	dnsNode, err := makeNode("dns-router", dnsOptions, dnsDeps, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Adding or removing a set still rebuilds the router and reruns its
-	// rule-set lookups and mode checks.
-	dnsNode.Fingerprint = runtimeDigest([]byte(dnsNode.Fingerprint + ":" + strings.Join(slices.Sorted(slices.Values(sets)), "\x00")))
+	// Late-bound predicates still require their referenced tag to exist.
+	slices.Sort(dnsSets)
+	dnsNode.Fingerprint = runtimeDigest([]byte(dnsNode.Fingerprint + ":" + strings.Join(dnsSets, "\x00")))
 	configs["dns-router"] = runtimeNodeOptions{node: dnsNode}
 	// FakeIP and resolve actions look up transports in the captured manager.
 	routeDeps := append(append(append(append([]string{"dns-router", "http-manager"}, sets...), outbounds...), inbounds...), lateDeps...)

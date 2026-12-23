@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -45,6 +46,42 @@ func TestRuntimeDNSOptionsReplaceActualTargetAndRetainOldLease(t *testing.T) {
 	// reused router: it follows the admitted view, never the constructor graph.
 	for _, detour := range []string{"a", "select"} {
 		t.Run(detour, func(t *testing.T) { runtimeTestDNSOptionsReplace(t, detour) })
+	}
+}
+
+// Keep the cache file and DNS transport identical across isolated instances.
+// The selected proxy is a transitive dependency of the DNS client.
+func TestRuntimeDNSCacheBindsCapturedDetourAcrossInstances(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	for _, test := range []struct {
+		name         string
+		port         int
+		answer, want string
+	}{
+		{"initial", 1080, "192.0.2.10", "192.0.2.10"},
+		{"same detour reuses answer", 1080, "192.0.2.11", "192.0.2.10"},
+		{"changed detour refreshes answer", 1081, "192.0.2.12", "192.0.2.12"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := newRuntimeDNSWireServer(t, nil)
+			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(test.port, "resolver.test"), func(o *runtimeTestSocks) error {
+				o.dialHook = func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+					return server.dial(ctx, test.answer)
+				}
+				return nil
+			})
+			options.Experimental = &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, Path: path, StoreDNS: true}}
+			options.DNS.Servers[0].Type = "tcp"
+			options.DNS.Servers[0].Options = &option.RemoteDNSServerOptions{Server: "192.0.2.53", Detour: "a"}
+			runtimeResourceNew(t, f, options)
+			f.start(t)
+			lease, view := f.acquire(t)
+			ctx := adapter.ContextWithRuntimeLease(runtimeTestContext(t), lease)
+			response, err := view.DNSRouter().Exchange(ctx, new(mdns.Msg).SetQuestion("cached.test.", mdns.TypeA), adapter.DNSQueryOptions{})
+			require.NoError(t, err)
+			require.Len(t, response.Answer, 1)
+			require.Equal(t, test.want, response.Answer[0].(*mdns.A).A.String())
+		})
 	}
 }
 
@@ -543,7 +580,17 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 		}
 		return configs["dns-router"]
 	}
-	current := router(config(1081, "old.test", sites("new.test")))
+	base := string(config(1081, "old.test", sites("new.test")))
+	current := router([]byte(base))
+	for _, equivalent := range []string{
+		strings.Replace(base, `"rule_set":[`, `"rule_set":[{"type":"inline","tag":"unused","rules":[{"domain":"extra.test"}]},`, 1),
+		strings.Replace(base, `"dns":{`, `"dns":{"cache_capacity":512,`, 1),
+		strings.Replace(base, `"dns":{`, `"dns":{"independent_cache":true,`, 1),
+	} {
+		if router([]byte(equivalent)).node.Fingerprint != current.node.Fingerprint {
+			t.Error("unrelated rule set or equivalent cache option replaced DNS", equivalent)
+		}
+	}
 	if slices.Contains(current.node.Dependencies, "rule-set:sites") {
 		t.Fatal("pure-domain set remained a DNS router dependency")
 	}
