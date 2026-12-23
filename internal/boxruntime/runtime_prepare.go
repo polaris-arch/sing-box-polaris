@@ -870,13 +870,10 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	}
 	view := &runtimeView{platform: prepared.platform, histories: make(map[string]*urltest.HistoryStorage), identity: identity.graphRevision(), router: leaf, dns: dnsLeaf, inbounds: inboundManager, outbounds: outboundManager, endpoints: endpointManager, transports: transportManager, httpClients: httpManager, dashboardHTTP: httpComponent.dashboardHTTP, network: network, ports: make(map[tun.Port]adapter.RuntimeResourceID), componentIDs: make(map[string]adapter.RuntimeResourceID)}
 	for _, source := range sources {
-		if source.localTag == "" {
-			continue
+		if view.sourceDigests == nil {
+			view.sourceDigests = make(map[string]string, len(sources))
 		}
-		if view.localSourceDigests == nil {
-			view.localSourceDigests = make(map[string]string)
-		}
-		view.localSourceDigests[source.localTag] = source.digest
+		view.sourceDigests[source.tag] = source.digest
 	}
 	for name, resource := range bindings {
 		view.componentIDs[name] = resource.id

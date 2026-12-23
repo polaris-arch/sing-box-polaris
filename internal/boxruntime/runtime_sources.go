@@ -31,7 +31,7 @@ var errRuntimeInitialSourcePreparation = errors.New("initial runtime source prep
 
 type runtimeSourceSnapshot struct {
 	identity                 string
-	localTag                 string
+	tag                      string
 	path                     string
 	digest                   string
 	content                  []byte
@@ -143,7 +143,7 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			digest := runtimeDigest(content)
 			// Unchanged local bytes keep the decode the current graph already owns.
 			if reused := slices.IndexFunc(current, func(previous runtimeSourceSnapshot) bool {
-				return previous.localTag == tag && previous.identity == identity && previous.path == path && previous.digest == digest && previous.ruleSet.Type == C.RuleSetTypeInline
+				return previous.tag == tag && previous.identity == identity && previous.path == path && previous.digest == digest && previous.ruleSet.Type == C.RuleSetTypeInline
 			}); source.Type == C.RuleSetTypeLocal && reused >= 0 {
 				frozen = append(frozen, current[reused].ruleSet)
 				snapshots = append(snapshots, current[reused])
@@ -191,10 +191,9 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			inline.LocalOptions = option.LocalRuleSet{}
 			inline.RemoteOptions = option.RemoteRuleSet{}
 			frozen = append(frozen, inline)
-			snapshot := runtimeSourceSnapshot{identity: identity, path: path, digest: digest, content: append([]byte(nil), content...)}
+			snapshot := runtimeSourceSnapshot{identity: identity, tag: tag, path: path, digest: digest, content: append([]byte(nil), content...)}
 			switch source.Type {
 			case C.RuleSetTypeLocal:
-				snapshot.localTag = tag
 				snapshot.ruleSet = inline
 			case C.RuleSetTypeRemote:
 				prepared := trusted[identity]

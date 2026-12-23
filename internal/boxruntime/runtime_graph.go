@@ -31,8 +31,6 @@ import (
 	"github.com/sagernet/sing-tun"
 )
 
-// runtimeView is immutable once passed to NewGraph. Resource maps are never
-// caller-owned and contain the complete admitted transitive closure.
 type runtimeHostPort struct {
 	inbound *protocolTun.Inbound
 	id      adapter.RuntimeResourceID
@@ -44,6 +42,8 @@ type runtimeEndpointSource struct {
 	tag string
 }
 
+// Routing state is immutable once passed to NewGraph. The refresh diagnostic
+// belongs to this view and does not alter its accepted source bytes.
 type runtimeView struct {
 	platform           *route.RuntimePlatform
 	histories          map[string]*urltest.HistoryStorage
@@ -52,7 +52,8 @@ type runtimeView struct {
 	referenceResources map[any]adapter.RuntimeResourceID
 	apiIdentities      map[string]adapter.RuntimeAPIIdentity
 	identity           adapter.RuntimeRevision
-	localSourceDigests map[string]string
+	sourceDigests      map[string]string
+	sourceRefreshError atomic.Pointer[runtimeSourceRefreshFailure]
 	router             adapter.Router
 	dns                adapter.DNSRouter
 	inbounds           adapter.InboundManager
@@ -78,13 +79,17 @@ func (v *runtimeView) DNSTransportManager() adapter.DNSTransportManager { return
 func (v *runtimeView) NetworkManager() adapter.NetworkManager           { return v.network }
 
 func (v *runtimeView) RuntimeLocalRuleSetStatus(tag string) (adapter.RuleSetLoadStatus, bool) {
-	digest, present := v.localSourceDigests[tag]
+	digest, present := v.sourceDigests[tag]
 	if !present {
 		return adapter.RuleSetLoadStatus{}, false
 	}
-	return adapter.RuleSetLoadStatus{
+	status := adapter.RuleSetLoadStatus{
 		ActiveDigest: digest, Revision: v.identity.Revision, WatcherState: "managed-source",
-	}, true
+	}
+	if refreshError := v.sourceRefreshError.Load(); refreshError != nil {
+		status.LastError = refreshError.message
+	}
+	return status, true
 }
 
 func (v *runtimeView) RuntimePortResource(port tun.Port) (adapter.RuntimeResourceID, bool) {

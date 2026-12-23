@@ -497,6 +497,10 @@ func TestRuntimeStartupLoadsRemoteSourcesBeforeTraffic(t *testing.T) {
 			if !strings.Contains(set.String(), "example.net") {
 				t.Fatalf("unexpected rule set: %s", set)
 			}
+			loaded, present := view.RuntimeLocalRuleSetStatus("sites")
+			if !present || loaded.ActiveDigest != runtimeDigest(runtimeTestSourceBytes("example.net")) || loaded.Revision != view.Identity().Revision || loaded.WatcherState != "managed-source" {
+				t.Fatalf("rule-set status does not describe accepted remote bytes: %+v", loaded)
+			}
 			if persisted {
 				t.Fatal("start wrote the configuration back")
 			}

@@ -258,6 +258,60 @@ func TestRuntimeSameConfigLocalContentChangeIsNotNoOp(t *testing.T) {
 	}
 }
 
+func TestRuntimeManagedRuleSetStatusReportsRejectedRefresh(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sites.json")
+	accepted := runtimeTestSourceBytes("example.org")
+	if err := os.WriteFile(path, accepted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := r3SourceFixture(t, runtimeTestLocalConfig(path), nil, nil, false, func(f *runtimeTestFixture) { r3SourceHoldWorkerActivation(t, f) })
+	producer := runtimeTestProducer(t, f)
+	_, old := f.acquire(t)
+	if err := os.WriteFile(path, []byte("{invalid-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	producer.refresh()
+	failed, present := old.RuntimeLocalRuleSetStatus("sites")
+	if !present || failed.ActiveDigest != runtimeDigest(accepted) || failed.LastError != "managed source batch: INVALID_SOURCE" || f.identity().Revision != old.Identity().Revision {
+		t.Fatalf("failed source did not preserve the active rules or report a bounded error: %+v", failed)
+	}
+	if err := os.WriteFile(path, accepted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	producer.refresh()
+	restored, _ := old.RuntimeLocalRuleSetStatus("sites")
+	if restored.LastError != "" || restored.ActiveDigest != failed.ActiveDigest || f.identity().Revision != old.Identity().Revision {
+		t.Fatalf("restoring the original bytes did not clear the diagnostic without publishing: %+v", restored)
+	}
+	// A local check revalidates the files but has no information about a
+	// remote source whose retry is scheduled for later.
+	remote := map[string]bool{"remote": true}
+	producer.setRefreshError(f.identity(), "SOURCE_DOWNLOAD_FAILED", remote)
+	producer.refresh()
+	remoteFailure, _ := old.RuntimeLocalRuleSetStatus("sites")
+	if remoteFailure.LastError != "managed source batch: SOURCE_DOWNLOAD_FAILED" {
+		t.Fatalf("the local check cleared an untested remote diagnostic: %+v", remoteFailure)
+	}
+	producer.setRefreshError(f.identity(), "", remote)
+	if err := os.WriteFile(path, []byte("{invalid-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	producer.refresh()
+	replacement := runtimeTestSourceBytes("replacement.example")
+	if err := os.WriteFile(path, replacement, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	producer.refresh()
+	_, current := f.acquire(t)
+	ready, present := current.RuntimeLocalRuleSetStatus("sites")
+	if !present || ready.ActiveDigest != runtimeDigest(replacement) || ready.Revision != failed.Revision+1 || ready.LastError != "" {
+		t.Fatalf("successful refresh did not publish a clean rule-set status: %+v", ready)
+	}
+	if retained, _ := old.RuntimeLocalRuleSetStatus("sites"); retained != failed {
+		t.Fatalf("new publication changed the retained view's status: %+v", retained)
+	}
+}
+
 func TestRuntimeNoOpLocalSourceDriftDoesNotCommit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sites.json")
 	accepted := runtimeTestSourceBytes("example.org")

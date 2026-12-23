@@ -43,6 +43,11 @@ type runtimeSourceProducer struct {
 	fingerprint     string
 }
 
+type runtimeSourceRefreshFailure struct {
+	message string
+	remote  map[string]bool
+}
+
 func (p *runtimeSourceProducer) signal() {
 	select {
 	case <-p.ctx.Done():
@@ -241,7 +246,17 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 		}
 	}
 	if len(due) == 0 && rootsCurrent && runtimeCheckSources(p.ctx, previous) == nil {
+		if len(p.paths) != 0 {
+			p.setRefreshError(expected, "", nil)
+		}
 		return nil, false
+	}
+	// A scheduled refresh also fetches remote sources that still use an
+	// initial file. Use the same set when deciding if a failure was retried.
+	for _, source := range previous {
+		if source.remoteURL != "" && source.path != "" {
+			due[source.identity] = true
+		}
 	}
 	planContext := context.WithValue(p.ctx, runtimeSourceRefreshKey{}, due)
 	plan, err := p.planSourceRefresh(planContext, expected, content)
@@ -264,6 +279,9 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 		for _, problem := range plan.Errors {
 			p.box.logger.Warn("runtime source refresh rejected: ", problem.Code)
 		}
+		if len(plan.Errors) != 0 {
+			p.setRefreshError(expected, plan.Errors[0].Code, due)
+		}
 		return nil, false
 	}
 	// An unchanged successful download does not consume a graph revision or
@@ -280,6 +298,7 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	c.access.Unlock()
 	if unchanged {
 		p.box.cacheRuntimeSources(previous, record.sources)
+		p.setRefreshError(expected, "", due)
 		return nil, false
 	}
 	operation, err := p.box.applyRuntimeConfig(p.ctx, runtimeSourceProducerActor, RuntimeConfigApply{
@@ -298,8 +317,35 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	}
 	if !plan.NoOp && operation.Active == expected {
 		p.box.logger.Warn("runtime source refresh candidate was not published; current closure retained")
+		if len(operation.Errors) != 0 {
+			p.setRefreshError(expected, operation.Errors[0].Code, due)
+		}
 	}
 	return nil, false
+}
+
+func (p *runtimeSourceProducer) setRefreshError(expected RuntimeIdentity, code string, checkedRemote map[string]bool) {
+	lease, err := p.box.runtime.store.Acquire()
+	if err != nil {
+		return
+	}
+	defer lease.Release()
+	if view, ok := lease.View().(*runtimeView); ok && view.identity == expected.graphRevision() {
+		if previous := view.sourceRefreshError.Load(); previous != nil {
+			for identity := range previous.remote {
+				if !checkedRemote[identity] {
+					return
+				}
+			}
+		}
+		// A source refresh is a batch. Report only its code, with no paths,
+		// URLs, rule contents or errors from an underlying transport.
+		var failure *runtimeSourceRefreshFailure
+		if code != "" {
+			failure = &runtimeSourceRefreshFailure{message: "managed source batch: " + code, remote: checkedRemote}
+		}
+		view.sourceRefreshError.Store(failure)
+	}
 }
 
 func (s *Box) prepareRuntimeSourceProducer(g *preparedRuntimeGraph, sources []runtimeSourceSnapshot) error {

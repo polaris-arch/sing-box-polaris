@@ -18,6 +18,13 @@ type ruleSetStatusFixture struct {
 }
 
 func (f ruleSetStatusFixture) RuleSetStatus() adapter.RuleSetLoadStatus { return f.value }
+
+type managedRuleSetStatusFixture func(string) (adapter.RuleSetLoadStatus, bool)
+
+func (f managedRuleSetStatusFixture) RuntimeLocalRuleSetStatus(tag string) (adapter.RuleSetLoadStatus, bool) {
+	return f(tag)
+}
+
 func TestRuleSetStatusRequestBounds(t *testing.T) {
 	for _, req := range []*RuleSetStatusRequest{nil, {}, {Tags: []string{""}}, {Tags: []string{"a", "a"}}, {Tags: make([]string, 257)}} {
 		if status.Code(validateRuleSetStatusTags(req)) != codes.InvalidArgument {
@@ -42,6 +49,27 @@ func TestRuleSetStatusPreservesLoadedStateAndInstance(t *testing.T) {
 	_, err = collectRuleSetStatus([]string{"missing"}, 42, func(string) (adapter.RuleSet, bool) { return nil, false }, nil)
 	if status.Code(err) != codes.NotFound {
 		t.Fatal(err)
+	}
+}
+
+func TestRuleSetStatusUsesOneManagedRefreshDiagnostic(t *testing.T) {
+	for _, firstError := range []string{"", "managed source batch: INVALID_SOURCE"} {
+		managed := managedRuleSetStatusFixture(func(tag string) (adapter.RuleSetLoadStatus, bool) {
+			loaded := adapter.RuleSetLoadStatus{ActiveDigest: tag, Revision: 7, WatcherState: "managed-source", LastError: firstError}
+			if tag == "b" {
+				loaded.LastError = "managed source batch: SOURCE_DOWNLOAD_FAILED"
+			}
+			return loaded, true
+		})
+		result, err := collectRuleSetStatus([]string{"a", "b"}, 42, func(tag string) (adapter.RuleSet, bool) {
+			return ruleSetStatusFixture{value: adapter.RuleSetLoadStatus{WatcherState: "inline"}}, true
+		}, managed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.RuleSets[0].LastError != firstError || result.RuleSets[1].LastError != firstError || result.RuleSets[1].ActiveDigest != "b" {
+			t.Fatalf("managed response mixed refresh diagnostics or lost the second source digest: %v", result)
+		}
 	}
 }
 

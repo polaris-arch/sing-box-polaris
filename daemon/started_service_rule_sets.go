@@ -68,6 +68,8 @@ func (s *StartedService) readStartedRuleSetStatus(tags []string) (*RuleSetStatus
 
 func collectRuleSetStatus(tags []string, instance int64, lookup func(string) (adapter.RuleSet, bool), localSources adapter.RuntimeLocalRuleSetStatusView) (*RuleSetStatusResponse, error) {
 	result := &RuleSetStatusResponse{InstanceStartedAtUnixNano: instance}
+	var managedError string
+	var readManagedError bool
 	for _, tag := range tags {
 		set, found := lookup(tag)
 		if !found {
@@ -81,6 +83,13 @@ func collectRuleSetStatus(tags []string, instance int64, lookup func(string) (ad
 		if localSources != nil && loaded.WatcherState == "inline" && !loaded.Closed {
 			if source, present := localSources.RuntimeLocalRuleSetStatus(tag); present {
 				loaded = source
+				// Every managed set in this view shares one batch diagnostic.
+				// Freeze it for this response while the producer can update it.
+				if !readManagedError {
+					managedError = loaded.LastError
+					readManagedError = true
+				}
+				loaded.LastError = managedError
 			}
 		}
 		result.RuleSets = append(result.RuleSets, &RuleSetLoadStatus{Tag: tag, ActiveDigest: loaded.ActiveDigest, Revision: loaded.Revision, WatcherState: loaded.WatcherState, LastError: loaded.LastError, Closed: loaded.Closed})
