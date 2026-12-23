@@ -652,6 +652,16 @@ func (r *Router) finalizeExchangeOptions(options adapter.DNSQueryOptions) adapte
 	return options
 }
 
+func (r *Router) queryTimeout(timeout time.Duration) time.Duration {
+	if timeout != 0 {
+		return timeout
+	}
+	if client, ok := r.client.(*Client); ok {
+		return client.timeout
+	}
+	return C.DNSTimeout
+}
+
 func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, message *mDNS.Msg, state *dnsRuleWalkState, allowFakeIP bool) (exchangeWithRulesResult, *dnsWalkSuspension) {
 	metadata := adapter.ContextFrom(ctx)
 	if metadata == nil {
@@ -1566,14 +1576,10 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 		if options.Transport != nil {
 			return nil, E.New("rules lookup cannot specify a DNS transport")
 		}
-		timeout := options.Timeout
-		if timeout == 0 {
-			timeout = C.DNSTimeout
-		}
 		// All A/AAAA queries, evaluate actions and fallback layers share this
 		// deadline. Per-action timeouts may shorten it but cannot extend it.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+		ctx, cancel = context.WithTimeout(ctx, r.queryTimeout(options.Timeout))
 		defer cancel()
 	}
 	r.rulesAccess.RLock()

@@ -144,6 +144,39 @@ func policyExchange(t *testing.T, router *Router, ctx context.Context, timeout t
 	return router.client.Exchange(ctx, transport, &mDNS.Msg{Id: 42, Question: []mDNS.Question{{Name: "node.example.", Qtype: mDNS.TypeA, Qclass: mDNS.ClassINET}}}, options, nil)
 }
 
+func TestResolverPolicyUsesConfiguredBudgetUnlessOverridden(t *testing.T) {
+	for _, wire := range []bool{false, true} {
+		for _, timeout := range []time.Duration{0, 2 * time.Second} {
+			t.Run(fmt.Sprintf("wire=%t/timeout=%s", wire, timeout), func(t *testing.T) {
+				deadlines := make(chan time.Time, 1)
+				transport := policyReply("hit", 0, mDNS.RcodeSuccess, "192.0.2.1")
+				reply := transport.exchange
+				transport.exchange = func(ctx context.Context, msg *mDNS.Msg) (*mDNS.Msg, error) {
+					deadlines <- dnsPolicyBudgetFrom(ctx).deadline
+					return reply(ctx, msg)
+				}
+				router := policyRouter(t, policyTestRules(t, []string{"hit"}), transport)
+				const configured = 4 * time.Second
+				router.client.(*Client).timeout = configured
+				options := policyOptions(timeout)
+				started := time.Now()
+				if wire {
+					_, err := router.Exchange(t.Context(), new(mDNS.Msg).SetQuestion("node.example.", mDNS.TypeA), options)
+					require.NoError(t, err)
+				} else {
+					_, err := router.Lookup(t.Context(), "node.example", options)
+					require.NoError(t, err)
+				}
+				expected := timeout
+				if expected == 0 {
+					expected = configured
+				}
+				require.WithinDuration(t, started.Add(expected), <-deadlines, time.Second)
+			})
+		}
+	}
+}
+
 func TestResolverPolicyFastEmptyDoesNotBeatSlowHitOrStartTier2(t *testing.T) {
 	empty := policyReply("empty", time.Millisecond, mDNS.RcodeNameError)
 	hit := policyReply("hit", 30*time.Millisecond, mDNS.RcodeSuccess, "192.0.2.1")

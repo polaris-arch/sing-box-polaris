@@ -321,9 +321,7 @@ func (r *Router) lookupPolicy(parent context.Context, domain string, options ada
 	if !options.UseRules || options.Transport != nil {
 		return nil, E.New("resolver policy requires rules mode without a transport")
 	}
-	if options.Timeout == 0 {
-		options.Timeout = C.DNSTimeout
-	}
+	options.Timeout = r.queryTimeout(options.Timeout)
 	strategy := r.resolveLookupStrategy(options)
 	options.Strategy = strategy
 	policy, err := r.policyTransport(parent, options.Policy, domain, options)
@@ -499,9 +497,7 @@ func (r *Router) exchangePolicy(parent context.Context, message *mDNS.Msg, optio
 	if message == nil || len(message.Question) != 1 || message.Question[0].Qclass != mDNS.ClassINET {
 		return nil, E.New("resolver policy requires one IN question")
 	}
-	if options.Timeout == 0 {
-		options.Timeout = C.DNSTimeout
-	}
+	options.Timeout = r.queryTimeout(options.Timeout)
 	options = r.finalizeExchangeOptions(options)
 	policy, err := r.policyTransport(parent, options.Policy, FqdnToDomain(message.Question[0].Name), options)
 	if err != nil {

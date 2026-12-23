@@ -92,6 +92,8 @@ func (t *rulesCancelTransport) ExchangeAsync(ctx context.Context, message *mDNS.
 func TestDNSRulesLookupCancellationAndDefaultBudget(t *testing.T) {
 	transport := &rulesCancelTransport{tag: "blocked", started: make(chan uint16, 2), canceled: make(chan uint16, 2)}
 	router := raceTestRouter(t)
+	const configured = 14 * time.Second
+	router.client.(*Client).timeout = configured
 	router.transport = &fakeDNSTransportManager{transports: map[string]adapter.DNSTransport{"blocked": transport}, defaultTransport: transport}
 	router.rules = raceTestRules(t, []option.DNSRule{evaluateRule("blocked", "pending", true), respondRule("pending", true, true)})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -110,7 +112,7 @@ func TestDNSRulesLookupCancellationAndDefaultBudget(t *testing.T) {
 			t.Fatal("A/AAAA query did not start")
 		}
 	}
-	require.WithinDuration(t, started.Add(C.DNSTimeout), transport.deadline, time.Second)
+	require.WithinDuration(t, started.Add(configured), transport.deadline, time.Second)
 	cancel()
 	select {
 	case err := <-result:
