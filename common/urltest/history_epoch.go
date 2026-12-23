@@ -117,6 +117,31 @@ func (s *HistoryStorage) Snapshot(epoch *HistoryEpoch) (map[string]*adapter.URLT
 	return result, true
 }
 
+// MergeNewer copies only private measurements that have not already been
+// delivered through the admitted graph. All views share their epoch lock.
+func (s *HistoryStorage) MergeNewer(epoch *HistoryEpoch, child *HistoryStorage) {
+	if child == s || child.authority != s.authority {
+		return
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	if !s.currentLocked(epoch) || !child.currentLocked(epoch) || !s.writableLocked() {
+		return
+	}
+	changed := false
+	for tag, sample := range child.delayHistory {
+		if current := s.delayHistory[tag]; current != nil && !current.Time.Before(sample.Time) {
+			continue
+		}
+		copy := *sample
+		s.delayHistory[tag] = &copy
+		changed = true
+	}
+	if changed {
+		s.notifyUpdated()
+	}
+}
+
 func (s *HistoryStorage) StoreIfCurrent(epoch *HistoryEpoch, tag string, history *adapter.URLTestHistory) bool {
 	s.access.Lock()
 	defer s.access.Unlock()

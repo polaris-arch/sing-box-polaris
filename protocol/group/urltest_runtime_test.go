@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -221,6 +222,43 @@ func TestRuntimeInternalProducerDoesNotSelfPinCleanup(t *testing.T) {
 	}
 }
 
+func TestFailedBatchRefreshesAnotherGroupUsingTheFailedLeaf(t *testing.T) {
+	group, history, _ := epochTestGroup(t)
+	node := &epochFailingOutbound{epochTestOutbound: &epochTestOutbound{tag: "node"}, err: errors.New("offline")}
+	other := &epochTestOutbound{tag: "other"}
+	group.outbounds = []adapter.Outbound{node, other}
+	group.selection.Store(&urlTestSelection{tcp: node, udp: node})
+	history.StoreURLTestHistory("node", &adapter.URLTestHistory{Delay: 5})
+	history.StoreURLTestHistory("other", &adapter.URLTestHistory{Delay: 20})
+	consumer := &URLTest{Adapter: outbound.NewAdapter(C.TypeURLTest, "group", nil, nil), group: group}
+	manager := &runtimeGroupManager{values: []adapter.Outbound{consumer, node, other}}
+	id := adapter.RuntimeResourceID{Incarnation: "history", Sequence: 1}
+	graph, err := runtimegraph.NewGraph(&runtimeGroupView{manager: manager, id: id, history: history}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := runtimegraph.NewStore(id.Incarnation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Seal()
+	if _, err = store.Publish(adapter.RuntimeRevision{Incarnation: id.Incarnation}, graph); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := store.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	ctx := adapter.ContextWithRuntimeLease(t.Context(), lease)
+	producer := urltest.NewIncarnationHistory(history)
+	defer producer.Close()
+	results := URLTestOutbounds(ctx, manager, producer, log.NewNOPFactory().Logger(), []adapter.Outbound{node}, "http://127.0.0.1:1", time.Hour, true)
+	if len(results) != 0 || history.LoadURLTestHistory("node") != nil || group.selected().tcp != other {
+		t.Fatal("empty batch left the group on its failed leaf", results, group.selected().tcp.Tag())
+	}
+}
+
 func TestNestedPrivateHistoryFeedsOnlyNativeSelectionOwner(t *testing.T) {
 	root := urltest.NewHistoryStorage()
 	defer root.Close()
@@ -269,6 +307,14 @@ func TestNestedPrivateHistoryFeedsOnlyNativeSelectionOwner(t *testing.T) {
 	}
 	if child.selected().tcp != fast || parent.selected().tcp != childOutbound {
 		t.Fatal("native nested selection owner did not publish expected result")
+	}
+	// A delayed child snapshot cannot replace a newer private measurement.
+	parentHistory.StoreURLTestHistory("fast", &adapter.URLTestHistory{Time: time.Now().Add(time.Hour), Delay: 3})
+	if _, err := parent.URLTest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := parentHistory.LoadURLTestHistory("fast"); got == nil || got.Delay != 3 {
+		t.Fatalf("child replay overwrote the newer parent sample: %+v", got)
 	}
 	if root.LoadURLTestHistory("fast") != nil {
 		t.Fatal("private native workers wrote root tag storage")

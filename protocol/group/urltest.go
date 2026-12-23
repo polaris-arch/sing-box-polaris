@@ -443,11 +443,6 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	return g.requestCheck(ctx, force, true)
 }
 
-type urlTestResult struct {
-	delay uint16
-	err   error
-}
-
 type urlTestBatch struct {
 	epoch    *urltest.HistoryEpoch
 	owner    *URLTestGroup
@@ -460,6 +455,7 @@ type urlTestBatch struct {
 	groups   []adapter.OutboundGroup
 	access   sync.Mutex
 	result   map[string]uint16
+	updated  []string
 	deferred atomic.Bool
 }
 
@@ -514,9 +510,9 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 	if !history.IsCurrent(epoch) || !urlTestCanPublish(ctx) {
 		return make(map[string]uint16), false
 	}
-	for tag := range testBatch.result {
-		PerformRuntimeUpdateChecks(ctx, epoch, tag)
-	}
+	// Removed samples have no delay in result, but their consumers must
+	// still choose again. Revisit each consumer once for the whole batch.
+	performRuntimeUpdateChecks(ctx, epoch, owner, testBatch.updated)
 	if !urlTestCanPublish(ctx) {
 		return make(map[string]uint16), false
 	}
@@ -539,14 +535,12 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					b.deferred.Store(true)
 					return nil, nil
 				}
-				// A nested native group owns a different private history. Copy its
-				// completed epoch values into this parent's captured history; never
-				// fall back to root visible projection for native selection.
-				if histories, valid := nested.group.history.Snapshot(b.epoch); valid && urlTestCanPublish(b.ctx) {
-					for tag, history := range histories {
-						b.storeHistory(tag, history)
-					}
+				if err != nil {
+					return nil, nil
 				}
+				b.publish(func() {
+					b.history.MergeNewer(b.epoch, nested.group.history)
+				})
 				b.access.Lock()
 				maps.Copy(b.result, nestedResult)
 				b.access.Unlock()
@@ -587,25 +581,19 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 				if testCtx.Err() != nil {
 					probeErr = testCtx.Err()
 				}
-				testResult := urlTestResult{delay: delay, err: probeErr}
-
-				if testResult.err != nil {
-					if !urlTestCanPublish(b.ctx) {
-						return nil, nil
-					}
-					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
-					b.storeHistory(tag, nil)
+				var sample *adapter.URLTestHistory
+				if probeErr != nil {
+					b.logger.Debug("outbound ", tag, " unavailable: ", probeErr)
 				} else {
-					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
-					stored := b.storeHistory(tag, &adapter.URLTestHistory{
-						Time:  time.Now(),
-						Delay: testResult.delay,
-					})
-					if !stored {
-						return nil, nil
-					}
+					b.logger.Debug("outbound ", tag, " available: ", delay, "ms")
+					sample = &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
+				}
+				if b.storeHistory(tag, sample) {
 					b.access.Lock()
-					b.result[tag] = testResult.delay
+					b.updated = append(b.updated, tag)
+					if sample != nil {
+						b.result[tag] = delay
+					}
 					b.access.Unlock()
 				}
 				return nil, nil
@@ -686,27 +674,31 @@ func (g *URLTestGroup) performUpdateCheckEpochContext(ctx context.Context, epoch
 	g.history.NotifyUpdated()
 }
 
-func (b *urlTestBatch) storeHistory(tag string, history *adapter.URLTestHistory) bool {
+func (b *urlTestBatch) publish(write func()) {
 	if b.owner != nil {
 		b.owner.access.Lock()
 		defer b.owner.access.Unlock()
 		if b.owner.closed || b.owner.pause.IsDevicePaused() || b.owner.pause.IsNetworkPaused() {
-			return false
+			return
 		}
 	}
-	if !urlTestCanPublish(b.ctx) {
-		return false
-	}
-	var committed bool
-	if history == nil {
-		committed = b.history.DeleteIfCurrent(b.epoch, tag)
-	} else {
-		committed = b.history.StoreIfCurrent(b.epoch, tag, history)
-	}
 	if urlTestCanPublish(b.ctx) {
-		urltest.PublishRuntimeResultExcept(b.ctx, b.epoch, tag, history, b.history)
+		write()
 	}
-	return committed
+}
+
+func (b *urlTestBatch) storeHistory(tag string, sample *adapter.URLTestHistory) (committed bool) {
+	b.publish(func() {
+		if sample == nil {
+			committed = b.history.DeleteIfCurrent(b.epoch, tag)
+		} else {
+			committed = b.history.StoreIfCurrent(b.epoch, tag, sample)
+		}
+		if urlTestCanPublish(b.ctx) {
+			urltest.PublishRuntimeResultExcept(b.ctx, b.epoch, tag, sample, b.history)
+		}
+	})
+	return
 }
 
 // RuntimeActivate is a nonblocking, idempotent producer admission. PostStart
@@ -731,6 +723,13 @@ func (s *URLTest) RuntimeRetiredConnections() *RetiredConnections {
 // graph and only consumers of the same captured target. Selection still has
 // exactly one owner: each native group's epoch/paused/closed guarded method.
 func PerformRuntimeUpdateChecks(ctx context.Context, epoch *urltest.HistoryEpoch, tag string) {
+	performRuntimeUpdateChecks(ctx, epoch, nil, []string{tag})
+}
+
+func performRuntimeUpdateChecks(ctx context.Context, epoch *urltest.HistoryEpoch, owner *URLTestGroup, tags []string) {
+	if len(tags) == 0 {
+		return
+	}
 	borrowed, ok := adapter.RuntimeLeaseFromContext(ctx)
 	if !ok || !urlTestCanPublish(ctx) {
 		return
@@ -745,8 +744,14 @@ func PerformRuntimeUpdateChecks(ctx context.Context, epoch *urltest.HistoryEpoch
 		return
 	}
 	consumers := make(map[*urltest.HistoryStorage]bool)
-	for _, history := range view.RuntimeURLTestConsumers(tag) {
-		consumers[history] = true
+	for _, tag := range tags {
+		for _, history := range view.RuntimeURLTestConsumers(tag) {
+			consumers[history] = true
+		}
+	}
+	if owner != nil {
+		// runChecks already updates its own selection when the batch returns.
+		delete(consumers, owner.history)
 	}
 	for _, outbound := range lease.View().OutboundManager().Outbounds() {
 		history, _, exists := view.RuntimeURLTestHistory(outbound.Tag())
