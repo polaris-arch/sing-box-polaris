@@ -112,30 +112,7 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 	if err != nil {
 		return t, err
 	}
-	for _, value := range t.next {
-		if err := value.RuntimeValidate(); err != nil {
-			return t, err
-		}
-	}
-	for _, handoff := range previous {
-		if err := ctx.Err(); err != nil {
-			return t, err
-		}
-		value := handoff.endpoint
-		t.suspended = append(t.suspended, handoff)
-		if err := value.RuntimeSuspendPhysical(ctx); err != nil {
-			return t, err
-		}
-	}
-	for _, value := range t.next {
-		if err := ctx.Err(); err != nil {
-			return t, err
-		}
-		if err := value.RuntimeStagePhysical(ctx); err != nil {
-			return t, err
-		}
-	}
-	if err := t.clients.stage(ctx); err != nil {
+	if err := t.stageDevices(ctx, previous); err != nil {
 		return t, err
 	}
 	t.tailscale, err = s.stageRuntimeTailscaleEndpoints(ctx, g, current, retained)
@@ -143,6 +120,40 @@ func (s *Box) stageRuntimeEndpoints(ctx context.Context, g *preparedRuntimeGraph
 		return t, err
 	}
 	return t, nil
+}
+
+func (t *runtimeEndpointTransaction) stageDevices(ctx context.Context, previous []runtimeWireGuardHandoff) error {
+	// Validate every participant before any candidate is allowed to bind.
+	for _, value := range t.next {
+		if err := value.RuntimeValidate(); err != nil {
+			return err
+		}
+	}
+	if err := t.clients.validate(); err != nil {
+		return err
+	}
+	if err := t.clients.suspendSystem(ctx, t.clients.system.beforeWireGuard); err != nil {
+		return err
+	}
+	for _, handoff := range previous {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		value := handoff.endpoint
+		t.suspended = append(t.suspended, handoff)
+		if err := value.RuntimeSuspendPhysical(ctx); err != nil {
+			return err
+		}
+	}
+	for _, value := range t.next {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := value.RuntimeStagePhysical(ctx); err != nil {
+			return err
+		}
+	}
+	return t.clients.stage(ctx)
 }
 
 func (t *runtimeEndpointTransaction) PreparePublication() error {
@@ -180,17 +191,13 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 	}
 	var result error
 	result = errors.Join(result, t.tailscale.compensate())
-	result = errors.Join(result, t.clients.compensate(ctx))
-	t.restoreErr = t.clients.restoreErr
-	// Terminal close joins an outstanding Stage operation, including a caller
-	// timeout. It cannot report completion merely because ctx was cancelled.
 	closeFailed := make(map[string]error)
-	for _, value := range slices.Backward(t.next) {
-		if err := value.RuntimeCloseAndWait(); err != nil {
-			closeFailed[value.Tag()] = err
-			result = errors.Join(result, err)
-		}
-	}
+	// Both candidate families release their devices before either previous
+	// family restores one. The same fixed name can move between them.
+	result = errors.Join(result, closeRuntimeEndpointCandidates(t.clients.next, closeFailed))
+	result = errors.Join(result, closeRuntimeEndpointCandidates(t.next, closeFailed))
+	result = errors.Join(result, t.clients.restorePrevious(ctx, closeFailed))
+	t.restoreErr = t.clients.restoreErr
 	for _, previous := range slices.Backward(t.suspended) {
 		var conflict error
 		for _, tag := range previous.candidates {
@@ -207,6 +214,21 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 		return tls.NewRuntimeCleanupError(result)
 	}
 	return nil
+}
+
+// Terminal close joins an outstanding Stage even if its caller was cancelled.
+func closeRuntimeEndpointCandidates[T interface {
+	Tag() string
+	RuntimeCloseAndWait() error
+}](candidates []T, closeFailed map[string]error) error {
+	var result error
+	for _, value := range slices.Backward(candidates) {
+		if err := value.RuntimeCloseAndWait(); err != nil {
+			closeFailed[value.Tag()] = err
+			result = errors.Join(result, err)
+		}
+	}
+	return result
 }
 
 // preflightRuntimeEndpoints performs no native operations. A concurrent

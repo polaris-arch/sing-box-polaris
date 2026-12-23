@@ -21,9 +21,10 @@ type runtimeSystemHandoffEndpoint interface {
 }
 
 type runtimeSystemHandoffs struct {
-	previous  []runtimeSystemHandoffEndpoint
-	wait      map[string]bool
-	conflicts map[string][]string
+	previous        []runtimeSystemHandoffEndpoint
+	beforeWireGuard []runtimeSystemHandoffEndpoint
+	wait            map[string]bool
+	conflicts       map[string][]string
 }
 
 // Recompute the same transition at Plan and Stage. The old carrier matters
@@ -32,6 +33,20 @@ type runtimeSystemHandoffs struct {
 func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVersion, before, after []option.Endpoint, replaced map[string]bool, current []*runtimeResource) (runtimeSystemHandoffs, error) {
 	old := runtimeSystemHandoffOptions(before)
 	next := runtimeSystemHandoffOptions(after)
+	wireGuard := make(map[string]string)
+	for i, endpoint := range after {
+		options, ok := endpoint.Options.(*option.WireGuardEndpointOptions)
+		if !ok || !options.System || options.Name == "" {
+			continue
+		}
+		tag := endpoint.Tag
+		if tag == "" {
+			tag = fmt.Sprint(i)
+		}
+		if replaced["endpoint:"+tag] {
+			wireGuard[tag] = options.Name
+		}
+	}
 	owned := make(map[string]runtimeSystemHandoffEndpoint)
 	for _, participant := range runtimeClientEndpointParticipants(current) {
 		if client, ok := participant.(runtimeSystemHandoffEndpoint); ok {
@@ -74,8 +89,20 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 					continue
 				}
 				if candidateTag == tag || previous.system && device.system && previous.name != "" &&
-					(device.name == "" || previous.name == device.name || goos == "windows" && strings.EqualFold(previous.name, device.name)) {
+					(device.name == "" || runtimeSameSystemDeviceName(goos, previous.name, device.name)) {
 					plan.conflicts[tag] = append(plan.conflicts[tag], candidateTag)
+				}
+			}
+			if previous.system {
+				early := false
+				for candidateTag, name := range wireGuard {
+					if runtimeSameSystemDeviceName(goos, previous.name, name) {
+						early = true
+						plan.conflicts[tag] = append(plan.conflicts[tag], candidateTag)
+					}
+				}
+				if early {
+					plan.beforeWireGuard = append(plan.beforeWireGuard, client)
 				}
 			}
 			slices.Sort(plan.conflicts[tag])
@@ -85,6 +112,10 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 		}
 	}
 	return plan, nil
+}
+
+func runtimeSameSystemDeviceName(goos, a, b string) bool {
+	return a != "" && b != "" && (a == b || goos == "windows" && strings.EqualFold(a, b))
 }
 
 type runtimeSystemHandoffOption struct {

@@ -40,21 +40,34 @@ func runtimeClientEndpointParticipants(resources []*runtimeResource) []runtimePr
 	return runtimeEndpointParticipants[runtimePreparedClientEndpoint](resources)
 }
 
-func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
-	// Validate every participant before any candidate is allowed to bind.
+func (t *runtimeClientEndpointTransaction) validate() error {
 	for _, value := range t.next {
 		if err := value.RuntimeValidate(); err != nil {
 			return err
 		}
 	}
-	for _, previous := range t.system.previous {
+	return nil
+}
+
+func (t *runtimeClientEndpointTransaction) suspendSystem(ctx context.Context, owners []runtimeSystemHandoffEndpoint) error {
+	for _, previous := range owners {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if slices.Contains(t.stopped, previous) {
+			continue
 		}
 		t.stopped = append(t.stopped, previous)
 		if err := previous.RuntimeSuspendPhysical(ctx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (t *runtimeClientEndpointTransaction) stage(ctx context.Context) error {
+	if err := t.suspendSystem(ctx, t.system.previous); err != nil {
+		return err
 	}
 	for _, value := range t.next {
 		if err := ctx.Err(); err != nil {
@@ -129,15 +142,8 @@ func (t *runtimeClientEndpointTransaction) preparePublication() error {
 	return nil
 }
 
-func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error {
+func (t *runtimeClientEndpointTransaction) restorePrevious(ctx context.Context, closeFailed map[string]error) error {
 	var result error
-	closeFailed := make(map[string]error)
-	for _, value := range slices.Backward(t.next) {
-		if err := value.RuntimeCloseAndWait(); err != nil {
-			closeFailed[value.Tag()] = err
-			result = errors.Join(result, err)
-		}
-	}
 	for _, handoff := range slices.Backward(t.paused) {
 		if handoff.restore == nil || closeFailed[handoff.next.Tag()] != nil {
 			result = errors.Join(result, errors.New("OpenConnect credential or port handoff could not be rolled back"))
@@ -147,11 +153,13 @@ func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error
 	}
 	for _, previous := range slices.Backward(t.stopped) {
 		tag := previous.Tag()
-		conflict := closeFailed[tag]
-		for _, candidateTag := range t.system.conflicts[tag] {
-			if candidateTag != tag {
-				conflict = errors.Join(conflict, closeFailed[candidateTag])
-			}
+		candidates := t.system.conflicts[tag]
+		var conflict error
+		if len(candidates) == 0 && t.handoffs[tag].serial {
+			conflict = closeFailed[tag]
+		}
+		for _, candidateTag := range candidates {
+			conflict = errors.Join(conflict, closeFailed[candidateTag])
 		}
 		if conflict != nil {
 			t.restoreErr = errors.Join(t.restoreErr, fmt.Errorf("system device candidate cleanup did not complete: %w", conflict))
@@ -159,5 +167,5 @@ func (t *runtimeClientEndpointTransaction) compensate(ctx context.Context) error
 		}
 		t.restoreErr = errors.Join(t.restoreErr, previous.RuntimeRestorePhysical(ctx))
 	}
-	return errors.Join(result, t.restoreErr)
+	return result
 }

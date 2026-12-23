@@ -42,6 +42,7 @@ func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, opt
 		}
 	}
 	allowSystem := C.RuntimeClientHandoff(runtime.GOOS, C.TypeWireGuard, true) && policy == RuntimeClientImpactPolicyExplicit
+	clients := runtimeSystemHandoffOptions(options)
 	old := runtimeWireGuardParticipants(current)
 	published := make(map[*protocolWG.Endpoint]bool, len(old))
 	for _, owner := range old {
@@ -85,6 +86,14 @@ func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, opt
 			}
 			if policy != RuntimeClientImpactPolicyExplicit {
 				return nil, runtimeEndpointRestart(tag, "replacing a WireGuard peer or fixed port requires reconnect")
+			}
+			if system && name != "" {
+				for candidateTag, client := range clients {
+					if replaced["endpoint:"+candidateTag] && client.system && runtimeSameSystemDeviceName(runtime.GOOS, name, client.name) {
+						handoff.candidates = append(handoff.candidates, candidateTag)
+					}
+				}
+				slices.Sort(handoff.candidates)
 			}
 			previous = append(previous, handoff)
 		}
