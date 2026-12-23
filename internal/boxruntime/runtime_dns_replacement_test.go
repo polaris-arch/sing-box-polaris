@@ -812,7 +812,7 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	}
 
 	lookupOptions := adapter.DNSQueryOptions{UseRules: true, Strategy: C.DomainStrategyIPv4Only}
-	var preparedAddresses []netip.Addr
+	var preparedAddresses, retainedAddresses []netip.Addr
 	f.setConstructorHook(func(member *runtimeTestSocks) error {
 		if member.Tag() == "a" {
 			member.startHook = func(stage adapter.StartStage) error {
@@ -822,6 +822,11 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 				dialDNS := service.FromContext[adapter.DNSRouter](member.ctx)
 				var err error
 				preparedAddresses, err = dialDNS.Lookup(member.ctx, "a.staged.test", lookupOptions)
+				if err != nil {
+					return err
+				}
+				ctx := adapter.ContextWithRuntimeLease(member.ctx, newLease)
+				retainedAddresses, err = dialDNS.Lookup(ctx, "a.staged.test", lookupOptions)
 				return err
 			}
 		}
@@ -832,6 +837,7 @@ func TestRuntimeDNSRuleSetContentKeepsRouter(t *testing.T) {
 	publishedLease, publishedView := f.acquire(t)
 	require.Same(t, newView.DNSRouter(), publishedView.DNSRouter())
 	require.Equal(t, "198.51.100.2", answer(newLease, "a.staged.test."))
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("198.51.100.2")}, retainedAddresses)
 	require.Equal(t, "198.51.100.1", answer(publishedLease, "a.staged.test."))
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("198.51.100.1")}, preparedAddresses, "candidate startup lookup used the previous rule set")
 }

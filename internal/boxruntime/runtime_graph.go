@@ -193,6 +193,7 @@ type preparedRuntimeGraph struct {
 	certificateManager       *certificate.Manager
 	stagedProviders          []adapter.RuntimeStagedEffect
 	componentPreparation     *atomic.Pointer[preparedRuntimeGraph]
+	dnsPreparation           atomic.Pointer[adapter.RuntimeDNSPreparation]
 	dialDNS                  *route.RuntimeDialDNSRouter
 	effectAccess             sync.Mutex
 	effectRegistrationClosed bool

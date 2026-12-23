@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	D "github.com/sagernet/sing-box/dns"
@@ -138,12 +137,12 @@ var _ adapter.DNSRouter = (*RuntimeDNSRouter)(nil)
 // resolver-policy validation.
 type RuntimeDialDNSRouter struct {
 	RuntimeDNSRouter
-	candidate        atomic.Pointer[D.Router]
-	candidateTimeout func() time.Duration
+	candidate   atomic.Pointer[D.Router]
+	preparation func() adapter.RuntimeDNSPreparation
 }
 
-func NewRuntimeDialDNSRouter(admission adapter.RuntimeAdmission, candidate *D.Router, candidateTimeout func() time.Duration) *RuntimeDialDNSRouter {
-	r := &RuntimeDialDNSRouter{RuntimeDNSRouter: RuntimeDNSRouter{admission: admission}, candidateTimeout: candidateTimeout}
+func NewRuntimeDialDNSRouter(admission adapter.RuntimeAdmission, candidate *D.Router, preparation func() adapter.RuntimeDNSPreparation) *RuntimeDialDNSRouter {
+	r := &RuntimeDialDNSRouter{RuntimeDNSRouter: RuntimeDNSRouter{admission: admission}, preparation: preparation}
 	r.candidate.Store(candidate)
 	return r
 }
@@ -153,7 +152,7 @@ func (r *RuntimeDialDNSRouter) ReleaseCandidate() { r.candidate.Store(nil) }
 
 func (r *RuntimeDialDNSRouter) leaf(ctx context.Context) (context.Context, adapter.DNSRouter) {
 	if candidate := r.candidate.Load(); candidate != nil {
-		return adapter.ContextWithRuntimePreparationDNSQueryTimeout(ctx, r.candidateTimeout), candidate
+		return adapter.ContextWithRuntimeDNSPreparation(ctx, r.preparation), candidate
 	}
 	if lease, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
 		return ctx, lease.View().DNSRouter()

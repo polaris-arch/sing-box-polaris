@@ -308,17 +308,19 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	var tailscalePlanDigest string
 	// Borrowed components keep their contexts after the staging owner is gone.
 	componentPreparation := new(atomic.Pointer[preparedRuntimeGraph])
+	dnsQueryTimeout := C.DNSTimeout
+	if dnsOptions.Timeout != 0 {
+		dnsQueryTimeout = time.Duration(dnsOptions.Timeout)
+	}
+	prepared.dnsPreparation.Store(&adapter.RuntimeDNSPreparation{Timeout: dnsQueryTimeout})
 	componentPreparation.Store(prepared)
 	prepared.componentPreparation = componentPreparation
-	preparationDNSTimeout := func() time.Duration {
+	preparationDNS := func() adapter.RuntimeDNSPreparation {
 		staging := componentPreparation.Load()
 		if staging == nil {
-			return 0
+			return adapter.RuntimeDNSPreparation{}
 		}
-		if dnsOptions := staging.options.DNS; dnsOptions != nil && dnsOptions.Timeout != 0 {
-			return time.Duration(dnsOptions.Timeout)
-		}
-		return C.DNSTimeout
+		return *staging.dnsPreparation.Load()
 	}
 	componentContext := func(name string) (context.Context, error) {
 		resource := bindings[name]
@@ -339,7 +341,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		resource.scope.Add(func() error { snapshot.Release(); return nil })
 		service.MustRegister[adapter.CertificateStore](ctx, snapshot)
 		ctx = adapter.ContextWithRuntimePreparation(ctx)
-		ctx = adapter.ContextWithRuntimePreparationDNSQueryTimeout(ctx, preparationDNSTimeout)
+		ctx = adapter.ContextWithRuntimeDNSPreparation(ctx, preparationDNS)
 		ctx = certificate.ContextWithRuntimeStorageBinding(ctx, func(info os.FileInfo) error {
 			prepared := componentPreparation.Load()
 			if prepared == nil {
@@ -532,7 +534,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 	} else {
 		dnsLeaf = dnsComponent.dns
 	}
-	prepared.dialDNS = route.NewRuntimeDialDNSRouter(c.store, dnsLeaf, preparationDNSTimeout)
+	prepared.dialDNS = route.NewRuntimeDialDNSRouter(c.store, dnsLeaf, preparationDNS)
 	routeComponent := getComponent("route-router")
 	if owned[bindings["route-router"]] {
 		ctx, contextErr := componentContext("route-router")
@@ -583,6 +585,9 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			return prepared, err
 		}
 	}
+	prepared.dnsPreparation.Store(&adapter.RuntimeDNSPreparation{
+		Timeout: dnsQueryTimeout, RuleSetRouter: leaf, RuleSetOwner: bindings["route-router"].owner,
+	})
 	for _, node := range nodes {
 		config := configs[node.Name]
 		if config.transport == nil {
@@ -889,7 +894,7 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 		return prepared, err
 	}
 	view := &runtimeView{platform: prepared.platform, histories: make(map[string]*urltest.HistoryStorage), identity: identity.graphRevision(), router: leaf, dns: dnsLeaf, inbounds: inboundManager, outbounds: outboundManager, endpoints: endpointManager, transports: transportManager, httpClients: httpManager, dashboardHTTP: httpComponent.dashboardHTTP, network: network, ports: make(map[tun.Port]adapter.RuntimeResourceID), componentIDs: make(map[string]adapter.RuntimeResourceID)}
-	view.dnsQueryTimeout = preparationDNSTimeout()
+	view.dnsQueryTimeout = dnsQueryTimeout
 	for _, source := range sources {
 		if view.sourceDigests == nil {
 			view.sourceDigests = make(map[string]string, len(sources))

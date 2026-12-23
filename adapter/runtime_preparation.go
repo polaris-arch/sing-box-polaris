@@ -6,7 +6,15 @@ import (
 )
 
 type runtimePreparationKey struct{}
-type runtimePreparationDNSQueryTimeoutKey struct{}
+type runtimeDNSPreparationKey struct{}
+
+// RuntimeDNSPreparation provides the DNS timeout and the retained route owner
+// used to read rule sets before the candidate is published.
+type RuntimeDNSPreparation struct {
+	Timeout       time.Duration
+	RuleSetRouter Router
+	RuleSetOwner  RuntimeResourceSource
+}
 
 // ContextWithRuntimePreparation marks privately staged constructors. It never
 // grants publication authority; each producer still needs explicit activation.
@@ -19,15 +27,15 @@ func IsRuntimePreparation(ctx context.Context) bool {
 	return prepared
 }
 
-// ContextWithRuntimePreparationDNSQueryTimeout carries the staging graph's DNS
-// default. The source returns zero after preparation ends.
-func ContextWithRuntimePreparationDNSQueryTimeout(ctx context.Context, timeout func() time.Duration) context.Context {
-	return context.WithValue(ctx, runtimePreparationDNSQueryTimeoutKey{}, timeout)
+// ContextWithRuntimeDNSPreparation carries the staging graph's DNS settings.
+// The source returns empty settings after preparation ends.
+func ContextWithRuntimeDNSPreparation(ctx context.Context, settings func() RuntimeDNSPreparation) context.Context {
+	return context.WithValue(ctx, runtimeDNSPreparationKey{}, settings)
 }
 
-func RuntimePreparationDNSQueryTimeout(ctx context.Context) time.Duration {
-	if timeout, _ := ctx.Value(runtimePreparationDNSQueryTimeoutKey{}).(func() time.Duration); timeout != nil {
-		return timeout()
+func RuntimeDNSPreparationFromContext(ctx context.Context) RuntimeDNSPreparation {
+	if settings, _ := ctx.Value(runtimeDNSPreparationKey{}).(func() RuntimeDNSPreparation); settings != nil {
+		return settings()
 	}
-	return 0
+	return RuntimeDNSPreparation{}
 }

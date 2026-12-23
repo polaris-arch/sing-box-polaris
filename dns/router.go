@@ -1195,7 +1195,7 @@ type dnsExchangeContext struct {
 	metadata      *adapter.InboundContext
 }
 
-func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg, options *adapter.DNSQueryOptions) (*dnsExchangeContext, *mDNS.Msg, error) {
+func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg, options *adapter.DNSQueryOptions, ruleSetRouter adapter.Router) (*dnsExchangeContext, *mDNS.Msg, error) {
 	if r.powerManager != nil {
 		recorder := r.powerManager.Recorder()
 		if recorder != nil {
@@ -1237,7 +1237,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg, options
 	r.logger.DebugContext(ctx, "exchange ", FormatQuestion(message.Question[0].String()))
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.DNSResolverPolicy = ""
-	metadata.RuleSetRouter = r.ruleSetRouter(ctx)
+	metadata.RuleSetRouter = ruleSetRouter
 	metadata.Destination = M.Socksaddr{}
 	metadata.QueryType = message.Question[0].Qtype
 	metadata.NetworkCanary = metadata.NetworkCanary && metadata.QueryType == mDNS.TypeA && message.Question[0].Qclass == mDNS.ClassINET
@@ -1258,7 +1258,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg, options
 		case mDNS.TypeAAAA, mDNS.TypeHTTPS, mDNS.TypeSVCB:
 			// The runtime lease pins the same routing rules and selected
 			// outbounds as this DNS query, including after a hot commit.
-			router := metadata.RuleSetRouter
+			router := r.ruleSetRouter(ctx)
 			if router == nil {
 				router = service.FromContext[adapter.Router](r.ctx)
 			}
@@ -1457,7 +1457,7 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 
 func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, error) {
 	ctx = context.WithValue(ctx, fakeIPRouterAdmissionKey{}, true)
-	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
+	ctx, releaseRuntime, ruleSetRouter, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
@@ -1465,7 +1465,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	if options.Policy != "" {
 		return r.exchangePolicy(ctx, message, options)
 	}
-	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message, &options)
+	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message, &options, ruleSetRouter)
 	if exchangeCtx == nil {
 		return earlyResponse, err
 	}
@@ -1502,7 +1502,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 
 func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions, callback func(response *mDNS.Msg, err error)) {
 	ctx = context.WithValue(ctx, fakeIPRouterAdmissionKey{}, true)
-	ctx, releaseCall, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
+	ctx, releaseCall, ruleSetRouter, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		callback(nil, runtimeErr)
 		return
@@ -1520,7 +1520,7 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 		go func() { callback(r.exchangePolicy(ctx, message, options)) }()
 		return
 	}
-	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message, &options)
+	exchangeCtx, earlyResponse, err := r.prepareExchange(ctx, message, &options, ruleSetRouter)
 	if exchangeCtx == nil {
 		callback(earlyResponse, err)
 		return
@@ -1561,7 +1561,7 @@ func (r *Router) finishExchangeAsync(ctx context.Context, message *mDNS.Msg, opt
 }
 
 func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
-	ctx, releaseRuntime, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
+	ctx, releaseRuntime, ruleSetRouter, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
@@ -1615,7 +1615,7 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 	r.logger.DebugContext(ctx, "lookup domain ", domain)
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.DNSResolverPolicy = ""
-	metadata.RuleSetRouter = r.ruleSetRouter(ctx)
+	metadata.RuleSetRouter = ruleSetRouter
 	metadata.Destination = M.Socksaddr{}
 	metadata.Domain = FqdnToDomain(domain)
 	metadata.DNSResponse = nil
@@ -1781,12 +1781,16 @@ func (r *Router) ruleSetRouter(ctx context.Context) adapter.Router {
 
 // acquireRuntimeOperation first admits current for a caller without a graph,
 // so late-bound transports resolve in the generation this router serves.
-func (r *Router) acquireRuntimeOperation(ctx context.Context, options *adapter.DNSQueryOptions) (context.Context, func(), error) {
+func (r *Router) acquireRuntimeOperation(ctx context.Context, options *adapter.DNSQueryOptions) (context.Context, func(), adapter.Router, error) {
 	var admitted adapter.RuntimeView
+	var preparation adapter.RuntimeDNSPreparation
 	previous, loaded := adapter.RuntimeLeaseFromContext(ctx)
 	// A staged query can share the published resolver before its own view exists.
-	if !loaded && options.Timeout == 0 {
-		options.Timeout = adapter.RuntimePreparationDNSQueryTimeout(ctx)
+	if !loaded {
+		preparation = adapter.RuntimeDNSPreparationFromContext(ctx)
+		if options.Timeout == 0 {
+			options.Timeout = preparation.Timeout
+		}
 	}
 	if loaded {
 		if previous.View().DNSRouter() == adapter.DNSRouter(r) {
@@ -1794,7 +1798,7 @@ func (r *Router) acquireRuntimeOperation(ctx context.Context, options *adapter.D
 			// captured resources. Pin the admitted view for the whole query.
 			full, err := adapter.ForkRuntimeView(previous)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			defer full.Release()
 			admitted = full.View()
@@ -1816,7 +1820,20 @@ func (r *Router) acquireRuntimeOperation(ctx context.Context, options *adapter.D
 			options.Timeout = view.RuntimeDNSQueryTimeout()
 		}
 	}
-	return adapter.AcquireRuntimeOperation(ctx, r.runtimeResource)
+	ruleSetRouter := r.ruleSetRouter(ctx)
+	if preparation.RuleSetOwner != nil && options.Transport == nil && options.Policy == "" {
+		// DNS rules can read the staged route leaf without admitting its
+		// unpublished view into shared DNS transports or their connection pools.
+		rules, err := preparation.RuleSetOwner.Acquire()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		defer rules.Release()
+		ctx = adapter.ContextWithRuntimeResourceLease(ctx, rules)
+		ruleSetRouter = preparation.RuleSetRouter
+	}
+	ctx, release, err := adapter.AcquireRuntimeOperation(ctx, r.runtimeResource)
+	return ctx, release, ruleSetRouter, err
 }
 
 func defaultRuleNeedsLegacyDNSModeFromAddressFilter(rule option.DefaultDNSRule) bool {
