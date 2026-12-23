@@ -184,6 +184,27 @@ func TestRuntimeConsumedPlanReleasesSourceStorageBeforeReceiptExpiry(t *testing.
 	}
 }
 
+func TestRuntimePreparationPanicReleasesApplyInputs(t *testing.T) {
+	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "example.org"), nil)
+	f.start(t)
+	path := filepath.Join(t.TempDir(), "sites.json")
+	r3SourceWrite(t, path, runtimeTestSourceBytes("example.org"))
+	f.setConstructorHook(func(*runtimeTestSocks) error { panic("injected constructor panic") })
+	candidate := strings.Replace(string(runtimeTestLocalConfig(path)), `"server_port":1080`, `"server_port":1081`, 1)
+	_, req := f.plan(t, []byte(candidate))
+	op, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", req)
+	if err != nil || op.Active != req.Expected || len(op.Errors) == 0 || op.Errors[0].Code != "PREPARATION_PANIC" {
+		t.Fatalf("panic changed the active graph or lost its receipt: %+v / %v", op, err)
+	}
+	c := f.box.runtime
+	c.access.Lock()
+	defer c.access.Unlock()
+	record := c.plans[req.TransactionID]
+	if record.sources != nil || record.options.Outbounds != nil {
+		t.Fatal("panicking candidate retained Apply inputs")
+	}
+}
+
 func TestRuntimePlanInputAndSequenceBudgetsDoNotChangeActiveGraph(t *testing.T) {
 	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "example.org"), nil)
 	f.start(t)

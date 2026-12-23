@@ -222,28 +222,19 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		if recovered := recover(); recovered != nil {
 			coordinator.access.Lock()
 			pending := coordinator.pendingPrepared
-			committed := published
-			if committed {
+			coordinator.releaseApplyInputsLocked(record)
+			if published {
 				record.operation.RetirementState = "UNKNOWN"
 				record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "POST_COMMIT_FAILURE", Message: "active revision published; reconcile operation status"})
-			}
-			if !committed {
-				record.operation.State = "ABORTING_UNAPPLIED"
-				record.operation.Errors = []RuntimePlanError{{Code: "PREPARATION_PANIC", Message: "candidate preparation failed"}}
-			}
-			result = cloneRuntimeOperation(*record.operation)
-			coordinator.access.Unlock()
-			if committed {
+				result = cloneRuntimeOperation(*record.operation)
+				coordinator.access.Unlock()
 				// A published graph has its own reservations. Only release preparation's copy.
 				pending.releaseConstruction()
 			} else {
-				if pending != nil {
-					pending.abort()
-					s.recordRuntimeCompensation(record, pending)
-					s.recordRuntimeCertificateEffects(record, pending)
-					s.recordRuntimeTunRestoration(record, pending)
-				}
-				go s.observeRuntimeAbort(record, pending)
+				record.operation.State = "ABORTING_UNAPPLIED"
+				record.operation.Errors = []RuntimePlanError{{Code: "PREPARATION_PANIC", Message: "candidate preparation failed"}}
+				coordinator.access.Unlock()
+				result = s.abortRuntimeCandidate(record, pending)
 			}
 			resultErr = nil
 		}
@@ -279,7 +270,6 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	var previous []*runtimeResource
 	var groupRetirementEffects []func()
 	current := make(map[*runtimeResource]bool)
-	var operation RuntimeConfigOperation
 	// Drain an already-admitted control effect before publishing. Waiting takes
 	// no coordinator/admission guard; once held, publication and the effect's
 	// current-identity check cannot pass each other.
@@ -425,23 +415,10 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			record.operation.Errors = runtimePreparationErrors(prepareErr)
 		}
 		coordinator.releaseApplyInputsLocked(record)
-		operation = cloneRuntimeOperation(*record.operation)
 	}()
 	if prepareErr != nil {
 		s.logger.Warn("runtime candidate was not published: ", prepareErr)
-		if prepared != nil {
-			prepared.abort()
-			s.recordRuntimeListenerRestoration(record, prepared)
-			s.recordRuntimeCompensation(record, prepared)
-			s.recordRuntimeCertificateEffects(record, prepared)
-			s.recordRuntimeTunRestoration(record, prepared)
-			s.recordRuntimePostBindEffects(record, prepared)
-		}
-		go s.observeRuntimeAbort(record, prepared)
-		coordinator.access.Lock()
-		operation = cloneRuntimeOperation(*record.operation)
-		coordinator.access.Unlock()
-		return operation, nil
+		return s.abortRuntimeCandidate(record, prepared), nil
 	}
 	// Publication has released every graph/control guard. Resume references
 	// before native retirement, which may join callbacks against the new graph.
@@ -530,7 +507,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	}
 	go s.observeRuntimeRetirement(record, retired, listenerRetirementErr, prepared.endpointTransaction.tailscale, prepared.logChange)
 	coordinator.access.Lock()
-	operation = cloneRuntimeOperation(*record.operation)
+	operation := cloneRuntimeOperation(*record.operation)
 	coordinator.access.Unlock()
 	return operation, nil
 }
@@ -612,6 +589,21 @@ func (c *runtimeCoordinator) prepareRetiredSelections(view *runtimeView, candida
 		}
 		c.retiredSelectors = retained
 	}, effects
+}
+
+func (s *Box) abortRuntimeCandidate(record *runtimePlanRecord, prepared *preparedRuntimeGraph) RuntimeConfigOperation {
+	if prepared != nil {
+		prepared.abort()
+		s.recordRuntimeListenerRestoration(record, prepared)
+		s.recordRuntimeCompensation(record, prepared)
+		s.recordRuntimeCertificateEffects(record, prepared)
+		s.recordRuntimeTunRestoration(record, prepared)
+		s.recordRuntimePostBindEffects(record, prepared)
+	}
+	go s.observeRuntimeAbort(record, prepared)
+	s.runtime.access.Lock()
+	defer s.runtime.access.Unlock()
+	return cloneRuntimeOperation(*record.operation)
 }
 
 func (s *Box) observeRuntimeAbort(record *runtimePlanRecord, prepared *preparedRuntimeGraph) {
