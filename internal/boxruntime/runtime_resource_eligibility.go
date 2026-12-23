@@ -13,10 +13,15 @@ import (
 
 // The same typed checks govern cold graph selection and public Plan. They are
 // inert: no provider constructors, accounts, sockets, clock or storage writes.
-func runtimeResourceEligibility(_ context.Context, options option.Options) []RuntimePlanError {
+func runtimeResourceEligibility(ctx context.Context, options option.Options) []RuntimePlanError {
 	var problems []RuntimePlanError
 	add := func(code, path, message string) {
 		problems = append(problems, RuntimePlanError{Code: code, Path: path, Message: message})
+	}
+	if options.Route != nil && options.Route.DefaultMark != 0 {
+		if mark, _ := runtimeAutoRedirectMark(ctx, options); mark != 0 {
+			add("INVALID_DEPENDENCY_GRAPH", "route.default_mark", "default_mark conflicts with tun.auto_redirect")
+		}
 	}
 	clients := make(map[string]bool)
 	checkHTTP := func(path string, client option.HTTPClientOptions) {

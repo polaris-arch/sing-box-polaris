@@ -31,7 +31,7 @@ func runtimeDailyStructuralChangesWithClientImpactPolicy(before, after map[strin
 			if dashboardChange == runtimeDashboardNoHotChange && !runtimeAPIHandoffChanges(before[key], after[key]) {
 				runtimeChangedLeaves(key, before[key], after[key], paths)
 			}
-		case "outbounds", "endpoints", "dns", "http_clients", "certificate_providers", "ntp":
+		case "$schema", "outbounds", "endpoints", "dns", "http_clients", "certificate_providers", "ntp":
 			// Concrete protocol/range support is checked separately. Endpoints
 			// include ordinary userspace nodes, not only host interfaces.
 		case "inbounds":

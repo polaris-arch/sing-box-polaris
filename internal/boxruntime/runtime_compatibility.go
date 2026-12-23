@@ -56,6 +56,8 @@ func runtimeConfigCompatibilityWithClientImpactPolicy(ctx context.Context, previ
 			continue
 		}
 		switch key {
+		case "$schema":
+			// Editor metadata is persisted but does not affect live resources.
 		case "log", "outbounds", "endpoints", "dns", "route", "inbounds", "http_clients", "certificate_providers", "ntp", "services":
 			changed = append(changed, key)
 		default:
@@ -140,7 +142,7 @@ func runtimeConfigCompatibilityWithClientImpactPolicy(ctx context.Context, previ
 	for i, outbound := range options.Outbounds {
 		path := fmt.Sprintf("outbounds[%d]", i)
 		switch outbound.Type {
-		case C.TypeDirect, C.TypeSelector, C.TypeURLTest, C.TypeShadowsocks, C.TypeVMess, C.TypeVLESS, C.TypeTrojan, C.TypeAnyTLS, C.TypeSnell, C.TypeShadowTLS, C.TypeSSH, C.TypeHysteria, C.TypeTUIC, C.TypeNaive, C.TypeTor, C.TypeTailcat:
+		case C.TypeDirect, C.TypeBlock, C.TypeSelector, C.TypeURLTest, C.TypeShadowsocks, C.TypeVMess, C.TypeVLESS, C.TypeTrojan, C.TypeAnyTLS, C.TypeSnell, C.TypeShadowTLS, C.TypeSSH, C.TypeHysteria, C.TypeTUIC, C.TypeNaive, C.TypeTor, C.TypeTailcat:
 		case C.TypeHysteria2:
 			value, ok := outbound.Options.(*option.Hysteria2OutboundOptions)
 			if !ok || value == nil {
@@ -154,14 +156,9 @@ func runtimeConfigCompatibilityWithClientImpactPolicy(ctx context.Context, previ
 			// Supported UoT versions are synchronous framing over the same
 			// retained stream; the constructor rejects unknown versions.
 		case C.TypeHTTP:
-			httpOptions, ok := outbound.Options.(*option.HTTPOutboundOptions)
-			if !ok {
+			if _, ok := outbound.Options.(*option.HTTPOutboundOptions); !ok {
 				pending(path)
-				continue
 			}
-			// The selected TFO dependency joins original callbacks/racers.
-			// DefaultDialer still requires numeric peers and Fallback=false.
-			_ = httpOptions
 		default:
 			pending(path)
 		}

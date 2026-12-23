@@ -78,7 +78,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 		conditions = append(conditions, extra...)
 		add(path, name, class, conditions...)
 	}
-	for _, name := range []string{C.TypeDirect, C.TypeSelector, C.TypeURLTest, C.TypeShadowsocks, C.TypeVMess, C.TypeVLESS, C.TypeTrojan, C.TypeAnyTLS, C.TypeSnell, C.TypeShadowTLS, C.TypeSSH, C.TypeTor, C.TypeSOCKS, C.TypeHTTP} {
+	for _, name := range []string{C.TypeDirect, C.TypeBlock, C.TypeSelector, C.TypeURLTest, C.TypeShadowsocks, C.TypeVMess, C.TypeVLESS, C.TypeTrojan, C.TypeAnyTLS, C.TypeSnell, C.TypeShadowTLS, C.TypeSSH, C.TypeTor, C.TypeSOCKS, C.TypeHTTP} {
 		variant("outbounds", name, "")
 	}
 	for _, name := range []string{C.TypeHysteria, C.TypeHysteria2, C.TypeTUIC} {

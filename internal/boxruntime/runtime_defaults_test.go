@@ -84,3 +84,38 @@ func TestRuntimeLogLevelIsDailyButOutputRemainsStructural(t *testing.T) {
 		t.Fatal(problems)
 	}
 }
+
+func TestRuntimeSchemaChangeLeavesResourcesInPlace(t *testing.T) {
+	base := string(runtimeTestConfig(1080, "example.org"))
+	f := newRuntimeTestFixture(t, []byte(base), nil)
+	f.start(t)
+	_, before := f.acquire(t)
+	candidate := strings.Replace(base, "{", `{"$schema":"https://example.invalid/schema.json",`, 1)
+	plan, apply := f.plan(t, []byte(candidate))
+	op, err := f.box.applyRuntimeConfig(context.Background(), "actor-a", apply)
+	if err != nil || op.Active.EffectiveDigest != plan.CandidateDigest {
+		t.Fatalf("schema edit not accepted: %+v %v", op, err)
+	}
+	_, after := f.acquire(t)
+	for name, id := range before.componentIDs {
+		if after.componentIDs[name] != id {
+			t.Fatal("schema edit replaced", name)
+		}
+	}
+}
+
+func TestRuntimeDefaultMarkCannotConflictWithNativeRedirect(t *testing.T) {
+	tun := &option.TunInboundOptions{AutoRoute: true, AutoRedirect: true}
+	options := option.Options{
+		Route:    &option.RouteOptions{DefaultMark: 1},
+		Inbounds: []option.Inbound{{Type: C.TypeTun, Tag: "t", Options: tun}},
+	}
+	_, problems := runtimeConfigCompatibility(context.Background(), []byte(`{}`), []byte(`{"route":{"default_mark":1}}`), options)
+	if len(problems) != 1 || problems[0].Path != "route.default_mark" {
+		t.Fatalf("native redirect conflict missed: %+v", problems)
+	}
+	tun.AutoRedirect = false
+	if _, problems = runtimeConfigCompatibility(context.Background(), []byte(`{}`), []byte(`{"route":{"default_mark":1}}`), options); len(problems) != 0 {
+		t.Fatalf("plain default_mark was blocked: %+v", problems)
+	}
+}

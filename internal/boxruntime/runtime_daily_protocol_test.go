@@ -10,7 +10,7 @@ import (
 )
 
 func TestDailyProtocolInventoryWithStablePersistentCache(t *testing.T) {
-	for _, kind := range []string{C.TypeDirect, C.TypeSelector, C.TypeURLTest, C.TypeShadowsocks, C.TypeVMess, C.TypeVLESS, C.TypeTrojan, C.TypeAnyTLS, C.TypeSnell, C.TypeShadowTLS, C.TypeSSH, C.TypeHysteria, C.TypeTUIC} {
+	for _, kind := range []string{C.TypeDirect, C.TypeBlock, C.TypeSelector, C.TypeURLTest, C.TypeShadowsocks, C.TypeVMess, C.TypeVLESS, C.TypeTrojan, C.TypeAnyTLS, C.TypeSnell, C.TypeShadowTLS, C.TypeSSH, C.TypeHysteria, C.TypeTUIC} {
 		t.Run(kind, func(t *testing.T) {
 			options := option.Options{Outbounds: []option.Outbound{{Type: kind, Tag: "node"}}, DNS: &option.DNSOptions{Servers: []option.DNSServerOptions{{Type: C.DNSTypeUDP}}}, Experimental: &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, StoreDNS: true, StoreFakeIP: true}}}
 			_, problems := runtimeConfigCompatibility(context.Background(), []byte(`{}`), []byte(`{}`), options)
