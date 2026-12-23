@@ -84,6 +84,11 @@ func TestListenerSetUsesPhysicalTCPFamiliesForConflict(t *testing.T) {
 	if _, err := PlanListenerSet(nil, []*Listener{four, six}); err == nil {
 		t.Fatal("IPv6 dual-stack wildcard overlaps the IPv4 listener")
 	}
+	// A port-zero listener freezes its assigned port before handoff.
+	four.listenOptions.ListenPort = 0
+	if _, err := PlanListenerSet(nil, []*Listener{four, six}); err == nil {
+		t.Fatal("the assigned TCP port was ignored")
+	}
 }
 
 func TestTwoMemberPortSwapTransfersAndReversesPhysicalPointers(t *testing.T) {

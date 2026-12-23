@@ -95,15 +95,15 @@ func hasRuntimeUDP(l *Listener) bool {
 }
 func onlyTCP(l *Listener) bool { return len(l.network) == 1 && l.network[0] == N.NetworkTCP }
 func listenersMayConflict(a, b *Listener) bool {
-	if a.listenOptions.ListenPort == 0 || a.listenOptions.ListenPort != b.listenOptions.ListenPort || a.listenOptions.NetNs != b.listenOptions.NetNs {
-		return false
-	}
 	for _, left := range a.runtimeTCPExpected() {
 		for _, right := range b.runtimeTCPExpected() {
 			if runtimeTCPConflict(left, right) {
 				return true
 			}
 		}
+	}
+	if a.listenOptions.ListenPort == 0 || a.listenOptions.ListenPort != b.listenOptions.ListenPort || a.listenOptions.NetNs != b.listenOptions.NetNs {
+		return false
 	}
 	if !slices.Contains(a.network, N.NetworkUDP) || !slices.Contains(b.network, N.NetworkUDP) {
 		return false
