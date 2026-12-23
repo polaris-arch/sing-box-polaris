@@ -146,16 +146,16 @@ func runtimeSelectorIntentInterrupts(intents []RuntimeSelectorIntent, options op
 }
 
 func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs map[string]runtimeNodeOptions, replaced map[string]bool, current []*runtimeResource, intentInterrupts map[string]bool) []RuntimeImpact {
-	previousGroups := make(map[string]string)
+	previousGroups := make(map[string]adapter.OutboundGroup)
 	for _, resource := range current {
 		for _, component := range resource.components {
 			switch outbound := component.outbound.(type) {
 			case *group.Selector:
 				if !outbound.EphemeralPoolProbe() {
-					previousGroups[outbound.Tag()] = C.TypeSelector
+					previousGroups[outbound.Tag()] = outbound
 				}
 			case *group.URLTest:
-				previousGroups[outbound.Tag()] = C.TypeURLTest
+				previousGroups[outbound.Tag()] = outbound
 			}
 		}
 	}
@@ -164,10 +164,13 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 		byGroup[intent.Group] = intent
 	}
 	var impacts []RuntimeImpact
-	for tag := range previousGroups {
+	for tag, previous := range previousGroups {
 		name := "outbound:" + tag
 		configured := configs[name].outbound
 		if !replaced[name] || configured == nil {
+			continue
+		}
+		if len(intents) == 0 && !runtimeSelectorSelectionFallsBack(previous, configs) {
 			continue
 		}
 		var external bool
@@ -192,7 +195,8 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 				if path[len(path)-1] == intent.Selected {
 					tcp = false
 					udp = slices.ContainsFunc(path[:len(path)-1], func(tag string) bool {
-						return previousGroups[tag] != C.TypeSelector
+						_, selector := previousGroups[tag].(*group.Selector)
+						return !selector
 					})
 				}
 			}
@@ -221,6 +225,32 @@ func runtimeSelectorRetirementImpacts(intents []RuntimeSelectorIntent, configs m
 	}
 	sort.Slice(impacts, func(i, j int) bool { return impacts[i].Path < impacts[j].Path })
 	return impacts
+}
+
+// Migration preserves the active member of each manual selector that still
+// contains it. Losing a member along that path can change the effective leaf.
+func runtimeSelectorSelectionFallsBack(outbound adapter.Outbound, configs map[string]runtimeNodeOptions) bool {
+	for {
+		selector, ok := outbound.(*group.Selector)
+		if !ok || selector.EphemeralPoolProbe() {
+			return false
+		}
+		candidate := configs["outbound:"+selector.Tag()].outbound
+		if candidate == nil {
+			return false
+		}
+		options, ok := candidate.Options.(*option.SelectorOutboundOptions)
+		if !ok {
+			return false
+		}
+		outbound = selector.Selected(N.NetworkTCP)
+		if outbound == nil {
+			return false
+		}
+		if !slices.Contains(options.Outbounds, outbound.Tag()) {
+			return true
+		}
+	}
 }
 
 // Caller holds controlEffects. Automatic URLTest publications are frozen as

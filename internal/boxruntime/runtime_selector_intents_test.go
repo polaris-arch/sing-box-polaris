@@ -460,17 +460,22 @@ func TestRuntimeColdStartJudgesSelectorDefaultOverCache(t *testing.T) {
 
 func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testing.T) {
 	for _, testCase := range []struct {
-		name      string
-		interrupt bool
-		nested    bool
-		selected  string
-		closed    bool
+		name       string
+		interrupt  bool
+		nested     bool
+		selected   string
+		closed     bool
+		configOnly bool
 	}{
-		{"switch on, changed", true, false, "b", true},
-		{"switch off, changed", false, false, "b", false},
-		{"switch on, unchanged", true, false, "a", false},
-		{"nested switch off, parent on", false, true, "b", false},
-		{"nested switch on, parent off", true, true, "b", true},
+		{"switch on, changed", true, false, "b", true, false},
+		{"switch off, changed", false, false, "b", false, false},
+		{"switch on, unchanged", true, false, "a", false, false},
+		{"nested switch off, parent on", false, true, "b", false, false},
+		{"nested switch on, parent off", true, true, "b", true, false},
+		{"config removes selected member, switch on", true, false, "b", true, true},
+		{"config removes selected member, switch off", false, false, "b", false, true},
+		{"config removes unselected member", true, false, "a", false, true},
+		{"config removes selected child member", true, true, "b", true, true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			content := runtimeTestConfig(1080, "example.com")
@@ -479,7 +484,14 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			intentGroup := "select"
 			if testCase.nested {
 				intentGroup = "inner"
-				selector = fmt.Sprintf(`{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t}`, testCase.interrupt, !testCase.interrupt)
+				parentInterrupt := !testCase.interrupt
+				if testCase.configOnly {
+					parentInterrupt = testCase.interrupt
+				}
+				selector = fmt.Sprintf(`{"type":"selector","tag":"inner","outbounds":["a","b"],"default":"a","interrupt_exist_connections":%t},{"type":"selector","tag":"select","outbounds":["inner"],"interrupt_exist_connections":%t}`, testCase.interrupt, parentInterrupt)
+			}
+			if testCase.configOnly {
+				selector += `,{"type":"selector","tag":"unaffected","outbounds":["a","b"],"default":"a","interrupt_exist_connections":true}`
 			}
 			content = bytes.Replace(content, defaultSelector, []byte(selector), 1)
 			f := newRuntimeTestFixture(t, content, nil)
@@ -516,18 +528,27 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 				content = bytes.Replace(content, []byte("192.0.2.53"), []byte("192.0.2.54"), 1)
 				content = bytes.Replace(content, []byte(`"tag":"a","server":"192.0.2.1","server_port":1080`), []byte(`"tag":"a","server":"192.0.2.1","server_port":1081`), 1)
 			}
-			intent := RuntimeSelectorIntent{Group: intentGroup, Selected: testCase.selected, ExpectedSelectionPath: []string{intentGroup, "a"}}
-			plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intent)
+			var intents []RuntimeSelectorIntent
+			if testCase.configOnly {
+				remaining := fmt.Sprintf(`"outbounds":[%q],"default":%q`, testCase.selected, testCase.selected)
+				content = bytes.Replace(content, []byte(`"outbounds":["a","b"],"default":"a"`), []byte(remaining), 1)
+			} else {
+				intents = []RuntimeSelectorIntent{{Group: intentGroup, Selected: testCase.selected, ExpectedSelectionPath: []string{intentGroup, "a"}}}
+			}
+			plan, err := f.box.planRuntimeConfigWithClientImpactPolicy(t.Context(), "actor-a", f.identity(), content, RuntimeClientImpactPolicyExplicit, intents...)
 			if err != nil || !plan.Applicable {
-				t.Fatalf("intent plan rejected: %+v, %v", plan, err)
+				t.Fatalf("plan rejected: %+v, %v", plan, err)
 			}
 			if plan.ImpactConfirmationRequired {
-				t.Fatal("explicit selection unexpectedly requires separate confirmation")
+				t.Fatal("selection change unexpectedly requires separate confirmation")
 			}
 			var classes []string
 			for _, impact := range plan.Impacts {
 				if impact.Path == "outbounds.select" {
 					classes = impact.AffectedSessionClasses
+				}
+				if testCase.configOnly && impact.Path == "outbounds.unaffected" {
+					t.Errorf("unchanged selection reported an impact: %+v", impact)
 				}
 			}
 			var wantClasses []string
@@ -542,7 +563,16 @@ func TestRuntimeSelectorIntentInterruptsRetiredFlowsOnChangedSelection(t *testin
 			}
 			operation, err := f.box.applyRuntimeConfig(t.Context(), "actor-a", RuntimeConfigApply{ContractVersion: RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
 			if err != nil || operation.Active.Revision != plan.Expected.Revision+1 {
-				t.Fatalf("intent not published: %+v, %v", operation, err)
+				t.Fatalf("candidate not published: %+v, %v", operation, err)
+			}
+			if testCase.configOnly {
+				active, activeView := f.acquire(t)
+				current, _ := activeView.OutboundManager().Outbound("select")
+				selected := group.RealTag(current, N.NetworkTCP)
+				active.Release()
+				if selected != testCase.selected {
+					t.Fatalf("config selection = %q; want %q", selected, testCase.selected)
+				}
 			}
 			if !testCase.nested {
 				if err = dnsResource.owner.WaitClosed(runtimeTestContext(t)); err != nil {

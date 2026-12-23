@@ -492,8 +492,8 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 			}
 			plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: "outbounds", UpdateClass: "LOCAL_REPLACE", Reason: reason, AffectedSessionClasses: []string{"new admissions"}})
 		}
-		plan.Impacts = append(plan.Impacts, runtimeSelectorRetirementImpacts(selectorIntents, configs, replaced, current, intentInterrupts)...)
 	}
+	plan.Impacts = append(plan.Impacts, runtimeSelectorRetirementImpacts(selectorIntents, configs, replaced, current, intentInterrupts)...)
 	plan.NoOp = plannedRootDigest == baseRootDigest && len(selectorIntents) == 0 && bytes.Equal(base, canonical) && runtimeEqualSourceSnapshots(currentSources, sources) && coordinator.runtimeNoOpDependenciesCurrent(ctx, expected, sources)
 	if plan.NoOp {
 		plan.Impacts = nil
