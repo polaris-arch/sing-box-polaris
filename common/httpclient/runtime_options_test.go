@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 )
 
 func TestRuntimeHTTPVariantEligibilityMatchesBuild(t *testing.T) {
@@ -44,6 +46,74 @@ func TestRuntimeHTTPDuplicateAndEmptyDefinitionsFailBeforeTransportConstruction(
 		if err == nil || called || len(manager.managedTransports) != 0 {
 			t.Fatal("invalid definitions constructed a transport", err)
 		}
+	}
+}
+
+type runtimeHTTPDetourRegistry struct {
+	adapter.OutboundManager
+	target adapter.Outbound
+}
+
+func (r *runtimeHTTPDetourRegistry) Outbound(tag string) (adapter.Outbound, bool) {
+	return r.target, tag == "direct" && r.target != nil
+}
+
+type runtimeHTTPDetourDirect struct {
+	adapter.Outbound
+	empty bool
+}
+
+func (o *runtimeHTTPDetourDirect) IsEmpty() bool { return o.empty }
+
+func TestRuntimeHTTPFreezeChecksExplicitEmptyDirectDetours(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		detour     string
+		target     adapter.Outbound
+		lateTarget bool
+		skipCheck  bool
+		reject     bool
+	}{
+		{name: "empty direct", detour: "direct", target: &runtimeHTTPDetourDirect{empty: true}, reject: true},
+		{name: "declared later", detour: "direct", target: &runtimeHTTPDetourDirect{empty: true}, lateTarget: true, reject: true},
+		{name: "configured direct", detour: "direct", target: &runtimeHTTPDetourDirect{}},
+		{name: "legacy exemption", detour: "direct", target: &runtimeHTTPDetourDirect{empty: true}, skipCheck: true},
+		{name: "implicit default", target: &runtimeHTTPDetourDirect{empty: true}},
+		{name: "unresolved detour", detour: "unknown"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := &runtimeHTTPDetourRegistry{}
+			if !test.lateTarget {
+				registry.target = test.target
+			}
+			ctx := service.ContextWith[adapter.OutboundManager](t.Context(), registry)
+			logger := log.NewNOPFactory().Logger()
+			manager := NewManager(ctx, logger, nil, "")
+			t.Cleanup(func() {
+				if err := manager.RuntimeCloseAndWait(); err != nil {
+					t.Error(err)
+				}
+			})
+			options := option.HTTPClientOptions{
+				DialerOptions:           option.DialerOptions{Detour: test.detour},
+				DefaultOutbound:         test.detour == "",
+				DisableEmptyDirectCheck: test.skipCheck,
+			}
+			if err := manager.PrepareRuntime(func() (*ManagedTransport, error) {
+				return NewTransport(ctx, logger, "", options)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			registry.target = test.target
+			err := manager.FreezeRuntime()
+			if test.reject {
+				if err == nil || !strings.Contains(err.Error(), "detour to an empty direct outbound makes no sense") || manager.frozen {
+					t.Fatalf("empty direct detour was not rejected before freeze: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

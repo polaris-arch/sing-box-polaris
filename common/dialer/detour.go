@@ -49,6 +49,19 @@ func InitializeDetour(dialer N.Dialer) error {
 	return common.Error(detourDialer.Dialer())
 }
 
+// CheckEmptyDirectDetour checks an explicit detour against the completed outbound
+// inventory without initializing the dialer.
+func CheckEmptyDirectDetour(dialer N.Dialer) error {
+	detour, isDetour := common.Cast[*DetourDialer](dialer)
+	if !isDetour || detour.detour == "" || detour.disableEmptyDirectCheck {
+		return nil
+	}
+	if target, loaded := detour.outboundManager.Outbound(detour.detour); loaded {
+		return rejectEmptyDirect(target)
+	}
+	return nil
+}
+
 func (d *DetourDialer) Dialer() (N.Dialer, error) {
 	d.initOnce.Do(d.init)
 	return d.dialer, d.initErr
@@ -67,14 +80,19 @@ func (d *DetourDialer) init() {
 		dialer = d.outboundManager.Default()
 	}
 	if !d.defaultOutbound && !d.disableEmptyDirectCheck {
-		if directDialer, isDirect := dialer.(DirectDialer); isDirect {
-			if directDialer.IsEmpty() {
-				d.initErr = E.New("detour to an empty direct outbound makes no sense")
-				return
-			}
+		if err := rejectEmptyDirect(dialer); err != nil {
+			d.initErr = err
+			return
 		}
 	}
 	d.dialer = dialer
+}
+
+func rejectEmptyDirect(dialer adapter.Outbound) error {
+	if directDialer, isDirect := dialer.(DirectDialer); isDirect && directDialer.IsEmpty() {
+		return E.New("detour to an empty direct outbound makes no sense")
+	}
+	return nil
 }
 
 func (d *DetourDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

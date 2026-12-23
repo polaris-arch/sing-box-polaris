@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -186,6 +187,11 @@ func (m *Manager) FreezeRuntime() error {
 	}
 	if !m.prepared {
 		return errors.New("HTTP manager has not been prepared")
+	}
+	for _, transport := range m.managedTransports {
+		if err := dialer.CheckEmptyDirectDetour(transport.dialer); err != nil {
+			return err
+		}
 	}
 	m.frozen = true
 	return nil

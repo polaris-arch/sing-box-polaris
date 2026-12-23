@@ -90,7 +90,7 @@ func dashboardRuntimeContent(path, url string, port uint16, detour string) strin
 	return fmt.Sprintf(`{"log":{"disabled":true},"dns":{"servers":[{"type":"udp","tag":"resolver","server":"192.0.2.53"}],"final":"resolver"},"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"download-path","outbounds":["direct"],"default":"direct"}],"route":{"final":"download-path"},"services":[{"type":"api","listen":"127.0.0.1","listen_port":%d,"dashboard":{"enabled":true,"path":%q,"download_url":%q,"http_client":{"detour":%q}}}]}`, port, path, url, detour)
 }
 
-func dashboardRuntimeBox(t *testing.T, ctx context.Context, content string) (*box.Box, *Service) {
+func dashboardRuntimeOptions(t *testing.T, ctx context.Context, content string) (context.Context, option.Options) {
 	t.Helper()
 	if runtime.GOOS == "android" || runtime.GOOS == "windows" {
 		t.Skip("native certificate/power boundary requires its platform fixture")
@@ -108,6 +108,12 @@ func dashboardRuntimeBox(t *testing.T, ctx context.Context, content string) (*bo
 	if err := json.UnmarshalContext(ctx, []byte(content), &options); err != nil {
 		t.Fatal(err)
 	}
+	return ctx, options
+}
+
+func dashboardRuntimeBox(t *testing.T, ctx context.Context, content string) (*box.Box, *Service) {
+	t.Helper()
+	ctx, options := dashboardRuntimeOptions(t, ctx, content)
 	instance, err := box.New(box.Options{Context: ctx, Options: options})
 	if err != nil {
 		t.Fatal(err)
@@ -371,32 +377,20 @@ func (l *dashboardFailureLogger) Error(args ...any) {
 	}
 }
 
-func TestRuntimeDashboardEmptyDirectGuardRemainsEnforced(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
-	t.Cleanup(server.Close)
+func TestRuntimeDashboardEmptyDirectDetourRejectsConstruction(t *testing.T) {
 	ctx, _ := dashboardFileContext(t)
-	instance, api := dashboardRuntimeBox(t, ctx, dashboardRuntimeContent(filepath.Join(t.TempDir(), "dashboard"), server.URL, 0, "direct"))
-	failures := make(chan string, 4)
-	api.dashboard.logger = &dashboardFailureLogger{ContextLogger: api.dashboard.logger, failures: failures}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
+	content := dashboardRuntimeContent(filepath.Join(t.TempDir(), "dashboard"), "http://fixture.invalid/archive", 0, "direct")
+	ctx, options := dashboardRuntimeOptions(t, ctx, content)
+	instance, err, report := box.NewWithConstructionReport(box.Options{Context: ctx, Options: options})
+	if instance != nil {
+		t.Cleanup(func() { _ = instance.CloseWithResult() })
 	}
-	select {
-	case failure := <-failures:
-		if !strings.Contains(failure, "detour to an empty direct outbound makes no sense") {
-			t.Fatalf("unexpected guard: %s", failure)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("missing explicit empty-direct guard")
+	if err == nil || !strings.Contains(err.Error(), "detour to an empty direct outbound makes no sense") || instance != nil {
+		t.Fatalf("empty direct detour did not reject construction: %v", err)
 	}
-	if requests.Load() != 0 {
-		t.Fatal("invalid detour reached HTTP server")
+	if !report.Attempted || report.CleanupError != nil {
+		t.Fatalf("rejected construction did not clean up: %+v", report)
 	}
-	if err := instance.CloseWithResult(); err != nil {
-		t.Fatal(err)
-	}
-	dashboardWait(t, api.dashboard.done, "invalid-detour worker joined")
 }
 
 // Only the failure point is injected; the Box, prepared graph, dashboard and
