@@ -115,8 +115,7 @@ func TestRuntimeSOCKS4IPServerCapturesNoDNSTransport(t *testing.T) {
 	}
 }
 
-// ECH without a static config and an inbound Realm resolve through the DNS
-// router they captured at construction, whatever their own server address.
+// ECH, Realm and Tailcat capture DNS dependencies independently of the peer address.
 func TestRuntimeECHAndInboundRealmKeepTheirDNSCaptures(t *testing.T) {
 	ech := &option.OutboundTLSOptions{ECH: &option.OutboundECHOptions{Enabled: true}}
 	resolver := &option.RemoteDNSServerOptions{}
@@ -136,12 +135,18 @@ func TestRuntimeECHAndInboundRealmKeepTheirDNSCaptures(t *testing.T) {
 		STUNDomainResolver: &option.DomainResolveOptions{Server: "resolver"},
 	}}
 	options := option.Options{
-		DNS:         &option.DNSOptions{Servers: []option.DNSServerOptions{{Type: "udp", Tag: "resolver", Options: resolver}, {Type: "tls", Tag: "dot", Options: dot}}},
-		Outbounds:   []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}},
+		DNS: &option.DNSOptions{Servers: []option.DNSServerOptions{{Type: "udp", Tag: "resolver", Options: resolver}, {Type: "tls", Tag: "dot", Options: dot}}},
+		Outbounds: []option.Outbound{
+			{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}},
+			{Type: C.TypeTailcat, Tag: "tail", Options: &option.TailcatOutboundOptions{DialerOptions: option.DialerOptions{
+				Detour: "direct", DomainResolver: &option.DomainResolveOptions{Server: "resolver"},
+			}}},
+		},
 		HTTPClients: []option.HTTPClient{client},
 		Inbounds:    []option.Inbound{{Type: "hysteria2", Tag: "realm", Options: realm}},
 	}
 	for name, want := range map[string][]string{
+		"outbound:tail":     {"outbound:direct", "dns-transport:resolver"},
 		"dns-transport:dot": {"dns-router"},
 		"http-manager":      {"dns-router"},
 		"inbound:realm":     {"http-manager", "dns-router", "dns-transport:resolver"},

@@ -385,28 +385,15 @@ func runtimeConfigNodes(ctx context.Context, options option.Options) ([]runtimeg
 					}
 				}
 			}
-			// Naive installs a native DNS callback even for an IP-addressed peer;
-			// its captured transport edge is added with the other dialers below.
-			if outbound.Type == C.TypeDirect || outbound.Type == C.TypeNaive {
+			// These dialers capture a resolver even without a domain server.
+			// Tailcat uses it for DERP bootstrap, including on a detour.
+			if outbound.Type == C.TypeDirect || outbound.Type == C.TypeNaive || outbound.Type == C.TypeTailcat {
 				deps = append(deps, "dns-router")
 				captures = true
 			}
-			if httpOptions, ok := outbound.Options.(*option.HTTPOutboundOptions); ok {
-				resolver := httpOptions.DomainResolver
-				hasResolver := resolver != nil && (resolver.Server != "" || resolver.Mode == option.DomainResolverModeRules)
-				if httpOptions.ServerIsDomain() && (httpOptions.Detour == "" || hasResolver) {
-					deps = append(deps, "dns-router")
-					if resolver != nil && resolver.Server != "" {
-						deps = append(deps, "dns-transport:"+resolver.Server)
-					}
-				}
-			}
 			// SOCKS4 looks up destinations by DNS rules and captures no transport.
-			if socks, ok := outbound.Options.(*option.SOCKSOutboundOptions); ok {
-				resolvesServer := socks.ServerIsDomain() && (socks.Detour == "" || socks.DomainResolver != nil)
-				if resolvesServer || socks.Version == "4" {
-					deps = append(deps, "dns-router")
-				}
+			if socks, ok := outbound.Options.(*option.SOCKSOutboundOptions); ok && socks.Version == "4" {
+				deps = append(deps, "dns-router")
 			}
 			// ECH without a static config builds DNS query options from the
 			// constructor's transports on each config fetch, whatever the server.
