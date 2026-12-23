@@ -146,6 +146,44 @@ func TestRuntimePlansAreBoundedExpiringDetachedAndNeverReuseIdentifiers(t *testi
 	}
 }
 
+func TestRuntimeConsumedPlanReleasesSourceStorageBeforeReceiptExpiry(t *testing.T) {
+	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "example.org"), nil)
+	f.start(t)
+	path := filepath.Join(t.TempDir(), "sites.json")
+	content := append(runtimeTestSourceBytes("example.org"), strings.Repeat(" ", 4096)...)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, request := f.plan(t, runtimeTestLocalConfig(path))
+	c := f.box.runtime
+	c.access.Lock()
+	record := c.plans[request.TransactionID]
+	originalCharge := record.storageCharge
+	otherCharge := runtimePlanStorageLimit - c.planStorage
+	c.plans["held-budget"] = &runtimePlanRecord{storageCharge: otherCharge}
+	c.planStorage += otherCharge
+	c.access.Unlock()
+
+	operation, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
+	if err != nil || operation.Active == request.Expected {
+		t.Fatalf("source plan did not publish: %+v %v", operation, err)
+	}
+	replayed, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request)
+	if err != nil || replayed.Active != operation.Active {
+		t.Fatalf("consumed receipt lost exact replay: %+v %v", replayed, err)
+	}
+	c.access.Lock()
+	gotCharge, total, detached := record.storageCharge, c.planStorage, record.sources == nil
+	c.access.Unlock()
+	if want := originalCharge - 2*len(content); !detached || gotCharge != want || total != otherCharge+want {
+		t.Fatalf("retained source storage after Apply: record=%d want=%d, total=%d detached=%t", gotCharge, want, total, detached)
+	}
+	plan, err := f.box.PlanRuntimeConfig(t.Context(), "actor-a", operation.Active, runtimeTestConfig(1081, "example.org"))
+	if err != nil || !plan.Applicable {
+		t.Fatalf("released source storage did not admit a new plan: %+v %v", plan.Errors, err)
+	}
+}
+
 func TestRuntimePlanInputAndSequenceBudgetsDoNotChangeActiveGraph(t *testing.T) {
 	f := newRuntimeTestFixture(t, runtimeTestConfig(1080, "example.org"), nil)
 	f.start(t)

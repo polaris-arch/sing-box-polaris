@@ -100,7 +100,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			ImpactDigest:    record.plan.ImpactDigest,
 			Errors:          []RuntimePlanError{{Code: "PLAN_PRECONDITION_CHANGED", Path: "runtime.apply", Message: "runtime plan precondition changed"}},
 		}
-		record.releaseApplyInputs()
+		coordinator.releaseApplyInputsLocked(record)
 		record.receiptExpires = coordinator.now().Add(runtimePlanLifetime).UnixMilli()
 		operation := cloneRuntimeOperation(*record.operation)
 		coordinator.access.Unlock()
@@ -143,7 +143,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 			desiredDigest = coordinator.durableDesiredDigest
 			desiredRevision = coordinator.durableDesiredRevision
 		}
-		record.releaseApplyInputs()
+		coordinator.releaseApplyInputsLocked(record)
 		record.operation = &RuntimeConfigOperation{ContractVersion: RuntimeConfigContractVersion, TransactionID: request.TransactionID, State: state, Before: coordinator.active, Active: coordinator.active, CandidateDigest: record.plan.CandidateDigest, ImpactDigest: record.plan.ImpactDigest, Durable: durable, PersistenceMode: coordinator.persistenceMode, OwnerReloadAcknowledged: durable && coordinator.durableOwnerReload, DesiredStateDigest: desiredDigest, DesiredStateRevision: desiredRevision, RetirementState: "DRAINED"}
 		record.receiptExpires = coordinator.now().Add(runtimePlanLifetime).UnixMilli()
 		operation := cloneRuntimeOperation(*record.operation)
@@ -398,7 +398,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 				record.operation.Errors = append(record.operation.Errors, structured.RuntimePlanError())
 			}
 		}
-		record.releaseApplyInputs()
+		coordinator.releaseApplyInputsLocked(record)
 		operation = cloneRuntimeOperation(*record.operation)
 	}()
 	if prepareErr != nil {

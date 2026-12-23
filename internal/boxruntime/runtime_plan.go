@@ -58,8 +58,22 @@ type runtimePlanRecord struct {
 }
 
 // Receipts retain the decision, not the configuration used for preparation.
-func (record *runtimePlanRecord) releaseApplyInputs() {
+func (c *runtimeCoordinator) releaseApplyInputsLocked(record *runtimePlanRecord) {
+	// Private startup plans were never charged to this budget.
+	if record.storageCharge != 0 {
+		charge := runtimePlanSourceCharge(record.sources)
+		record.storageCharge -= charge
+		c.planStorage -= charge
+	}
 	record.options, record.sources, record.idleBoundOutbounds = option.Options{}, nil, nil
+}
+
+func runtimePlanSourceCharge(sources []runtimeSourceSnapshot) int {
+	var charge int
+	for _, source := range sources {
+		charge += 2 * len(source.content)
+	}
+	return charge
 }
 
 type runtimeCoordinator struct {
@@ -537,9 +551,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	if sourcePlan != nil {
 		charge += 8 * len(sourcePlan.resources) // bounded private owner-pointer census
 	}
-	for _, source := range sources {
-		charge += 2 * len(source.content)
-	}
+	charge += runtimePlanSourceCharge(sources)
 	if charge > runtimePlanStorageLimit-coordinator.planStorage {
 		return RuntimeConfigPlan{}, errors.New("runtime plan storage budget exhausted")
 	}
