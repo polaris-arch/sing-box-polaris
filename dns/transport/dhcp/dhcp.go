@@ -33,6 +33,7 @@ import (
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	mDNS "github.com/miekg/dns"
+	"golang.org/x/sync/semaphore"
 )
 
 func RegisterTransport(registry *dns.TransportRegistry) {
@@ -75,7 +76,7 @@ type Transport struct {
 	platformInterface adapter.PlatformInterface
 	interfaceName     string
 	refresh           lifecycle.CoalescedRefresh
-	refreshAccess     sync.Mutex
+	refreshAccess     *semaphore.Weighted
 	savedState        atomic.Pointer[transportState]
 	bindInterface     atomic.Pointer[control.Interface]
 	attempts          int
@@ -188,8 +189,10 @@ func (t *Transport) Reset() {
 		return
 	}
 	defer done()
-	t.refreshAccess.Lock()
-	defer t.refreshAccess.Unlock()
+	if err := t.refreshAccess.Acquire(t.operationCtx, 1); err != nil {
+		return
+	}
+	defer t.refreshAccess.Release(1)
 	state := t.savedState.Load()
 	if state == nil {
 		return
@@ -351,8 +354,10 @@ func (t *Transport) fetch(ctx context.Context) error {
 			return nil
 		}
 	}
-	t.refreshAccess.Lock()
-	defer t.refreshAccess.Unlock()
+	if err := t.refreshAccess.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer t.refreshAccess.Release(1)
 	state = t.savedState.Load()
 	if state != nil {
 		if state.lastError != nil {
@@ -376,9 +381,11 @@ func (t *Transport) startRefresh() {
 
 func (t *Transport) requestRefresh() {
 	t.refresh.Request(&t.producers, t.producerCtx, 0, t.serverScopes.WaitReady, func(ctx context.Context) bool {
-		t.refreshAccess.Lock()
+		if err := t.refreshAccess.Acquire(ctx, 1); err != nil {
+			return false
+		}
 		err := t.updateServersLocked(ctx)
-		t.refreshAccess.Unlock()
+		t.refreshAccess.Release(1)
 		if errors.Is(err, lifecycle.ErrSocketCohortBusy) {
 			return true
 		}
@@ -646,6 +653,7 @@ func (t *Transport) initRuntime() {
 			ctx = context.Background()
 		}
 		t.runtimeResource, _ = adapter.RuntimeResourceSourceFromContext(ctx)
+		t.refreshAccess = semaphore.NewWeighted(1)
 		t.operationCtx, t.operationCancel = context.WithCancel(ctx)
 		t.producerCtx, t.producerCancel = context.WithCancel(t.operationCtx)
 	})
