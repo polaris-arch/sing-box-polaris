@@ -98,33 +98,50 @@ func TestStrictTransientCleanupFailureStaysStickyAfterIdle(t *testing.T) {
 }
 
 func TestInterruptedStartReportsCancellationWithoutStartupReceipt(t *testing.T) {
-	host, _ := retirementPureHost(t)
-	registry := service.FromContext[adapter.ServiceRegistry](host.ctx).(*boxService.Registry)
-	entered := make(chan struct{})
-	boxService.Register[struct{}](registry, "test-failing-close", func(ctx context.Context, _ log.ContextLogger, _ string, _ struct{}) (adapter.Service, error) {
-		return &failingTransientService{onStart: func() {
-			close(entered)
-			<-ctx.Done()
-		}}, nil
-	})
-	started := make(chan error, 1)
-	go func() {
-		payload, err := host.StartOrReloadServiceWithTailscaleStartup(t.Context(), `{"services":[{"type":"test-failing-close","tag":"probe"}]}`, nil, nil)
-		if payload != "" {
-			t.Error("interrupted start returned a startup receipt")
-		}
-		started <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("service did not enter startup")
-	}
-	if err := host.CloseService(); err != nil {
-		t.Fatal(err)
-	}
-	if err := admissionAwait(t, started); !errors.Is(err, context.Canceled) {
-		t.Fatalf("interrupted start returned %v", err)
+	for _, interrupt := range []string{"close", "rejected replacement"} {
+		t.Run(interrupt, func(t *testing.T) {
+			host, _ := retirementPureHost(t)
+			registry := service.FromContext[adapter.ServiceRegistry](host.ctx).(*boxService.Registry)
+			entered := make(chan struct{})
+			boxService.Register[struct{}](registry, "test-failing-close", func(ctx context.Context, _ log.ContextLogger, _ string, _ struct{}) (adapter.Service, error) {
+				return &failingTransientService{onStart: func() {
+					close(entered)
+					<-ctx.Done()
+				}}, nil
+			})
+			started := make(chan error, 1)
+			go func() {
+				payload, err := host.StartOrReloadServiceWithTailscaleStartup(t.Context(), `{"services":[{"type":"test-failing-close","tag":"probe"}]}`, nil, nil)
+				if payload != "" {
+					t.Error("interrupted start returned a startup receipt")
+				}
+				started <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("service did not enter startup")
+			}
+			if interrupt == "close" {
+				if err := host.CloseService(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				if err := host.StartOrReloadServiceWithBeforeStart(ctx, `{}`, nil, func() {
+					t.Error("rejected successor started")
+				}); !errors.Is(err, context.Canceled) {
+					t.Fatalf("rejected successor returned %v", err)
+				}
+			}
+			if err := admissionAwait(t, started); !errors.Is(err, context.Canceled) {
+				t.Fatalf("interrupted start returned %v", err)
+			}
+			if state := host.serviceStatusSnapshot().Status; state != ServiceStatus_IDLE || host.Instance() != nil {
+				t.Fatalf("interrupted start left service in %v", state)
+			}
+		})
 	}
 }
 

@@ -464,11 +464,10 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 	if s.startInterrupted {
 		s.startInterrupted = false
 		s.detachInstanceLocked()
+		s.updateStatus(ServiceStatus_STOPPING)
 		s.serviceAccess.Unlock()
-		closeErr := s.closeInstance(instance, time.Time{})
-		runtimeDebug.FreeOSMemory()
-		if s.strictCleanup && closeErr != nil {
-			return closeErr
+		if err := s.finishStop(instance, time.Time{}); err != nil {
+			return err
 		}
 		return context.Canceled
 	}
@@ -534,6 +533,12 @@ func (s *StartedService) CloseService() error {
 	s.detachInstanceLocked()
 	s.updateStatus(ServiceStatus_STOPPING)
 	s.serviceAccess.Unlock()
+	return s.finishStop(instance, cleanupDeadline)
+}
+
+// The lifecycle owner has detached the instance. A rejected successor may
+// never start, so the interrupted owner must complete the stop itself.
+func (s *StartedService) finishStop(instance *Instance, cleanupDeadline time.Time) error {
 	if instance != nil {
 		_ = s.closeInstance(instance, cleanupDeadline)
 	}
