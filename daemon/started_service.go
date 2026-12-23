@@ -470,7 +470,7 @@ func (s *StartedService) startOrReloadService(ctx context.Context, profileConten
 		if s.strictCleanup && closeErr != nil {
 			return closeErr
 		}
-		return nil
+		return context.Canceled
 	}
 	if err != nil {
 		s.detachInstanceLocked()
