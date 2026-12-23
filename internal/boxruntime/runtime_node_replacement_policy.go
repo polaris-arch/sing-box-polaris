@@ -211,7 +211,7 @@ func runtimeOpenConnectHandoffs(policy RuntimeClientImpactPolicyVersion, options
 	return result
 }
 
-func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyVersion, options option.Options, replacementNames runtimeReplacementLookup) ([]RuntimePlanError, []RuntimeImpact, error) {
+func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyVersion, options option.Options, replaced map[string]bool) ([]RuntimePlanError, []RuntimeImpact) {
 	s.runtime.access.Lock()
 	current := append([]*runtimeResource(nil), s.runtime.resources...)
 	var retained []*runtimeResource
@@ -221,10 +221,6 @@ func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyV
 		}
 	}
 	s.runtime.access.Unlock()
-	replaced, err := replacementNames(current)
-	if err != nil {
-		return nil, nil, err
-	}
 	handoffs := runtimeOpenConnectHandoffs(policy, options, replaced, current, retained)
 	torHandoffs := runtimeTorHandoffs(policy, options, replaced, current)
 	var impacts []RuntimeImpact
@@ -256,7 +252,7 @@ func (s *Box) preflightRuntimeNodeReplacements(policy RuntimeClientImpactPolicyV
 		})
 	}
 	slices.SortFunc(impacts, func(a, b RuntimeImpact) int { return strings.Compare(a.Path, b.Path) })
-	return runtimeNodeReplacementProblems(options, replaced, current, handoffs, torHandoffs), impacts, nil
+	return runtimeNodeReplacementProblems(options, replaced, current, handoffs, torHandoffs), impacts
 }
 
 func (s *Box) checkPreparedRuntimeNodeReplacements(g *preparedRuntimeGraph) error {

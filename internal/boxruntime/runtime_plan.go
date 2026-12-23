@@ -231,6 +231,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	base := append([]byte(nil), coordinator.canonical...)
 	parseContext := coordinator.ctx
 	provisioned := coordinator.platformRequirements
+	current := coordinator.resources
 	currentSources := append([]runtimeSourceSnapshot(nil), coordinator.currentSources...)
 	tunDependencies := coordinator.tunDependencies
 	baseRootDigest := coordinator.rootDigest
@@ -351,17 +352,21 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	}
 	// Both signatures describe the same candidate, including the host inputs
 	// captured when building its graph. Apply samples those inputs afresh.
-	cohorts, configs, graphErr := runtimeDependencyCohorts(parseContext, options)
+	nodes, configs, graphErr := runtimeConfigNodes(parseContext, runtimeResolveGraphDefaults(options))
+	var cohorts []runtimegraph.Cohort
+	if graphErr == nil {
+		cohorts, graphErr = runtimegraph.DependencyCohorts(nodes)
+	}
 	if graphErr != nil {
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Path: "inbounds", Message: "candidate physical dependency graph could not be validated"}}
 		return plan, nil
 	}
 	candidateTun := runtimeTunSignaturesFromCohorts(cohorts, configs)
-	if sourcePlan != nil && runtimeTunDependencyChanges(tunDependencies, candidateTun) {
-		plan.Errors = []RuntimePlanError{runtimeSourceConfirmationProblem("inbounds", "source refresh cannot change captured TUN physical dependencies")}
-		return cloneRuntimePlan(plan), nil
-	}
 	if runtimeTunDependencyChanges(tunDependencies, candidateTun) {
+		if sourcePlan != nil {
+			plan.Errors = []RuntimePlanError{runtimeSourceConfirmationProblem("inbounds", "source refresh cannot change captured TUN physical dependencies")}
+			return cloneRuntimePlan(plan), nil
+		}
 		var beforeOptions option.Options
 		if err := json.UnmarshalContext(parseContext, base, &beforeOptions); err != nil {
 			return plan, errors.New("active TUN configuration unavailable")
@@ -385,21 +390,18 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		return plan, nil
 	}
 	plan.DependencyDigest = runtimeDigest(append(append([]byte(plan.DependencyDigest), 0), plannedRootDigest[:]...))
+	replaced, err := runtimeReplacementNames(nodes, configs, selectorIntents, plannedRootDigest, current)
+	if err != nil {
+		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Message: "replacement ownership could not be validated"}}
+		return cloneRuntimePlan(plan), nil
+	}
 	if sourcePlan != nil {
-		problems, sourceErr := sourcePlan.replacementProblems(parseContext, options, plannedRootDigest)
-		if sourceErr != nil {
-			return plan, errors.New("source replacement ownership could not be validated")
-		}
-		if len(problems) != 0 {
+		if problems := runtimeSourceReplacementProblems(configs, replaced); len(problems) != 0 {
 			plan.Errors = problems
 			return cloneRuntimePlan(plan), nil
 		}
 	}
-	replacementNames := runtimePlanReplacementLookup(ctx, options, selectorIntents, plannedRootDigest)
-	if problems, impacts, replacementErr := s.preflightRuntimeNodeReplacements(version, options, replacementNames); replacementErr != nil {
-		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Message: "replacement ownership could not be validated"}}
-		return cloneRuntimePlan(plan), nil
-	} else if len(problems) > 0 {
+	if problems, impacts := s.preflightRuntimeNodeReplacements(version, options, replaced); len(problems) > 0 {
 		plan.Errors = problems
 		for _, problem := range problems {
 			plan.Impacts = append(plan.Impacts, RuntimeImpact{Path: problem.Path, UpdateClass: "RESTART_REQUIRED", Reason: problem.Message, ReconnectRequired: true})
@@ -408,7 +410,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	} else {
 		plan.Impacts = append(plan.Impacts, impacts...)
 	}
-	if problems, certErr := s.preflightRuntimeCertificates(ctx, options, replacementNames); certErr != nil {
+	if problems, certErr := s.preflightRuntimeCertificates(ctx, options, replaced); certErr != nil {
 		plan.Errors = []RuntimePlanError{{Code: "CERTIFICATE_PREFLIGHT_FAILED", Path: "certificate_providers", Message: "certificate resource identities could not be validated"}}
 		return cloneRuntimePlan(plan), nil
 	} else if len(problems) != 0 {
@@ -418,7 +420,7 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		}
 		return cloneRuntimePlan(plan), nil
 	}
-	if impacts, endpointErr := s.preflightRuntimeEndpoints(version, options, replacementNames); endpointErr != nil {
+	if impacts, endpointErr := s.preflightRuntimeEndpoints(version, options, replaced); endpointErr != nil {
 		var structured interface{ RuntimePlanError() RuntimePlanError }
 		if errors.As(endpointErr, &structured) {
 			problem := structured.RuntimePlanError()

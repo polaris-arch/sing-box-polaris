@@ -352,7 +352,7 @@ func runtimeTailscaleOptionsOverlap(ctx context.Context, a, b option.TailscaleEn
 	return false, nil
 }
 
-func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replacementNames runtimeReplacementLookup) error {
+func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replaced map[string]bool) error {
 	var inputs []runtimeTailscaleInput
 	for index, endpoint := range options.Endpoints {
 		if endpoint.Type != C.TypeTailscale {
@@ -389,10 +389,6 @@ func (s *Box) preflightRuntimeTailscaleEndpoints(options option.Options, replace
 		}
 	}
 	c.access.Unlock()
-	replaced, err := replacementNames(current)
-	if err != nil {
-		return err
-	}
 	prior := runtimeTailscaleParticipants(current)
 	kept := make(map[*protocolTS.Endpoint]bool)
 	var changed []runtimeTailscaleInput

@@ -142,10 +142,7 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 		t.Run(endpoint.Type, func(t *testing.T) {
 			config := option.Options{Endpoints: []option.Endpoint{endpoint}}
 			instance := &Box{runtime: &runtimeCoordinator{ctx: context.Background()}}
-			unchanged := func([]*runtimeResource) (map[string]bool, error) { return nil, nil }
-			changed := func([]*runtimeResource) (map[string]bool, error) {
-				return map[string]bool{"endpoint:vpn": true}, nil
-			}
+			changed := map[string]bool{"endpoint:vpn": true}
 			requireRestart := func(err error) {
 				t.Helper()
 				var plan *runtimeEndpointRestartRequiredError
@@ -164,12 +161,12 @@ func TestRuntimeClientEndpointSystemDevicePreflight(t *testing.T) {
 			}
 			requireRestart(err)
 			instance.runtime.options = config
-			if _, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, unchanged); err != nil {
+			if _, err := instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, nil); err != nil {
 				t.Fatalf("unrelated edit should retain the system device: %v", err)
 			}
 			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, config, changed)
 			requireRestart(err)
-			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, option.Options{}, unchanged)
+			_, err = instance.preflightRuntimeEndpoints(RuntimeClientImpactPolicyExplicit, option.Options{}, nil)
 			requireRestart(err)
 		})
 	}
@@ -250,9 +247,7 @@ func TestRuntimeWireGuardSystemAdditionRequiresExplicitLinuxPolicy(t *testing.T)
 		Type: C.TypeWireGuard, Tag: "wg", Options: &option.WireGuardEndpointOptions{System: true},
 	}}}
 	instance := &Box{runtime: &runtimeCoordinator{ctx: context.Background()}}
-	replacements := func([]*runtimeResource) (map[string]bool, error) {
-		return map[string]bool{"endpoint:wg": true}, nil
-	}
+	replacements := map[string]bool{"endpoint:wg": true}
 	_, err := instance.preflightRuntimeEndpoints(0, options, replacements)
 	var restart *runtimeEndpointRestartRequiredError
 	if !errors.As(err, &restart) {

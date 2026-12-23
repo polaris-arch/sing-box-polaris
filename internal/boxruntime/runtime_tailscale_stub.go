@@ -22,6 +22,6 @@ func (t *runtimeTailscaleEndpointTransaction) waitWriterRetirements(context.Cont
 	return nil
 }
 func (t *runtimeTailscaleEndpointTransaction) compensate() error { return nil }
-func (s *Box) preflightRuntimeTailscaleEndpoints(option.Options, runtimeReplacementLookup) error {
+func (s *Box) preflightRuntimeTailscaleEndpoints(option.Options, map[string]bool) error {
 	return nil
 }

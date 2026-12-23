@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route"
 	"github.com/sagernet/sing/common"
@@ -125,15 +126,7 @@ func runtimeSourceConfirmationProblem(path, message string) RuntimePlanError {
 	return RuntimePlanError{Code: "SOURCE_REFRESH_REQUIRES_CONFIRMATION", Path: path, Message: message}
 }
 
-func (p *runtimeSourcePlan) replacementProblems(ctx context.Context, options option.Options, rootDigest [32]byte) ([]RuntimePlanError, error) {
-	replaced, err := runtimeReplacementNames(ctx, options, nil, rootDigest, p.resources)
-	if err != nil {
-		return nil, err
-	}
-	_, configs, err := runtimeConfigNodes(ctx, runtimeResolveGraphDefaults(options))
-	if err != nil {
-		return nil, err
-	}
+func runtimeSourceReplacementProblems(configs map[string]runtimeNodeOptions, replaced map[string]bool) []RuntimePlanError {
 	var names []string
 	for name, config := range configs {
 		if replaced[name] && (config.inbound != nil || config.endpoint != nil || config.service != nil || config.provider != nil) {
@@ -145,7 +138,7 @@ func (p *runtimeSourcePlan) replacementProblems(ctx context.Context, options opt
 	for _, name := range names {
 		problems = append(problems, runtimeSourceConfirmationProblem(name, "source dependency replacement requires an explicit owner/impact decision"))
 	}
-	return problems, nil
+	return problems
 }
 
 // Never supersede an unresolved original durability owner from an unattended
@@ -223,18 +216,22 @@ func (s *Box) validateRuntimeSourcePreparation(ctx context.Context, identity Run
 	if rootDigest != proof.rootDigest {
 		return errors.New("source root content changed before construction")
 	}
-	tunDependencies, err := runtimeTunDependencySignatures(c.ctx, options)
+	nodes, configs, err := runtimeConfigNodes(c.ctx, runtimeResolveGraphDefaults(options))
 	if err != nil {
 		return err
 	}
-	if runtimeTunDependencyChanges(proof.tunDependencies, tunDependencies) {
+	cohorts, err := runtimegraph.DependencyCohorts(nodes)
+	if err != nil {
+		return err
+	}
+	if runtimeTunDependencyChanges(proof.tunDependencies, runtimeTunSignaturesFromCohorts(cohorts, configs)) {
 		return errors.New("source physical dependencies changed before construction")
 	}
-	problems, err := current.replacementProblems(c.ctx, options, rootDigest)
+	replaced, err := runtimeReplacementNames(nodes, configs, nil, rootDigest, current.resources)
 	if err != nil {
 		return err
 	}
-	if len(problems) != 0 {
+	if len(runtimeSourceReplacementProblems(configs, replaced)) != 0 {
 		return errors.New("source preparation requires physical owner replacement")
 	}
 	if base := proof.closure.persistenceBase; base != nil {

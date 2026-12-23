@@ -165,7 +165,11 @@ func TestRuntimeUnprovisionedBootstrapPlatformIsNotReused(t *testing.T) {
 	c.access.Lock()
 	options, root, current := c.options, c.rootDigest, append([]*runtimeResource(nil), c.resources...)
 	c.access.Unlock()
-	replaced, err := runtimeReplacementNames(c.ctx, options, nil, root, current)
+	nodes, configs, err := runtimeConfigNodes(c.ctx, runtimeResolveGraphDefaults(options))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := runtimeReplacementNames(nodes, configs, nil, root, current)
 	if err != nil || !replaced["platform-runtime"] {
 		t.Fatal("an unprovisioned bootstrap platform would satisfy a later graph", replaced, err)
 	}

@@ -212,8 +212,8 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 // preflightRuntimeEndpoints performs no native operations. A concurrent
 // construction has no immutable endpoint census yet, so only published owners
 // enter the census. Stage repeats all physical collision checks.
-func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion, options option.Options, replacementNames runtimeReplacementLookup) ([]RuntimeImpact, error) {
-	if err := s.preflightRuntimeTailscaleEndpoints(options, replacementNames); err != nil {
+func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion, options option.Options, replace map[string]bool) ([]RuntimeImpact, error) {
+	if err := s.preflightRuntimeTailscaleEndpoints(options, replace); err != nil {
 		return nil, err
 	}
 	hasWireGuard := false
@@ -243,10 +243,6 @@ func (s *Box) preflightRuntimeEndpoints(policy RuntimeClientImpactPolicyVersion,
 	if !hasWireGuard && len(prior) == 0 &&
 		len(runtimeSystemHandoffOptions(currentOptions))+len(runtimeSystemHandoffOptions(options.Endpoints)) == 0 {
 		return nil, nil
-	}
-	replace, err := replacementNames(current)
-	if err != nil {
-		return nil, err
 	}
 	system, err := planRuntimeSystemHandoffs(runtime.GOOS, policy, currentOptions, options.Endpoints, replace, current)
 	if err != nil {
