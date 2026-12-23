@@ -223,7 +223,8 @@ func (p *runtimeSourceProducer) refresh() (<-chan struct{}, bool) {
 	if !active || p.ctx.Err() != nil {
 		return nil, false
 	}
-	if p.box.runtimeAPIHandoffPending() {
+	// Startup may publish the source graph before stable ingress is ready.
+	if !p.box.started.Load() || p.box.runtimeAPIHandoffPending() {
 		return nil, true
 	}
 	// Avoid spending plan/receipt capacity on watcher noise or startup's

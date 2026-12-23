@@ -207,7 +207,7 @@ func (s *runtimeSourcePendingAPI) RuntimeAPIHandoffPending() bool               
 
 func TestRuntimeSourceProducerDefersRemoteScheduleDuringAPIHandoff(t *testing.T) {
 	ctx := context.Background()
-	api := &runtimeSourcePendingAPI{Adapter: boxService.NewAdapter(C.TypeAPI, "api"), pending: true}
+	api := &runtimeSourcePendingAPI{Adapter: boxService.NewAdapter(C.TypeAPI, "api")}
 	registry := boxService.NewRegistry()
 	boxService.Register[option.APIServiceOptions](registry, C.TypeAPI, func(context.Context, log.ContextLogger, string, option.APIServiceOptions) (adapter.Service, error) {
 		return api, nil
@@ -225,6 +225,11 @@ func TestRuntimeSourceProducerDefersRemoteScheduleDuringAPIHandoff(t *testing.T)
 		canonical:      []byte("{}"),
 		currentSources: []runtimeSourceSnapshot{{identity: "inline"}},
 	}}
+	if wait, retry := p.refresh(); wait != nil || !retry || !p.remoteNext["remote"].Equal(scheduled) {
+		t.Fatalf("startup consumed the first scheduled refresh: retry=%t, next=%v", retry, p.remoteNext["remote"])
+	}
+	p.box.started.Store(true)
+	api.pending = true
 	if wait, retry := p.refresh(); wait != nil || !retry || !p.remoteNext["remote"].Equal(scheduled) {
 		t.Fatalf("pending handoff did not defer source work: retry=%t, next=%v", retry, p.remoteNext["remote"])
 	}
