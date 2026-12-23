@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	protocolGroup "github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing-openconnect"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -386,17 +387,7 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 		}
 		if prepareErr != nil {
 			record.operation.State = "ABORTING_UNAPPLIED"
-			record.operation.Errors = []RuntimePlanError{{Code: "PREPARATION_FAILED", Message: "candidate was not published"}}
-			switch {
-			case errors.Is(prepareErr, context.DeadlineExceeded):
-				record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "PREPARATION_DEADLINE_EXCEEDED", Message: "candidate preparation deadline exceeded before publication"})
-			case errors.Is(prepareErr, context.Canceled):
-				record.operation.Errors = append(record.operation.Errors, RuntimePlanError{Code: "PREPARATION_CANCELED", Message: "candidate preparation canceled before publication"})
-			}
-			var structured interface{ RuntimePlanError() RuntimePlanError }
-			if errors.As(prepareErr, &structured) {
-				record.operation.Errors = append(record.operation.Errors, structured.RuntimePlanError())
-			}
+			record.operation.Errors = runtimePreparationErrors(prepareErr)
 		}
 		coordinator.releaseApplyInputsLocked(record)
 		operation = cloneRuntimeOperation(*record.operation)
@@ -507,6 +498,23 @@ func (s *Box) applyRuntimeConfig(ctx context.Context, actor string, request Runt
 	operation = cloneRuntimeOperation(*record.operation)
 	coordinator.access.Unlock()
 	return operation, nil
+}
+
+func runtimePreparationErrors(err error) []RuntimePlanError {
+	problems := []RuntimePlanError{{Code: "PREPARATION_FAILED", Message: "candidate was not published"}}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		problems = append(problems, RuntimePlanError{Code: "PREPARATION_DEADLINE_EXCEEDED", Message: "candidate preparation deadline exceeded before publication"})
+	case errors.Is(err, context.Canceled):
+		problems = append(problems, RuntimePlanError{Code: "PREPARATION_CANCELED", Message: "candidate preparation canceled before publication"})
+	case errors.Is(err, openconnect.ErrInteractiveAuthRequired):
+		problems = append(problems, RuntimePlanError{Code: "INTERACTIVE_AUTH_REQUIRED", Path: "endpoints", Message: "OpenConnect requires interactive authentication before handoff"})
+	}
+	var structured interface{ RuntimePlanError() RuntimePlanError }
+	if errors.As(err, &structured) {
+		problems = append(problems, structured.RuntimePlanError())
+	}
+	return problems
 }
 
 func (c *runtimeCoordinator) retiringGroups(previous []*runtimeResource, current map[*runtimeResource]bool) []runtimeRetiredSelector {

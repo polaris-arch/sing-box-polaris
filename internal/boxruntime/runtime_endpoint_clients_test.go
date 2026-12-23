@@ -135,6 +135,11 @@ func TestRuntimeOpenConnectInteractiveCandidateCompensates(t *testing.T) {
 	if errors.As(err, &restart) {
 		t.Fatal("interactive authentication was classified as a restart")
 	}
+	problems := runtimePreparationErrors(errors.Join(errors.New("private-session"), err))
+	if len(problems) != 2 || problems[0].Code != "PREPARATION_FAILED" || problems[1].Code != "INTERACTIVE_AUTH_REQUIRED" ||
+		problems[1].Path != "endpoints" || strings.Contains(problems[1].Message, "private-session") {
+		t.Fatalf("interactive handoff must report a bounded actionable reason: %+v", problems)
+	}
 }
 
 func TestRuntimeClientCleanupFailureOnlyBlocksConflictingRestore(t *testing.T) {
