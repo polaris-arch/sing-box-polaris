@@ -39,6 +39,7 @@ type runtimePlanRecord struct {
 	canonical                    []byte
 	sources                      []runtimeSourceSnapshot
 	selectorIntents              []RuntimeSelectorIntent
+	idleBoundOutbounds           map[string]bool
 	rootDigest                   [32]byte
 	consumed                     bool
 	operation                    *RuntimeConfigOperation
@@ -54,6 +55,11 @@ type runtimePlanRecord struct {
 	persistenceUncertain         bool
 	sourceDriverEpoch            uint64
 	sourceProof                  *runtimeSourceApplyProof // private internal producer capability; never a wire flag
+}
+
+// Receipts retain the decision, not the configuration used for preparation.
+func (record *runtimePlanRecord) releaseApplyInputs() {
+	record.options, record.sources, record.idleBoundOutbounds = option.Options{}, nil, nil
 }
 
 type runtimeCoordinator struct {
@@ -403,7 +409,9 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 		plan.Errors = []RuntimePlanError{{Code: "INVALID_DEPENDENCY_GRAPH", Message: "replacement ownership could not be validated"}}
 		return cloneRuntimePlan(plan), nil
 	}
-	idleOutbounds := runtimeIdleBoundOutbounds(runtimeResolveGraphDefaults(sourceConfiguration), nodes, func(name string) bool { return replaced[name] })
+	// The frozen rule sets used by Apply no longer carry their download paths.
+	// Keep the dependency decision, but re-read interface state before publication.
+	idleOutbounds := runtimeIdleBoundOutbounds(sourceConfiguration, nodes, replaced)
 	if problems := runtimeValidateBoundInterfaces(parseContext, options, idleOutbounds); len(problems) > 0 {
 		plan.Errors = problems
 		return cloneRuntimePlan(plan), nil
@@ -534,7 +542,12 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	plan.ExpiresAtUnixMilli = now.Add(runtimePlanLifetime).UnixMilli()
 	plan.Applicable = true
 	coordinator.planStorage += charge
-	record := &runtimePlanRecord{storageCharge: charge, plan: cloneRuntimePlan(plan), actor: actor, options: options, sources: sources, selectorIntents: selectorIntents, rootDigest: plannedRootDigest, canonical: append([]byte(nil), canonical...)}
+	record := &runtimePlanRecord{
+		storageCharge: charge, plan: cloneRuntimePlan(plan), actor: actor,
+		options: options, sources: sources, selectorIntents: selectorIntents,
+		idleBoundOutbounds: idleOutbounds, rootDigest: plannedRootDigest,
+		canonical: append([]byte(nil), canonical...),
+	}
 	if sourcePlan != nil {
 		closure := *sourcePlan
 		closure.lease = nil // metadata only; executable Apply must still match the current graph

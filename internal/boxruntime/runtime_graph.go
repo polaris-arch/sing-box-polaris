@@ -218,7 +218,6 @@ type preparedRuntimeGraph struct {
 	outboundManager          *outbound.Manager
 	transportManager         *dns.TransportManager
 	options                  option.Options
-	idleBoundOutbounds       map[string]bool
 	initial                  bool
 	tunDependencies          map[string]string
 	stages                   [4]bool

@@ -258,7 +258,6 @@ func (s *Box) constructRuntimeGraphWithSelections(request context.Context, ident
 			bindings[name] = resource
 		}
 	}
-	prepared.idleBoundOutbounds = runtimeIdleBoundOutbounds(options, nodes, func(name string) bool { return owned[bindings[name]] })
 	if err := s.reserveRuntimeCertificateClaims(prepared, bindings, owned); err != nil {
 		return prepared, err
 	}

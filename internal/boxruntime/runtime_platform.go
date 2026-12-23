@@ -94,7 +94,7 @@ func runtimeBoundOutboundName(index int, outbound option.Outbound) string {
 // Only waive availability for reused bindings with no candidate references.
 // The router's all-outbound dependency keeps its inventory alive. Its actual
 // outbound references are its final outbound and the routing action targets.
-func runtimeIdleBoundOutbounds(options option.Options, nodes []runtimegraph.DependencyNode, replaces func(string) bool) map[string]bool {
+func runtimeIdleBoundOutbounds(options option.Options, nodes []runtimegraph.DependencyNode, replaced map[string]bool) map[string]bool {
 	var idle map[string]bool
 	for index, outbound := range options.Outbounds {
 		wrapper, bound := outbound.Options.(option.DialerOptionsWrapper)
@@ -102,7 +102,7 @@ func runtimeIdleBoundOutbounds(options option.Options, nodes []runtimegraph.Depe
 			continue
 		}
 		name := runtimeBoundOutboundName(index, outbound)
-		if !replaces(name) {
+		if !replaced[name] {
 			if idle == nil {
 				idle = make(map[string]bool)
 			}
@@ -119,6 +119,7 @@ func runtimeIdleBoundOutbounds(options option.Options, nodes []runtimegraph.Depe
 			}
 		}
 	}
+	options = runtimeResolveGraphDefaults(options)
 	delete(idle, "outbound:"+options.Route.Final)
 	for _, rule := range options.Route.Rules {
 		action := rule.DefaultOptions.RuleAction

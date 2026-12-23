@@ -33,6 +33,14 @@ func TestRuntimeRuleEditsWithOfflineBoundOutbound(t *testing.T) {
 	}
 	original := runtimeTestConfig(1080, "before.test")
 	ruleEdit := withIdle(runtimeTestConfig(1080, "after.test"))
+	seed := filepath.Join(t.TempDir(), "seed.json")
+	if err := os.WriteFile(seed, []byte(`{"version":3,"rules":[{"domain":["seed.test"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withDownload := func(base []byte) []byte {
+		source := fmt.Sprintf(`"rule_set":[{"type":"remote","tag":"extra","format":"source","url":"http://127.0.0.1:1/extra.json","http_client":{"detour":"idle"},"initial_path":%q},`, seed)
+		return bytes.Replace(base, []byte(`"rule_set":[`), []byte(source), 1)
+	}
 	for _, tc := range []struct {
 		name       string
 		initial    []byte
@@ -42,6 +50,7 @@ func TestRuntimeRuleEditsWithOfflineBoundOutbound(t *testing.T) {
 	}{
 		{"unused before Plan", withIdle(original), ruleEdit, true, false},
 		{"unused before Apply", withIdle(original), ruleEdit, false, false},
+		{"rule-set download before Apply", withDownload(withIdle(original)), withDownload(ruleEdit), false, true},
 		{"new bound outbound", original, ruleEdit, true, true},
 		{"replaced bound outbound", withIdle(original), bytes.Replace(ruleEdit, []byte(`"server":"192.0.2.3","server_port":1080`), []byte(`"server":"192.0.2.3","server_port":1081`), 1), true, true},
 		{"selected before Plan", withIdle(original), bytes.Replace(ruleEdit, []byte(`"outbound":"select"`), []byte(`"outbound":"idle"`), 1), true, true},
