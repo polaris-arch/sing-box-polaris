@@ -937,13 +937,13 @@ var expiredTunView = func() <-chan struct{} {
 }()
 
 func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return t.judgeFlow(network, source, destination, firstPacket, true)
+	return t.judgeFlow(network, source, destination, firstPacket, t.ctx)
 }
 
-func (t *Inbound) judgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte, waitForPublication bool) tun.FlowVerdict {
+func (t *Inbound) judgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte, waitContext context.Context) tun.FlowVerdict {
 	if p := t.runtimePhysical; p != nil {
 		leave, err := p.admit()
-		for err != nil && waitForPublication {
+		for err != nil && waitContext != nil {
 			// Wait without a callback lease. Read the current handover, not
 			// the first publication of this device.
 			ready := p.queueReady.Load()
@@ -954,7 +954,7 @@ func (t *Inbound) judgeFlow(network uint8, source netip.AddrPort, destination ne
 			}
 			select {
 			case <-*ready:
-			case <-t.ctx.Done():
+			case <-waitContext.Done():
 				return tun.FlowVerdict{Action: tun.ActionDrop, ViewChanged: expiredTunView}
 			}
 			leave, err = p.admit()
@@ -1056,8 +1056,12 @@ func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 type autoRedirectHandler Inbound
 
 func (t *autoRedirectHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	// The queue waits on its own cancelable lifetime before calling us.
-	return (*Inbound)(t).judgeFlow(network, source, destination, firstPacket, false)
+	return (*Inbound)(t).judgeFlow(network, source, destination, firstPacket, nil)
+}
+
+// JudgeFlowContext lets NFQUEUE wait at admission using the reader's lifetime.
+func (t *autoRedirectHandler) JudgeFlowContext(ctx context.Context, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	return (*Inbound)(t).judgeFlow(network, source, destination, firstPacket, ctx)
 }
 
 func (t *autoRedirectHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {

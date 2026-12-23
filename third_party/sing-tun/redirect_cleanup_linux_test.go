@@ -46,6 +46,43 @@ func TestNFQueueFirstPacketWaitsForPublicationOrRollback(t *testing.T) {
 			}
 		}
 	})
+	t.Run("handover after readiness check", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h := &nfqueueHandler{ctx: ctx, cancel: cancel, ready: new(atomic.Pointer[chan struct{}])}
+			h.handler = nfqueueWaitTestHandler{judge: func(ctx context.Context) FlowVerdict {
+				ready := make(chan struct{})
+				h.ready.Store(&ready)
+				select {
+				case <-ready:
+				case <-ctx.Done():
+				}
+				return FlowVerdict{Action: ActionDrop}
+			}}
+			id := uint32(1)
+			payload, _ := ownershipPacket(unix.IPPROTO_UDP)
+			done := make(chan int, 1)
+			go func() { done <- h.handlePacket(nfqueue.Attribute{PacketID: &id, Payload: &payload}) }()
+			synctest.Wait()
+			if h.ready.Load() == nil || len(done) != 0 {
+				t.Fatal("reader did not wait after the handover began during packet handling")
+			}
+			h.Close()
+			if <-done != 1 {
+				t.Fatal("closing the reader did not cancel the late wait")
+			}
+		})
+	})
+}
+
+type nfqueueWaitTestHandler struct {
+	AutoRedirectHandler
+	judge func(context.Context) FlowVerdict
+}
+
+func (h nfqueueWaitTestHandler) JudgeFlowContext(ctx context.Context, _ uint8, _, _ netip.AddrPort, _ []byte) FlowVerdict {
+	return h.judge(ctx)
 }
 
 // The executable fake is the only available iptables implementation. It keeps

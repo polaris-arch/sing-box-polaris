@@ -369,12 +369,20 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 		}
 	}
 
-	verdict := h.handler.JudgeFlow(
-		packet.protocol,
-		packet.source,
-		judgeDestination,
-		packet.firstPacket,
-	)
+	var verdict FlowVerdict
+	if handler, ok := h.handler.(interface {
+		JudgeFlowContext(context.Context, uint8, netip.AddrPort, netip.AddrPort, []byte) FlowVerdict
+	}); ok {
+		// Admission can close after the readiness check above. A replaced
+		// reader must still be able to exit before the device publishes.
+		verdict = handler.JudgeFlowContext(h.ctx, packet.protocol, packet.source, judgeDestination, packet.firstPacket)
+		if h.ctx.Err() != nil {
+			verdict.Release()
+			return 1
+		}
+	} else {
+		verdict = h.handler.JudgeFlow(packet.protocol, packet.source, judgeDestination, packet.firstPacket)
+	}
 	action := verdict.ClassifyAndRelease()
 	h.rememberUDPSource(attr, packet, action)
 	h.applyVerdict(queued, packet, action)

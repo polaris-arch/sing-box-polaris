@@ -195,18 +195,33 @@ func TestRuntimeTunRouteHandoverParksNewFlows(t *testing.T) {
 		next.runtime.options.RouteExcludeAddress = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 		next.tunOptions.Inet4RouteExcludeAddress = next.runtime.options.RouteExcludeAddress
 		transaction := NewRuntimeSetTransaction([]*Inbound{current}, []*Inbound{next})
+		// The queue's first readiness check can miss the handover before
+		// its callback reaches the actual flow admission below.
+		if physical.queueReady.Load() != nil {
+			t.Fatal("running queue unexpectedly has a pending handover")
+		}
 		if err := transaction.Stage(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		defer physical.close()
 		result := make(chan nativeTun.FlowVerdict, 1)
 		go func() { result <- physical.inbound.JudgeFlow(17, source, destination, nil) }()
+		redirect := (*autoRedirectHandler)(physical.inbound)
+		parked, replaced := make(chan nativeTun.FlowVerdict, 1), make(chan nativeTun.FlowVerdict, 1)
+		queueCtx, closeQueue := context.WithCancel(t.Context())
+		defer closeQueue()
+		go func() { parked <- redirect.JudgeFlowContext(t.Context(), 17, source, destination, nil) }()
+		go func() { replaced <- redirect.JudgeFlowContext(queueCtx, 17, source, destination, nil) }()
 		synctest.Wait()
-		if len(result) != 0 {
+		if len(result) != 0 || len(parked) != 0 || len(replaced) != 0 {
 			t.Fatal("first packet was decided before the route handover published")
 		}
-		if verdict := (*autoRedirectHandler)(physical.inbound).JudgeFlow(17, source, destination, nil); verdict.Action != nativeTun.ActionDrop {
+		if verdict := redirect.JudgeFlow(17, source, destination, nil); verdict.Action != nativeTun.ActionDrop {
 			t.Fatal("redirect callback bypassed its own queue lifetime")
+		}
+		closeQueue()
+		if verdict := <-replaced; verdict.Action != nativeTun.ActionDrop {
+			t.Fatal("closing the old queue did not release its parked packet")
 		}
 		publication, err := transaction.PreparePublication()
 		if err != nil {
@@ -215,6 +230,9 @@ func TestRuntimeTunRouteHandoverParksNewFlows(t *testing.T) {
 		publication.Publish()
 		if verdict := <-result; verdict.Action != nativeTun.ActionHijackDNS {
 			t.Fatal("parked first packet did not see the published policy")
+		}
+		if verdict := <-parked; verdict.Action != nativeTun.ActionHijackDNS {
+			t.Fatal("parked NFQUEUE first packet did not see the published policy")
 		}
 	})
 }
