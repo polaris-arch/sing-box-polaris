@@ -198,9 +198,8 @@ func (s *Box) cacheRuntimeSources(previous, sources []runtimeSourceSnapshot) {
 			strings.HasPrefix(source.downloadDependencyDigest, runtimeSourceInitialFile) || source.reusedDownload(previous) {
 			continue
 		}
-		_, tag, _ := strings.Cut(source.identity, ":")
 		hash := sha256.Sum256([]byte(source.remoteURL))
-		if err := cacheFile.SaveRuleSet(tag, &adapter.SavedBinary{LastUpdated: source.updated, Content: source.content, URLHash: hash[:]}); err != nil {
+		if err := cacheFile.SaveRuleSet(source.tag, &adapter.SavedBinary{LastUpdated: source.updated, Content: source.content, URLHash: hash[:]}); err != nil {
 			s.logger.Error("save rule-set cache: ", err)
 		}
 	}

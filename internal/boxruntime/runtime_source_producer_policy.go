@@ -33,7 +33,6 @@ type runtimeSourcePlan struct {
 	lease           adapter.RuntimeLease
 	accepted        route.RuntimeRequirements
 	available       route.RuntimeRequirements
-	resources       []*runtimeResource
 	persistenceBase *runtimeSourcePersistenceBase
 }
 
@@ -95,7 +94,7 @@ func (c *runtimeCoordinator) captureRuntimeSourceOwnerClosureLocked(expected Run
 			return nil, err
 		}
 	}
-	return &runtimeSourcePlan{lease: lease, accepted: accepted, available: available, resources: append([]*runtimeResource(nil), c.resources...), persistenceBase: base}, nil
+	return &runtimeSourcePlan{lease: lease, accepted: accepted, available: available, persistenceBase: base}, nil
 }
 
 func runtimeSourceRequirementsCovered(have, need route.RuntimeRequirements) bool {
@@ -197,6 +196,7 @@ func (s *Box) validateRuntimeSourcePreparation(ctx context.Context, identity Run
 		return err
 	}
 	current, err := c.captureRuntimeSourceOwnerClosureLocked(proof.expected)
+	resources := c.resources // Publication replaces the slice. The current lease retains its owners.
 	c.access.Unlock()
 	if err != nil {
 		return err
@@ -228,7 +228,7 @@ func (s *Box) validateRuntimeSourcePreparation(ctx context.Context, identity Run
 	if runtimeTunDependencyChanges(proof.tunDependencies, tun) {
 		return errors.New("source physical dependencies changed before construction")
 	}
-	replaced, err := runtimeReplacementNames(nodes, configs, nil, rootDigest, current.resources)
+	replaced, err := runtimeReplacementNames(nodes, configs, nil, rootDigest, resources)
 	if err != nil {
 		return err
 	}

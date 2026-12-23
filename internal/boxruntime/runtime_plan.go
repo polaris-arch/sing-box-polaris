@@ -548,9 +548,6 @@ func (s *Box) planRuntimeConfigInternal(ctx context.Context, actor string, expec
 	}
 	intentBytes, _ := json.Marshal(selectorIntents)
 	charge := len(content) + 2*len(canonical) + 2*len(intentBytes)
-	if sourcePlan != nil {
-		charge += 8 * len(sourcePlan.resources) // bounded private owner-pointer census
-	}
 	charge += runtimePlanSourceCharge(sources)
 	if charge > runtimePlanStorageLimit-coordinator.planStorage {
 		return RuntimeConfigPlan{}, errors.New("runtime plan storage budget exhausted")

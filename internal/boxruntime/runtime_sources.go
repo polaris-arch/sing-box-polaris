@@ -123,7 +123,7 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 					if snapshot.identity != identity || snapshot.digest != runtimeDigest(snapshot.content) || snapshot.remoteURL != strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag) || snapshot.candidateDigest != candidateDigest || snapshot.downloadDependencyDigest == "" {
 						return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE_PROVENANCE", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
 					}
-					content = append([]byte(nil), snapshot.content...)
+					content = snapshot.content
 					prepared = snapshot
 				} else {
 					return options, nil, "", []RuntimePlanError{{Code: "SOURCE_PREPARATION_REQUIRED", Path: fmt.Sprintf("route.rule_set[%d]", i), Message: "verified immutable remote bytes are not available"}}

@@ -44,10 +44,10 @@ func (s *Box) prepareRuntimeSourceDownload(expected RuntimeIdentity, candidate [
 		c.access.Unlock()
 		return reject("STALE_REVISION", "active configuration changed before source preparation")
 	}
-	before := append([]byte(nil), c.canonical...)
+	// Publication replaces immutable source bytes and the canonical config.
+	before := c.canonical
 	previous := make(map[string]runtimeSourceSnapshot, len(c.currentSources))
 	for _, source := range c.currentSources {
-		source.content = append([]byte(nil), source.content...)
 		previous[source.identity] = source
 	}
 	c.access.Unlock()
