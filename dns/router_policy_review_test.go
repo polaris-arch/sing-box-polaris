@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 
 	mDNS "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -169,6 +172,50 @@ func TestReviewPolicyExchangeCallbackMustHonorPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.1")}, MessageToAddresses(response))
 	require.Zero(t, ordinary.calls.Load())
+}
+
+func TestReviewPolicyExchangeHonorsReverseMappingOption(t *testing.T) {
+	for _, mode := range []struct {
+		name   string
+		policy bool
+		async  bool
+	}{
+		{"ordinary", false, false},
+		{"ordinary-async", false, true},
+		{"policy", true, false},
+		{"policy-async", true, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			addr := netip.MustParseAddr("192.0.2.1")
+			upstream := policyReply("node", 0, 0, addr.String())
+			ctx := service.ContextWith[adapter.DNSTransportManager](t.Context(), &fakeDNSTransportManager{
+				transports: map[string]adapter.DNSTransport{"node": upstream},
+			})
+			router, err := NewRouter(ctx, log.NewNOPFactory(), option.DNSOptions{RawDNSOptions: option.RawDNSOptions{ReverseMapping: true}})
+			require.NoError(t, err)
+			rules := policyTestRules(t, []string{"node"})
+			require.NoError(t, router.Initialize(rules))
+			router.rules = raceTestRules(t, rules)
+			t.Cleanup(func() { closeRules(router.rules) })
+			options := adapter.DNSQueryOptions{Transport: upstream}
+			if mode.policy {
+				options = policyOptions(time.Second)
+			}
+			options.DisableReverseMapping = true
+			answer, err := correctnessWire(t, router, ctx, correctnessQuestion(mDNS.TypeA), options, mode.async)
+			require.NoError(t, err)
+			require.Equal(t, []netip.Addr{addr}, MessageToAddresses(answer))
+			_, mapped := router.LookupReverseMapping(addr)
+			require.False(t, mapped)
+
+			options.DisableReverseMapping = false
+			_, err = correctnessWire(t, router, ctx, correctnessQuestion(mDNS.TypeA), options, mode.async)
+			require.NoError(t, err)
+			domain, mapped := router.LookupReverseMapping(addr)
+			require.True(t, mapped)
+			require.Equal(t, "node.example", domain)
+		})
+	}
 }
 
 func TestReviewPolicyExchangeRejectsUnsupportedQuestionsAndPreservesCancel(t *testing.T) {

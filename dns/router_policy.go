@@ -516,7 +516,9 @@ func (r *Router) exchangePolicy(parent context.Context, message *mDNS.Msg, optio
 	if err != nil {
 		return nil, err
 	}
-	r.recordReverseMapping(message, response, policy)
+	if !options.DisableReverseMapping {
+		r.recordReverseMapping(message, response, policy)
+	}
 	return response, nil
 }
 
