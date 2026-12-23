@@ -17,6 +17,7 @@ type runtimePreparedClientEndpoint interface {
 	RuntimeValidate() error
 	RuntimeStagePhysical(context.Context) error
 	RuntimeCloseAndWait() error
+	RuntimeSystemDeviceName() string
 	RuntimePreparePublication() (func(), error)
 }
 
@@ -142,10 +143,10 @@ func (t *runtimeClientEndpointTransaction) preparePublication() error {
 	return nil
 }
 
-func (t *runtimeClientEndpointTransaction) restorePrevious(ctx context.Context, closeFailed map[string]error) error {
+func (t *runtimeClientEndpointTransaction) restorePrevious(ctx context.Context, closeFailed runtimeEndpointCleanupFailures) error {
 	var result error
 	for _, handoff := range slices.Backward(t.paused) {
-		if handoff.restore == nil || closeFailed[handoff.next.Tag()] != nil {
+		if handoff.restore == nil || closeFailed.conflict([]string{handoff.next.Tag()}, "") != nil {
 			result = errors.Join(result, errors.New("OpenConnect credential or port handoff could not be rolled back"))
 			continue
 		}
@@ -154,14 +155,10 @@ func (t *runtimeClientEndpointTransaction) restorePrevious(ctx context.Context, 
 	for _, previous := range slices.Backward(t.stopped) {
 		tag := previous.Tag()
 		candidates := t.system.conflicts[tag]
-		var conflict error
 		if len(candidates) == 0 && t.handoffs[tag].serial {
-			conflict = closeFailed[tag]
+			candidates = []string{tag}
 		}
-		for _, candidateTag := range candidates {
-			conflict = errors.Join(conflict, closeFailed[candidateTag])
-		}
-		if conflict != nil {
+		if conflict := closeFailed.conflict(candidates, t.system.names[tag]); conflict != nil {
 			t.restoreErr = errors.Join(t.restoreErr, fmt.Errorf("system device candidate cleanup did not complete: %w", conflict))
 			continue
 		}

@@ -513,8 +513,9 @@ func (w *Endpoint) RuntimePhysicalIdentity() (system bool, name string, port uin
 		return true, "", 0, false
 	}
 	r := w.runtime
+	system, name, port = r.options.System, r.options.Name, r.options.ListenPort
 	r.mu.Lock()
-	p := r.physical
+	p, operation := r.physical, r.operation
 	r.mu.Unlock()
 	if p != nil {
 		select {
@@ -522,8 +523,30 @@ func (w *Endpoint) RuntimePhysicalIdentity() (system bool, name string, port uin
 			released = p.err == nil
 		default:
 		}
+		// The operation publishes the child and its device before completion.
+		if system && operation != nil {
+			select {
+			case <-operation.done:
+				if p.child != nil && p.child.endpoint != nil {
+					if device, ok := p.child.endpoint.UpstreamPort().(wireguard.Device); ok {
+						if assigned, err := device.Name(); err == nil && assigned != "" {
+							name = assigned
+						}
+					}
+				}
+			default:
+			}
+		}
 	}
-	return r.options.System, r.options.Name, r.options.ListenPort, released
+	return system, name, port, released
+}
+
+func (w *Endpoint) RuntimeSystemDeviceName() string {
+	system, name, _, _ := w.RuntimePhysicalIdentity()
+	if !system {
+		return ""
+	}
+	return name
 }
 
 // RuntimeSharesPeer identifies a replacement that would use the same remote

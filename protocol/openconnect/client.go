@@ -531,7 +531,9 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		scope.Add(func() error { return device.CloseAndWait(tunnelDevice) })
 		tunnelDevice.SetPacketWriter(e.writePacketBuffers)
+		e.stateAccess.Lock()
 		e.device = tunnelDevice
+		e.stateAccess.Unlock()
 		e.deviceOptions = nil
 	case adapter.StartStatePostStart:
 		var loopGroup sync.WaitGroup
@@ -669,6 +671,13 @@ func (e *Endpoint) waitConfigured(ctx context.Context) error {
 
 func (e *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
 	return adapter.PreMatchFlow
+}
+
+func (e *Endpoint) RuntimeSystemDeviceName() string {
+	e = e.activePhysical()
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	return device.SystemInterfaceName(e.device)
 }
 
 func (e *Endpoint) PortAddresses() (netip.Addr, netip.Addr) {

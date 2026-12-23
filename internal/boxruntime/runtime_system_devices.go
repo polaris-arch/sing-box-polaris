@@ -15,6 +15,7 @@ import (
 type runtimeSystemHandoffEndpoint interface {
 	Tag() string
 	RuntimeCanHandoffSystem() bool
+	RuntimeSystemDeviceName() string
 	RuntimeWaitHandoff(context.Context) error
 	RuntimeSuspendPhysical(context.Context) error
 	RuntimeRestorePhysical(context.Context) error
@@ -25,6 +26,7 @@ type runtimeSystemHandoffs struct {
 	beforeWireGuard []runtimeSystemHandoffEndpoint
 	wait            map[string]bool
 	conflicts       map[string][]string
+	names           map[string]string
 }
 
 // Recompute the same transition at Plan and Stage. The old carrier matters
@@ -63,7 +65,7 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 		}
 	}
 	slices.Sort(tags)
-	plan := runtimeSystemHandoffs{wait: make(map[string]bool), conflicts: make(map[string][]string)}
+	plan := runtimeSystemHandoffs{wait: make(map[string]bool), conflicts: make(map[string][]string), names: make(map[string]string)}
 	for _, tag := range tags {
 		previous, from := old[tag]
 		candidate, to := next[tag]
@@ -84,12 +86,18 @@ func planRuntimeSystemHandoffs(goos string, policy RuntimeClientImpactPolicyVers
 				return plan, runtimeEndpointRestart(tag, "system device has no restorable owner")
 			}
 			plan.previous = append(plan.previous, client)
+			if previous.system {
+				if assigned := client.RuntimeSystemDeviceName(); assigned != "" {
+					previous.name = assigned
+				}
+				plan.names[tag] = previous.name
+			}
 			for candidateTag, device := range next {
 				if !replaced["endpoint:"+candidateTag] {
 					continue
 				}
-				if candidateTag == tag || previous.system && device.system && previous.name != "" &&
-					(device.name == "" || runtimeSameSystemDeviceName(goos, previous.name, device.name)) {
+				if candidateTag == tag || previous.system && device.system &&
+					runtimeSameSystemDeviceName(goos, previous.name, device.name) {
 					plan.conflicts[tag] = append(plan.conflicts[tag], candidateTag)
 				}
 			}

@@ -15,6 +15,7 @@ import (
 type runtimeWireGuardHandoff struct {
 	endpoint   *protocolWG.Endpoint
 	candidates []string
+	deviceName string
 	sharedPeer bool
 	system     bool
 }
@@ -81,6 +82,9 @@ func runtimeWireGuardDeviceHandoffs(policy RuntimeClientImpactPolicyVersion, opt
 			handoff.candidates = append(handoff.candidates, candidateTag)
 		}
 		if canReplace && (handoff.system || len(handoff.candidates) > 0) {
+			if system {
+				handoff.deviceName = name
+			}
 			if handoff.system && (!allowSystem || prior.RuntimeValidate() != nil) {
 				return nil, runtimeEndpointRestart(tag, "system WireGuard device handoff requires restart")
 			}

@@ -38,6 +38,14 @@ func newSystemStackDevice(options Options) (*systemStackDevice, error) {
 	}, nil
 }
 
+// SystemInterfaceName describes the system name reserved by this exact device.
+func SystemInterfaceName(device Device) string {
+	if device, ok := device.(*systemStackDevice); ok {
+		return device.options.Name
+	}
+	return ""
+}
+
 func (d *systemStackDevice) SetPacketWriter(writer PacketWriter) {
 	d.systemDevice.SetPacketWriter(writer)
 	d.stackDevice.SetPacketWriter(writer)

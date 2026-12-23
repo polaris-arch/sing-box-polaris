@@ -191,19 +191,15 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 	}
 	var result error
 	result = errors.Join(result, t.tailscale.compensate())
-	closeFailed := make(map[string]error)
+	var closeFailed runtimeEndpointCleanupFailures
 	// Both candidate families release their devices before either previous
 	// family restores one. The same fixed name can move between them.
-	result = errors.Join(result, closeRuntimeEndpointCandidates(t.clients.next, closeFailed))
-	result = errors.Join(result, closeRuntimeEndpointCandidates(t.next, closeFailed))
+	result = errors.Join(result, closeRuntimeEndpointCandidates(t.clients.next, &closeFailed))
+	result = errors.Join(result, closeRuntimeEndpointCandidates(t.next, &closeFailed))
 	result = errors.Join(result, t.clients.restorePrevious(ctx, closeFailed))
 	t.restoreErr = t.clients.restoreErr
 	for _, previous := range slices.Backward(t.suspended) {
-		var conflict error
-		for _, tag := range previous.candidates {
-			conflict = errors.Join(conflict, closeFailed[tag])
-		}
-		if conflict != nil {
+		if conflict := closeFailed.conflict(previous.candidates, previous.deviceName); conflict != nil {
 			t.restoreErr = errors.Join(t.restoreErr, conflict)
 		} else {
 			t.restoreErr = errors.Join(t.restoreErr, previous.endpoint.RuntimeRestorePhysical(ctx))
@@ -216,15 +212,36 @@ func (t *runtimeEndpointTransaction) Compensate(ctx context.Context) error {
 	return nil
 }
 
+type runtimeEndpointCleanupFailure struct {
+	tag        string
+	deviceName string
+	err        error
+}
+
+type runtimeEndpointCleanupFailures []runtimeEndpointCleanupFailure
+
+func (f runtimeEndpointCleanupFailures) conflict(tags []string, deviceName string) error {
+	var err error
+	for _, failure := range f {
+		if slices.Contains(tags, failure.tag) || runtimeSameSystemDeviceName(runtime.GOOS, deviceName, failure.deviceName) {
+			err = errors.Join(err, failure.err)
+		}
+	}
+	return err
+}
+
 // Terminal close joins an outstanding Stage even if its caller was cancelled.
 func closeRuntimeEndpointCandidates[T interface {
 	Tag() string
 	RuntimeCloseAndWait() error
-}](candidates []T, closeFailed map[string]error) error {
+	RuntimeSystemDeviceName() string
+}](candidates []T, closeFailed *runtimeEndpointCleanupFailures) error {
 	var result error
 	for _, value := range slices.Backward(candidates) {
 		if err := value.RuntimeCloseAndWait(); err != nil {
-			closeFailed[value.Tag()] = err
+			// Close joins Stage, so even an automatically assigned name is
+			// settled before we decide which previous owner can reopen.
+			*closeFailed = append(*closeFailed, runtimeEndpointCleanupFailure{value.Tag(), value.RuntimeSystemDeviceName(), err})
 			result = errors.Join(result, err)
 		}
 	}

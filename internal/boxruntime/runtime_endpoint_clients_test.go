@@ -25,6 +25,7 @@ type runtimeClientEndpointFixture struct {
 	adapter.Endpoint
 	events      *[]string
 	name        string
+	deviceName  string
 	stageErr    error
 	waitErr     error
 	validateErr error
@@ -33,6 +34,8 @@ type runtimeClientEndpointFixture struct {
 }
 
 func (f *runtimeClientEndpointFixture) Tag() string { return f.name }
+
+func (f *runtimeClientEndpointFixture) RuntimeSystemDeviceName() string { return f.deviceName }
 
 func (f *runtimeClientEndpointFixture) RuntimeValidate() error {
 	*f.events = append(*f.events, f.name+":validate")
@@ -150,13 +153,15 @@ func TestRuntimeClientCleanupFailureOnlyBlocksConflictingRestore(t *testing.T) {
 	closeErr := errors.New("candidate cleanup failed")
 	oldA, oldB := fixture("old-a", nil), fixture("old-b", nil)
 	nextA, nextC := fixture("new-a", closeErr), fixture("unrelated", closeErr)
+	nextA.deviceName = "explicit-a"
+	nextC.deviceName = "unrelated-device"
 	before := []option.Endpoint{
 		{Type: C.TypeOpenVPNClient, Tag: oldA.Tag(), Options: &option.OpenVPNClientEndpointOptions{OpenVPNEndpointOptions: option.OpenVPNEndpointOptions{System: true, Name: "explicit-a"}}},
 		{Type: C.TypeIKEv2Client, Tag: oldB.Tag(), Options: &option.IKEv2ClientEndpointOptions{IKEv2EndpointOptions: option.IKEv2EndpointOptions{System: true, Name: "explicit-b"}}},
 	}
 	after := []option.Endpoint{
-		{Type: C.TypeOpenConnect, Tag: nextA.Tag(), Options: &option.OpenConnectEndpointOptions{System: true, Name: "explicit-a"}},
-		{Type: C.TypeMASQUEClient, Tag: nextC.Tag(), Options: &option.MASQUEClientEndpointOptions{}},
+		{Type: C.TypeOpenConnect, Tag: nextA.Tag(), Options: &option.OpenConnectEndpointOptions{System: true}},
+		{Type: C.TypeMASQUEClient, Tag: nextC.Tag(), Options: &option.MASQUEClientEndpointOptions{System: true}},
 	}
 	current := []*runtimeResource{{components: map[string]*runtimeComponent{
 		"endpoint:" + oldA.Tag(): {endpoint: oldA},
@@ -191,12 +196,12 @@ func TestRuntimeClientSystemDeviceHandsOffToWireGuard(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var events []string
-			old := &runtimeSystemHandoffFixture{&runtimeClientEndpointFixture{name: "old", events: &events, restoreErr: test.restoreErr}}
-			other := &runtimeSystemHandoffFixture{&runtimeClientEndpointFixture{name: "other", events: &events}}
+			old := &runtimeSystemHandoffFixture{&runtimeClientEndpointFixture{name: "old", deviceName: "shared", events: &events, restoreErr: test.restoreErr}}
+			other := &runtimeSystemHandoffFixture{&runtimeClientEndpointFixture{name: "other", deviceName: "unrelated", events: &events}}
 			wg := &runtimeClientEndpointFixture{name: "wg", events: &events, closeErr: test.closeErr}
 			before := []option.Endpoint{
-				{Type: C.TypeOpenConnect, Tag: old.Tag(), Options: &option.OpenConnectEndpointOptions{System: true, Name: "shared"}},
-				{Type: C.TypeOpenConnect, Tag: other.Tag(), Options: &option.OpenConnectEndpointOptions{System: true, Name: "unrelated"}},
+				{Type: C.TypeOpenConnect, Tag: old.Tag(), Options: &option.OpenConnectEndpointOptions{System: true}},
+				{Type: C.TypeOpenConnect, Tag: other.Tag(), Options: &option.OpenConnectEndpointOptions{System: true}},
 			}
 			after := []option.Endpoint{
 				{Type: C.TypeWireGuard, Tag: wg.Tag(), Options: &option.WireGuardEndpointOptions{System: true, Name: "shared"}},
@@ -220,8 +225,8 @@ func TestRuntimeClientSystemDeviceHandsOffToWireGuard(t *testing.T) {
 			if err := tx.stage(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			closeFailed := make(map[string]error)
-			if err := closeRuntimeEndpointCandidates([]*runtimeClientEndpointFixture{wg}, closeFailed); !errors.Is(err, test.closeErr) {
+			var closeFailed runtimeEndpointCleanupFailures
+			if err := closeRuntimeEndpointCandidates([]*runtimeClientEndpointFixture{wg}, &closeFailed); !errors.Is(err, test.closeErr) {
 				t.Fatalf("candidate cleanup result: %v", err)
 			}
 			if err := tx.restorePrevious(t.Context(), closeFailed); err != nil {
@@ -469,33 +474,49 @@ func TestRuntimeWireGuardSystemDeviceHandsOffToClient(t *testing.T) {
 	if !C.RuntimeClientHandoff(runtime.GOOS, C.TypeWireGuard, true) {
 		t.Skip("system WireGuard handoff is unavailable")
 	}
-	options := option.WireGuardEndpointOptions{System: true, Name: "fixed"}
-	prior := testPreparedRuntimeWireGuardEndpoint(t, options)
-	owners := []*runtimeResource{{components: map[string]*runtimeComponent{"endpoint:wg": {endpoint: prior}}}}
-	next := []option.Endpoint{
-		{Type: C.TypeOpenConnect, Tag: "renamed", Options: &option.OpenConnectEndpointOptions{System: true, Name: "fixed"}},
-		{Type: C.TypeOpenConnect, Tag: "userspace", Options: &option.OpenConnectEndpointOptions{Name: "fixed"}},
-	}
-	replaced := map[string]bool{"endpoint:renamed": true, "endpoint:userspace": true}
-	plan, err := runtimeWireGuardDeviceHandoffs(RuntimeClientImpactPolicyExplicit, next, replaced, owners, owners, false)
-	if err != nil || len(plan) != 1 || plan[0].endpoint != prior || !reflect.DeepEqual(plan[0].candidates, []string{"renamed"}) {
-		t.Fatalf("WireGuard rollback must account for the new system owner at the same name: %v %v", plan, err)
-	}
-	// A closed logical endpoint reports an erroneous restore attempt without
-	// opening a physical child.
-	if err := plan[0].endpoint.RuntimeCloseAndWait(); err != nil {
-		t.Fatal(err)
-	}
-	var events []string
-	closeErr := errors.New("system client did not release device")
-	candidate := &runtimeClientEndpointFixture{name: "renamed", events: &events, closeErr: closeErr}
-	tx := runtimeEndpointTransaction{
-		clients:   runtimeClientEndpointTransaction{next: []runtimePreparedClientEndpoint{candidate}},
-		suspended: plan,
-	}
-	if err := tx.Compensate(t.Context()); !errors.Is(err, closeErr) ||
-		!errors.Is(tx.restoreErr, closeErr) || errors.Is(tx.restoreErr, net.ErrClosed) {
-		t.Fatalf("old device should wait for conflicted candidate cleanup: %v, %v", err, tx.restoreErr)
+	for _, test := range []struct {
+		name           string
+		configuredName string
+		assignedName   string
+		conflict       bool
+	}{
+		{name: "fixed", configuredName: "fixed", conflict: true},
+		{name: "auto same", assignedName: "fixed", conflict: true},
+		{name: "auto different", assignedName: "other"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			options := option.WireGuardEndpointOptions{System: true, Name: "fixed"}
+			prior := testPreparedRuntimeWireGuardEndpoint(t, options)
+			owners := []*runtimeResource{{components: map[string]*runtimeComponent{"endpoint:wg": {endpoint: prior}}}}
+			next := []option.Endpoint{
+				{Type: C.TypeOpenConnect, Tag: "renamed", Options: &option.OpenConnectEndpointOptions{System: true, Name: test.configuredName}},
+				{Type: C.TypeOpenConnect, Tag: "userspace", Options: &option.OpenConnectEndpointOptions{Name: "fixed"}},
+			}
+			replaced := map[string]bool{"endpoint:renamed": true, "endpoint:userspace": true}
+			var fixedCandidates []string
+			if test.configuredName != "" {
+				fixedCandidates = []string{"renamed"}
+			}
+			plan, err := runtimeWireGuardDeviceHandoffs(RuntimeClientImpactPolicyExplicit, next, replaced, owners, owners, false)
+			if err != nil || len(plan) != 1 || plan[0].endpoint != prior || !reflect.DeepEqual(plan[0].candidates, fixedCandidates) {
+				t.Fatalf("WireGuard rollback has unexpected fixed candidates: %v, %v", plan, err)
+			}
+			// A closed logical endpoint reports a restore attempt without opening a device.
+			if err := plan[0].endpoint.RuntimeCloseAndWait(); err != nil {
+				t.Fatal(err)
+			}
+			var events []string
+			closeErr := errors.New("system client did not release device")
+			candidate := &runtimeClientEndpointFixture{name: "renamed", deviceName: test.assignedName, events: &events, closeErr: closeErr}
+			tx := runtimeEndpointTransaction{
+				clients:   runtimeClientEndpointTransaction{next: []runtimePreparedClientEndpoint{candidate}},
+				suspended: plan,
+			}
+			if err := tx.Compensate(t.Context()); !errors.Is(err, closeErr) ||
+				errors.Is(tx.restoreErr, closeErr) != test.conflict || errors.Is(tx.restoreErr, net.ErrClosed) == test.conflict {
+				t.Fatalf("old restore should be blocked only by a device conflict: %v, %v", err, tx.restoreErr)
+			}
+		})
 	}
 }
 
