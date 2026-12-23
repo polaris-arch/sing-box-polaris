@@ -27,6 +27,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	boxService "github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/log"
@@ -625,22 +626,22 @@ func TestRuntimeDashboardRealDownloadSpansHOTCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate := strings.Replace(active, `"detour":"download-path"`, `"detour":"direct"`, 1)
-	candidate = strings.Replace(candidate, `"final":"download-path"`, `"final":"direct"`, 1)
-	plan, err := instance.PlanRuntimeConfigWithClientImpactPolicy(context.Background(), "dashboard-test", before, []byte(candidate), nil, box.RuntimeClientImpactPolicyExplicit)
-	if err != nil || !plan.Applicable {
-		t.Fatalf("real detour plan: %+v %v", plan, err)
+	address := api.listener.TCPListener().Addr().String()
+	plan := dashboardPolicyPlan(t, t.Context(), handoffClient(t, address, ""), candidate, 1)
+	if !plan.Applicable {
+		t.Fatalf("real detour plan: %+v", plan)
 	}
 	for _, impact := range plan.Impacts {
 		if impact.ReconnectRequired {
 			t.Fatalf("dashboard detour requested reconnect: %+v", impact)
 		}
 	}
-	operation, err := instance.ApplyRuntimeConfig(context.Background(), "dashboard-test", box.RuntimeConfigApply{ContractVersion: box.RuntimeConfigContractVersion, PlanID: plan.PlanID, TransactionID: plan.TransactionID, Expected: plan.Expected, CandidateDigest: plan.CandidateDigest, AcceptedImpactDigest: plan.ImpactDigest})
-	if err != nil || operation.State != "COMMITTED" || operation.Active.Revision != before.Revision+1 {
-		t.Fatalf("real HOT commit: %+v %v", operation, err)
+	operation := applyHandoff(t, t.Context(), handoffClient(t, address, ""), plan)
+	if operation.State != daemon.RuntimeOperationState_COMMITTED || operation.Active.AppliedRevision != before.Revision+1 {
+		t.Fatalf("real HOT commit on a fresh carrier: %+v", operation)
 	}
 	ingressAfter, err := api.runtime.identity()
-	if err != nil || ingressAfter.Revision != operation.Active.Revision || ingressAfter.ConfigurationDigest != ingressBefore.ConfigurationDigest {
+	if err != nil || ingressAfter.Revision != operation.Active.AppliedRevision || ingressAfter.ConfigurationDigest != ingressBefore.ConfigurationDigest {
 		t.Fatalf("dashboard detour changed the API ingress: %+v %v", ingressAfter, err)
 	}
 	select {
@@ -662,7 +663,7 @@ func TestRuntimeDashboardRealDownloadSpansHOTCommit(t *testing.T) {
 	}
 	second := dashboardNextFetch(t, observed)
 	dashboardWait(t, second.released, "new graph download completed")
-	if second.identity.Incarnation != before.Incarnation || second.identity.Revision != operation.Active.Revision || second.transport == first.transport {
+	if second.identity.Incarnation != before.Incarnation || second.identity.Revision != operation.Active.AppliedRevision || second.transport == first.transport {
 		t.Fatal("next fetch reused old graph admission or replaced dependency transport")
 	}
 	if content, err := os.ReadFile(filepath.Join(path, "index.html")); err != nil || string(content) != "graph-two" {

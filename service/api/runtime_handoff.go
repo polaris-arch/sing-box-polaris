@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,10 +41,9 @@ const (
 )
 
 type apiIssuedPlan struct {
-	ingress         *apiGeneration
-	carrier         *apiOwnedConn
-	connectionBound bool
-	expires         time.Time
+	ingress *apiGeneration
+	carrier *apiOwnedConn
+	expires time.Time
 }
 
 // runtimeAPI is the stable, local control-plane owner. A graph publication
@@ -321,7 +321,7 @@ func (g *apiGeneration) beforeUnary(ctx context.Context, method string, request 
 		g.hub.mu.Lock()
 		issued, known := g.hub.plans[apply.TransactionId]
 		g.hub.mu.Unlock()
-		if known && issued.connectionBound && (issued.ingress != g || issued.carrier != carrier) {
+		if known && (issued.ingress != g || issued.carrier != carrier) {
 			return status.Error(codes.FailedPrecondition, "API apply requires its original captured channel")
 		}
 	}
@@ -993,10 +993,17 @@ func validAPIHex(s string, n int) bool {
 func (g *apiGeneration) AfterUnary(ctx context.Context, method string, request, response any) error {
 	h := g.hub
 	if plan, ok := response.(*daemon.RuntimeConfigPlan); ok && plan.Applicable && plan.TransactionId != "" {
+		// Legacy service plans only support ingress changes. Explicit-policy
+		// plans can also change the graph-owned dashboard download transport.
+		if !slices.ContainsFunc(plan.Impacts, func(impact *daemon.RuntimeImpact) bool {
+			return impact.EffectivePath == "services" && (plan.ClientImpactPolicyVersion == 0 || impact.ReconnectRequired)
+		}) {
+			return nil
+		}
 		h.mu.Lock()
 		now := h.now()
 		for id, p := range h.plans {
-			retained := h.pending != nil && p.connectionBound && p.ingress == h.pending.origin
+			retained := h.pending != nil && p.ingress == h.pending.origin
 			for _, generation := range h.generations {
 				if generation.confirmed != nil && generation.confirmed.transaction == id {
 					retained = true
@@ -1015,13 +1022,7 @@ func (g *apiGeneration) AfterUnary(ctx context.Context, method string, request, 
 			h.mu.Unlock()
 			return status.Error(codes.FailedPrecondition, "API plan has no captured carrier")
 		}
-		bound := false
-		for _, impact := range plan.Impacts {
-			if impact.EffectivePath == "services" {
-				bound = true
-			}
-		}
-		h.plans[plan.TransactionId] = apiIssuedPlan{ingress: g, carrier: carrier, connectionBound: bound, expires: now.Add(handoffLifetime)}
+		h.plans[plan.TransactionId] = apiIssuedPlan{ingress: g, carrier: carrier, expires: now.Add(handoffLifetime)}
 		h.mu.Unlock()
 	}
 	result, ok := response.(*daemon.RuntimeConfigStatus)
