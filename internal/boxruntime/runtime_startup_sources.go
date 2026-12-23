@@ -58,8 +58,8 @@ func (g *preparedRuntimeGraph) dropInbounds() {
 	g.resources = slices.DeleteFunc(g.resources, isInbound)
 }
 
-// loadStartupRuleSets restores or downloads, through the first graph, the
-// remote rule sets that it lacks, and then publishes the complete graph.
+// loadStartupRuleSets uses the open cache and the first graph to finish
+// preparing remote rule sets before admitting traffic.
 func (s *Box) loadStartupRuleSets() error {
 	c := s.runtime
 	c.access.Lock()
@@ -79,8 +79,14 @@ func (s *Box) loadStartupRuleSets() error {
 		if problem != nil {
 			return errors.New(problem.Message)
 		}
+		session.keepInitialPaths = true
 		trusted, err := runtimePrepareRemoteSources(c.ctx, options, expected.EffectiveDigest, session)
 		if err != nil {
+			if len(cached) != 0 && errors.Is(err, errRuntimeRemoteSourceBytes) && !errors.Is(err, errRuntimeCleanupIncomplete) {
+				s.logger.Warn("cached rule-sets exceed remote source budget, retrying with initial files or downloads")
+				cached = nil
+				continue
+			}
 			return E.Cause(err, "initial rule-set")
 		}
 		var problems []RuntimePlanError
@@ -91,7 +97,7 @@ func (s *Box) loadStartupRuleSets() error {
 		if len(cached) == 0 {
 			return E.New("initial rule-set: ", problems[0].Code, " ", problems[0].Path)
 		}
-		s.logger.Warn("restore cached rule-set, will refetch: ", problems[0].Code, " ", problems[0].Path)
+		s.logger.Warn("restore cached rule-set, retrying with initial files or downloads: ", problems[0].Code, " ", problems[0].Path)
 		cached = nil
 	}
 	rootDigest, err := c.runtimeCaptureRootDigest(c.ctx, expected)
@@ -127,7 +133,7 @@ func (s *Box) cachedRuntimeSources(options option.Options) ([]runtimeSourceSnaps
 	}
 	var result []runtimeSourceSnapshot
 	for _, source := range options.Route.RuleSet {
-		if source.Type != C.RuleSetTypeRemote || source.RemoteOptions.InitialPath != "" {
+		if source.Type != C.RuleSetTypeRemote {
 			continue
 		}
 		encoded, err := json.Marshal(source)
@@ -141,11 +147,15 @@ func (s *Box) cachedRuntimeSources(options option.Options) ([]runtimeSourceSnaps
 			}
 			address := strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag)
 			hash := sha256.Sum256([]byte(address))
-			if len(saved.URLHash) > 0 && !bytes.Equal(saved.URLHash, hash[:]) {
-				s.logger.Info("cached rule-set was downloaded from another URL, will refetch")
+			// Only positive URL evidence can displace a configured initial file.
+			if len(saved.URLHash) == 0 && source.RemoteOptions.InitialPath != "" {
 				continue
 			}
-			result = append(result, runtimeSourceSnapshot{identity: runtimeDigest(encoded) + ":" + tag, digest: runtimeDigest(saved.Content), content: saved.Content, remoteURL: address, downloadDependencyDigest: "cache-file", updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: saved.LastUpdated})
+			if len(saved.URLHash) > 0 && !bytes.Equal(saved.URLHash, hash[:]) {
+				s.logger.Info("ignore cached rule-set downloaded from another URL")
+				continue
+			}
+			result = append(result, runtimeSourceSnapshot{identity: runtimeDigest(encoded) + ":" + tag, digest: runtimeDigest(saved.Content), content: saved.Content, remoteURL: address, downloadDependencyDigest: runtimeSourceCacheFile, updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: saved.LastUpdated})
 		}
 	}
 	return result, nil

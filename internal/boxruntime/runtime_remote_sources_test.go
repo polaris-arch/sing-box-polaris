@@ -3,6 +3,7 @@ package boxruntime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
 
@@ -407,6 +409,99 @@ func TestRuntimeRemoteSourceEditsDownloadOnlyNewSources(t *testing.T) {
 		if !added[identity].Equal(deadline) {
 			t.Fatal("edit changed the update schedule of a retained source")
 		}
+	}
+}
+
+func TestRuntimeStartupPrefersSameURLCacheOverInitialPath(t *testing.T) {
+	const address = "http://192.0.2.5/rules/"
+	matching := sha256.Sum256([]byte(address + "sites"))
+	other := sha256.Sum256([]byte(address + "other"))
+	seed := runtimeTestSourceBytes("seed.example")
+	download := runtimeTestSourceBytes("download.example")
+	for _, test := range []struct {
+		name              string
+		initial           []byte
+		content           []byte
+		urlHash           []byte
+		want              []byte
+		constructionError string
+	}{
+		{"same URL", seed, download, matching[:], download, ""},
+		{"invalid encoding", seed, []byte("{"), matching[:], seed, ""},
+		{"invalid rule", seed, []byte(`{"version":3,"rules":[{"ip_cidr":["invalid"]}]}`), matching[:], seed, ""},
+		{"different URL", seed, download, other[:], seed, ""},
+		{"no URL proof", seed, download, nil, seed, ""},
+		{"no cache entry", seed, nil, nil, seed, ""},
+		{"missing initial path", nil, download, matching[:], nil, "remote initial source is unavailable"},
+		{"malformed initial file", []byte("{"), download, matching[:], nil, "initial runtime source preparation failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			initialPath := filepath.Join(dir, "sites.json")
+			if test.initial != nil {
+				if err := os.WriteFile(initialPath, test.initial, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cachePath := filepath.Join(dir, "cache.db")
+			updated := time.Now().Truncate(time.Second).Add(-time.Hour)
+			if test.content != nil {
+				t.Run("store", func(t *testing.T) {
+					if err := runtimeFakeIPCleanupReopen(t, cachePath).SaveRuleSet("sites", &adapter.SavedBinary{
+						Content: test.content, URLHash: test.urlHash, LastUpdated: updated,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			var dials atomic.Int32
+			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "seed.example"), func(outbound *runtimeTestSocks) error {
+				outbound.dialHook = func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+					dials.Add(1)
+					return nil, errors.New("startup download is unexpected")
+				}
+				return nil
+			})
+			options.Route.RuleSet = runtimeRemoteTestOptions().Route.RuleSet
+			options.Route.RuleSet[0].RemoteOptions.URL = address + C.RuleSetTagPlaceholder
+			options.Route.RuleSet[0].RemoteOptions.InitialPath = initialPath
+			options.HTTPClients = []option.HTTPClient{{Tag: "fetch", Version: 1, Detour: "a"}}
+			options.Route.DefaultHTTPClient = "fetch"
+			options.Experimental = &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, Path: cachePath}}
+			if test.constructionError != "" {
+				instance, err := New(options)
+				if instance != nil {
+					t.Cleanup(func() { _ = instance.CloseWithResult() })
+				}
+				if err == nil || !strings.Contains(err.Error(), test.constructionError) {
+					t.Fatalf("construction returned %v, want %s", err, test.constructionError)
+				}
+				return
+			}
+			runtimeResourceNew(t, f, options)
+			f.start(t)
+			_, view := f.acquire(t)
+			status, ok := view.RuntimeLocalRuleSetStatus("sites")
+			if !ok || status.ActiveDigest != runtimeDigest(test.want) {
+				t.Fatalf("got rule set %+v, want digest %s", status, runtimeDigest(test.want))
+			}
+			f.box.runtime.access.Lock()
+			sources := f.box.runtime.currentSources
+			f.box.runtime.access.Unlock()
+			if len(sources) != 1 {
+				t.Fatalf("got %d active sources, want one", len(sources))
+			}
+			if bytes.Equal(test.want, download) {
+				if sources[0].path != "" || !sources[0].updated.Equal(updated) {
+					t.Fatal("restored cache did not retain its download timestamp and independence from the initial file")
+				}
+			} else if sources[0].path != initialPath {
+				t.Fatal("selected initial file lost its source path")
+			}
+			if dials.Load() != 0 {
+				t.Fatalf("startup fetched %d times", dials.Load())
+			}
+		})
 	}
 }
 

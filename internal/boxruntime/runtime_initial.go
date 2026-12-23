@@ -155,7 +155,8 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	instance.internalService = append(instance.internalService, namespaceManager)
 
 	experimentalOptions := common.PtrValueOrDefault(options.Experimental)
-	if options.PlatformLogWriter != nil || (experimentalOptions.CacheFile != nil && experimentalOptions.CacheFile.Enabled) {
+	hasCache := options.PlatformLogWriter != nil || (experimentalOptions.CacheFile != nil && experimentalOptions.CacheFile.Enabled)
+	if hasCache {
 		cache := cachefile.New(ctx, factory.NewLogger("cache-file"), common.PtrValueOrDefault(experimentalOptions.CacheFile))
 		service.MustRegister[adapter.CacheFile](ctx, runtimeCacheFileView(cache))
 		instance.internalService = append(instance.internalService, cache)
@@ -278,7 +279,6 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	startup, incomplete := runtimeStartupOptions(options.Options)
 	startupCanonical := canonical
 	if incomplete {
-		coordinator.startupOptions = &options.Options
 		if startupCanonical, err = json.MarshalContext(ctx, startup); err != nil {
 			return nil, err
 		}
@@ -312,7 +312,11 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	identity.Revision = 1
 	identity.EffectiveDigest = runtimeDigest(canonical)
 	coordinator.currentSources = append([]runtimeSourceSnapshot(nil), sources...)
-	if incomplete {
+	// Validate configured initial files during construction. The cache opens at
+	// Start, before the first graph with inbounds can be published.
+	finishStartup := incomplete || (hasCache && len(initialRemote) > 0)
+	if finishStartup {
+		coordinator.startupOptions = &options.Options
 		sources = nil // the complete graph watches them
 	}
 	prepared, err := instance.constructRuntimeGraph(ctx, identity, frozen, sources...)
@@ -322,7 +326,7 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	if err != nil {
 		return nil, err
 	}
-	if incomplete {
+	if finishStartup {
 		prepared.dropInbounds()
 	}
 	coordinator.initialRouter = prepared.view.router.(*route.Router)

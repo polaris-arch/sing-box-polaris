@@ -19,6 +19,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
 	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/task"
@@ -26,8 +27,10 @@ import (
 )
 
 const runtimeSourceByteLimit = 16 << 20
+const runtimeSourceCacheFile = "cache-file"
 
 var errRuntimeInitialSourcePreparation = errors.New("initial runtime source preparation failed")
+var errRuntimeRemoteSourceBytes = errors.New("remote source bytes exceed budget")
 
 type runtimeSourceSnapshot struct {
 	identity                 string
@@ -183,6 +186,17 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			if err != nil {
 				return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE_VERSION", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
 			}
+			// Cache decoding alone does not validate matcher values. Reject a new
+			// cached rule before startup discards its already validated seed.
+			if source.Type == C.RuleSetTypeRemote && source.RemoteOptions.InitialPath != "" && trusted[identity].downloadDependencyDigest == runtimeSourceCacheFile && !slices.ContainsFunc(current, func(previous runtimeSourceSnapshot) bool {
+				return previous.identity == identity && previous.digest == digest
+			}) {
+				for _, rule := range plain.Rules {
+					if _, err := R.NewHeadlessRule(registry, rule); err != nil {
+						return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
+					}
+				}
+			}
 			inline := source
 			inline.Type = C.RuleSetTypeInline
 			inline.Tag = []string{tag}
@@ -248,6 +262,7 @@ type runtimeSourceDownloadSession struct {
 	resolve          func(context.Context, option.RuleSet) (http.RoundTripper, error)
 	closeAndWait     func() error
 	previous         map[string]runtimeSourceSnapshot
+	keepInitialPaths bool // cold startup still checks and watches selected initial files
 }
 
 type runtimeRemoteSourceInputLimitError int
@@ -319,12 +334,14 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			// producer fetches due sources and those whose initial file changed.
 			due, scheduled := request.Value(runtimeSourceRefreshKey{}).(map[string]bool)
 			if old, ok := session.previous[identity]; ok && !due[identity] && (!scheduled || old.path == "") {
-				old.path = ""
+				if !session.keepInitialPaths {
+					old.path = ""
+				}
 				old.candidateDigest = candidateDigest
 				result[identity] = old
 				total += len(old.content)
 				if total > 64<<20 {
-					return nil, errors.New("remote source bytes exceed budget")
+					return nil, errRuntimeRemoteSourceBytes
 				}
 				continue
 			}
@@ -358,7 +375,7 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 				defer access.Unlock()
 				total += len(content)
 				if total > 64<<20 {
-					return errors.New("remote source bytes exceed budget")
+					return errRuntimeRemoteSourceBytes
 				}
 				result[identity] = runtimeSourceSnapshot{identity: identity, digest: runtimeDigest(content), content: content, remoteURL: address, candidateDigest: candidateDigest, downloadDependencyDigest: session.dependencyDigest, updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: time.Now()}
 				return nil
