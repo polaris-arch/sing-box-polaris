@@ -8,7 +8,6 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 )
 
 // IKEv2, OpenVPN, OpenConnect and MASQUE endpoints that can stop their physical
@@ -99,8 +98,8 @@ type runtimeSystemHandoffOption struct {
 func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]runtimeSystemHandoffOption {
 	result := make(map[string]runtimeSystemHandoffOption)
 	for i, endpoint := range endpoints {
-		system, name, ok := runtimeSystemClientOptions(endpoint.Options)
-		if !ok {
+		system, name, handoff := runtimeSystemDevice(endpoint.Options)
+		if !handoff {
 			continue
 		}
 		tag := endpoint.Tag
@@ -112,16 +111,28 @@ func runtimeSystemHandoffOptions(endpoints []option.Endpoint) map[string]runtime
 	return result
 }
 
-func runtimeSystemClientOptions(value any) (system bool, name string, ok bool) {
+// Only the four client types participate in physical device handoff. All
+// System endpoints bypass userspace local-inbound rules.
+func runtimeSystemDevice(value any) (system bool, name string, handoff bool) {
 	switch options := value.(type) {
 	case *option.IKEv2ClientEndpointOptions:
-		return common.PtrValueOrDefault(options).System, common.PtrValueOrDefault(options).Name, true
+		return options.System, options.Name, true
 	case *option.OpenVPNClientEndpointOptions:
-		return common.PtrValueOrDefault(options).System, common.PtrValueOrDefault(options).Name, true
+		return options.System, options.Name, true
 	case *option.OpenConnectEndpointOptions:
-		return common.PtrValueOrDefault(options).System, common.PtrValueOrDefault(options).Name, true
+		return options.System, options.Name, true
 	case *option.MASQUEClientEndpointOptions:
-		return common.PtrValueOrDefault(options).System, common.PtrValueOrDefault(options).Name, true
+		return options.System, options.Name, true
+	case *option.TailscaleEndpointOptions:
+		return options.SystemInterface, "", false
+	case *option.WireGuardEndpointOptions:
+		return options.System, "", false
+	case *option.IKEv2ServerEndpointOptions:
+		return options.System, "", false
+	case *option.OpenVPNServerEndpointOptions:
+		return options.System, "", false
+	case *option.MASQUEServerEndpointOptions:
+		return options.System, "", false
 	default:
 		return false, "", false
 	}
@@ -143,7 +154,7 @@ func localEndpointInboundTags(options option.Options) (map[string]bool, error) {
 		if _, listed := selected[tag]; !listed {
 			continue
 		}
-		if localEndpointUsesSystemInterface(endpoint.Options) {
+		if system, _, _ := runtimeSystemDevice(endpoint.Options); system {
 			return nil, fmt.Errorf("endpoints[%d]: a system interface cannot use local_endpoint_inbound", i)
 		}
 		selected[tag] = true
@@ -154,22 +165,4 @@ func localEndpointInboundTags(options option.Options) (map[string]bool, error) {
 		}
 	}
 	return selected, nil
-}
-
-func localEndpointUsesSystemInterface(value any) bool {
-	switch options := value.(type) {
-	case *option.TailscaleEndpointOptions:
-		return common.PtrValueOrDefault(options).SystemInterface
-	case *option.WireGuardEndpointOptions:
-		return common.PtrValueOrDefault(options).System
-	case *option.IKEv2ServerEndpointOptions:
-		return common.PtrValueOrDefault(options).System
-	case *option.OpenVPNServerEndpointOptions:
-		return common.PtrValueOrDefault(options).System
-	case *option.MASQUEServerEndpointOptions:
-		return common.PtrValueOrDefault(options).System
-	default:
-		system, _, _ := runtimeSystemClientOptions(value)
-		return system
-	}
 }
