@@ -71,7 +71,13 @@ func (s *Box) prepareRuntimeGraphWithSelections(request context.Context, identit
 	if err := s.prepareRuntimeAPI(request, prepared); err != nil {
 		return prepared, err
 	}
-	s.migrateRuntimeSelections(prepared)
+	if lease, err := s.runtime.store.Acquire(); err == nil {
+		migrateRuntimeSelections(prepared, lease.View().OutboundManager())
+		if previous, ok := lease.View().(*runtimeView); ok {
+			s.runtime.inheritSourceError(prepared.view, previous, sources)
+		}
+		lease.Release()
+	}
 	if err := s.applyRuntimeSelectorIntents(prepared, intents); err != nil {
 		return prepared, err
 	}

@@ -338,15 +338,9 @@ func TestRuntimeRemoteSourceUsesEachSelectedTransport(t *testing.T) {
 	}
 }
 
-func TestRuntimeRemoteSourceDueAcrossSelection(t *testing.T) {
-	var requests atomic.Int32
-	first := newRuntimeTestBarrier()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if requests.Add(1) == 1 {
-			first.block()
-		}
-		_, _ = w.Write(runtimeTestSourceBytes("updated.example"))
-	}))
+func runtimeDueSourceFixture(t *testing.T, handler http.HandlerFunc) (*runtimeTestFixture, *runtimeSourceProducer) {
+	t.Helper()
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	initial := filepath.Join(t.TempDir(), "sites.json")
 	r3SourceWrite(t, initial, runtimeTestSourceBytes("seed.example"))
@@ -358,6 +352,44 @@ func TestRuntimeRemoteSourceDueAcrossSelection(t *testing.T) {
 	for id := range producer.remoteNext {
 		producer.remoteNext[id] = time.Now().Add(-time.Second)
 	}
+	return f, producer
+}
+
+func TestRuntimeRemoteSourceErrorSurvivesUnrelatedEdit(t *testing.T) {
+	var requests atomic.Int32
+	f, producer := runtimeDueSourceFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	_, old := f.acquire(t)
+	if _, retry := producer.refresh(); retry {
+		t.Fatal("a failed download must respect the update interval")
+	}
+	before, ok := old.RuntimeLocalRuleSetStatus("sites")
+	if !ok || before.LastError == "" {
+		t.Fatal("download failed without an error status", before)
+	}
+	edit := bytes.Replace(f.content, []byte(`"server_port":1080`), []byte(`"server_port":1081`), 1)
+	_, request := f.plan(t, edit)
+	if op, err := f.box.ApplyRuntimeConfig(t.Context(), "actor-a", request); err != nil || op.Active == op.Before {
+		t.Fatal(op, err)
+	}
+	_, current := f.acquire(t)
+	after, ok := current.RuntimeLocalRuleSetStatus("sites")
+	if !ok || after.LastError != before.LastError || after.ActiveDigest != before.ActiveDigest || requests.Load() != 1 {
+		t.Fatalf("an unrelated edit changed the failed download status: before=%+v after=%+v downloads=%d", before, after, requests.Load())
+	}
+}
+
+func TestRuntimeRemoteSourceDueAcrossSelection(t *testing.T) {
+	var requests atomic.Int32
+	first := newRuntimeTestBarrier()
+	f, producer := runtimeDueSourceFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			first.block()
+		}
+		_, _ = w.Write(runtimeTestSourceBytes("updated.example"))
+	})
 	retry := make(chan bool, 1)
 	go func() {
 		_, again := producer.refresh()

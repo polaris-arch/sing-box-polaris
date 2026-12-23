@@ -286,13 +286,20 @@ func TestRuntimeManagedRuleSetStatusReportsRejectedRefresh(t *testing.T) {
 	// A local check revalidates the files but has no information about a
 	// remote source whose retry is scheduled for later.
 	remote := map[string]bool{"remote": true}
-	producer.setRefreshError(f.identity(), "SOURCE_DOWNLOAD_FAILED", remote)
+	producer.setRefreshError(f.identity(), "SOURCE_DOWNLOAD_FAILED", map[string]bool{"remote": true, "later": true})
 	producer.refresh()
 	remoteFailure, _ := old.RuntimeLocalRuleSetStatus("sites")
 	if remoteFailure.LastError != "managed source batch: SOURCE_DOWNLOAD_FAILED" {
 		t.Fatalf("the local check cleared an untested remote diagnostic: %+v", remoteFailure)
 	}
 	producer.setRefreshError(f.identity(), "", remote)
+	if pending, _ := old.RuntimeLocalRuleSetStatus("sites"); pending.LastError == "" {
+		t.Fatal("one download cleared the other source's diagnostic")
+	}
+	producer.setRefreshError(f.identity(), "", map[string]bool{"later": true})
+	if clean, _ := old.RuntimeLocalRuleSetStatus("sites"); clean.LastError != "" {
+		t.Fatal("staggered successful downloads left the batch in error")
+	}
 	if err := os.WriteFile(path, []byte("{invalid-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}

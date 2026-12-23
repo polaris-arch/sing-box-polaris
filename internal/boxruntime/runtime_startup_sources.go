@@ -162,15 +162,19 @@ func (s *Box) cachedRuntimeSources(options option.Options) ([]runtimeSourceSnaps
 }
 
 // cacheRuntimeSources saves the downloaded sources for the next start.
+func (source *runtimeSourceSnapshot) reusedDownload(previous []runtimeSourceSnapshot) bool {
+	return slices.ContainsFunc(previous, func(it runtimeSourceSnapshot) bool {
+		return it.identity == source.identity && it.updated.Equal(source.updated)
+	})
+}
+
 func (s *Box) cacheRuntimeSources(previous, sources []runtimeSourceSnapshot) {
 	cacheFile := service.FromContext[adapter.CacheFile](s.runtime.ctx)
 	if cacheFile == nil {
 		return
 	}
 	for _, source := range sources {
-		if source.remoteURL == "" || slices.ContainsFunc(previous, func(it runtimeSourceSnapshot) bool {
-			return it.identity == source.identity && it.updated.Equal(source.updated)
-		}) {
+		if source.remoteURL == "" || source.reusedDownload(previous) {
 			continue
 		}
 		_, tag, _ := strings.Cut(source.identity, ":")

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
 	"sync"
@@ -336,6 +337,27 @@ func (p *runtimeSourceProducer) refreshBlocked(expected RuntimeIdentity) bool {
 	return changed || p.box.runtimeAPIHandoffPending()
 }
 
+// Republishing accepted bytes does not prove a failed download recovered.
+// Keep only failed sources whose last download the candidate actually reused.
+func (c *runtimeCoordinator) inheritSourceError(next, current *runtimeView, sources []runtimeSourceSnapshot) {
+	failure := current.sourceRefreshError.Load()
+	if failure == nil || len(failure.remote) == 0 {
+		return
+	}
+	c.access.Lock()
+	previous := c.currentSources
+	c.access.Unlock()
+	pending := make(map[string]bool)
+	for _, source := range sources {
+		if failure.remote[source.identity] && source.reusedDownload(previous) {
+			pending[source.identity] = true
+		}
+	}
+	if len(pending) != 0 {
+		next.sourceRefreshError.Store(&runtimeSourceRefreshFailure{message: failure.message, remote: pending})
+	}
+}
+
 func (p *runtimeSourceProducer) setRefreshError(expected RuntimeIdentity, code string, checkedRemote map[string]bool) {
 	lease, err := p.box.runtime.store.Acquire()
 	if err != nil {
@@ -343,18 +365,28 @@ func (p *runtimeSourceProducer) setRefreshError(expected RuntimeIdentity, code s
 	}
 	defer lease.Release()
 	if view, ok := lease.View().(*runtimeView); ok && view.identity == expected.graphRevision() {
-		if previous := view.sourceRefreshError.Load(); previous != nil {
-			for identity := range previous.remote {
-				if !checkedRemote[identity] {
-					return
-				}
-			}
-		}
-		// A source refresh is a batch. Report only its code, with no paths,
-		// URLs, rule contents or errors from an underlying transport.
+		// A refresh has one bounded diagnostic for the batch. Sources may be
+		// due at different times, so retire each one only after its own retry.
 		var failure *runtimeSourceRefreshFailure
 		if code != "" {
 			failure = &runtimeSourceRefreshFailure{message: "managed source batch: " + code, remote: checkedRemote}
+		}
+		if previous := view.sourceRefreshError.Load(); previous != nil && len(previous.remote) != 0 {
+			if len(checkedRemote) == 0 {
+				return
+			}
+			pending := maps.Clone(previous.remote)
+			if failure != nil {
+				maps.Copy(pending, checkedRemote)
+				failure.remote = pending
+			} else {
+				for identity := range checkedRemote {
+					delete(pending, identity)
+				}
+				if len(pending) != 0 {
+					failure = &runtimeSourceRefreshFailure{message: previous.message, remote: pending}
+				}
+			}
 		}
 		view.sourceRefreshError.Store(failure)
 	}

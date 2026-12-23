@@ -237,12 +237,7 @@ func withAppProbeSelectionScope(options option.Options) option.Options {
 
 // Migration is candidate-private. The commit's control revision check rejects a
 // concurrent manual choice; no cache write or old-flow interruption occurs here.
-func (s *Box) migrateRuntimeSelections(candidate *preparedRuntimeGraph) {
-	lease, err := s.runtime.store.Acquire()
-	if err != nil {
-		return
-	}
-	defer lease.Release()
+func migrateRuntimeSelections(candidate *preparedRuntimeGraph, previousOutbounds adapter.OutboundManager) {
 	for _, resource := range candidate.created {
 		for _, component := range resource.components {
 			if component.outbound == nil {
@@ -255,7 +250,7 @@ func (s *Box) migrateRuntimeSelections(candidate *preparedRuntimeGraph) {
 			if probe, ok := component.outbound.(interface{ EphemeralPoolProbe() bool }); ok && probe.EphemeralPoolProbe() {
 				continue
 			}
-			previous, exists := lease.View().OutboundManager().Outbound(component.outbound.Tag())
+			previous, exists := previousOutbounds.Outbound(component.outbound.Tag())
 			if !exists {
 				continue
 			}
