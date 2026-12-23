@@ -17,9 +17,9 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-// runtimeStartupOptions empties the remote rule sets that have no initial
-// file. The first graph only loads them; it never accepts traffic.
-func runtimeStartupOptions(options option.Options) (option.Options, bool) {
+// A configured cache opens at Start. Defer its remote sources until then so
+// an unused initial_path cannot prevent a valid cache entry from loading.
+func runtimeStartupOptions(options option.Options, hasCache bool) (option.Options, bool) {
 	incomplete := false
 	if options.Route == nil {
 		return options, false
@@ -27,7 +27,7 @@ func runtimeStartupOptions(options option.Options) (option.Options, bool) {
 	routeOptions := *options.Route
 	routeOptions.RuleSet = slices.Clone(routeOptions.RuleSet)
 	for i, source := range routeOptions.RuleSet {
-		if source.Type == C.RuleSetTypeRemote && source.RemoteOptions.InitialPath == "" {
+		if source.Type == C.RuleSetTypeRemote && (hasCache || source.RemoteOptions.InitialPath == "") {
 			routeOptions.RuleSet[i] = option.RuleSet{Type: C.RuleSetTypeInline, Tag: source.Tag}
 			incomplete = true
 		}

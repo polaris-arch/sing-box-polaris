@@ -432,8 +432,10 @@ func TestRuntimeStartupPrefersSameURLCacheOverInitialPath(t *testing.T) {
 		{"different URL", seed, download, other[:], seed, ""},
 		{"no URL proof", seed, download, nil, seed, ""},
 		{"no cache entry", seed, nil, nil, seed, ""},
-		{"missing initial path", nil, download, matching[:], nil, "remote initial source is unavailable"},
-		{"malformed initial file", []byte("{"), download, matching[:], nil, "initial runtime source preparation failed"},
+		{"cache without seed", nil, download, matching[:], download, ""},
+		{"cache with malformed seed", []byte("{"), download, matching[:], download, ""},
+		{"missing seed without cache support", nil, nil, nil, nil, "remote initial source is unavailable"},
+		{"malformed seed without cache support", []byte("{"), nil, nil, nil, "initial runtime source preparation failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -467,7 +469,6 @@ func TestRuntimeStartupPrefersSameURLCacheOverInitialPath(t *testing.T) {
 			options.Route.RuleSet[0].RemoteOptions.InitialPath = initialPath
 			options.HTTPClients = []option.HTTPClient{{Tag: "fetch", Version: 1, Detour: "a"}}
 			options.Route.DefaultHTTPClient = "fetch"
-			options.Experimental = &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, Path: cachePath}}
 			if test.constructionError != "" {
 				instance, err := New(options)
 				if instance != nil {
@@ -478,6 +479,7 @@ func TestRuntimeStartupPrefersSameURLCacheOverInitialPath(t *testing.T) {
 				}
 				return
 			}
+			options.Experimental = &option.ExperimentalOptions{CacheFile: &option.CacheFileOptions{Enabled: true, Path: cachePath}}
 			runtimeResourceNew(t, f, options)
 			f.start(t)
 			_, view := f.acquire(t)

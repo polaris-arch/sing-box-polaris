@@ -276,7 +276,7 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	if err != nil {
 		return nil, err
 	}
-	startup, incomplete := runtimeStartupOptions(options.Options)
+	startup, incomplete := runtimeStartupOptions(options.Options, hasCache)
 	startupCanonical := canonical
 	if incomplete {
 		if startupCanonical, err = json.MarshalContext(ctx, startup); err != nil {
@@ -312,10 +312,7 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	identity.Revision = 1
 	identity.EffectiveDigest = runtimeDigest(canonical)
 	coordinator.currentSources = append([]runtimeSourceSnapshot(nil), sources...)
-	// Validate configured initial files during construction. The cache opens at
-	// Start, before the first graph with inbounds can be published.
-	finishStartup := incomplete || (hasCache && len(initialRemote) > 0)
-	if finishStartup {
+	if incomplete {
 		coordinator.startupOptions = &options.Options
 		sources = nil // the complete graph watches them
 	}
@@ -326,7 +323,7 @@ func newRuntimeBox(options Options, scope *adapter.Scope, factory log.Factory, c
 	if err != nil {
 		return nil, err
 	}
-	if finishStartup {
+	if incomplete {
 		prepared.dropInbounds()
 	}
 	coordinator.initialRouter = prepared.view.router.(*route.Router)

@@ -187,7 +187,7 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 				return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE_VERSION", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
 			}
 			// Cache decoding alone does not validate matcher values. Reject a new
-			// cached rule before startup discards its already validated seed.
+			// cached rule while startup can still try the configured initial file.
 			if source.Type == C.RuleSetTypeRemote && source.RemoteOptions.InitialPath != "" && trusted[identity].downloadDependencyDigest == runtimeSourceCacheFile && !slices.ContainsFunc(current, func(previous runtimeSourceSnapshot) bool {
 				return previous.identity == identity && previous.digest == digest
 			}) {
@@ -333,7 +333,15 @@ func runtimePrepareRemoteSources(request context.Context, options option.Options
 			// An edit keeps accepted bytes and no longer reads initial_path. The
 			// producer fetches due sources and those whose initial file changed.
 			due, scheduled := request.Value(runtimeSourceRefreshKey{}).(map[string]bool)
-			if old, ok := session.previous[identity]; ok && !due[identity] && (!scheduled || old.path == "") {
+			old, ok := session.previous[identity]
+			if !ok && session.keepInitialPaths && source.RemoteOptions.InitialPath != "" {
+				old, err = runtimeReadInitialRemote(ctx, source, tag, identity, inputLimit)
+				if err != nil {
+					return nil, err
+				}
+				ok = true
+			}
+			if ok && !due[identity] && (!scheduled || old.path == "") {
 				if !session.keepInitialPaths {
 					old.path = ""
 				}
@@ -485,24 +493,33 @@ func runtimeInitialRemoteSources(ctx context.Context, options option.Options, ca
 			if _, duplicate := result[identity]; duplicate {
 				return nil, errors.New("duplicate remote source identity")
 			}
-			path := filemanager.BasePath(ctx, strings.ReplaceAll(source.RemoteOptions.InitialPath, C.RuleSetTagPlaceholder, tag))
-			path, err = filepath.Abs(path)
+			initial, err := runtimeReadInitialRemote(ctx, source, tag, identity, inputLimit)
 			if err != nil {
-				return nil, errors.New("remote initial path is invalid")
+				return nil, err
 			}
-			content, err := runtimeReadSource(ctx, path, inputLimit)
-			if err != nil {
-				if inputLimit < runtimeSourceByteLimit && errors.Is(err, srs.ErrResourceLimit) {
-					return nil, errRuntimeInitialSourcePreparation
-				}
-				return nil, errors.New("remote initial source is unavailable")
-			}
-			total += len(content)
+			total += len(initial.content)
 			if total > 64<<20 {
-				return nil, errors.New("remote source bytes exceed budget")
+				return nil, errRuntimeRemoteSourceBytes
 			}
-			result[identity] = runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), candidateDigest: candidateDigest, downloadDependencyDigest: "initial-file:" + runtimeDigest([]byte(path)), updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: time.Now()}
+			initial.candidateDigest = candidateDigest
+			result[identity] = initial
 		}
 	}
 	return result, nil
+}
+
+func runtimeReadInitialRemote(ctx context.Context, source option.RuleSet, tag, identity string, inputLimit int64) (runtimeSourceSnapshot, error) {
+	path := filemanager.BasePath(ctx, strings.ReplaceAll(source.RemoteOptions.InitialPath, C.RuleSetTagPlaceholder, tag))
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return runtimeSourceSnapshot{}, errors.New("remote initial path is invalid")
+	}
+	content, err := runtimeReadSource(ctx, path, inputLimit)
+	if err != nil {
+		if inputLimit < runtimeSourceByteLimit && errors.Is(err, srs.ErrResourceLimit) {
+			return runtimeSourceSnapshot{}, errRuntimeInitialSourcePreparation
+		}
+		return runtimeSourceSnapshot{}, errors.New("remote initial source is unavailable")
+	}
+	return runtimeSourceSnapshot{identity: identity, path: path, digest: runtimeDigest(content), content: content, remoteURL: strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag), downloadDependencyDigest: "initial-file:" + runtimeDigest([]byte(path)), updateInterval: runtimeSourceUpdateInterval(source.RemoteOptions), updated: time.Now()}, nil
 }
