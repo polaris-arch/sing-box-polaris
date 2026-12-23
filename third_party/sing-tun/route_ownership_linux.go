@@ -46,9 +46,17 @@ func (o *ownedLinuxRoutes) install(routes []netlink.Route, add func(*netlink.Rou
 }
 
 func (o *ownedLinuxRoutes) clear(remove func(*netlink.Route) error) error {
+	return o.removeUnless(nil, remove)
+}
+
+func (o *ownedLinuxRoutes) removeUnless(keep func(netlink.Route) bool, remove func(*netlink.Route) error) error {
 	var failures []error
 	remaining := o.routes[:0]
 	for _, receipt := range o.routes {
+		if keep != nil && keep(receipt) {
+			remaining = append(remaining, receipt)
+			continue
+		}
 		route := cloneOwnedRoute(receipt)
 		err := remove(&route)
 		if err == nil || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
@@ -62,19 +70,44 @@ func (o *ownedLinuxRoutes) clear(remove func(*netlink.Route) error) error {
 	return errors.Join(failures...)
 }
 
-func (o *ownedLinuxRoutes) replace(build func() ([]netlink.Route, error), add, remove func(*netlink.Route) error) error {
+type linuxTunRouteKey struct {
+	destination string
+	gateway     string
+	linkIndex   int
+	table       int
+}
+
+func keyOfLinuxTunRoute(route netlink.Route) linuxTunRouteKey {
+	return linuxTunRouteKey{route.Dst.String(), route.Gw.String(), route.LinkIndex, route.Table}
+}
+
+func (o *ownedLinuxRoutes) replace(routes []netlink.Route, add, remove func(*netlink.Route) error) error {
 	if o.closed {
 		return errors.New("routing route owner is closed")
 	}
-	routes, err := build()
-	if err != nil {
-		return err
+	installed := make(map[linuxTunRouteKey]bool, len(o.routes))
+	for _, route := range o.routes {
+		installed[keyOfLinuxTunRoute(route)] = true
 	}
-	if err := o.clear(remove); err != nil {
-		return err
+	wanted := make(map[linuxTunRouteKey]bool, len(routes))
+	previous := len(o.routes)
+	// Add new coverage before taking obsolete coverage away. Roll back only
+	// additions if an add fails. Failed deletes stay charged to this owner.
+	for i, route := range routes {
+		key := keyOfLinuxTunRoute(route)
+		wanted[key] = true
+		if installed[key] {
+			continue
+		}
+		cloned := cloneOwnedRoute(route)
+		if err := add(&cloned); err != nil {
+			added := ownedLinuxRoutes{routes: o.routes[previous:]}
+			rollbackErr := added.clear(remove)
+			o.routes = o.routes[:previous+len(added.routes)]
+			return errors.Join(fmt.Errorf("add route %d/%d: %w", i+1, len(routes), err), rollbackErr)
+		}
+		installed[key] = true
+		o.routes = append(o.routes, cloned)
 	}
-	if err := o.install(routes, add); err != nil {
-		return errors.Join(err, o.clear(remove))
-	}
-	return nil
+	return o.removeUnless(func(route netlink.Route) bool { return wanted[keyOfLinuxTunRoute(route)] }, remove)
 }

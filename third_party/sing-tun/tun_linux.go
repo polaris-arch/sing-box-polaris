@@ -781,9 +781,7 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		// Reinstalling an identical part would only open a window without it,
 		// strict_route's unreachable rules included.
 		if !slices.EqualFunc(routes, t.ownedRoutes.routes, func(route, installed netlink.Route) bool { return reflect.DeepEqual(route, installed) }) {
-			err = t.ownedRoutes.replace(func() ([]netlink.Route, error) {
-				return routes, nil
-			}, netlink.RouteAdd, netlink.RouteDel)
+			err = t.ownedRoutes.replace(routes, netlink.RouteAdd, netlink.RouteDel)
 			if err != nil {
 				return err
 			}
@@ -800,9 +798,11 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		}
 		t.ruleAccess.Unlock()
 		if err != nil {
-			return E.Errors(err, t.ownedRoutes.replace(func() ([]netlink.Route, error) {
-				return routesForOptions(previous, tunLink)
-			}, netlink.RouteAdd, netlink.RouteDel))
+			previousRoutes, buildErr := routesForOptions(previous, tunLink)
+			if buildErr != nil {
+				return E.Errors(err, buildErr)
+			}
+			return E.Errors(err, t.ownedRoutes.replace(previousRoutes, netlink.RouteAdd, netlink.RouteDel))
 		}
 		return nil
 	})
@@ -1334,9 +1334,14 @@ func (t *NativeTun) rules() []*netlink.Rule {
 func (t *NativeTun) setRoute(tunLink netlink.Link) error {
 	t.routeAccess.Lock()
 	defer t.routeAccess.Unlock()
-	return t.ownedRoutes.replace(func() ([]netlink.Route, error) {
-		return t.routes(tunLink)
-	}, netlink.RouteAdd, netlink.RouteDel)
+	routes, err := t.routes(tunLink)
+	if err != nil {
+		return err
+	}
+	if err = t.ownedRoutes.install(routes, netlink.RouteAdd); err != nil {
+		return E.Errors(err, t.ownedRoutes.clear(netlink.RouteDel))
+	}
+	return nil
 }
 
 func (t *NativeTun) setRules() error {
