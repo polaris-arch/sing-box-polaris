@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing/common/json/badoption"
 )
 
 type queuedAcceptorFixture struct {
@@ -62,6 +64,26 @@ func pairListenerFixture(a *admissionFixture, four, six net.Listener, port uint1
 
 func fixtureHasMember(l *Listener, wanted *runtimeTCPMember) bool {
 	return slices.Contains(l.runtimeTCPMembers(), wanted)
+}
+
+func TestListenerSetUsesPhysicalTCPFamiliesForConflict(t *testing.T) {
+	admission := newAdmissionFixture()
+	four := listenerFixture(admission, nil, "inert")
+	six := listenerFixture(admission, nil, "inert")
+	fourAddress := badoption.Addr(netip.IPv4Unspecified())
+	sixAddress := badoption.Addr(netip.IPv6Loopback())
+	four.listenOptions.Listen = &fourAddress
+	six.listenOptions.Listen = &sixAddress
+	fixtureTCPExpected(four, runtimeTCPBindSpec{network: "tcp4", address: netip.IPv4Unspecified(), port: 12345})
+	fixtureTCPExpected(six, runtimeTCPBindSpec{network: "tcp6", address: netip.IPv6Loopback(), port: 12345, v6only: true})
+	if _, err := PlanListenerSet(nil, []*Listener{four, six}); err != nil {
+		t.Fatalf("separate IPv4 and IPv6 endpoints conflict: %v", err)
+	}
+	sixAddress = badoption.Addr(netip.IPv6Unspecified())
+	fixtureTCPExpected(six, runtimeTCPBindSpec{network: "tcp6", address: netip.IPv6Unspecified(), port: 12345})
+	if _, err := PlanListenerSet(nil, []*Listener{four, six}); err == nil {
+		t.Fatal("IPv6 dual-stack wildcard overlaps the IPv4 listener")
+	}
 }
 
 func TestTwoMemberPortSwapTransfersAndReversesPhysicalPointers(t *testing.T) {

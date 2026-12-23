@@ -98,13 +98,14 @@ func listenersMayConflict(a, b *Listener) bool {
 	if a.listenOptions.ListenPort == 0 || a.listenOptions.ListenPort != b.listenOptions.ListenPort || a.listenOptions.NetNs != b.listenOptions.NetNs {
 		return false
 	}
-	overlap := false
-	for _, network := range a.network {
-		if slices.Contains(b.network, network) {
-			overlap = true
+	for _, left := range a.runtimeTCPExpected() {
+		for _, right := range b.runtimeTCPExpected() {
+			if runtimeTCPConflict(left, right) {
+				return true
+			}
 		}
 	}
-	if !overlap {
+	if !slices.Contains(a.network, N.NetworkUDP) || !slices.Contains(b.network, N.NetworkUDP) {
 		return false
 	}
 	defaultAddr := netip.AddrFrom4([4]byte{127, 0, 0, 1})
