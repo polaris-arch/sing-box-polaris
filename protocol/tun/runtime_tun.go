@@ -22,19 +22,18 @@ import (
 type (
 	runtimePhysicalTunKey struct{}
 	runtimeTunPhysical    struct {
-		inbound          *Inbound
-		scope            *adapter.Scope
-		callbacks        *outbound.RuntimeIOFence
-		cancel           context.CancelFunc
-		release          func() bool
-		gate             atomic.Bool
-		firstPublication chan struct{}
-		queueReady       atomic.Pointer[chan struct{}]
-		once             sync.Once
-		done             chan struct{}
-		err              error
-		nativeOwner      *Inbound
-		hostPort         *runtimeTunHostPort
+		inbound     *Inbound
+		scope       *adapter.Scope
+		callbacks   *outbound.RuntimeIOFence
+		cancel      context.CancelFunc
+		release     func() bool
+		gate        atomic.Bool
+		queueReady  atomic.Pointer[chan struct{}]
+		once        sync.Once
+		done        chan struct{}
+		err         error
+		nativeOwner *Inbound
+		hostPort    *runtimeTunHostPort
 	}
 )
 

@@ -72,9 +72,9 @@ func (t *RuntimeSetTransaction) Stage(ctx context.Context) error {
 			return errors.New("TUN with external resolved DNS can change only routing in place")
 		}
 		t.staged, t.routesOnly = true, true
-		// Dropping old conntrack marks can send the first packet back to
-		// the same queue. Arm its reader before closing flow admission.
-		if p := t.previous[0].activeRuntimePhysical(); p != nil && p.firstPublication != nil {
+		// Arm the live device's readers before closing flow admission or
+		// resetting conntrack marks that can send a first packet back here.
+		if p := t.previous[0].activeRuntimePhysical(); p != nil {
 			wait := make(chan struct{})
 			p.queueReady.Store(&wait)
 			t.queueOwner = p

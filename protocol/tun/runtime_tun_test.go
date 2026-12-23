@@ -144,8 +144,8 @@ func TestRuntimeTunFirstPacketWaitsForPublicationOrClose(t *testing.T) {
 		source := netip.MustParseAddrPort("172.19.0.1:1234")
 		destination := netip.MustParseAddrPort("172.19.0.2:53")
 		owner := runtimeTunFixture(func(p *runtimeTunPhysical) error {
-			p.firstPublication = make(chan struct{})
-			p.queueReady.Store(&p.firstPublication)
+			ready := make(chan struct{})
+			p.queueReady.Store(&ready)
 			p.inbound = &Inbound{ctx: p.scope.Context(), runtimePhysical: p, dnsHijackAddress: []netip.Addr{destination.Addr()}}
 			return nil
 		})
@@ -180,6 +180,41 @@ func TestRuntimeTunFirstPacketWaitsForPublicationOrClose(t *testing.T) {
 			if !publish && (<-result).Action != nativeTun.ActionDrop {
 				t.Fatal("unpublished device admitted a packet on close")
 			}
+		}
+	})
+}
+
+func TestRuntimeTunRouteHandoverParksNewFlows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		current, _, _, newOwner := runtimeTunRouteOwners(t)
+		physical := current.activeRuntimePhysical()
+		destination := netip.MustParseAddrPort("172.19.0.2:53")
+		source := netip.MustParseAddrPort("172.19.0.1:1234")
+		physical.inbound.dnsHijackAddress = []netip.Addr{destination.Addr()}
+		next, _ := newOwner(false)
+		next.runtime.options.RouteExcludeAddress = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+		next.tunOptions.Inet4RouteExcludeAddress = next.runtime.options.RouteExcludeAddress
+		transaction := NewRuntimeSetTransaction([]*Inbound{current}, []*Inbound{next})
+		if err := transaction.Stage(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer physical.close()
+		result := make(chan nativeTun.FlowVerdict, 1)
+		go func() { result <- physical.inbound.JudgeFlow(17, source, destination, nil) }()
+		synctest.Wait()
+		if len(result) != 0 {
+			t.Fatal("first packet was decided before the route handover published")
+		}
+		if verdict := (*autoRedirectHandler)(physical.inbound).JudgeFlow(17, source, destination, nil); verdict.Action != nativeTun.ActionDrop {
+			t.Fatal("redirect callback bypassed its own queue lifetime")
+		}
+		publication, err := transaction.PreparePublication()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publication.Publish()
+		if verdict := <-result; verdict.Action != nativeTun.ActionHijackDNS {
+			t.Fatal("parked first packet did not see the published policy")
 		}
 	})
 }
@@ -1267,8 +1302,6 @@ func TestRuntimeTunRoutesOnlyReplacesAutoRedirectRulesInPlace(t *testing.T) {
 			// Both full owners use the nftables backend.
 			replacer := &runtimeTunReplacerFixture{AutoRedirect: physical.inbound.autoRedirect, fail: fail, activeFlow: fail == "routes" || fail == "rollback"}
 			physical.inbound.autoRedirect = replacer
-			physical.firstPublication = make(chan struct{})
-			close(physical.firstPublication)
 			physical.inbound.usePlatformAutoRedirect, full.usePlatformAutoRedirect = false, false
 			next, _ := newOwner(true)
 			next.usePlatformAutoRedirect = false
