@@ -109,9 +109,7 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			if err != nil {
 				return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE", Path: "route.rule_set"}}
 			}
-			path := ""
-			var content []byte
-			var prepared runtimeSourceSnapshot
+			var snapshot runtimeSourceSnapshot
 			switch source.Type {
 			case "", C.RuleSetTypeInline:
 				inline := source
@@ -120,23 +118,22 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 				runtimegraph.HashField(hash, identity)
 				continue
 			case C.RuleSetTypeLocal:
-				path = filemanager.BasePath(registry, strings.ReplaceAll(source.LocalOptions.Path, C.RuleSetTagPlaceholder, tag))
-				path, err = filepath.Abs(path)
+				path := filemanager.BasePath(registry, strings.ReplaceAll(source.LocalOptions.Path, C.RuleSetTagPlaceholder, tag))
+				snapshot.path, err = filepath.Abs(path)
 				if err != nil {
 					break
 				}
 				// The read retains registry filesystem bindings and request cancellation
 				// is checked before/after; no successful resource lifetime uses request.
-				content, err = runtimeReadSource(registry, path, inputLimit)
+				snapshot.content, err = runtimeReadSource(registry, snapshot.path, inputLimit)
 			case C.RuleSetTypeRemote:
-				if snapshot, ok := trusted[identity]; ok {
-					if snapshot.identity != identity || snapshot.digest != runtimeDigest(snapshot.content) || snapshot.remoteURL != strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag) || snapshot.candidateDigest != candidateDigest || snapshot.downloadDependencyDigest == "" {
-						return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE_PROVENANCE", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
-					}
-					content = snapshot.content
-					prepared = snapshot
-				} else {
+				var ok bool
+				snapshot, ok = trusted[identity]
+				if !ok {
 					return options, nil, "", []RuntimePlanError{{Code: "SOURCE_PREPARATION_REQUIRED", Path: fmt.Sprintf("route.rule_set[%d]", i), Message: "verified immutable remote bytes are not available"}}
+				}
+				if snapshot.identity != identity || snapshot.digest != runtimeDigest(snapshot.content) || snapshot.remoteURL != strings.ReplaceAll(source.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag) || snapshot.candidateDigest != candidateDigest || snapshot.downloadDependencyDigest == "" {
+					return options, nil, "", []RuntimePlanError{{Code: "INVALID_SOURCE_PROVENANCE", Path: fmt.Sprintf("route.rule_set[%d]", i)}}
 				}
 			default:
 				err = fmt.Errorf("unsupported source format")
@@ -151,25 +148,25 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 			if request.Err() != nil {
 				return options, nil, "", []RuntimePlanError{{Code: "CANCELED", Path: "route.rule_set"}}
 			}
-			totalBytes += len(content)
-			if len(content) > runtimeSourceByteLimit || totalBytes > 64<<20 || len(snapshots) >= 256 {
+			totalBytes += len(snapshot.content)
+			if len(snapshot.content) > runtimeSourceByteLimit || totalBytes > 64<<20 || len(snapshots) >= 256 {
 				return options, nil, "", []RuntimePlanError{{Code: "SOURCE_BUDGET_EXHAUSTED", Path: "route.rule_set"}}
 			}
-			digest := runtimeDigest(content)
-			// Unchanged local bytes keep the decode the current graph already owns.
-			if reused := slices.IndexFunc(current, func(previous runtimeSourceSnapshot) bool {
-				return previous.tag == tag && previous.identity == identity && previous.path == path && previous.digest == digest && previous.ruleSet.Type == C.RuleSetTypeInline
-			}); source.Type == C.RuleSetTypeLocal && reused >= 0 {
-				frozen = append(frozen, current[reused].ruleSet)
-				snapshots = append(snapshots, current[reused])
-				runtimegraph.HashField(hash, identity)
-				runtimegraph.HashField(hash, digest)
-				continue
+			snapshot.tag = tag
+			if source.Type == C.RuleSetTypeLocal {
+				snapshot.identity = identity
+				snapshot.digest = runtimeDigest(snapshot.content)
+				// Unchanged local bytes keep the decode the current graph already owns.
+				if reused := slices.IndexFunc(current, func(previous runtimeSourceSnapshot) bool {
+					return previous.tag == tag && previous.identity == identity && previous.path == snapshot.path && previous.digest == snapshot.digest && previous.ruleSet.Type == C.RuleSetTypeInline
+				}); reused >= 0 {
+					snapshot = current[reused]
+				}
 			}
-			inline := prepared.ruleSet
+			inline := snapshot.ruleSet
 			if inline.Type != C.RuleSetTypeInline {
 				var code string
-				inline, code = runtimeFreezeSource(request, source, tag, content)
+				inline, code = runtimeFreezeSource(request, source, tag, snapshot.content)
 				if code == "CANCELED" {
 					return options, nil, "", []RuntimePlanError{{Code: code, Path: "route.rule_set"}}
 				}
@@ -178,23 +175,18 @@ func runtimeSnapshotSources(request context.Context, registry context.Context, o
 				}
 			}
 			frozen = append(frozen, inline)
-			snapshot := runtimeSourceSnapshot{identity: identity, tag: tag, path: path, digest: digest, content: append([]byte(nil), content...)}
-			switch source.Type {
-			case C.RuleSetTypeLocal:
+			if source.Type == C.RuleSetTypeLocal {
 				snapshot.ruleSet = inline
-			case C.RuleSetTypeRemote:
-				snapshot.path = prepared.path
-				snapshot.remoteURL = prepared.remoteURL
-				snapshot.candidateDigest = prepared.candidateDigest
-				snapshot.downloadDependencyDigest = prepared.downloadDependencyDigest
-				snapshot.updateInterval = prepared.updateInterval
-				snapshot.updated = prepared.updated
+			} else {
+				// Local reads own their buffer. Remote batches can outlive this plan.
+				snapshot.content = slices.Clone(snapshot.content)
+				snapshot.ruleSet = option.RuleSet{}
 				runtimegraph.HashField(hash, snapshot.remoteURL)
 				runtimegraph.HashField(hash, snapshot.downloadDependencyDigest)
 			}
 			snapshots = append(snapshots, snapshot)
 			runtimegraph.HashField(hash, identity)
-			runtimegraph.HashField(hash, digest)
+			runtimegraph.HashField(hash, snapshot.digest)
 		}
 	}
 	options.Route.RuleSet = frozen
