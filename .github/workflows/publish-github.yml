@@ -48,7 +48,7 @@ jobs:
       with:
         ref: ${{ github.sha }}
         persist-credentials: false
-    - uses: actions/setup-go@v5
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: release/GO_VERSION
         cache: false
@@ -70,7 +70,7 @@ jobs:
         "$RUNNER_TEMP/polaris-ci" publish-github inventory --source "$SOURCE" --all-run "$ALL_RUN" --output release-inventory-proposal.json
     - name: Retain bounded validation evidence (not a full public payload copy)
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: github-release-validation
         path: |-
@@ -95,7 +95,7 @@ jobs:
       with:
         ref: ${{ github.sha }}
         persist-credentials: false
-    - uses: actions/setup-go@v5
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: release/GO_VERSION
         cache: false
@@ -120,7 +120,7 @@ jobs:
         "$RUNNER_TEMP/polaris-ci" publish-github publish --source "$SOURCE" --all-run "$ALL_RUN" --inventory-run "$INVENTORY_RUN" --inventory-sha256 "$INVENTORY_SHA256"
     - name: Retain publication result and source materials
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: github-release-publication-audit
         path: github-release-audit

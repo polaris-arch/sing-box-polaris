@@ -1,0 +1,3 @@
+# GitHub-hosted labels missing from actionlint 1.7.12. Remove once built in.
+self-hosted-runner:
+  labels: [ubuntu-26.04, xcode-27]
