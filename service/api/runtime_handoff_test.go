@@ -51,7 +51,9 @@ func newHandoffBoxWithLog(t *testing.T, secret string, logOptions *option.LogOpt
 	RegisterService(services)
 	ctx := box.Context(context.Background(), inbound.NewRegistry(), out, endpoint.NewRegistry(), transports, services, certificate.NewRegistry())
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, &runtimeAPIPlatform{})
-	content := fmt.Sprintf(`{"log":{"disabled":true},"dns":{"servers":[{"type":"udp","tag":"resolver","server":"192.0.2.53"}],"final":"resolver"},"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"},"services":[{"type":"api","listen":"127.0.0.1","listen_port":0,"secret":%q}]}`, secret)
+	// The dashboard HTTP client uses this named outbound. Match the App's
+	// explicit resolver so the detour is valid during an API handoff.
+	content := fmt.Sprintf(`{"log":{"disabled":true},"dns":{"servers":[{"type":"udp","tag":"resolver","server":"192.0.2.53"}],"final":"resolver"},"outbounds":[{"type":"direct","tag":"direct","domain_resolver":"resolver"}],"route":{"final":"direct"},"services":[{"type":"api","listen":"127.0.0.1","listen_port":0,"secret":%q}]}`, secret)
 	if len(tlsOptions) != 0 {
 		wire, err := json.Marshal(tlsOptions[0])
 		if err != nil {
