@@ -91,9 +91,8 @@ func TestRuntimeLocalProducerPublishesNewImmutableClosure(t *testing.T) {
 	old, oldView := f.acquire(t)
 	producer := runtimeTestProducer(t, f)
 	newContent := runtimeTestSourceBytes("new.example")
-	if err := os.WriteFile(path, newContent, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// The watcher must see either complete revision, never a truncated file.
+	r3SourceWrite(t, path, newContent)
 	// Signal the production callback path explicitly; event delivery timing from
 	// the OS is not an ordering premise. The bounded queue coalesces both events.
 	producer.signal()

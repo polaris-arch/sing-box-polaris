@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -14,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/socks"
+	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/service"
 )
 
@@ -26,6 +28,10 @@ func TestRuntimeRealmActualConstructorPlanApplyRetainsExactOldClosure(t *testing
 			f, options := newRuntimeTestConstruction(t, runtimeTestConfig(1080, "inert.test"), nil)
 			candidate := runtimeRealmDependencyOptions()
 			candidate.Log = options.Log
+			// Named HTTP detours must point to configured carriers, not empty direct outbounds.
+			for _, carrier := range candidate.Outbounds[:2] {
+				carrier.Options.(*option.DirectOutboundOptions).ConnectTimeout = badoption.Duration(5 * time.Second)
+			}
 			candidate.HTTPClients = []option.HTTPClient{
 				{Tag: "one", Version: 1, Detour: "carrier-a", DomainResolver: &option.DomainResolveOptions{Server: "bootstrap"}},
 				{Tag: "two", Version: 1, Detour: "carrier-b", DomainResolver: &option.DomainResolveOptions{Server: "replacement"}},
