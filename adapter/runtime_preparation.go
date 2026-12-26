@@ -5,8 +5,10 @@ import (
 	"time"
 )
 
-type runtimePreparationKey struct{}
-type runtimeDNSPreparationKey struct{}
+type (
+	runtimePreparationKey    struct{}
+	runtimeDNSPreparationKey struct{}
+)
 
 // RuntimeDNSPreparation provides the DNS timeout and the retained route owner
 // used to read rule sets before the candidate is published.

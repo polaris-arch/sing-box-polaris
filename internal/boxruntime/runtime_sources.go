@@ -25,12 +25,16 @@ import (
 	"github.com/sagernet/sing/service/filemanager"
 )
 
-const runtimeSourceByteLimit = 16 << 20
-const runtimeSourceCacheFile = "cache-file"
-const runtimeSourceInitialFile = "initial-file:"
+const (
+	runtimeSourceByteLimit   = 16 << 20
+	runtimeSourceCacheFile   = "cache-file"
+	runtimeSourceInitialFile = "initial-file:"
+)
 
-var errRuntimeInitialSourcePreparation = errors.New("initial runtime source preparation failed")
-var errRuntimeRemoteSourceBytes = errors.New("remote source bytes exceed budget")
+var (
+	errRuntimeInitialSourcePreparation = errors.New("initial runtime source preparation failed")
+	errRuntimeRemoteSourceBytes        = errors.New("remote source bytes exceed budget")
+)
 
 type runtimeSourceSnapshot struct {
 	identity                 string

@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	N "github.com/sagernet/sing/common/network"
-
 	"github.com/sagernet/sing/common/x/list"
 )
 

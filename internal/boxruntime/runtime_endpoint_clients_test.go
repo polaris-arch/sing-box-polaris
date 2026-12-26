@@ -103,10 +103,12 @@ func (f *runtimeSystemHandoffFixture) RuntimeWaitHandoff(context.Context) error 
 	*f.events = append(*f.events, f.name+":wait")
 	return f.waitErr
 }
+
 func (f *runtimeSystemHandoffFixture) RuntimeSuspendPhysical(context.Context) error {
 	*f.events = append(*f.events, f.name+":suspend")
 	return nil
 }
+
 func (f *runtimeSystemHandoffFixture) RuntimeRestorePhysical(context.Context) error {
 	*f.events = append(*f.events, f.name+":restore")
 	return f.restoreErr
