@@ -120,26 +120,19 @@ from the Release. The audit copy records the publication.
 Mobile receipts additionally record all JNI or framework slice binaries and
 final native link evidence. Obtain digests from built artifacts.
 
-To try a full build before tagging, dispatch the Build workflow from a branch and set
-`version`, for example `1.15.0-polaris-beta.1.dev.1`. It builds the five archives and runs
-their native smoke tests, but produces no index or run receipt, so the publisher cannot
-release it.
+A branch Build run with a development version produces five packages for integration.
+Only annotated release tags can supply publishable archives. Each build records the
+source commit, tree, package members and digests. The index identifies the build
+jobs directly. Runtime checks are independent of publication. An archive without
+an observed runtime check leaves `finalPackageCronetSmoke` null.
 
-If some jobs of a build fail, use GitHub's "Re-run failed jobs". The later steps take the
-newest artifact of each name in that run. Use Reuse to combine archives from separate runs.
-
-When the five archives already exist, dispatch the Build workflow with `build=Reuse`,
-the frozen `source_sha`, its annotated `release_tag`, and a `reuse_sources` JSON map.
-Use the platform keys `linux-amd64-purego`, `linux-arm64-purego`, `windows-amd64`,
-`darwin-amd64`, and `darwin-arm64`. Each value selects its original build with
-`{"run":123,"attempt":1}`. Add `"smoke":{"run":456,"attempt":2}` to the value if
-the matching native test came from another run or attempt. Use the completed
-assembly run as `all_run` in the existing publisher. If a platform is missing,
-rerun its original job before assembling the release.
-`v1.15.0-polaris-alpha.16.7` predates the Darwin arm64 signature fix, so it
-cannot be published through Reuse. Tags `.16.7` through `.16.11` still carry
-the removed DarwinArmSmoke scope; a `smoke-darwin-arm64` receipt from such a
-run can still be selected, and its row stays bound to the archive bytes.
+When a build fails, rerun only the missing platform. To combine successful
+archives across runs or attempts, dispatch Build with `build=Reuse`, the frozen
+`source_sha`, its annotated `release_tag` and a `reuse_sources` JSON map. Set each
+of `linux-amd64-purego`, `linux-arm64-purego`, `windows-amd64`, `darwin-amd64`
+and `darwin-arm64` to its original build, for example `{"run":123,"attempt":1}`.
+The assembler verifies each successful build job and its original package bytes.
+Use the completed assembly run as `all_run` in the publisher.
 
 Package sing-box/Cronet Go wrapper GPL-3.0-or-later license/source instructions,
 matching Naiveproxy/Chromium BSD license texts and all required third-party

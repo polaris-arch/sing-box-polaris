@@ -339,7 +339,7 @@ func TestNativeIndexRetainsProducerBindings(t *testing.T) {
 	jobs := []map[string]any{}
 	for i, name := range []string{"linux-amd64-purego", "windows-amd64", "darwin-amd64", "darwin-arm64", "linux-arm64-purego"} {
 		jobs = append(jobs, map[string]any{
-			"name": "Native final-package Cronet and gVisor smoke (" + name + ")", "id": json.Number(fmt.Sprint(i + 1)),
+			"name": nativeArtifactJobs[name].build, "id": json.Number(fmt.Sprint(i + 1)),
 			"run_id": json.Number("42"), "run_attempt": json.Number("1"), "conclusion": "success", "status": "completed", "head_sha": source,
 		})
 	}
@@ -460,9 +460,8 @@ func TestNativeReuseBindsAttemptJobAndOriginalArtifact(t *testing.T) {
 	source := strings.Repeat("a", 40)
 	started := time.Date(2026, 12, 2, 21, 0, 0, 0, time.UTC)
 	passed := false
-	job := nativeRemoteJob{ID: 11, Name: nativeSmokeJob("windows-amd64"), Run: 42, Attempt: 1, SHA: source, Status: "completed", Conclusion: "success", Started: started.Add(time.Minute), Completed: started.Add(3 * time.Minute)}
-	job.Steps = append(job.Steps, struct{ Name, Status, Conclusion string }{"Upload actual smoke receipt", "completed", "success"})
-	older := publisherArtifactMetadata{ID: 100, Name: "smoke-windows-amd64", Size: 100, Expired: &passed, Digest: "sha256:" + strings.Repeat("a", 64), CreatedAt: started.Add(2 * time.Minute).Format(time.RFC3339)}
+	job := nativeRemoteJob{ID: 11, Name: nativeArtifactJobs["windows-amd64"].build, Run: 42, Attempt: 1, SHA: source, Status: "completed", Conclusion: "success", Started: started.Add(time.Minute), Completed: started.Add(3 * time.Minute)}
+	older := publisherArtifactMetadata{ID: 100, Name: nativeArtifactJobs["windows-amd64"].archive, Size: 100, Expired: &passed, Digest: "sha256:" + strings.Repeat("a", 64), CreatedAt: started.Add(2 * time.Minute).Format(time.RFC3339)}
 	older.WorkflowRun.ID = 42
 	older.WorkflowRun.HeadSHA = source
 	newer := older
@@ -470,7 +469,7 @@ func TestNativeReuseBindsAttemptJobAndOriginalArtifact(t *testing.T) {
 	newer.CreatedAt = started.Add(4 * time.Hour).Format(time.RFC3339)
 	data := nativeAttemptArtifacts{source, started, []nativeRemoteJob{job}, []publisherArtifactMetadata{newer, older}}
 	pick := func() (nativeArtifactOrigin, error) {
-		o, _, e := data.selectArtifact(42, data.jobs[0].Attempt, job.Name, "Upload actual smoke receipt", older.Name)
+		o, _, e := data.selectArtifact(42, data.jobs[0].Attempt, job.Name, older.Name)
 		return o, e
 	}
 	if o, err := pick(); err != nil || o.ArtifactID != 100 || o.RunAttempt != 1 || o.JobID != 11 {
@@ -494,7 +493,7 @@ func TestNativeReuseBindsAttemptJobAndOriginalArtifact(t *testing.T) {
 	data.artifacts = data.artifacts[:2]
 	data.jobs[0].Conclusion = "failure"
 	if _, err := pick(); err == nil {
-		t.Fatal("accepted failed retried smoke")
+		t.Fatal("accepted failed retried build")
 	}
 }
 
@@ -536,7 +535,7 @@ func TestNativeOriginalArchiveMatchesItsCandidateManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		payloads := map[string]readResult{}
-		return payloads, extractNativeOriginal(z, t.TempDir(), "binary-linux_amd64-purego", "archive", base, source, tree, origin, payloads)
+		return payloads, extractNativeOriginal(z, t.TempDir(), "binary-linux_amd64-purego", base, source, tree, origin, payloads)
 	}
 	if payloads, err := extract(sha256Hex(payload)); err != nil || payloads[base+".tar.gz"].SHA256 != sha256Hex(payload) {
 		t.Fatalf("matching manifest rejected: %v", err)
@@ -551,7 +550,7 @@ func TestNativeReuseSelectsAllFiveAndAllowsSeparateSmoke(t *testing.T) {
 	for name := range nativeArtifactJobs {
 		selected[name] = nativeReuseSource{Run: 222, Attempt: 1}
 	}
-	selected["darwin-arm64"] = nativeReuseSource{Run: 222, Attempt: 2, Smoke: &nativeRunAttempt{333, 1}}
+	selected["darwin-arm64"] = nativeReuseSource{Run: 333, Attempt: 2}
 	data, _ := json.Marshal(selected)
 	got, err := parseNativeReuseSources(string(data))
 	if err != nil || !reflect.DeepEqual(got, selected) {
@@ -561,7 +560,7 @@ func TestNativeReuseSelectsAllFiveAndAllowsSeparateSmoke(t *testing.T) {
 		strings.Replace(string(data), `"run":222`, `"Run":222`, 1),
 		strings.Replace(string(data), `"run":333`, `"run":333,"run":333`, 1),
 		strings.Replace(string(data), `"run":333`, `"run":333,"Run":333`, 1),
-		strings.Replace(string(data), `"smoke"`, `"ſmoke"`, 1),
+		strings.Replace(string(data), `"run":333`, `"run":333,"smoke":{"run":333,"attempt":4}`, 1),
 		strings.Replace(string(data), `"run":333`, `"run":0`, 1),
 		strings.Replace(string(data), `"attempt":2`, `"attempt":0`, 1),
 		strings.Replace(string(data), "darwin-arm64", "other", 1), "{}",

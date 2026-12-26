@@ -47,17 +47,6 @@
           "pattern": "publisher\\-run\\-receipt\\.json",
           "count": 1
         }
-      ],
-      "smoke-darwin-amd64": [],
-      "smoke-darwin-arm64": [],
-      "smoke-linux-amd64-purego": [],
-      "smoke-linux-arm64-purego": [],
-      "smoke-windows-amd64": [],
-      "native-controlled-peer": [
-        {
-          "pattern": "receipt\\.json",
-          "count": 1
-        }
       ]
     }
   }

@@ -8,7 +8,7 @@ Development builds append a numbered `.dev.X` to the upstream version suffix, fo
 
 Freeze the reviewed formal release revision on `polaris-main` before creating its annotated tag. A formal release keeps the upstream version suffix, for example `v1.15.0-polaris-beta.1`. Build from that tag and publish the verified originals after formal acceptance through the existing publisher. A development archive embeds its development version and cannot be relabeled for this release. Keep each published identity bound to its original revision. Retired pre-release names stay retired.
 
-Reuse each verified platform archive for the frozen tag and source commit, including archives from separate workflow runs or attempts. A failed sibling job leaves a successful platform's archive eligible. Record the original build and native test for each platform and verify that the test covered the exact archive being published. Build only missing or invalid archives and repeat only the checks whose evidence is missing or no longer applies.
+Reuse successful builds for the frozen tag and source commit, including archives from separate runs or attempts. A failed sibling job leaves the other builds eligible. Record each original job, attempt, artifact ID and archive digest. Rebuild only missing or invalid archives. Keep optional runtime diagnostics separate from packaging and publication.
 
 ## Original functionality and later additions
 

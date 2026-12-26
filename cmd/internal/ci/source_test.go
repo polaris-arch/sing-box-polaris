@@ -1121,15 +1121,14 @@ func TestWorkflowReceiptsBindFilesSourceAndCompleteNativeScope(t *testing.T) {
 		  "linux-arm64-purego":{"run":42,"attempt":1},
 		  "windows-amd64":{"run":43,"attempt":1},
 		  "darwin-amd64":{"run":44,"attempt":1},
-		  "darwin-arm64":{"run":45,"attempt":2,"smoke":{"run":46,"attempt":1}}
+		  "darwin-arm64":{"run":45,"attempt":2}
 		}`
 		needs := `{
 		  "calculate_version":{"result":"success","outputs":{}},
 		  "native_index":{"result":"success","outputs":{}},
 		  "build":{"result":"skipped","outputs":{}},
 		  "build_darwin":{"result":"skipped","outputs":{}},
-		  "build_windows":{"result":"skipped","outputs":{}},
-		  "native_smoke":{"result":"skipped","outputs":{}}
+		  "build_windows":{"result":"skipped","outputs":{}}
 		}`
 		for k, v := range map[string]string{
 			"RELEASE_BUILD": "Reuse", "RELEASE_VERSION": version, "NEEDS_JSON": needs,
@@ -1151,7 +1150,7 @@ func TestWorkflowReceiptsBindFilesSourceAndCompleteNativeScope(t *testing.T) {
 		}
 		darwin := record.ReuseSources["darwin-arm64"]
 		if record.Build != "All" || record.SourceCommit != source || len(record.ReuseSources) != 5 ||
-			darwin.Run != 45 || darwin.Attempt != 2 || darwin.Smoke == nil || darwin.Smoke.Run != 46 || darwin.Smoke.Attempt != 1 {
+			darwin.Run != 45 || darwin.Attempt != 2 {
 			t.Fatalf("publisher receipt lost the selected native origins: %+v", record)
 		}
 		for _, rejected := range [][2]string{
@@ -1160,7 +1159,7 @@ func TestWorkflowReceiptsBindFilesSourceAndCompleteNativeScope(t *testing.T) {
 			{"NATIVE_SOURCE_SHA", controller},
 			{"NEEDS_JSON", strings.Replace(needs, `"native_index":{"result":"success"`, `"native_index":{"result":"skipped"`, 1)},
 			{"NEEDS_JSON", strings.Replace(needs, `"build_darwin":{"result":"skipped"`, `"build_darwin":{"result":"success"`, 1)},
-			{"NEEDS_JSON", strings.Replace(needs, `"native_smoke"`, `"unknown"`, 1)},
+			{"NEEDS_JSON", strings.Replace(needs, `"build_windows"`, `"unknown"`, 1)},
 		} {
 			t.Run(rejected[0]+"="+rejected[1], func(t *testing.T) {
 				t.Setenv(rejected[0], rejected[1])

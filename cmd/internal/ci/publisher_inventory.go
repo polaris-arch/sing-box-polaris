@@ -153,7 +153,7 @@ func producerEvidenceFile(member string) bool {
 }
 
 func (p *publisher) publication(artifact, member string) (*string, string, error) {
-	if producerEvidenceFile(member) || artifact == "publisher-run-receipt" || artifact == "native-controlled-peer" {
+	if producerEvidenceFile(member) || artifact == "publisher-run-receipt" {
 		return nil, "producer-evidence", nil
 	}
 	if artifact == publisherIndexArtifact {
@@ -183,12 +183,6 @@ func (scope publisherScope) verifyFiles(artifact string, files map[string]*publi
 		if !producerEvidenceFile(member) {
 			payloads[member] = false
 		}
-	}
-	if strings.HasPrefix(artifact, "smoke-") {
-		if len(payloads) != 0 || len(files) != 1 {
-			return fmt.Errorf("smoke evidence scope mismatch")
-		}
-		return nil
 	}
 	matched := 0
 	for _, rule := range scope.Rules[artifact] {
@@ -271,7 +265,7 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, produc
 				if record.nativeRowSHA != "" {
 					return fmt.Errorf("ambiguous native row in %s", metadata.Name)
 				}
-				record.nativeRowSHA, err = publisherNativeRowHash(provenance, strings.HasPrefix(metadata.Name, "smoke-"))
+				record.nativeRowSHA, err = publisherNativeRowHash(provenance)
 				if err != nil {
 					return err
 				}
@@ -300,9 +294,8 @@ func (p *publisher) artifactInventory(metadata publisherArtifactMetadata, produc
 	return record, nil
 }
 
-// Assembly adds the public archive basename and enriches a producer row with
-// its native smoke result. Compare everything else to the selected member.
-func publisherNativeRowHash(row map[string]any, smoke bool) (string, error) {
+// Only the public archive basename may differ from the original build row.
+func publisherNativeRowHash(row map[string]any) (string, error) {
 	archive, ok := row["archive"].(map[string]any)
 	if !ok {
 		return "", fmt.Errorf("native row archive missing")
@@ -313,10 +306,6 @@ func publisherNativeRowHash(row map[string]any, smoke bool) (string, error) {
 		return "", fmt.Errorf("native row release name differs")
 	}
 	archive["releaseName"] = publicName
-	if !smoke {
-		row = maps.Clone(row)
-		delete(row, "finalPackageCronetSmoke")
-	}
 	data, err := nativeCanonicalJSON(row)
 	if err != nil {
 		return "", err
@@ -427,14 +416,10 @@ func (p *publisher) inventory(input *publisherProducer) (*publisherInventory, er
 		if err != nil {
 			return nil, err
 		}
-		maps.Copy(input.artifacts, selection.artifactMetadata())
-		origins = make(map[string]nativeArtifactOrigin)
-		for platform, job := range nativeArtifactJobs {
-			pair := selection[job.archive]
-			origins[job.archive], origins["smoke-"+platform] = pair.Archive, pair.Smoke
-			if pair.Peer != nil {
-				origins["native-controlled-peer"] = *pair.Peer
-			}
+		origins = make(map[string]nativeArtifactOrigin, len(selection))
+		for name, selected := range selection {
+			input.artifacts[name] = selected.archiveMetadata
+			origins[name] = selected.Archive
 		}
 	}
 	if len(input.artifacts) != len(scope.Rules) {
@@ -592,25 +577,17 @@ func (p *publisher) bindNativeIndex(result *publisherInventory, runID int64, job
 }
 
 func verifyPublisherNativeRow(artifacts map[string]*publisherArtifact, platforms nativePlatformOrigins, archiveName string, row map[string]any) error {
-	for platform, job := range nativeArtifactJobs {
-		binary := job.archive
-		if _, selected := platforms[binary]; !selected {
-			continue
-		}
-		archive, smoke := artifacts[binary], artifacts["smoke-"+platform]
+	for binary := range platforms {
+		archive := artifacts[binary]
 		if archive == nil || archive.Files[archiveName] == nil {
 			continue
 		}
-		buildSHA, err := publisherNativeRowHash(row, false)
+		buildSHA, err := publisherNativeRowHash(row)
 		if err != nil {
 			return err
 		}
-		smokeSHA, err := publisherNativeRowHash(row, true)
-		if err != nil {
-			return err
-		}
-		if smoke == nil || archive.nativeRowSHA != buildSHA || smoke.nativeRowSHA != smokeSHA {
-			return fmt.Errorf("native index differs from the selected producer or smoke row: %s", binary)
+		if archive.nativeRowSHA != buildSHA {
+			return fmt.Errorf("native index differs from the selected producer row: %s", binary)
 		}
 		return nil
 	}

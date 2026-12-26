@@ -140,19 +140,19 @@
           "type": "object",
           "properties": {
             "binary-linux_amd64-purego": {
-              "$ref": "#/$defs/nativeArchiveAndSmoke"
+              "$ref": "#/$defs/nativeArchiveOrigin"
             },
             "binary-linux_arm64-purego": {
-              "$ref": "#/$defs/nativeArchiveAndSmoke"
+              "$ref": "#/$defs/nativeArchiveOrigin"
             },
             "binary-windows_amd64": {
-              "$ref": "#/$defs/nativeArchiveAndSmoke"
+              "$ref": "#/$defs/nativeArchiveOrigin"
             },
             "binary-darwin_amd64": {
-              "$ref": "#/$defs/nativeArchiveAndSmoke"
+              "$ref": "#/$defs/nativeArchiveOrigin"
             },
             "binary-darwin_arm64": {
-              "$ref": "#/$defs/nativeArchiveAndSmoke"
+              "$ref": "#/$defs/nativeArchiveOrigin"
             }
           },
           "required": [
@@ -748,19 +748,15 @@
         "jobId"
       ]
     },
-    "nativeArchiveAndSmoke": {
+    "nativeArchiveOrigin": {
       "type": "object",
       "properties": {
         "archive": {
           "$ref": "#/$defs/nativeActionOrigin"
-        },
-        "smoke": {
-          "$ref": "#/$defs/nativeActionOrigin"
         }
       },
       "required": [
-        "archive",
-        "smoke"
+        "archive"
       ],
       "additionalProperties": false
     }

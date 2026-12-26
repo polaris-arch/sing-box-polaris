@@ -15,12 +15,6 @@ import (
 )
 
 type nativeReuseSource struct {
-	Run     int64             `json:"run"`
-	Attempt int               `json:"attempt"`
-	Smoke   *nativeRunAttempt `json:"smoke,omitempty"`
-}
-
-type nativeRunAttempt struct {
 	Run     int64 `json:"run"`
 	Attempt int   `json:"attempt"`
 }
@@ -34,10 +28,8 @@ type nativeArtifactOrigin struct {
 	JobID          int64  `json:"jobId"`
 }
 type nativePlatformArtifacts struct {
-	Archive                                      nativeArtifactOrigin  `json:"archive"`
-	Smoke                                        nativeArtifactOrigin  `json:"smoke"`
-	Peer                                         *nativeArtifactOrigin `json:"-"`
-	archiveMetadata, smokeMetadata, peerMetadata publisherArtifactMetadata
+	Archive         nativeArtifactOrigin `json:"archive"`
+	archiveMetadata publisherArtifactMetadata
 }
 type nativePlatformOrigins map[string]nativePlatformArtifacts
 
@@ -64,11 +56,11 @@ func parseNativeReuseSources(raw string) (map[string]nativeReuseSource, error) {
 
 func validNativeSelection(reuse map[string]nativeReuseSource) error {
 	if len(reuse) != len(nativeArtifactJobs) {
-		return fmt.Errorf("all five native archive and smoke sources are required")
+		return fmt.Errorf("all five native archive sources are required")
 	}
 	for platform := range nativeArtifactJobs {
 		s, ok := reuse[platform]
-		if !ok || s.Run <= 0 || s.Attempt <= 0 || (s.Smoke != nil && (s.Smoke.Run <= 0 || s.Smoke.Attempt <= 0)) {
+		if !ok || s.Run <= 0 || s.Attempt <= 0 {
 			return fmt.Errorf("invalid native source for %s", platform)
 		}
 	}
@@ -118,16 +110,15 @@ func nativeControllerSchema() string {
 }
 
 type nativeRemoteJob struct {
-	ID         int64                                       `json:"id"`
-	Name       string                                      `json:"name"`
-	Run        int64                                       `json:"run_id"`
-	Attempt    int                                         `json:"run_attempt"`
-	SHA        string                                      `json:"head_sha"`
-	Status     string                                      `json:"status"`
-	Conclusion string                                      `json:"conclusion"`
-	Started    time.Time                                   `json:"started_at"`
-	Completed  time.Time                                   `json:"completed_at"`
-	Steps      []struct{ Name, Status, Conclusion string } `json:"steps"`
+	ID         int64     `json:"id"`
+	Name       string    `json:"name"`
+	Run        int64     `json:"run_id"`
+	Attempt    int       `json:"run_attempt"`
+	SHA        string    `json:"head_sha"`
+	Status     string    `json:"status"`
+	Conclusion string    `json:"conclusion"`
+	Started    time.Time `json:"started_at"`
+	Completed  time.Time `json:"completed_at"`
 }
 type nativeAttemptArtifacts struct {
 	sha       string
@@ -163,7 +154,7 @@ func readNativeAttempt(read githubReader, source, tag string, runID int64, attem
 	return &nativeAttemptArtifacts{source, start, jobs, artifacts}, nil
 }
 
-func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName, stepName, artifactName string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
+func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName, artifactName string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
 	var origin nativeArtifactOrigin
 	var artifact publisherArtifactMetadata
 	var job *nativeRemoteJob
@@ -175,18 +166,6 @@ func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName,
 		if job != nil || j.ID <= 0 || j.SHA != a.sha || j.Run != run || j.Attempt != attempt || j.Status != "completed" || j.Conclusion != "success" ||
 			j.Started.Before(a.start) || j.Completed.Before(j.Started) {
 			return origin, artifact, fmt.Errorf("missing, duplicated or stale producer job for %s in %d/%d", artifactName, run, attempt)
-		}
-		// Receipts without a candidate manifest also need their upload step.
-		if stepName != "" {
-			upload := 0
-			for _, step := range j.Steps {
-				if step.Name == stepName && step.Status == "completed" && step.Conclusion == "success" {
-					upload++
-				}
-			}
-			if upload != 1 {
-				return origin, artifact, fmt.Errorf("missing successful upload for %s", artifactName)
-			}
 		}
 		job = j
 	}
@@ -218,52 +197,6 @@ func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName,
 	return nativeArtifactOrigin{artifact.ID, strings.TrimPrefix(artifact.Digest, "sha256:"), run, attempt, a.sha, job.ID}, artifact, nil
 }
 
-type nativeArtifactReader struct {
-	read        githubReader
-	source, tag string
-
-	reuse    map[string]nativeReuseSource
-	attempts map[[2]int64]*nativeAttemptArtifacts
-}
-
-func (r *nativeArtifactReader) platform(platform, kind string) (nativeArtifactOrigin, publisherArtifactMetadata, error) {
-	job, ok := nativeArtifactJobs[platform]
-	var empty nativeArtifactOrigin
-	var meta publisherArtifactMetadata
-	if !ok || (kind != "archive" && kind != "smoke" && !(kind == "peer" && platform == "linux-amd64-purego")) {
-		return empty, meta, fmt.Errorf("unknown native platform or artifact kind")
-	}
-	selection, ok := r.reuse[platform]
-	if !ok {
-		return empty, meta, fmt.Errorf("platform %s has no source", platform)
-	}
-	if kind != "archive" && selection.Smoke != nil {
-		selection.Run, selection.Attempt = selection.Smoke.Run, selection.Smoke.Attempt
-	}
-	key := [2]int64{selection.Run, int64(selection.Attempt)}
-	data := r.attempts[key]
-	if data == nil {
-		var err error
-		data, err = readNativeAttempt(r.read, r.source, r.tag, selection.Run, selection.Attempt)
-		if err != nil {
-			return empty, meta, err
-		}
-		r.attempts[key] = data
-	}
-	if kind == "archive" {
-		// The archive's candidate manifest binds its run, attempt and bytes.
-		return data.selectArtifact(selection.Run, selection.Attempt, job.build, "", job.archive)
-	}
-	if kind == "peer" {
-		return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), "Preserve sanitized native peer receipt only", "native-controlled-peer")
-	}
-	return data.selectArtifact(selection.Run, selection.Attempt, nativeSmokeJob(platform), "Upload actual smoke receipt", "smoke-"+platform)
-}
-
-func nativeSmokeJob(platform string) string {
-	return "Native final-package Cronet and gVisor smoke (" + platform + ")"
-}
-
 func loadNativePlatformArtifacts(read githubReader, source, tag, controller string, runID int64, attempt int, reuse map[string]nativeReuseSource) (nativePlatformOrigins, error) {
 	if !sourceCommit.MatchString(source) || !sourceCommit.MatchString(controller) || runID <= 0 || attempt <= 0 {
 		return nil, fmt.Errorf("invalid assembly source or controller identity")
@@ -271,52 +204,33 @@ func loadNativePlatformArtifacts(read githubReader, source, tag, controller stri
 	if err := validNativeSelection(reuse); err != nil {
 		return nil, err
 	}
-	r := nativeArtifactReader{read, source, tag, reuse, make(map[[2]int64]*nativeAttemptArtifacts)}
-	return r.all()
-}
-
-func (r *nativeArtifactReader) all() (nativePlatformOrigins, error) {
-	out := nativePlatformOrigins{}
+	origins := make(nativePlatformOrigins, len(reuse))
+	attempts := make(map[nativeReuseSource]*nativeAttemptArtifacts)
 	for platform, info := range nativeArtifactJobs {
-		archive, archiveMetadata, err := r.platform(platform, "archive")
-		if err != nil {
-			return nil, err
-		}
-		smoke, smokeMetadata, err := r.platform(platform, "smoke")
-		if err != nil {
-			return nil, err
-		}
-		pair := nativePlatformArtifacts{Archive: archive, Smoke: smoke, archiveMetadata: archiveMetadata, smokeMetadata: smokeMetadata}
-		if platform == "linux-amd64-purego" {
-			peer, peerMetadata, err := r.platform(platform, "peer")
+		selected := reuse[platform]
+		data := attempts[selected]
+		if data == nil {
+			var err error
+			data, err = readNativeAttempt(read, source, tag, selected.Run, selected.Attempt)
 			if err != nil {
 				return nil, err
 			}
-			pair.Peer = &peer
-			pair.peerMetadata = peerMetadata
+			attempts[selected] = data
 		}
-		out[info.archive] = pair
-	}
-	return out, nil
-}
-
-func (origins nativePlatformOrigins) artifactMetadata() map[string]publisherArtifactMetadata {
-	out := make(map[string]publisherArtifactMetadata, 2*len(origins)+1)
-	for _, pair := range origins {
-		out[pair.archiveMetadata.Name] = pair.archiveMetadata
-		out[pair.smokeMetadata.Name] = pair.smokeMetadata
-		if pair.Peer != nil {
-			out[pair.peerMetadata.Name] = pair.peerMetadata
+		origin, metadata, err := data.selectArtifact(selected.Run, selected.Attempt, info.build, info.archive)
+		if err != nil {
+			return nil, err
 		}
+		origins[info.archive] = nativePlatformArtifacts{Archive: origin, archiveMetadata: metadata}
 	}
-	return out
+	return origins, nil
 }
 
 func (origins nativePlatformOrigins) jobs() map[string]any {
 	jobs := map[string]any{}
-	for key, info := range nativeArtifactJobs {
+	for _, info := range nativeArtifactJobs {
 		if info.consumer != "" {
-			jobs[info.consumer] = map[string]any{"id": json.Number(strconv.FormatInt(origins[info.archive].Smoke.JobID, 10)), "name": nativeSmokeJob(key)}
+			jobs[info.consumer] = map[string]any{"id": json.Number(strconv.FormatInt(origins[info.archive].Archive.JobID, 10)), "name": info.build}
 		}
 	}
 	return jobs
@@ -330,30 +244,23 @@ func stageNativeOriginals(ctx context.Context, dir, source, tree, version string
 		for platform, info := range nativeArtifactJobs {
 			target := strings.TrimSuffix(platform, "-purego")
 			base := "sing-box-" + version + "-" + target
-			pair := origins[info.archive]
-			for _, input := range []struct {
-				kind   string
-				origin nativeArtifactOrigin
-				meta   publisherArtifactMetadata
-			}{{"archive", pair.Archive, pair.archiveMetadata}, {"smoke", pair.Smoke, pair.smokeMetadata}} {
-				meta := input.meta
-				sub := filepath.Join(dir, meta.Name)
-				if err := os.Mkdir(sub, 0o700); err != nil {
-					return err
-				}
-				err := p.withArchive(meta, func(z *artifactZIP) error {
-					return extractNativeOriginal(z, sub, info.archive, input.kind, base, source, tree, input.origin, measured)
-				})
-				if err != nil {
-					return fmt.Errorf("%s: %w", meta.Name, err)
-				}
+			selected := origins[info.archive]
+			sub := filepath.Join(dir, info.archive)
+			if err := os.Mkdir(sub, 0o700); err != nil {
+				return err
+			}
+			err := p.withArchive(selected.archiveMetadata, func(z *artifactZIP) error {
+				return extractNativeOriginal(z, sub, info.archive, base, source, tree, selected.Archive, measured)
+			})
+			if err != nil {
+				return fmt.Errorf("%s: %w", info.archive, err)
 			}
 		}
 		return nil
 	})
 }
 
-func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tree string, origin nativeArtifactOrigin, payloads map[string]readResult) error {
+func extractNativeOriginal(z *artifactZIP, dir, artifact, base, source, tree string, origin nativeArtifactOrigin, payloads map[string]readResult) error {
 	payload := base + ".tar.gz"
 	if strings.HasPrefix(artifact, "binary-windows_") {
 		payload = base + ".zip"
@@ -364,7 +271,7 @@ func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tr
 	var actual *readResult
 	for _, member := range z.members {
 		name := member.Name
-		if kind == "archive" && name == payload && actual == nil {
+		if name == payload && actual == nil {
 			if member.UncompressedSize64 > publisherScratchLimit {
 				return fmt.Errorf("oversized native archive %s", name)
 			}
@@ -386,7 +293,7 @@ func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tr
 				return err
 			}
 			rowPresent = true
-		} else if kind == "archive" && strings.HasPrefix(name, "polaris-candidate-manifest-") && strings.HasSuffix(name, ".json") && filepath.Base(name) == name && manifest == nil {
+		} else if strings.HasPrefix(name, "polaris-candidate-manifest-") && strings.HasSuffix(name, ".json") && filepath.Base(name) == name && manifest == nil {
 			if _, err := publisherMember(z, member, io.Discard, publisherJSONLimit, &manifest); err != nil {
 				return err
 			}
@@ -396,9 +303,6 @@ func extractNativeOriginal(z *artifactZIP, dir, artifact, kind, base, source, tr
 	}
 	if !rowPresent {
 		return fmt.Errorf("missing native row %s", rowName)
-	}
-	if kind == "smoke" {
-		return nil
 	}
 	if actual == nil || !nativeCandidateManifestMatches(manifest, origin, source, tree, payload, actual.SHA256, actual.Bytes) {
 		return fmt.Errorf("native candidate manifest differs from the original attempt or archive bytes")

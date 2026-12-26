@@ -388,7 +388,7 @@ func TestPublisherModesShareBoundedArtifactFlow(t *testing.T) {
 			writeRoutes()
 		})
 		const controllerRunID = "46"
-		const selection = `{"linux-amd64-purego":{"run":42,"attempt":1,"smoke":{"run":42,"attempt":2}},"linux-arm64-purego":{"run":42,"attempt":1},"windows-amd64":{"run":42,"attempt":1},"darwin-amd64":{"run":42,"attempt":1},"darwin-arm64":{"run":74,"attempt":1}}`
+		const selection = `{"linux-amd64-purego":{"run":42,"attempt":1},"linux-arm64-purego":{"run":42,"attempt":1},"windows-amd64":{"run":42,"attempt":1},"darwin-amd64":{"run":42,"attempt":1},"darwin-arm64":{"run":74,"attempt":1}}`
 		expected, err := parseNativeReuseSources(selection)
 		if err != nil {
 			t.Fatal(err)
@@ -738,39 +738,32 @@ func TestReviewedPublisherFileRequiresExplicitSizeAndName(t *testing.T) {
 	}
 }
 
-func TestSelectedPublisherNativeRowBindsOriginalSmoke(t *testing.T) {
+func TestSelectedPublisherNativeRowBindsOriginalBuild(t *testing.T) {
 	const binary, archiveName = "binary-linux_amd64-purego", "sing-box-1.15.0-polaris-alpha.16.5-linux-amd64.tar.gz"
 	build := map[string]any{
 		"archive": map[string]any{"name": archiveName, "sha256": strings.Repeat("a", 64)},
 	}
-	smoke := maps.Clone(build)
-	smoke["archive"] = maps.Clone(build["archive"].(map[string]any))
-	smoke["finalPackageCronetSmoke"] = map[string]any{"status": "passed"}
-	index := maps.Clone(smoke)
-	indexArchive := maps.Clone(smoke["archive"].(map[string]any))
+	build["finalPackageCronetSmoke"] = nil
+	index := maps.Clone(build)
+	indexArchive := maps.Clone(build["archive"].(map[string]any))
 	indexArchive["releaseName"] = "sing-box-polaris-1.15.0-polaris-alpha.16.5-linux-amd64.tar.gz"
 	index["archive"] = indexArchive
 
-	buildSHA, err := publisherNativeRowHash(build, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	smokeSHA, err := publisherNativeRowHash(smoke, true)
+	buildSHA, err := publisherNativeRowHash(build)
 	if err != nil {
 		t.Fatal(err)
 	}
 	artifacts := map[string]*publisherArtifact{
-		binary:                     {Files: map[string]*publisherFile{archiveName: {}}, nativeRowSHA: buildSHA},
-		"smoke-linux-amd64-purego": {nativeRowSHA: smokeSHA},
+		binary: {Files: map[string]*publisherFile{archiveName: {}}, nativeRowSHA: buildSHA},
 	}
 	platforms := nativePlatformOrigins{binary: {}}
 	if err := verifyPublisherNativeRow(artifacts, platforms, archiveName, index); err != nil {
-		t.Fatalf("unchanged smoke row with its canonical release name rejected: %v", err)
+		t.Fatalf("unchanged build row with its canonical release name rejected: %v", err)
 	}
 	index["finalPackageCronetSmoke"] = map[string]any{"status": "failed"}
 	if err := verifyPublisherNativeRow(artifacts, platforms, archiveName, index); err == nil ||
-		!strings.Contains(err.Error(), "differs from the selected producer or smoke row") {
-		t.Fatalf("altered smoke outcome admitted: %v", err)
+		!strings.Contains(err.Error(), "differs from the selected producer row") {
+		t.Fatalf("unobserved smoke outcome admitted: %v", err)
 	}
 }
 

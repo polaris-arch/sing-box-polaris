@@ -183,7 +183,7 @@ func publisherReceipt(args []string) error {
 		}
 		selected = map[string]string{
 			"calculate_version": "success", "native_index": "success",
-			"build": "skipped", "build_darwin": "skipped", "build_windows": "skipped", "native_smoke": "skipped",
+			"build": "skipped", "build_darwin": "skipped", "build_windows": "skipped",
 		}
 	} else if env["GITHUB_REF"] != "refs/tags/v"+version {
 		return fmt.Errorf("producer ref must be the release version tag")

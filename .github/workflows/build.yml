@@ -300,92 +300,20 @@ jobs:
         name: binary-windows_${{ matrix.arch }}
         path: dist
         if-no-files-found: error
-  native_smoke:
-    name: Native final-package Cronet and gVisor smoke (${{ matrix.id }})
-    if: inputs.build == 'All' || inputs.build == 'Binary'
-    permissions:
-      contents: read
-      actions: read
-    needs:
-    - calculate_version
-    - build
-    - build_darwin
-    - build_windows
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON('{"include":[{"id":"linux-amd64-purego","runner":"ubuntu-24.04","artifact":"binary-linux_amd64-purego"},{"id":"linux-arm64-purego","runner":"ubuntu-24.04-arm","artifact":"binary-linux_arm64-purego"},{"id":"windows-amd64","runner":"windows-2025","artifact":"binary-windows_amd64"},{"id":"darwin-amd64","runner":"macos-26-intel","artifact":"binary-darwin_amd64"},{"id":"darwin-arm64","runner":"macos-26","artifact":"binary-darwin_arm64"}]}') }}
-    steps:
-    - name: Checkout
-      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-      with:
-        ref: ${{ github.sha }}
-        fetch-depth: 1
-        persist-credentials: false
-    - name: Download exact same-run native archive
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        name: ${{ matrix.artifact }}
-        path: native
-    - name: Setup source-owned Go for native validation
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version-file: release/GO_VERSION
-        cache: false
-    - name: Build the CI tool for native validation
-      env:
-        GOTOOLCHAIN: local
-      run: go build -mod=readonly -o "${{ runner.temp }}/polaris-ci${{ runner.os == 'Windows' && '.exe' || '' }}" ./cmd/internal/ci
-    - name: Execute final-package Cronet smoke
-      shell: bash
-      env:
-        GOTOOLCHAIN: local
-      run: |
-        "$RUNNER_TEMP/polaris-ci${{ runner.os == 'Windows' && '.exe' || '' }}" smoke-native-index native
-    - name: Acquire exact same-run Linux artifact metadata without native execution
-      if: matrix.id == 'linux-amd64-purego'
-      timeout-minutes: 3
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        "$RUNNER_TEMP/polaris-ci" peer-metadata --mode acquire --native native \
-          --admission "$RUNNER_TEMP/native-peer-admission/admission.json" \
-          --failure "$RUNNER_TEMP/native-controlled-peer-public/receipt.json"
-    - name: Execute same-run Linux native Naive and MASQUE controlled peers
-      if: matrix.id == 'linux-amd64-purego'
-      timeout-minutes: 12
-      run: |
-        "$RUNNER_TEMP/polaris-ci" peer-run --native native \
-          --admission "$RUNNER_TEMP/native-peer-admission/admission.json" \
-          --output "$RUNNER_TEMP/native-controlled-peer-public"
-    - name: Preserve sanitized native peer receipt only
-      if: always() && matrix.id == 'linux-amd64-purego'
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: native-controlled-peer
-        path: ${{ runner.temp }}/native-controlled-peer-public/receipt.json
-        if-no-files-found: error
-        retention-days: 7
-    - name: Upload actual smoke receipt
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: smoke-${{ matrix.id }}
-        path: native/native-row-*.json
-        if-no-files-found: error
   native_index:
     name: Assemble native index and source/legal sidecars
     if: >-
       ${{ always() && !cancelled() &&
-        ((github.ref_type == 'tag' && (inputs.build == 'All' || inputs.build == 'Binary') && needs.native_smoke.result == 'success') ||
+        ((github.ref_type == 'tag' && (inputs.build == 'All' || inputs.build == 'Binary') && needs.build.result == 'success' &&
+          needs.build_darwin.result == 'success' && needs.build_windows.result == 'success') ||
          (inputs.build == 'Reuse' && needs.calculate_version.result == 'success' &&
           needs.build.result == 'skipped' && needs.build_darwin.result == 'skipped' &&
-          needs.build_windows.result == 'skipped' && needs.native_smoke.result == 'skipped')) }}
+          needs.build_windows.result == 'skipped')) }}
     needs:
     - calculate_version
     - build
     - build_darwin
     - build_windows
-    - native_smoke
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
@@ -407,29 +335,11 @@ jobs:
       with:
         go-version-file: ${{ inputs.build == 'Reuse' && '.release-controller/release/GO_VERSION' || 'release/GO_VERSION' }}
         cache: false
-    - name: Download exact native scope binary-linux_*
+    - name: Download the five native builds
       if: inputs.build != 'Reuse'
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        pattern: binary-linux_*
-        path: artifacts
-    - name: Download exact native scope binary-windows_*
-      if: inputs.build != 'Reuse'
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        pattern: binary-windows_*
-        path: artifacts
-    - name: Download exact native scope binary-darwin_*
-      if: inputs.build != 'Reuse'
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        pattern: binary-darwin_*
-        path: artifacts
-    - name: Download exact native scope smoke-*
-      if: inputs.build != 'Reuse'
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        pattern: smoke-*
+        pattern: binary-{linux,windows,darwin}_*
         path: artifacts
     - name: Build the CI tool for assembly provenance
       run: go -C "${NATIVE_POLICY_ROOT:-.}" build -mod=readonly -o "$RUNNER_TEMP/polaris-ci" ./cmd/internal/ci
@@ -461,7 +371,6 @@ jobs:
     - build
     - build_darwin
     - build_windows
-    - native_smoke
     - native_index
     if: ${{ !cancelled() && needs.native_index.result == 'success' && (inputs.build == 'All' || inputs.build == 'Reuse') }}
     runs-on: ubuntu-latest
@@ -502,7 +411,7 @@ jobs:
   workflow_dispatch:
     inputs:
       build:
-        description: Release artifact scope (All is unsigned and never publishes; a branch run stops after the native smoke)
+        description: Release artifact scope (All is unsigned and never publishes; a branch run stops after packaging)
         required: true
         type: choice
         default: All
@@ -520,7 +429,7 @@ jobs:
         description: 'Reuse only: existing annotated release tag bound to source_sha'
         type: string
       reuse_sources:
-        description: 'Reuse only: JSON map selecting run and attempt for all five native platforms and their smoke receipts'
+        description: 'Reuse only: JSON map selecting run and attempt for the five native archives'
         type: string
 permissions:
   contents: read

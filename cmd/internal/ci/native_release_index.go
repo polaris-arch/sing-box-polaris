@@ -96,7 +96,7 @@ func validateNativeIndex(index io.Reader, schema, sourceRoot, source, tree, tag,
 			return fmt.Errorf("unexpected or duplicate native identity %s", id)
 		}
 		delete(expected, id)
-		if origins != nil || row["finalPackageCronetSmoke"] != nil {
+		if row["finalPackageCronetSmoke"] != nil {
 			if err := validateNativeSmoke(row); err != nil {
 				return err
 			}
@@ -182,11 +182,13 @@ func selectNativeJobs(jobs []map[string]any, source string, runID, attempt any) 
 	if jobs == nil || len(jobs) > 1000 {
 		return nil, fmt.Errorf("native job API evidence scope differs")
 	}
-	expected := map[string]string{"linux": "linux-amd64-purego", "win": "windows-amd64", "mac-x64": "darwin-amd64", "mac-arm64": "darwin-arm64"}
-	selected := make(map[string]any, len(expected))
-	ids := make(map[any]bool, len(expected))
-	for key, target := range expected {
-		name := "Native final-package Cronet and gVisor smoke (" + target + ")"
+	selected := make(map[string]any)
+	ids := make(map[any]bool)
+	for _, info := range nativeArtifactJobs {
+		key, name := info.consumer, info.build
+		if key == "" {
+			continue
+		}
 		for _, job := range jobs {
 			if job["name"] != name {
 				continue

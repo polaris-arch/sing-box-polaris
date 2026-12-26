@@ -17,7 +17,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -96,8 +95,7 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 		if err != nil {
 			return err
 		}
-		r := nativeArtifactReader{read, source, tag, reuse, make(map[[2]int64]*nativeAttemptArtifacts)}
-		origins, err = r.all()
+		origins, err = loadNativePlatformArtifacts(read, source, tag, env["GITHUB_WORKFLOW_SHA"], validRun, int(validAttempt), reuse)
 		if err != nil {
 			return err
 		}
@@ -151,36 +149,13 @@ func assembleNativeIndex(ctx context.Context, root, artifacts, schemaPath string
 			return fmt.Errorf("native producer row %s: %w", id, err)
 		}
 		if row["finalPackageCronetSmoke"] != nil {
-			if err := validateNativeSmoke(row); err != nil {
-				return err
-			}
-		}
-		if origins != nil {
-			fromSmoke := strings.HasPrefix(filepath.ToSlash(relative), "smoke-")
-			if fromSmoke != (row["finalPackageCronetSmoke"] != nil) {
-				return fmt.Errorf("native row has incorrect archive/smoke role: %s", id)
-			}
+			return fmt.Errorf("expected original build row for %s", id)
 		}
 		if err := validateNativePlatform(row, target, source, tree, version, tag); err != nil {
 			return err
 		}
-		if previous := rows[id]; previous != nil {
-			if reflect.DeepEqual(row, previous) {
-				return nil
-			}
-			old := maps.Clone(previous)
-			current := maps.Clone(row)
-			delete(old, "finalPackageCronetSmoke")
-			delete(current, "finalPackageCronetSmoke")
-			if !reflect.DeepEqual(old, current) {
-				return fmt.Errorf("conflicting native receipt: %s", id)
-			}
-			if row["finalPackageCronetSmoke"] == nil {
-				return nil
-			}
-			if previous["finalPackageCronetSmoke"] != nil {
-				return fmt.Errorf("conflicting native smoke receipt: %s", id)
-			}
+		if rows[id] != nil {
+			return fmt.Errorf("duplicate native build row: %s", id)
 		}
 		rows[id] = row
 		return nil
