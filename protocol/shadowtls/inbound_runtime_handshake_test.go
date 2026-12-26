@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/internal/runtimeingresstest"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -39,8 +40,8 @@ func (*handshakeConnFixture) SetReadDeadline(time.Time) error  { return nil }
 func (*handshakeConnFixture) SetWriteDeadline(time.Time) error { return nil }
 func TestRuntimeShadowTLSHandshakeCarrierOwnsExactIncomingGraph(t *testing.T) {
 	for _, failure := range []bool{false, true} {
-		f := newIngressFixture()
-		ctx, graph := f.context()
+		f := runtimeingresstest.NewFixture()
+		ctx, graph := f.Context()
 		raw := &handshakeConnFixture{}
 		if failure {
 			raw.closeErr = errors.New("close result uncertain")
@@ -56,15 +57,15 @@ func TestRuntimeShadowTLSHandshakeCarrierOwnsExactIncomingGraph(t *testing.T) {
 			t.Fatal(err)
 		}
 		graph.Release()
-		if f.graphs.Load() != 1 {
+		if f.Graphs.Load() != 1 {
 			t.Fatal("physical handshake did not retain graph")
 		}
 		err := carriers.close()
 		if failure {
-			if err == nil || f.graphs.Load() != 1 {
+			if err == nil || f.Graphs.Load() != 1 {
 				t.Fatal("uncertain physical close falsely released graph")
 			}
-		} else if err != nil || f.graphs.Load() != 0 {
+		} else if err != nil || f.Graphs.Load() != 0 {
 			t.Fatal("physical handshake close leaked graph")
 		}
 		if raw.closes != 1 {

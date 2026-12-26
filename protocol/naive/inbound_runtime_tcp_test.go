@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/internal/runtimeingresstest"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/transport/runtimeingress"
 	M "github.com/sagernet/sing/common/metadata"
@@ -41,15 +42,16 @@ func (c *naiveTestConn) SetDeadline(time.Time) error      { return nil }
 func (c *naiveTestConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *naiveTestConn) SetWriteDeadline(time.Time) error { return nil }
 func TestNaivePrivateAcceptorPreservesPhysicalCarrier(t *testing.T) {
-	f := newIngressFixture()
-	construction, scope := ingressConstruction(f)
+	f := runtimeingresstest.NewFixture()
+	construction, scope := runtimeingresstest.Construction(f)
 	defer scope.Close()
-	state, err := newInboundRuntime(construction, func() error { return nil })
+	state, finish, err := runtimeingress.NewServerBinding(construction, func() error { return nil })
+	finish()
 	if err != nil {
 		t.Fatal(err)
 	}
 	owner := newRuntimeNaiveTCP(&Inbound{ctx: construction, runtime: state})
-	ctx, graph := f.context()
+	ctx, graph := f.Context()
 	raw := &naiveTestConn{closed: make(chan struct{})}
 	carrier := outbound.WrapRuntimeConn(ctx, graph.Release, raw)
 	handed := make(chan struct{})
@@ -58,7 +60,7 @@ func TestNaivePrivateAcceptorPreservesPhysicalCarrier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ingressWait(t, handed)
+	runtimeingresstest.Wait(t, handed)
 	lineage := runtimeingress.Context(context.Background(), actual)
 	if _, ok := adapter.RuntimeLeaseFromContext(lineage); !ok {
 		t.Fatal("physical carrier lineage was replaced")
@@ -66,8 +68,8 @@ func TestNaivePrivateAcceptorPreservesPhysicalCarrier(t *testing.T) {
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ingressWait(t, raw.closed)
-	if f.graphs.Load() != 0 {
+	runtimeingresstest.Wait(t, raw.closed)
+	if f.Graphs.Load() != 0 {
 		t.Fatal("physical carrier graph did not drain")
 	}
 }
@@ -92,7 +94,7 @@ func TestNaiveResponseCloseInterruptsWritesBeforeCarrierJoin(t *testing.T) {
 	if !writer.deadline {
 		t.Fatal("response writer was not interrupted")
 	}
-	ingressWait(t, raw.closed)
+	runtimeingresstest.Wait(t, raw.closed)
 }
 
 func TestNaiveUnsupportedResponseInterruptionRemainsUncertain(t *testing.T) {
@@ -101,7 +103,7 @@ func TestNaiveUnsupportedResponseInterruptionRemainsUncertain(t *testing.T) {
 	if err := (&runtimeNaiveResponseConn{Conn: raw, writer: writer}).Close(); err == nil || errors.Is(err, http.ErrNotSupported) {
 		t.Fatal("uncertainty was absent or filterable", err)
 	}
-	ingressWait(t, raw.closed)
+	runtimeingresstest.Wait(t, raw.closed)
 }
 
 type (
@@ -138,16 +140,17 @@ func (w *naiveBlockedResponse) SetWriteDeadline(time.Time) error {
 }
 
 func TestNaiveStagedRouteCloseInterruptsBlockedResponseBeforeJoining(t *testing.T) {
-	f := newIngressFixture()
-	construction, scope := ingressConstruction(f)
+	f := runtimeingresstest.NewFixture()
+	construction, scope := runtimeingresstest.Construction(f)
 	defer scope.Close()
-	state, err := newInboundRuntime(construction, func() error { return nil })
+	state, finish, err := runtimeingress.NewServerBinding(construction, func() error { return nil })
+	finish()
 	if err != nil {
 		t.Fatal(err)
 	}
 	route := naiveRouteFixture{handed: make(chan naiveRoutedConn, 1)}
 	n := &Inbound{ctx: construction, runtime: state, router: route, logger: log.NewNOPFactory().Logger(), listener: listener.New(listener.Options{Context: construction, Logger: log.NewNOPFactory().Logger()})}
-	ctx, graph := f.context()
+	ctx, graph := f.Context()
 	raw := &naiveBlockedResponse{closed: make(chan struct{}), entered: make(chan struct{}), interrupted: make(chan struct{})}
 	handlerDone := make(chan struct{})
 	go func() {
@@ -163,7 +166,7 @@ func TestNaiveStagedRouteCloseInterruptsBlockedResponseBeforeJoining(t *testing.
 	graph.Release()
 	writeDone := make(chan struct{})
 	go func() { _, _ = handed.conn.Write([]byte{1}); close(writeDone) }()
-	ingressWait(t, raw.entered)
+	runtimeingresstest.Wait(t, raw.entered)
 	closeDone := make(chan struct{})
 	go func() {
 		if err := handed.conn.Close(); err != nil {
@@ -172,11 +175,11 @@ func TestNaiveStagedRouteCloseInterruptsBlockedResponseBeforeJoining(t *testing.
 		handed.onClose(nil)
 		close(closeDone)
 	}()
-	ingressWait(t, raw.interrupted)
-	ingressWait(t, writeDone)
-	ingressWait(t, closeDone)
-	ingressWait(t, handlerDone)
-	if f.graphs.Load() != 0 {
+	runtimeingresstest.Wait(t, raw.interrupted)
+	runtimeingresstest.Wait(t, writeDone)
+	runtimeingresstest.Wait(t, closeDone)
+	runtimeingresstest.Wait(t, handlerDone)
+	if f.Graphs.Load() != 0 {
 		t.Fatal("response graph remained after real close and handler return")
 	}
 }

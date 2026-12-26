@@ -25,7 +25,7 @@ func RegisterInbound(registry *inbound.Registry) {
 }
 
 type Inbound struct {
-	runtime     *inboundRuntime
+	runtime     *runtimeingress.Binding
 	protocolTLS *runtimeingress.QUICServerTLS
 	inbound.Adapter
 	router       adapter.Router
@@ -41,22 +41,22 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, C.ErrTLSRequired
 	}
 	udpFragmentDefault := options.UDPFragmentDefault
-	options, err := cloneInboundOptions(ctx, options)
+	options, err := runtimeingress.CloneOptions(ctx, options)
 	options.UDPFragmentDefault = udpFragmentDefault
 	if err != nil {
 		return nil, err
 	}
 	inbound := &Inbound{Adapter: inbound.NewAdapter(C.TypeHysteria, tag), router: router, logger: logger}
-	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, inbound.closeRuntimeProtocol)
+	runtime, finishRuntimeConstruction, runtimeErr := runtimeingress.NewServerBinding(ctx, inbound.closeRuntimeProtocol)
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	inbound.runtime = runtime
 	if runtime != nil {
-		logger = runtime.wrapLogger(logger)
+		logger = runtime.WrapLogger(logger)
 		inbound.logger = logger
-		ctx = runtime.bindContext(ctx)
+		ctx = runtime.BindContext(ctx)
 	}
 	tlsConfig, err := tls.NewServer(ctx, logger, common.PtrValueOrDefault(options.TLS))
 	if err != nil {
@@ -70,10 +70,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		inbound.protocolTLS = runtimeingress.NewQUICServerTLS(tlsConfig, runtimeingress.QUICServerTLSOptions{
 			Listener:      inbound.listener,
-			Context:       runtime.ctx,
-			Failed:        runtime.failed,
-			RecordFailure: runtime.record,
-			RunTask:       runtime.runTask,
+			Context:       runtime.Context(),
+			Failed:        runtime.Failed(),
+			RecordFailure: runtime.RecordFailure,
+			RunTask:       runtime.RunTask,
 		})
 		tlsConfig = inbound.protocolTLS
 	}
@@ -130,14 +130,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
 	defer release()
 	if h.runtime != nil {
-		conn, onClose, err = h.runtime.wrapConnection(ctx, conn, onClose)
+		conn, onClose, err = runtimeingress.WrapConnection(ctx, conn, onClose, h.runtime)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
@@ -170,14 +170,14 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 }
 
 func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
 	defer release()
 	if h.runtime != nil {
-		conn, onClose, err = h.runtime.wrapPacketConnection(ctx, conn, onClose)
+		conn, onClose, err = runtimeingress.WrapPacketConnection(ctx, conn, onClose)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return

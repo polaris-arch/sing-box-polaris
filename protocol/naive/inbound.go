@@ -17,6 +17,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing-box/transport/v2rayhttp"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
@@ -40,7 +41,7 @@ func RegisterInbound(registry *inbound.Registry) {
 }
 
 type Inbound struct {
-	runtime     *inboundRuntime
+	runtime     *runtimeingress.Binding
 	runtimeTCP  *runtimeNaiveTCP
 	http3Server io.Closer
 	inbound.Adapter
@@ -58,7 +59,7 @@ type Inbound struct {
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NaiveInboundOptions) (adapter.Inbound, error) {
 	udpFragmentDefault := options.UDPFragmentDefault
-	options, err := cloneInboundOptions(ctx, options)
+	options, err := runtimeingress.CloneOptions(ctx, options)
 	if err != nil {
 		return nil, err
 	}
@@ -74,16 +75,16 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		network:          options.Network.Build(),
 		authenticator:    auth.NewAuthenticator(options.Users),
 	}
-	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, inbound.closeRuntimeProtocol)
+	runtime, finishRuntimeConstruction, runtimeErr := runtimeingress.NewServerBinding(ctx, inbound.closeRuntimeProtocol)
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	inbound.runtime = runtime
 	if runtime != nil {
-		logger = runtime.wrapLogger(logger)
+		logger = runtime.WrapLogger(logger)
 		inbound.logger = logger
-		ctx = runtime.bindContext(ctx)
+		ctx = runtime.BindContext(ctx)
 		inbound.ctx = ctx
 		if inbound.networkIsDefault && PrepareRuntimeHTTP3ListenerFunc == nil {
 			inbound.network = []string{N.NetworkTCP}
@@ -183,7 +184,7 @@ func (n *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	owned, release, admitErr := n.runtime.enter(request.Context())
+	owned, release, admitErr := n.runtime.EnterRuntimeIngress(request.Context())
 	if admitErr != nil {
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -255,7 +256,7 @@ func (n *Inbound) newConnection(ctx context.Context, waitForClose bool, conn net
 	var closeCarrier N.CloseHandlerFunc
 	if n.runtime != nil {
 		var err error
-		conn, closeCarrier, err = n.runtime.wrapConnection(ctx, conn, nil)
+		conn, closeCarrier, err = runtimeingress.WrapConnection(ctx, conn, nil, n.runtime)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, nil, err)
 			return

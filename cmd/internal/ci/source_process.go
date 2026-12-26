@@ -79,12 +79,6 @@ func sourceCaptureOutput(ctx context.Context, command *exec.Cmd, limit int) (str
 	return stdout.data.String(), stderr.data.String(), code, err
 }
 
-func sourceCombinedOutput(ctx context.Context, directory string, environment []string, limit int, args ...string) (string, *int, error) {
-	command := exec.CommandContext(ctx, args[0], args[1:]...)
-	command.Dir, command.Env = directory, environment
-	return sourceCaptureCombined(ctx, command, limit)
-}
-
 func sourceCaptureCombined(ctx context.Context, command *exec.Cmd, limit int) (string, *int, error) {
 	output := &sourceOutput{limit: limit}
 	command.Stdout, command.Stderr = output, output

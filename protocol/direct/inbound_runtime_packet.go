@@ -48,7 +48,7 @@ func (i *Inbound) prepareRuntimePacketConnection(source M.Socksaddr, userData an
 	}
 	// prepare runs inside the new-session branch before udpnat2 launches its
 	// goroutine. Both invocation and carrier are owned before publication.
-	invocation, releaseInvocation, err := i.runtime.enter(ctx)
+	invocation, releaseInvocation, err := i.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		return false, nil, nil, nil
 	}

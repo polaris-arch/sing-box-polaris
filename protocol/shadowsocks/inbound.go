@@ -13,6 +13,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
@@ -47,7 +48,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
 
 type Inbound struct {
-	runtime *inboundRuntime
+	runtime *runtimeingress.Binding
 	inbound.Adapter
 	ctx      context.Context
 	router   adapter.ConnectionRouterEx
@@ -64,14 +65,14 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		logger:  logger,
 	}
 
-	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, func() error { return inbound.closeRuntimeProtocol() })
+	runtime, finishRuntimeConstruction, runtimeErr := runtimeingress.NewBinding(ctx, func() error { return inbound.closeRuntimeProtocol() })
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	inbound.runtime = runtime
 	if runtime != nil {
-		logger = runtime.wrapLogger(logger)
+		logger = runtime.WrapLogger(logger)
 		inbound.logger = logger
 	}
 	inbound.router = uot.NewRouter(router, logger)
@@ -125,7 +126,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 //nolint:staticcheck
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -151,7 +152,7 @@ func (h *Inbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 }
 
 func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		return err
 	}
@@ -165,7 +166,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 }
 
 func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		return err
 	}

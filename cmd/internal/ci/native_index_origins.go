@@ -186,7 +186,7 @@ func (a *nativeAttemptArtifacts) selectArtifact(run int64, attempt int, jobName,
 			continue
 		}
 		if artifact.ID != 0 || item.ID <= 0 || item.Expired == nil || *item.Expired || item.Size <= 0 || item.Size > publisherScratchLimit ||
-			!peerDigest.MatchString(item.Digest) || item.WorkflowRun.ID != run || item.WorkflowRun.HeadSHA != a.sha {
+			!publisherArtifactDigest.MatchString(item.Digest) || item.WorkflowRun.ID != run || item.WorkflowRun.HeadSHA != a.sha {
 			return origin, artifact, fmt.Errorf("ambiguous, expired or unbound Actions artifact %s", artifactName)
 		}
 		artifact = item

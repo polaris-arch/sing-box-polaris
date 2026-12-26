@@ -1,4 +1,5 @@
-package hysteria
+// Package quicclient owns the shared transport lifecycle for Hysteria and TUIC.
+package quicclient
 
 import (
 	"context"
@@ -17,7 +18,7 @@ import (
 // One private runtime belongs to one immutable outbound resource generation.
 // Active returned carriers retain that generation. Retirement never resets its
 // client; only the resource's terminal cleanup closes it after those carriers.
-type outboundRuntime struct {
+type Runtime struct {
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	source                adapter.RuntimeResourceSource
@@ -30,8 +31,8 @@ type outboundRuntime struct {
 	allowNativeDescriptor bool
 }
 
-func newOutboundRuntime(ctx context.Context) *outboundRuntime {
-	r := &outboundRuntime{}
+func New(ctx context.Context, allowNativeDescriptor bool) *Runtime {
+	r := &Runtime{allowNativeDescriptor: allowNativeDescriptor}
 	r.source, _ = adapter.RuntimeResourceSourceFromContext(ctx)
 	r.ctx, r.cancel = context.WithCancel(adapter.ContextWithRuntimeOwnership(ctx, context.Background()))
 	r.boundary = httpclient.NewRuntimeTransportBoundary(func() error {
@@ -45,7 +46,7 @@ func newOutboundRuntime(ctx context.Context) *outboundRuntime {
 	return r
 }
 
-func (r *outboundRuntime) install(ctx context.Context, client any) error {
+func (r *Runtime) Install(ctx context.Context, client any) error {
 	waiter, ok := client.(outbound.RuntimeCloseWaiter)
 	if !ok {
 		return errors.New("ordinary QUIC outbound requires pinned sing-quic client worker-join delta")
@@ -59,12 +60,19 @@ func (r *outboundRuntime) install(ctx context.Context, client any) error {
 	r.registered, err = outbound.RegisterRuntimeCleanup(ctx, r.cleanup)
 	return err
 }
-func (r *outboundRuntime) close() error { return r.cleanup() }
-func (r *outboundRuntime) guardTLS(config tls.Config) (tls.Config, error) {
-	return newOutboundRuntimeTLS(config, r)
+func (r *Runtime) Close() error                          { return r.cleanup() }
+func (r *Runtime) Context() context.Context              { return r.ctx }
+func (r *Runtime) Source() adapter.RuntimeResourceSource { return r.source }
+func (r *Runtime) Fence() *outbound.RuntimeIOFence       { return r.fence }
+
+func (r *Runtime) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage == adapter.StartStateInitialize && !r.registered {
+		scope.Add(r.Close)
+	}
+	return nil
 }
 
-func (r *outboundRuntime) guardDialer(dialer N.Dialer) N.Dialer {
+func (r *Runtime) GuardDialer(dialer N.Dialer) N.Dialer {
 	return &outboundOwnedDialer{dialer: dialer, owner: r}
 }
 
@@ -73,7 +81,7 @@ func (r *outboundRuntime) guardDialer(dialer N.Dialer) N.Dialer {
 // request or synthetic session lease and no external idle self-reference.
 type outboundOwnedDialer struct {
 	dialer N.Dialer
-	owner  *outboundRuntime
+	owner  *Runtime
 }
 
 func (d *outboundOwnedDialer) enter(ctx context.Context) (context.Context, func(), error) {
@@ -158,7 +166,7 @@ func (c *outboundJoinedConn) IOActivityFuncs() (func(int), func(int)) {
 // native descriptor fast path: doing so would bypass its wire transformation.
 type outboundOpaqueConn struct{ net.Conn }
 
-func (r *outboundRuntime) nativeCarrier(raw net.Conn) net.Conn {
+func (r *Runtime) nativeCarrier(raw net.Conn) net.Conn {
 	if r.allowNativeDescriptor {
 		return raw
 	}

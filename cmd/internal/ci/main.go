@@ -41,12 +41,6 @@ func run(args []string) error {
 		return publishGitHub(args[1:])
 	case "publisher-receipt":
 		return publisherReceipt(args[1:])
-	case "peer-metadata":
-		return peerMetadata(args[1:])
-	case "peer-run":
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer cancel()
-		return peerRun(ctx, args[1:])
 	case "local-native":
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()

@@ -53,7 +53,7 @@ func (s *runtimeNaiveTCP) prepare() error {
 		defer func() {
 			if value := recover(); value != nil || !returned {
 				s.err = fmt.Errorf("naive Serve did not complete (panic=%v)", value)
-				n.runtime.record(s.err)
+				n.runtime.RecordFailure(s.err)
 			}
 		}()
 		s.err = n.httpServer.Serve(&runtimeNaiveListener{runtimeNaiveTCP: s})
@@ -134,7 +134,7 @@ func (l *runtimeNaiveListener) Accept() (net.Conn, error) {
 type runtimeNaiveTLSConn struct {
 	raw     net.Conn
 	config  tls.ServerConfig
-	runtime *inboundRuntime
+	runtime *runtimeingress.Binding
 	ctx     context.Context
 	once    sync.Once
 	conn    net.Conn
@@ -142,7 +142,7 @@ type runtimeNaiveTLSConn struct {
 	fence   *outbound.RuntimeIOFence
 }
 
-func newRuntimeNaiveTLSConn(ctx context.Context, raw net.Conn, config tls.ServerConfig, r *inboundRuntime) *runtimeNaiveTLSConn {
+func newRuntimeNaiveTLSConn(ctx context.Context, raw net.Conn, config tls.ServerConfig, r *runtimeingress.Binding) *runtimeNaiveTLSConn {
 	c := &runtimeNaiveTLSConn{raw: raw, config: config, runtime: r, ctx: ctx}
 	c.fence = outbound.NewRuntimeIOFence(func() error {
 		err := raw.Close()
@@ -156,7 +156,7 @@ func newRuntimeNaiveTLSConn(ctx context.Context, raw net.Conn, config tls.Server
 }
 
 func (c *runtimeNaiveTLSConn) invoke(call func(net.Conn) (int, error)) (int, error) {
-	owned, release, err := c.runtime.enter(c.ctx)
+	owned, release, err := c.runtime.EnterRuntimeIngress(c.ctx)
 	if err != nil {
 		return 0, err
 	}

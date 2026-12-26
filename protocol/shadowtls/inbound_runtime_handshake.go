@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -52,7 +53,7 @@ func (d *runtimeHandshakeDialer) DialContext(ctx context.Context, network string
 	return conn, nil
 }
 
-func runtimeHandshakeFor(r *inboundRuntime, dialer N.Dialer) N.Dialer {
+func runtimeHandshakeFor(r *runtimeingress.Binding, dialer N.Dialer) N.Dialer {
 	if r == nil {
 		return dialer
 	}

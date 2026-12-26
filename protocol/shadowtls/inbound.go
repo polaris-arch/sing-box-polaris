@@ -12,6 +12,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing-shadowtls"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
@@ -26,7 +27,7 @@ func RegisterInbound(registry *inbound.Registry) {
 }
 
 type Inbound struct {
-	runtime *inboundRuntime
+	runtime *runtimeingress.Binding
 	inbound.Adapter
 	router     adapter.Router
 	logger     logger.ContextLogger
@@ -48,14 +49,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		logger:  logger,
 	}
 
-	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, func() error { return inbound.closeRuntimeProtocol() })
+	runtime, finishRuntimeConstruction, runtimeErr := runtimeingress.NewBinding(ctx, func() error { return inbound.closeRuntimeProtocol() })
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	inbound.runtime = runtime
 	if runtime != nil {
-		logger = runtime.wrapLogger(logger)
+		logger = runtime.WrapLogger(logger)
 		inbound.logger = logger
 	}
 
@@ -142,7 +143,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	if onClose != nil {
 		onClose = N.OnceClose(onClose)
 	}
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -191,7 +192,7 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 		// than an unclaimed synchronous fallback in the outer service.
 		handoff.transferred.Store(true)
 	}
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return

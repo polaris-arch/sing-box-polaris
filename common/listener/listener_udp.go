@@ -73,10 +73,14 @@ func (l *Listener) listenUDPWithConfig(listenConfig net.ListenConfig) (net.Packe
 		return nil, err
 	}
 	l.udpConn = udpConn.(*net.UDPConn)
+	localAddr := l.udpConn.LocalAddr().(*net.UDPAddr)
+	// A zero listen port requests an ephemeral port. Keep the configured
+	// address but pass the actual bound port to packet handlers.
+	bindAddr.Port = uint16(localAddr.Port)
 	if l.runtime != nil {
 		l.runtime.mu.Lock()
 		l.runtime.ownsUDP = true
-		l.runtime.udpLocal.Store(udpConn.LocalAddr().(*net.UDPAddr))
+		l.runtime.udpLocal.Store(localAddr)
 		l.runtime.mu.Unlock()
 	}
 	l.udpAddr = bindAddr
@@ -84,9 +88,9 @@ func (l *Listener) listenUDPWithConfig(listenConfig net.ListenConfig) (net.Packe
 		followInterface(l.udpConn)
 	}
 	if l.runtime == nil {
-		l.logger.Info("udp server started at ", udpConn.LocalAddr())
+		l.logger.Info("udp server started at ", localAddr)
 	} else {
-		l.logger.Debug("candidate udp socket bound at ", udpConn.LocalAddr())
+		l.logger.Debug("candidate udp socket bound at ", localAddr)
 	}
 	return udpConn, err
 }

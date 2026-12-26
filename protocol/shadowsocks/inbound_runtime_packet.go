@@ -6,6 +6,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -23,10 +24,10 @@ func validateRuntimePacketContext() error {
 
 type runtimeUpstreamHandler struct {
 	adapter.LegacyUpstreamHandlerAdapter
-	runtime *inboundRuntime
+	runtime *runtimeingress.Binding
 }
 
-func newRuntimeUpstreamHandler(runtime *inboundRuntime, handler adapter.LegacyUpstreamHandlerAdapter) adapter.LegacyUpstreamHandlerAdapter {
+func newRuntimeUpstreamHandler(runtime *runtimeingress.Binding, handler adapter.LegacyUpstreamHandlerAdapter) adapter.LegacyUpstreamHandlerAdapter {
 	if runtime == nil {
 		return handler
 	}
@@ -34,7 +35,7 @@ func newRuntimeUpstreamHandler(runtime *inboundRuntime, handler adapter.LegacyUp
 }
 
 func (h *runtimeUpstreamHandler) RetainPacketContext(ctx context.Context) (func(context.Context) context.Context, func(), error) {
-	owned, release, err := h.runtime.enter(ctx)
+	owned, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -44,7 +45,7 @@ func (h *runtimeUpstreamHandler) RetainPacketContext(ctx context.Context) (func(
 var _ listener.RuntimePacketHandler = (*Inbound)(nil)
 
 func (h *Inbound) NewPacketContext(ctx context.Context, buffer *buf.Buffer, source M.Socksaddr) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		buffer.Release()
 		return
@@ -62,7 +63,7 @@ func (h *Inbound) NewPacketContext(ctx context.Context, buffer *buf.Buffer, sour
 var _ listener.RuntimePacketHandler = (*MultiInbound)(nil)
 
 func (h *MultiInbound) NewPacketContext(ctx context.Context, buffer *buf.Buffer, source M.Socksaddr) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		buffer.Release()
 		return
@@ -80,7 +81,7 @@ func (h *MultiInbound) NewPacketContext(ctx context.Context, buffer *buf.Buffer,
 var _ listener.RuntimePacketHandler = (*RelayInbound)(nil)
 
 func (h *RelayInbound) NewPacketContext(ctx context.Context, buffer *buf.Buffer, source M.Socksaddr) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		buffer.Release()
 		return

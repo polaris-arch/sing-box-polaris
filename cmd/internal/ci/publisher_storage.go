@@ -85,7 +85,7 @@ func (p *publisher) withArchive(metadata publisherArtifactMetadata, use func(*ar
 	if metadata.Size <= 0 {
 		return fmt.Errorf("Actions artifact ZIP size required")
 	}
-	if !peerDigest.MatchString(metadata.Digest) {
+	if !publisherArtifactDigest.MatchString(metadata.Digest) {
 		return fmt.Errorf("Actions artifact digest missing")
 	}
 	p.storage.state["artifactId"], p.storage.state["artifact"] = metadata.ID, metadata.Name

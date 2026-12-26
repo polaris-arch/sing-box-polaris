@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/httpclient"
+	"github.com/sagernet/sing-box/internal/runtimeingresstest"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	nativeHysteria2 "github.com/sagernet/sing-quic/hysteria2"
@@ -39,8 +40,8 @@ func ingressTLSOptions(t *testing.T) *option.InboundTLSOptions {
 }
 
 func TestRuntimeQUICConstructorAndPrepareRemainPrivate(t *testing.T) {
-	f := newIngressFixture()
-	ctx, scope := ingressConstruction(f)
+	f := runtimeingresstest.NewFixture()
+	ctx, scope := runtimeingresstest.Construction(f)
 	defer scope.Close()
 	options := option.Hysteria2InboundOptions{TLS: ingressTLSOptions(t)}
 	member, err := NewInbound(ctx, nil, log.NewNOPFactory().Logger(), "in", options)
@@ -58,14 +59,14 @@ func TestRuntimeQUICConstructorAndPrepareRemainPrivate(t *testing.T) {
 			t.Fatal("private preparation activated physical listener")
 		}
 	}
-	if f.graphAcquires.Load() != 0 || f.sourceAcquires.Load() != 0 {
+	if f.GraphAcquires.Load() != 0 || f.SourceAcquires.Load() != 0 {
 		t.Fatal("private preparation admitted a request")
 	}
 }
 
 func TestRuntimeRealmRejectsBeforeRemoteDependencies(t *testing.T) {
-	f := newIngressFixture()
-	ctx, scope := ingressConstruction(f)
+	f := runtimeingresstest.NewFixture()
+	ctx, scope := runtimeingresstest.Construction(f)
 	defer scope.Close()
 	options := option.Hysteria2InboundOptions{TLS: ingressTLSOptions(t), Realm: &option.Hysteria2InboundRealm{}}
 	// No HTTP client manager or DNS router is installed. Staged Realm rejection
@@ -73,7 +74,7 @@ func TestRuntimeRealmRejectsBeforeRemoteDependencies(t *testing.T) {
 	if _, err := NewInbound(ctx, nil, log.NewNOPFactory().Logger(), "in", options); err == nil {
 		t.Fatal("Realm entered unsupported staged activation")
 	}
-	if f.graphAcquires.Load() != 0 || f.sourceAcquires.Load() != 0 {
+	if f.GraphAcquires.Load() != 0 || f.SourceAcquires.Load() != 0 {
 		t.Fatal("Realm rejection admitted traffic")
 	}
 }

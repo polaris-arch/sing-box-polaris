@@ -14,6 +14,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing-box/transport/v2ray"
 	"github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing-vmess/packetaddr"
@@ -35,7 +36,7 @@ func RegisterInbound(registry *inbound.Registry) {
 var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
 
 type Inbound struct {
-	runtime *inboundRuntime
+	runtime *runtimeingress.Binding
 	inbound.Adapter
 	ctx       context.Context
 	router    adapter.ConnectionRouterEx
@@ -56,14 +57,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		users:   append([]option.VMessUser(nil), options.Users...),
 	}
 
-	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, func() error { return inbound.closeRuntimeProtocol() })
+	runtime, finishRuntimeConstruction, runtimeErr := runtimeingress.NewBinding(ctx, func() error { return inbound.closeRuntimeProtocol() })
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	inbound.runtime = runtime
 	if runtime != nil {
-		logger = runtime.wrapLogger(logger)
+		logger = runtime.WrapLogger(logger)
 		inbound.logger = logger
 	}
 	inbound.router = uot.NewRouter(router, logger)
@@ -74,7 +75,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	var serviceOptions []vmess.ServiceOption
 	if timeFunc := ntp.TimeFuncFromContext(ctx); timeFunc != nil {
-		serviceOptions = append(serviceOptions, vmess.ServiceWithTimeFunc(inbound.runtime.wrapTime(timeFunc)))
+		serviceOptions = append(serviceOptions, vmess.ServiceWithTimeFunc(wrapTime(inbound.runtime, timeFunc)))
 	}
 	if options.Transport != nil && options.Transport.Type != "" {
 		serviceOptions = append(serviceOptions, vmess.ServiceWithDisableHeaderProtection())
@@ -179,7 +180,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -202,7 +203,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 }
 
 func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -226,7 +227,7 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
 }
 
 func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -260,7 +261,7 @@ var _ adapter.V2RayServerTransportHandler = (*inboundTransportHandler)(nil)
 type inboundTransportHandler Inbound
 
 func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return

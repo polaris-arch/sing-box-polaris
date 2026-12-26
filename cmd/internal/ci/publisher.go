@@ -30,8 +30,9 @@ const (
 )
 
 var (
-	publisherPositiveID = regexp.MustCompile(`^[1-9][0-9]*$`)
-	publisherSHA256     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	publisherPositiveID     = regexp.MustCompile(`^[1-9][0-9]*$`)
+	publisherArtifactDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	publisherSHA256         = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 type publisherIndexValidator func(io.Reader, string, string, string, string, string, int64, int, string, func(int64) ([]map[string]any, error)) error

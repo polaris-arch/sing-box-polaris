@@ -14,6 +14,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
@@ -28,7 +29,7 @@ import (
 var _ adapter.TCPInjectableInbound = (*RelayInbound)(nil)
 
 type RelayInbound struct {
-	runtime *inboundRuntime
+	runtime *runtimeingress.Binding
 	inbound.Adapter
 	ctx          context.Context
 	router       adapter.ConnectionRouterEx
@@ -47,14 +48,14 @@ func newRelayInbound(ctx context.Context, router adapter.Router, logger log.Cont
 		destinations: append([]option.ShadowsocksDestination(nil), options.Destinations...),
 	}
 
-	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, func() error { return inbound.closeRuntimeProtocol() })
+	runtime, finishRuntimeConstruction, runtimeErr := runtimeingress.NewBinding(ctx, func() error { return inbound.closeRuntimeProtocol() })
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	inbound.runtime = runtime
 	if runtime != nil {
-		logger = runtime.wrapLogger(logger)
+		logger = runtime.WrapLogger(logger)
 		inbound.logger = logger
 	}
 	inbound.router = uot.NewRouter(router, logger)
@@ -116,7 +117,7 @@ func (h *RelayInbound) Start(stage adapter.StartStage, scope *adapter.Scope) err
 
 //nolint:staticcheck
 func (h *RelayInbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -142,7 +143,7 @@ func (h *RelayInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 }
 
 func (h *RelayInbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		return err
 	}
@@ -167,7 +168,7 @@ func (h *RelayInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 }
 
 func (h *RelayInbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
-	ctx, release, err := h.runtime.enter(ctx)
+	ctx, release, err := h.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		return err
 	}

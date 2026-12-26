@@ -13,6 +13,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/internal/quicclient"
 	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-quic/hysteria"
 	"github.com/sagernet/sing/common"
@@ -35,7 +36,7 @@ var (
 )
 
 type Outbound struct {
-	runtime *outboundRuntime
+	runtime *quicclient.Runtime
 
 	outbound.Adapter
 	logger logger.ContextLogger
@@ -46,12 +47,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.TLS == nil || !options.TLS.Enabled {
 		return nil, C.ErrTLSRequired
 	}
-	runtime := newOutboundRuntime(ctx)
-	runtime.allowNativeDescriptor = options.Obfs == "" && len(options.ServerPorts) == 0
+	runtime := quicclient.New(ctx, options.Obfs == "" && len(options.ServerPorts) == 0)
 	constructed := false
 	defer func() {
 		if !constructed {
-			_ = runtime.close()
+			_ = runtime.Close()
 		}
 	}()
 	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
@@ -86,14 +86,14 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	} else {
 		receiveBps = uint64(options.DownMbps) * hysteria.MbpsToBps
 	}
-	tlsConfig, err = runtime.guardTLS(tlsConfig)
+	tlsConfig, err = runtime.GuardTLS(tlsConfig)
 	if err != nil {
 		return nil, err
 	}
 	client, err := hysteria.NewClient(hysteria.ClientOptions{
-		Context:       runtime.ctx,
-		Dialer:        runtime.guardDialer(outboundDialer),
-		Logger:        outbound.WrapRuntimeLogger(logger, runtime.fence),
+		Context:       runtime.Context(),
+		Dialer:        runtime.GuardDialer(outboundDialer),
+		Logger:        outbound.WrapRuntimeLogger(logger, runtime.Fence()),
 		ServerAddress: options.ServerOptions.Build(),
 		ServerPorts:   options.ServerPorts,
 		HopInterval:   time.Duration(options.HopInterval),
@@ -113,7 +113,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	if err = runtime.install(ctx, client); err != nil {
+	if err = runtime.Install(ctx, client); err != nil {
 		return nil, err
 	}
 	constructed = true
@@ -126,7 +126,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return outbound.DialRuntimeConn(ctx, h.runtime.source, func(ctx context.Context) (net.Conn, error) { return h.dialContextOwned(ctx, network, destination) })
+	return outbound.DialRuntimeConn(ctx, h.runtime.Source(), func(ctx context.Context) (net.Conn, error) { return h.dialContextOwned(ctx, network, destination) })
 }
 
 func (h *Outbound) dialContextOwned(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -146,7 +146,7 @@ func (h *Outbound) dialContextOwned(ctx context.Context, network string, destina
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	return outbound.ListenRuntimePacket(ctx, h.runtime.source, func(ctx context.Context) (net.PacketConn, error) { return h.listenPacketOwned(ctx, destination) })
+	return outbound.ListenRuntimePacket(ctx, h.runtime.Source(), func(ctx context.Context) (net.PacketConn, error) { return h.listenPacketOwned(ctx, destination) })
 }
 
 func (h *Outbound) listenPacketOwned(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -155,7 +155,7 @@ func (h *Outbound) listenPacketOwned(ctx context.Context, destination M.Socksadd
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
-	leave, err := h.runtime.fence.Acquire()
+	leave, err := h.runtime.Fence().Acquire()
 	if err != nil {
 		return
 	}
@@ -168,7 +168,7 @@ func (h *Outbound) MultiplexEnabled() bool {
 }
 
 func (h *Outbound) SetKeepIdleConnections(keep bool) {
-	leave, err := h.runtime.fence.Acquire()
+	leave, err := h.runtime.Fence().Acquire()
 	if err != nil {
 		return
 	}
@@ -177,7 +177,7 @@ func (h *Outbound) SetKeepIdleConnections(keep bool) {
 }
 
 func (h *Outbound) CloseIdleConnections() {
-	leave, err := h.runtime.fence.Acquire()
+	leave, err := h.runtime.Fence().Acquire()
 	if err != nil {
 		return
 	}
@@ -186,11 +186,5 @@ func (h *Outbound) CloseIdleConnections() {
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateInitialize {
-		return nil
-	}
-	if !h.runtime.registered {
-		scope.Add(h.runtime.close)
-	}
-	return nil
+	return h.runtime.Start(stage, scope)
 }

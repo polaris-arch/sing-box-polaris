@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/internal/runtimeingresstest"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -32,15 +34,16 @@ func (*ingressPacketFixture) SetWriteDeadline(time.Time) error { return nil }
 var _ N.PacketConn = (*ingressPacketFixture)(nil)
 
 func TestRuntimeDirectPacketOwnsLaunchAndCarrierSeparately(t *testing.T) {
-	f := newIngressFixture()
-	construction, scope := ingressConstruction(f)
+	f := runtimeingresstest.NewFixture()
+	construction, scope := runtimeingresstest.Construction(f)
 	defer scope.Close()
-	state, err := newInboundRuntime(construction, func() error { return nil })
+	state, finish, err := runtimeingress.NewBinding(construction, func() error { return nil })
+	finish()
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := &Inbound{runtime: state, listener: listener.New(listener.Options{Context: construction, Logger: log.NewNOPFactory().Logger()})}
-	packet, graph := f.context()
+	packet, graph := f.Context()
 	ok, callback, _, _ := h.prepareRuntimePacketConnection(M.Socksaddr{}, packet)
 	if !ok {
 		t.Fatal("actual prelaunch prepare refused")
@@ -51,13 +54,13 @@ func TestRuntimeDirectPacketOwnsLaunchAndCarrierSeparately(t *testing.T) {
 	carrier := prepared.wrap(raw)
 	// The launch reservation ends with the handler invocation, never the carrier.
 	prepared.releaseInvocation()
-	if f.graphs.Load() == 0 || f.resources.Load() == 0 {
+	if f.Graphs.Load() == 0 || f.Resources.Load() == 0 {
 		t.Fatal("asynchronous carrier lost exact ownership")
 	}
 	if err := carrier.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !raw.closed || f.graphs.Load() != 0 || f.resources.Load() != 0 {
+	if !raw.closed || f.Graphs.Load() != 0 || f.Resources.Load() != 0 {
 		t.Fatal("carrier terminal close did not release its ownership")
 	}
 	if ok, _, _, _ := h.prepareRuntimePacketConnection(M.Socksaddr{}, context.Background()); ok {

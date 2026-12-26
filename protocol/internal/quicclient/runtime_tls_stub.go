@@ -1,6 +1,6 @@
 //go:build !with_quic
 
-package hysteria
+package quicclient
 
 import (
 	"errors"
@@ -8,6 +8,6 @@ import (
 	"github.com/sagernet/sing-box/common/tls"
 )
 
-func newOutboundRuntimeTLS(config tls.Config, owner *outboundRuntime) (tls.Config, error) {
+func (owner *Runtime) GuardTLS(config tls.Config) (tls.Config, error) {
 	return nil, errors.New("ordinary QUIC runtime requires with_quic")
 }

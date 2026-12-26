@@ -13,6 +13,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -25,7 +26,7 @@ func RegisterInbound(registry *inbound.Registry) {
 }
 
 type Inbound struct {
-	runtime *inboundRuntime
+	runtime *runtimeingress.Binding
 	inbound.Adapter
 	ctx                 context.Context
 	router              adapter.ConnectionRouterEx
@@ -33,7 +34,6 @@ type Inbound struct {
 	listener            *listener.Listener
 	udpNat              *udpnat.Service
 	networkCanary       bool
-	overrideOption      int
 	overrideDestination M.Socksaddr
 }
 
@@ -47,26 +47,17 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 
 	options.UDPFragmentDefault = true
-	runtime, finishRuntimeConstruction, runtimeErr := newInboundRuntimeConstruction(ctx, func() error { return inbound.closeRuntimeProtocol() })
+	runtime, finishRuntimeConstruction, runtimeErr := runtimeingress.NewBinding(ctx, func() error { return inbound.closeRuntimeProtocol() })
 	defer finishRuntimeConstruction()
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	inbound.runtime = runtime
 	if runtime != nil {
-		logger = runtime.wrapLogger(logger)
+		logger = runtime.WrapLogger(logger)
 		inbound.logger = logger
 	}
-	if options.OverrideAddress != "" && options.OverridePort != 0 {
-		inbound.overrideOption = 1
-		inbound.overrideDestination = M.ParseSocksaddrHostPort(options.OverrideAddress, options.OverridePort)
-	} else if options.OverrideAddress != "" {
-		inbound.overrideOption = 2
-		inbound.overrideDestination = M.ParseSocksaddrHostPort(options.OverrideAddress, options.OverridePort)
-	} else if options.OverridePort != 0 {
-		inbound.overrideOption = 3
-		inbound.overrideDestination = M.Socksaddr{Port: options.OverridePort}
-	}
+	inbound.overrideDestination = M.ParseSocksaddrHostPort(options.OverrideAddress, options.OverridePort)
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
 		udpTimeout = time.Duration(options.UDPTimeout)
@@ -113,7 +104,7 @@ func (i *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 func (i *Inbound) InterfaceUpdated(ctx context.Context) {
 	if i.runtime != nil {
-		leave, err := i.runtime.callbacks.Acquire()
+		leave, err := i.runtime.Acquire()
 		if err != nil {
 			return
 		}
@@ -130,8 +121,24 @@ func (i *Inbound) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr) {
 	i.udpNat.NewPacketBatch(buffers, sources, i.listener.UDPAddr(), nil)
 }
 
+// The host is either an IP or a domain. Replace both fields together so an
+// address-only override retains the original port without losing the domain.
+func (i *Inbound) destinationFor(original M.Socksaddr) (M.Socksaddr, bool) {
+	override := i.overrideDestination
+	if override == (M.Socksaddr{}) {
+		return original, false
+	}
+	if override.Addr.IsValid() || override.Fqdn != "" {
+		original.Addr, original.Fqdn = override.Addr, override.Fqdn
+	}
+	if override.Port != 0 {
+		original.Port = override.Port
+	}
+	return original, true
+}
+
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, release, err := i.runtime.enter(ctx)
+	ctx, release, err := i.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -139,23 +146,15 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	defer release()
 	metadata.Inbound = i.Tag()
 	metadata.InboundType = i.Type()
-	destination := metadata.OriginDestination
-	switch i.overrideOption {
-	case 1:
-		destination = i.overrideDestination
-	case 2:
-		destination.Addr = i.overrideDestination.Addr
-	case 3:
-		destination.Port = i.overrideDestination.Port
-	}
+	destination, overridden := i.destinationFor(metadata.OriginDestination)
 	metadata.Destination = destination
-	if i.overrideOption != 0 {
+	if overridden {
 		i.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}
 	i.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, origin M.Socksaddr, onClose N.CloseHandlerFunc) {
 	if prepared, ok := ctx.Value(runtimePacketKey{}).(*runtimePacketInvocation); ok {
 		defer prepared.releaseInvocation()
 		conn = prepared.wrap(conn)
@@ -167,7 +166,7 @@ func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 			}
 		})
 	}
-	ctx, release, err := i.runtime.enter(ctx)
+	ctx, release, err := i.runtime.EnterRuntimeIngress(ctx)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
@@ -182,21 +181,12 @@ func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.InboundDetour = i.listener.ListenOptions().Detour
 	//nolint:staticcheck
 	metadata.Source = source
-	destination = i.listener.UDPAddr()
-	metadata.OriginDestination = destination
-	switch i.overrideOption {
-	case 1:
-		destination = i.overrideDestination
-	case 2:
-		destination.Addr = i.overrideDestination.Addr
-	case 3:
-		destination.Port = i.overrideDestination.Port
-	default:
-	}
+	metadata.OriginDestination = origin
+	destination, overridden := i.destinationFor(origin)
 	i.logger.InfoContext(ctx, "inbound packet connection to ", destination)
 	metadata.Destination = destination
-	if i.overrideOption != 0 {
-		conn = bufio.NewDestinationNATPacketConn(bufio.NewNetPacketConn(conn), i.listener.UDPAddr(), destination)
+	if overridden {
+		conn = bufio.NewDestinationNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, destination)
 	}
 	i.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }

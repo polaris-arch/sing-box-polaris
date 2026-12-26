@@ -9,7 +9,9 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/internal/runtimeingresstest"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/transport/runtimeingress"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -55,7 +57,14 @@ func TestShadowTLSHandoffAndSynchronousFallbackHaveSeparateOwnership(t *testing.
 				router.invoke = func(conn net.Conn, finish N.CloseHandlerFunc) { N.CloseOnHandshakeFailure(conn, finish, routeErr) }
 			}
 			if mode == "handler-admission-rejected" {
-				h.runtime = &inboundRuntime{callbacks: outbound.NewRuntimeIOFence(func() error { return nil })}
+				ctx, scope := runtimeingresstest.Construction(runtimeingresstest.NewFixture())
+				defer scope.Close()
+				binding, finish, err := runtimeingress.NewBinding(ctx, func() error { return nil })
+				finish()
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.runtime = binding
 			}
 			h.service = handoffServiceFixture(func(ctx context.Context, conn net.Conn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) error {
 				switch mode {
@@ -64,7 +73,7 @@ func TestShadowTLSHandoffAndSynchronousFallbackHaveSeparateOwnership(t *testing.
 				case "fallback-failure":
 					return serviceErr
 				case "handler-admission-rejected":
-					_ = h.runtime.callbacks.Close()
+					_ = h.runtime.Close()
 				}
 				(*inboundHandler)(h).NewConnectionEx(ctx, conn, source, destination, onClose)
 				if mode == "async-failure" || mode == "handler-and-service-failure" {
@@ -101,7 +110,7 @@ func TestShadowTLSHandoffAndSynchronousFallbackHaveSeparateOwnership(t *testing.
 				if reported == nil || router.finish != nil {
 					t.Fatal("rejected handler reached route or lost error")
 				}
-				if err := h.runtime.callbacks.RuntimeCloseAndWait(); err != nil {
+				if err := h.runtime.CloseAndWait(); err != nil {
 					t.Fatal(err)
 				}
 			}

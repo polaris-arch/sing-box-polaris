@@ -1,6 +1,6 @@
 //go:build with_quic
 
-package tuic
+package quicclient
 
 import (
 	"context"
@@ -21,12 +21,12 @@ import (
 // engines are rejected rather than silently replaced by standard TLS.
 type outboundRuntimeTLS struct {
 	tls.Config
-	owner *outboundRuntime
+	owner *Runtime
 }
 
 var _ qtls.Config = (*outboundRuntimeTLS)(nil)
 
-func newOutboundRuntimeTLS(config tls.Config, owner *outboundRuntime) (tls.Config, error) {
+func (owner *Runtime) GuardTLS(config tls.Config) (tls.Config, error) {
 	if _, custom := config.(qtls.Config); custom {
 		return nil, errors.New("custom QUIC TLS engine requires its own runtime completion adapter")
 	}
