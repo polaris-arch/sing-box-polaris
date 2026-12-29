@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -70,6 +71,63 @@ func TestRouteRuleSetMergeDestinationAddressGroup(t *testing.T) {
 			require.True(t, rule.Match(&testCase.metadata))
 		})
 	}
+}
+
+func TestDNSFallbackUsesCurrentRuleSetConditions(t *testing.T) {
+	query := testMetadata("service.example")
+	query.Destination.Port, query.Source.Port = 0, 0
+	name := headlessDefaultRule(t, func(rule *abstractDefaultRule) {
+		addDestinationAddressItem(t, rule, []string{"service.example"}, nil)
+	})
+	scoped := headlessDefaultRule(t, func(rule *abstractDefaultRule) {
+		addDestinationAddressItem(t, rule, []string{"service.example"}, nil)
+		addDestinationPortItem(rule, []uint16{443})
+	})
+	sets := &RuleSetItem{tagList: []string{"sites"}, setList: []adapter.RuleSet{newLocalRuleSetForTest("sites", name)}}
+	route := routeRuleForTest(func(rule *abstractDefaultRule) { addRuleSetItem(rule, sets) })
+	require.False(t, DNSFallbackUncertain(route, &query))
+	require.True(t, route.Match(&query))
+
+	// The currently published set can carry a port condition absent at startup.
+	current := &ruleSetItemTestRouter{ruleSets: map[string]adapter.RuleSet{"sites": newRemoteRuleSetForTest("sites", scoped)}}
+	query.RuleSetRouter = current
+	require.True(t, DNSFallbackUncertain(route, &query))
+	require.False(t, route.Match(&query))
+	traffic := query
+	traffic.Destination.Port = 443
+	require.True(t, route.Match(&traffic))
+	other := testMetadata("unrelated.example")
+	other.RuleSetRouter = current
+	other.Destination.Port = 0
+	require.False(t, DNSFallbackUncertain(route, &other))
+
+	current.ruleSets["sites"] = newLocalRuleSetForTest("sites", headlessLogicalRule(C.LogicalTypeAnd, false, name, scoped))
+	require.True(t, DNSFallbackUncertain(route, &query))
+	require.False(t, DNSFallbackUncertain(route, &other))
+
+	live := newLocalRuleSetForTest("sites", name)
+	current.ruleSets["sites"] = live
+	query.RuleSetRouter = &DNSFallbackRuleSets{Router: current}
+	require.False(t, DNSFallbackUncertain(route, &query))
+	_, err := live.publish([]adapter.HeadlessRule{scoped}, adapter.RuleSetMetadata{}, "updated")
+	require.NoError(t, err)
+	require.True(t, route.Match(&query))
+	query.RuleSetRouter = &DNSFallbackRuleSets{Router: current}
+	require.True(t, DNSFallbackUncertain(route, &query))
+	require.False(t, route.Match(&query))
+
+	// The matching domain alone is enough, regardless of the future port.
+	current.ruleSets["sites"] = newRemoteRuleSetForTest("sites", scoped, name)
+	query.RuleSetRouter = current
+	require.False(t, DNSFallbackUncertain(route, &query))
+	require.True(t, route.Match(&query))
+
+	current.ruleSets["sites"] = newRemoteRuleSetForTest("sites", scoped)
+	current.ruleSets["known"] = newLocalRuleSetForTest("known", name)
+	sets.tagList = append(sets.tagList, "known")
+	sets.setList = append(sets.setList, current.ruleSets["known"])
+	require.False(t, DNSFallbackUncertain(route, &query))
+	require.True(t, route.Match(&query))
 }
 
 func TestRouteRuleSetMergeSourceAndPortGroups(t *testing.T) {
@@ -1345,13 +1403,13 @@ func headlessLogicalRule(mode string, invert bool, rules ...adapter.HeadlessRule
 
 func newLocalRuleSetForTest(tag string, rules ...adapter.HeadlessRule) *LocalRuleSet {
 	s := &LocalRuleSet{tag: tag}
-	s.snapshot.Store(&ruleSetSnapshot{rules: rules})
+	s.snapshot.Store(&ruleSetSnapshot{rules: rules, socketScoped: slices.ContainsFunc(rules, socketScopedRule)})
 	return s
 }
 
 func newRemoteRuleSetForTest(tag string, rules ...adapter.HeadlessRule) *RemoteRuleSet {
 	s := &RemoteRuleSet{tag: tag}
-	s.snapshot.Store(&ruleSetSnapshot{rules: rules})
+	s.snapshot.Store(&ruleSetSnapshot{rules: rules, socketScoped: slices.ContainsFunc(rules, socketScopedRule)})
 	return s
 }
 

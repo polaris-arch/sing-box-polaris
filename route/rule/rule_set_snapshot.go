@@ -2,6 +2,7 @@ package rule
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -14,10 +15,23 @@ import (
 // retain one generation, including the merge decision and its fallback match.
 // This is a per-rule-set transaction, not an atomic replacement of the router.
 type ruleSetSnapshot struct {
-	rules    []adapter.HeadlessRule
-	metadata adapter.RuleSetMetadata
-	digest   string
-	revision uint64
+	rules        []adapter.HeadlessRule
+	metadata     adapter.RuleSetMetadata
+	digest       string
+	revision     uint64
+	socketScoped bool
+}
+
+// Pure domain or CIDR lists do not need a second walk to look for port/owner
+// conditions when an encrypted client query falls back.
+func socketScopedRule(rule adapter.HeadlessRule) bool {
+	switch r := rule.(type) {
+	case *DefaultHeadlessRule:
+		return len(r.sourcePortItems)+len(r.destinationPortItems) != 0 || slices.ContainsFunc(r.items, isOwnerPredicate)
+	case *LogicalHeadlessRule:
+		return slices.ContainsFunc(r.rules, socketScopedRule)
+	}
+	return false
 }
 
 var emptyRuleSetSnapshot = &ruleSetSnapshot{}
@@ -55,7 +69,8 @@ func (s *ruleSetPublication) publishContext(ctx context.Context, rules []adapter
 		return nil, err
 	}
 	old := s.loadSnapshot()
-	s.snapshot.Store(&ruleSetSnapshot{rules: rules, metadata: metadata, digest: digest, revision: old.revision + 1})
+	s.snapshot.Store(&ruleSetSnapshot{rules: rules, metadata: metadata, digest: digest, revision: old.revision + 1,
+		socketScoped: slices.ContainsFunc(rules, socketScopedRule)})
 	s.lastError = ""
 	return s.callbacks.Array(), nil
 }
@@ -96,3 +111,26 @@ func (s *ruleSetPublication) RuleSetStatus() adapter.RuleSetLoadStatus {
 }
 
 type ruleSetSnapshotProvider interface{ loadSnapshot() *ruleSetSnapshot }
+
+// One fallback classifier compares TCP and UDP, checking each rule before
+// matching it. Keep the same publication through all four reads.
+type DNSFallbackRuleSets struct {
+	adapter.Router
+	snapshots map[ruleSetSnapshotProvider]*ruleSetSnapshot
+}
+
+func snapshotForMatch(metadata *adapter.InboundContext, set ruleSetSnapshotProvider) *ruleSetSnapshot {
+	view, ok := metadata.RuleSetRouter.(*DNSFallbackRuleSets)
+	if !ok {
+		return set.loadSnapshot()
+	}
+	if pinned := view.snapshots[set]; pinned != nil {
+		return pinned
+	}
+	if view.snapshots == nil {
+		view.snapshots = make(map[ruleSetSnapshotProvider]*ruleSetSnapshot)
+	}
+	pinned := set.loadSnapshot()
+	view.snapshots[set] = pinned
+	return pinned
+}

@@ -58,14 +58,19 @@ func (r *RuleSetItem) Close() error {
 	return nil
 }
 
+func (r *RuleSetItem) current(metadata *adapter.InboundContext, i int) adapter.RuleSet {
+	if metadata.RuleSetRouter != nil {
+		if current, loaded := metadata.RuleSetRouter.RuleSet(r.tagList[i]); loaded {
+			return current
+		}
+	}
+	return r.setList[i]
+}
+
 func (r *RuleSetItem) Match(metadata *adapter.InboundContext) bool {
 	snapshot := snapshotRuleMatch(metadata)
-	for i, ruleSet := range r.setList {
-		if metadata.RuleSetRouter != nil {
-			if current, loaded := metadata.RuleSetRouter.RuleSet(r.tagList[i]); loaded {
-				ruleSet = current
-			}
-		}
+	for i := range r.setList {
+		ruleSet := r.current(metadata, i)
 		r.prepareNestedMatch(metadata)
 		if ruleSet.Match(metadata) {
 			snapshot.restore(metadata)
@@ -80,16 +85,12 @@ func (r *RuleSetItem) matchWithOuterGroups(metadata *adapter.InboundContext, out
 	outerDone := outerGroups.done()
 	var result ruleMatchResult
 	snapshot := snapshotRuleMatch(metadata)
-	for i, ruleSet := range r.setList {
-		if metadata.RuleSetRouter != nil {
-			if current, loaded := metadata.RuleSetRouter.RuleSet(r.tagList[i]); loaded {
-				ruleSet = current
-			}
-		}
+	for i := range r.setList {
+		ruleSet := r.current(metadata, i)
 		r.prepareNestedMatch(metadata)
 		var pinned *ruleSetSnapshot
 		if provider, ok := ruleSet.(ruleSetSnapshotProvider); ok {
-			pinned = provider.loadSnapshot()
+			pinned = snapshotForMatch(metadata, provider)
 		}
 		var branch *DefaultHeadlessRule
 		if pinned != nil {
@@ -126,6 +127,46 @@ func (r *RuleSetItem) matchWithOuterGroups(metadata *adapter.InboundContext, out
 	}
 	snapshot.restore(metadata)
 	return result.apply(metadata)
+}
+
+// Use the same snapshot and group semantics as matchWithOuterGroups. A set
+// can contain port or owner predicates even if the referring rule has none.
+func (r *RuleSetItem) dnsFallbackUncertain(target *adapter.InboundContext, outer ruleGroupMatch, incomplete bool) bool {
+	// A definite alternative decides the whole OR even when an earlier
+	// alternative would require a port or process that DNS cannot see.
+	uncertain := false
+	for i := range r.setList {
+		set, ok := r.current(target, i).(ruleSetSnapshotProvider)
+		if !ok {
+			return true
+		}
+		pinned := snapshotForMatch(target, set)
+		if !incomplete && !pinned.socketScoped && len(r.setList) == 1 {
+			return false
+		}
+		rules := pinned.rules
+		r.prepareNestedMatch(target)
+		if branch := mergeableRuleIn(rules); branch != nil {
+			probe, missing := branch.dnsFallbackProbe(target)
+			groups, matched := probe.evaluateForMerge(target)
+			if matched && outer.mergeWith(groups).done() {
+				if !incomplete && !missing {
+					return false
+				}
+				uncertain = true
+			}
+		} else if outer.done() {
+			for _, child := range rules {
+				target.ResetRuleMatchCache()
+				if pinned.socketScoped && DNSFallbackUncertain(child, target) {
+					uncertain = true
+				} else if child.Match(target) {
+					return incomplete
+				}
+			}
+		}
+	}
+	return uncertain
 }
 
 func (r *RuleSetItem) prepareNestedMatch(metadata *adapter.InboundContext) {

@@ -39,6 +39,7 @@ func (r *Router) DNSFallbackOutbound(query *adapter.InboundContext) string {
 		ProcessLookupLevel: query.ProcessLookupLevel,
 		IPVersion:          query.IPVersion,
 		Network:            N.NetworkTCP,
+		RuleSetRouter:      &R.DNSFallbackRuleSets{Router: r},
 	}
 	tcp := r.dnsDestinationOutbound(target, N.NetworkTCP)
 	if tcp == "" {
@@ -54,7 +55,9 @@ func (r *Router) DNSFallbackOutbound(query *adapter.InboundContext) string {
 func (r *Router) dnsDestinationOutbound(target adapter.InboundContext, network string) string {
 	target.InboundType = C.TypeTun
 	target.Destination = M.Socksaddr{Fqdn: target.Domain}
-	target.RuleSetRouter = r
+	if target.RuleSetRouter == nil {
+		target.RuleSetRouter = r
+	}
 	outbound := r.outbound.Default()
 	for _, rule := range r.rules {
 		target.ResetRuleCache()

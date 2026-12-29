@@ -86,19 +86,30 @@ func DNSFallbackUncertain(rule adapter.HeadlessRule, target *adapter.InboundCont
 	return ok && checker.dnsFallbackUncertain(target)
 }
 
-func (r *abstractDefaultRule) dnsFallbackUncertain(target *adapter.InboundContext) bool {
+func (r *abstractDefaultRule) dnsFallbackProbe(target *adapter.InboundContext) (abstractDefaultRule, bool) {
 	probe := *r
 	missing := func(item RuleItem) bool {
 		return isOwnerPredicate(item) && (target.ProcessInfo == nil || r.ownerDataMissing(item, target))
 	}
-	if slices.ContainsFunc(r.items, missing) {
+	incomplete := slices.ContainsFunc(r.items, missing)
+	if incomplete {
 		probe.items = slices.DeleteFunc(slices.Clone(r.items), missing)
-	} else if len(r.sourcePortItems) == 0 && len(r.destinationPortItems) == 0 {
-		return false
 	}
 	probe.sourcePortItems, probe.destinationPortItems = nil, nil
+	return probe, incomplete || len(r.sourcePortItems) != 0 || len(r.destinationPortItems) != 0
+}
+
+func (r *abstractDefaultRule) dnsFallbackUncertain(target *adapter.InboundContext) bool {
+	probe, incomplete := r.dnsFallbackProbe(target)
 	copy := *target
-	return probe.matchInner(&copy)
+	if r.ruleSetItem == nil {
+		return incomplete && probe.matchInner(&copy)
+	}
+	outer, ok := probe.evaluateForMerge(&copy)
+	if !ok {
+		return false
+	}
+	return r.ruleSetItem.dnsFallbackUncertain(&copy, outer, incomplete)
 }
 
 func (r *abstractLogicalRule) dnsFallbackUncertain(target *adapter.InboundContext) bool {
