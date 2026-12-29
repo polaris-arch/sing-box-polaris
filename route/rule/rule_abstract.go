@@ -294,8 +294,13 @@ func (r *abstractDefaultRule) evaluateGroups(metadata *adapter.InboundContext) r
 			groups.satisfied |= ruleMatchDestinationPort
 		}
 	}
-	if metadata.IgnoreDestinationIPCIDRMatch && !metadata.IPCIDRMatchSource && len(r.destinationIPCIDRItems) > 0 && len(r.destinationAddressItems) == 0 {
-		metadata.DeferredIPCIDRMatchGroups |= uint8(ruleMatchDestinationAddress)
+	if metadata.IgnoreDestinationIPCIDRMatch && !metadata.IPCIDRMatchSource && len(r.destinationIPCIDRItems) > 0 {
+		// A mixed destination group can still match by IP after a domain miss.
+		_, fallback := metadata.RuleSetRouter.(*DNSFallbackRuleSets)
+		if len(r.destinationAddressItems) == 0 || (fallback && !groups.satisfied.has(ruleMatchDestinationAddress)) {
+			groups.required &^= ruleMatchDestinationAddress
+			metadata.DeferredIPCIDRMatchGroups |= uint8(ruleMatchDestinationAddress)
+		}
 	}
 	return groups
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,4 +81,39 @@ func TestDNSFallbackWithQUICBlocked(t *testing.T) {
 	} {
 		require.Empty(t, fallbackRouter(t, C.TypeVLESS, rules).DNSFallbackOutbound(query))
 	}
+}
+
+func TestDNSFallbackDoesNotExposePossibleIPRoutes(t *testing.T) {
+	query := &adapter.InboundContext{InboundType: C.TypeTun, Domain: "uncatalogued.example"}
+	r := fallbackRouter(t, C.TypeDirect, `[{"domain":"known.example","outbound":"direct"}]`)
+	ctx := service.ContextWith[adapter.Router](t.Context(), r)
+	var data option.PlainRuleSetCompat
+	require.NoError(t, json.UnmarshalContext(ctx, []byte(`{"version":3,"rules":[{"ip_cidr":["203.0.113.0/24"]}]}`), &data))
+	logger := log.NewNOPFactory().Logger()
+	set, err := R.NewLocalRuleSet(ctx, logger, "geoip-local", option.RuleSet{Type: C.RuleSetTypeInline, InlineOptions: data.Options})
+	require.NoError(t, err)
+	r.ruleSetMap = map[string]adapter.RuleSet{"geoip-local": set}
+	var opts option.Rule
+	require.NoError(t, json.UnmarshalContext(ctx, []byte(`{"rule_set":"geoip-local","outbound":"vless"}`), &opts))
+	regional, err := R.NewRule(ctx, logger, opts, true)
+	require.NoError(t, err)
+	require.NoError(t, regional.Start())
+	defer regional.Close()
+	r.rules = append(r.rules, regional)
+	require.Empty(t, r.DNSFallbackOutbound(query))
+	known := *query
+	known.Domain = "known.example"
+	require.Equal(t, C.TypeDirect, r.DNSFallbackOutbound(&known))
+
+	for _, rules := range []string{
+		`[{"ip_cidr":"203.0.113.0/24","outbound":"vless"}]`,
+		`[{"domain":"other.example","ip_cidr":"203.0.113.0/24","outbound":"vless"}]`,
+		`[{"ip_cidr":"203.0.113.0/24","port":443,"outbound":"vless"}]`,
+	} {
+		require.Empty(t, fallbackRouter(t, C.TypeDirect, rules).DNSFallbackOutbound(query))
+	}
+	// Ordinary direct bootstrap exclusions cannot turn a proxy default into a local lookup.
+	bootstrap := `[{"ip_cidr":"203.0.113.10/32","port":[53,443],"outbound":"direct"}]`
+	require.Equal(t, C.TypeDirect, fallbackRouter(t, C.TypeDirect, bootstrap).DNSFallbackOutbound(query))
+	require.Equal(t, C.TypeVLESS, fallbackRouter(t, C.TypeVLESS, bootstrap).DNSFallbackOutbound(query))
 }

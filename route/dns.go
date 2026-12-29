@@ -68,11 +68,17 @@ func (r *Router) dnsDestinationOutbound(target adapter.InboundContext, network s
 					if target.Network == N.NetworkUDP && R.IsQUICRejection(rule) {
 						continue
 					}
+					if target.IgnoreDestinationIPCIDRMatch && r.directDNSExclusion(rule) {
+						continue
+					}
 					return ""
 				}
 			}
 		}
 		if !rule.Match(&target) {
+			continue
+		}
+		if target.DeferredIPCIDRMatchGroups != 0 && target.IgnoreDestinationIPCIDRMatch && r.directDNSExclusion(rule) {
 			continue
 		}
 		switch action := rule.Action().(type) {
@@ -97,7 +103,28 @@ func (r *Router) dnsDestinationOutbound(target adapter.InboundContext, network s
 	if err != nil {
 		return ""
 	}
-	return chain[len(chain)-1].Type()
+	kind := chain[len(chain)-1].Type()
+	// Before disclosing a name to the physical resolver, check the same
+	// snapshot with as-yet unknown destination CIDRs allowed to match.
+	// A GeoIP proxy rule can otherwise look like a miss followed by direct.
+	if target.Network != "" && kind == C.TypeDirect && !target.IgnoreDestinationIPCIDRMatch {
+		target.IgnoreDestinationIPCIDRMatch = true
+		if r.dnsDestinationOutbound(target, network) != kind {
+			return ""
+		}
+	}
+	return kind
+}
+
+// An IP-only direct exception (e.g. a bootstrap server) cannot authorize
+// the local lookup, but does not invalidate a later definite direct route.
+func (r *Router) directDNSExclusion(rule adapter.Rule) bool {
+	action, ok := rule.Action().(*R.RuleActionRoute)
+	if !ok {
+		return false
+	}
+	outbound, ok := r.outbound.Outbound(action.Outbound)
+	return ok && outbound.Type() == C.TypeDirect
 }
 
 // A static DNS carrier has no RuntimeDNSRouter to enrich each query.
