@@ -73,7 +73,7 @@ type HTTPSTransport struct {
 }
 
 func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
-	dialOptions := dns.RemoteDialerOptions(ctx, options.RemoteDNSServerOptions)
+	dialOptions := dns.EncryptedRemoteDialerOptions(ctx, options.RemoteDNSServerOptions)
 	admission, _ := ctx.Value(runtimeHTTPSDetourKey{}).(adapter.RuntimeAdmission)
 	if admission != nil {
 		dialOptions.DetourDialer = runtimeHTTPSDetour{}
@@ -506,7 +506,7 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg, curren
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, E.New("unexpected status: ", response.Status)
+		return nil, dns.HTTPStatusError(response.StatusCode)
 	}
 	var responseMessage mDNS.Msg
 	if response.ContentLength > 0 {

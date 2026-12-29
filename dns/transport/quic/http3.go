@@ -61,7 +61,7 @@ type HTTP3Transport struct {
 }
 
 func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
-	transportDialer, err := dns.NewRemoteDialer(ctx, options.RemoteDNSServerOptions)
+	transportDialer, err := dialer.NewWithOptions(dns.EncryptedRemoteDialerOptions(ctx, options.RemoteDNSServerOptions))
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +310,7 @@ func (t *HTTP3Transport) exchangeOwned(ctx context.Context, message *mDNS.Msg) (
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, E.New("unexpected status: ", response.Status)
+		return nil, dns.HTTPStatusError(response.StatusCode)
 	}
 	var responseMessage mDNS.Msg
 	if response.ContentLength > 0 {

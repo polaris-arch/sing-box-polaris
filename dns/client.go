@@ -5,9 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/fnv"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -15,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/internal/runtimegraph"
+	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -478,6 +482,9 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
 	defer operation.release()
 	response, err := c.exchangeToTransport(operation.ctx, transport, operation.message)
 	if err != nil {
+		if options.BootstrapFallback != nil && isDNSTransportFailure(err) {
+			err = bootstrapTransportError{err}
+		}
 		return nil, err
 	}
 	return c.finishExchange(transport, operation, response)
@@ -562,31 +569,107 @@ func (c *Client) Lookup(ctx context.Context, transport adapter.DNSTransport, dom
 		return nil, runtimeErr
 	}
 	defer releaseRuntime()
-	domain = FqdnToDomain(domain)
-	dnsName := dns.Fqdn(domain)
-	var strategy C.DomainStrategy
+	if options.BootstrapFallback == nil {
+		addresses, err, _ := c.lookupAddresses(ctx, transport, domain, options, responseChecker)
+		return addresses, err
+	}
+
+	budget := options.Timeout
+	if budget == 0 {
+		budget = c.timeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline))
+	}
+	// Leave time for the alternate lookup and the encrypted connection itself.
+	options.Timeout = budget / 3
+	if options.Timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	primaryCtx, cancel := context.WithTimeout(ctx, options.Timeout)
+	addresses, primaryErr, transportFailed := c.lookupAddresses(primaryCtx, transport, domain, options, responseChecker)
+	cancel()
+	if !transportFailed {
+		return addresses, primaryErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	fallback := options.BootstrapFallback
+	options.BootstrapFallback = nil
+	options.RemoveClientSubnet = true
+	fallbackCtx, cancel := context.WithTimeout(ctx, options.Timeout)
+	defer cancel()
+	addresses, err, _ := c.lookupAddresses(fallbackCtx, fallback, domain, options, responseChecker)
+	if err != nil {
+		return nil, E.Errors(primaryErr, E.Cause(err, "bootstrap fallback"))
+	}
+	return addresses, nil
+}
+
+// HTTPStatusError preserves the resolver response code across both DoH transports.
+type HTTPStatusError int
+
+func (e HTTPStatusError) Error() string {
+	return "unexpected status: " + strconv.Itoa(int(e)) + " " + http.StatusText(int(e))
+}
+
+type bootstrapTransportError struct{ error }
+
+func (e bootstrapTransportError) Unwrap() error { return e.error }
+
+func isDNSTransportFailure(err error) bool {
+	if errors.Is(err, context.Canceled) || R.IsRejected(err) {
+		return false
+	}
+	if status, ok := errors.AsType[HTTPStatusError](err); ok {
+		return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || (status >= 500 && status < 600)
+	}
+	if E.IsMulti(err, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF, io.ErrClosedPipe,
+		syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.ENETDOWN,
+		syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ETIMEDOUT, syscall.EPIPE) {
+		return true
+	}
+	networkErr, ok := errors.AsType[net.Error](err)
+	return ok && networkErr.Timeout()
+}
+
+func (c *Client) lookupAddresses(ctx context.Context, transport adapter.DNSTransport, domain string, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) ([]netip.Addr, error, bool) {
+	dnsName := dns.Fqdn(FqdnToDomain(domain))
+	strategy := options.Strategy
 	if options.LookupStrategy != C.DomainStrategyAsIS {
 		strategy = options.LookupStrategy
-	} else {
-		strategy = options.Strategy
+		options.Strategy = strategy
 	}
-	lookupOptions := options
-	if options.LookupStrategy != C.DomainStrategyAsIS {
-		lookupOptions.Strategy = strategy
+	var failed4, failed6 bool
+	lookup := func(workerCtx context.Context, qType uint16) ([]netip.Addr, error) {
+		addresses, err := c.lookupToExchange(workerCtx, transport, dnsName, qType, options, responseChecker)
+		if options.BootstrapFallback != nil {
+			_, failed := errors.AsType[bootstrapTransportError](err)
+			failed = failed || errors.Is(err, RcodeError(dns.RcodeServerFailure))
+			if qType == dns.TypeA {
+				failed4 = failed
+			} else {
+				failed6 = failed
+			}
+		}
+		return addresses, err
 	}
 	switch strategy {
 	case C.DomainStrategyIPv4Only:
-		return c.lookupToExchange(ctx, transport, dnsName, dns.TypeA, lookupOptions, responseChecker)
+		addresses, err := lookup(ctx, dns.TypeA)
+		return addresses, err, failed4
 	case C.DomainStrategyIPv6Only:
-		return c.lookupToExchange(ctx, transport, dnsName, dns.TypeAAAA, lookupOptions, responseChecker)
+		addresses, err := lookup(ctx, dns.TypeAAAA)
+		return addresses, err, failed6
 	}
-	response4, response6, err := runRuntimeLookupPair(ctx, c.runtimeResource, func(workerCtx context.Context, qType uint16) ([]netip.Addr, error) {
-		return c.lookupToExchange(workerCtx, transport, dnsName, qType, lookupOptions, responseChecker)
-	})
+	response4, response6, err := runRuntimeLookupPair(ctx, c.runtimeResource, lookup)
 	if len(response4) == 0 && len(response6) == 0 {
-		return nil, err
+		// A valid answer for either family, including NODATA, blocks fallback.
+		return nil, err, failed4 && failed6
 	}
-	return sortAddresses(response4, response6, strategy), nil
+	return sortAddresses(response4, response6, strategy), nil, false
 }
 
 func (c *Client) ClearCache() {
@@ -798,9 +881,16 @@ func (c *Client) backgroundRefreshDNS(caller context.Context, transport adapter.
 		var refreshQuery *encryptedDNSQuery
 		if query := encryptedDNSQueryFrom(caller); query != nil {
 			ctx, refreshQuery = query.router.observeEncryptedDNS(ctx)
+			if proxy := encryptedDNSProxyFrom(caller, query); proxy != nil && proxy.tag == transport.Tag() {
+				ctx = observeProxyEncryptedDNS(ctx, proxy.tag)
+			}
 		}
 		response, err := c.exchangeToTransport(ctx, transport, message)
-		refreshQuery.publish(refreshContext, false, true)
+		usable := usableDNSResponse(response, err)
+		if usable {
+			recordProxyEncryptedDNSResult(ctx, transport.Tag(), response)
+		}
+		refreshQuery.publish(refreshContext, usable, true)
 		if err != nil {
 			if c.logger != nil {
 				c.logger.DebugContext(ctx, "optimistic refresh failed for ", FqdnToDomain(key.Name), ": ", err)

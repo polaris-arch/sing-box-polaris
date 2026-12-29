@@ -18,20 +18,54 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
-// ProxyDNSDestination classifies only what is known before the client dials.
-// In particular the DNS server's port, transport and owner are not evidence
-// about the eventual connection. Do not run actions or resolve the name here.
+// ProxyDNSDestination keeps the answer-family decision independent of the
+// socket that carried the DNS question.
 func (r *Router) ProxyDNSDestination(inbound, domain string) bool {
+	kind := r.dnsDestinationOutbound(adapter.InboundContext{Inbound: inbound, Domain: domain}, N.NetworkTCP)
+	return kind != "" && kind != C.TypeDirect && kind != C.TypeBlock
+}
+
+// DNSFallbackOutbound may disclose a name or issue a synthetic address.
+// Preserve known client conditions but never use the resolver's port or transport
+// as the protocol of the client's later connection.
+func (r *Router) DNSFallbackOutbound(query *adapter.InboundContext) string {
 	target := adapter.InboundContext{
-		Inbound:       inbound,
-		InboundType:   C.TypeTun,
-		Domain:        domain,
-		Destination:   M.Socksaddr{Fqdn: domain},
-		RuleSetRouter: r,
+		Inbound:            query.Inbound,
+		Domain:             query.Domain,
+		Source:             M.Socksaddr{Addr: query.Source.Addr},
+		SourceMACAddress:   query.SourceMACAddress,
+		SourceHostname:     query.SourceHostname,
+		ProcessInfo:        query.ProcessInfo,
+		ProcessLookupLevel: query.ProcessLookupLevel,
+		IPVersion:          query.IPVersion,
+		Network:            N.NetworkTCP,
 	}
+	tcp := r.dnsDestinationOutbound(target, N.NetworkTCP)
+	if tcp == "" {
+		return ""
+	}
+	target.Network = N.NetworkUDP
+	if r.dnsDestinationOutbound(target, N.NetworkUDP) != tcp {
+		return ""
+	}
+	return tcp
+}
+
+func (r *Router) dnsDestinationOutbound(target adapter.InboundContext, network string) string {
+	target.InboundType = C.TypeTun
+	target.Destination = M.Socksaddr{Fqdn: target.Domain}
+	target.RuleSetRouter = r
 	outbound := r.outbound.Default()
 	for _, rule := range r.rules {
 		target.ResetRuleCache()
+		if target.Network != "" {
+			switch rule.Action().(type) {
+			case *R.RuleActionRoute, *R.RuleActionBypass, *R.RuleActionReject:
+				if R.DNSFallbackUncertain(rule, &target) {
+					return ""
+				}
+			}
+		}
 		if !rule.Match(&target) {
 			continue
 		}
@@ -40,25 +74,24 @@ func (r *Router) ProxyDNSDestination(inbound, domain string) bool {
 			outbound, _ = r.outbound.Outbound(action.Outbound)
 		case *R.RuleActionBypass:
 			if action.Outbound == "" {
-				return false
+				return ""
 			}
 			outbound, _ = r.outbound.Outbound(action.Outbound)
 		case *R.RuleActionReject, *R.RuleActionHijackDNS:
-			return false
+			return ""
 		default:
 			continue
 		}
 		break
 	}
 	if outbound == nil {
-		return false
+		return ""
 	}
-	chain, err := resolveOutbound(outbound, N.NetworkTCP)
+	chain, err := resolveOutbound(outbound, network)
 	if err != nil {
-		return false
+		return ""
 	}
-	kind := chain[len(chain)-1].Type()
-	return kind != C.TypeDirect && kind != C.TypeBlock
+	return chain[len(chain)-1].Type()
 }
 
 // A static DNS carrier has no RuntimeDNSRouter to enrich each query.

@@ -20,6 +20,12 @@ func NewRemoteDialer(ctx context.Context, options option.RemoteDNSServerOptions)
 	return dialer.NewWithOptions(RemoteDialerOptions(ctx, options))
 }
 
+func EncryptedRemoteDialerOptions(ctx context.Context, options option.RemoteDNSServerOptions) dialer.Options {
+	dialOptions := RemoteDialerOptions(ctx, options)
+	dialOptions.EncryptedDNSBootstrap = true
+	return dialOptions
+}
+
 func RemoteDialerOptions(ctx context.Context, options option.RemoteDNSServerOptions) dialer.Options {
 	return dialer.Options{
 		Context:        ctx,

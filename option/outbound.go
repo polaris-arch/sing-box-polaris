@@ -117,6 +117,7 @@ type _DomainResolveOptions struct {
 	Mode                   string                `json:"mode,omitempty"`
 	Policy                 *string               `json:"policy,omitempty"`
 	Server                 string                `json:"server,omitempty" reference:"dns_server"`
+	BootstrapFallback      string                `json:"bootstrap_fallback,omitempty" reference:"dns_server"`
 	Timeout                badoption.Duration    `json:"timeout,omitempty"`
 	Strategy               DomainStrategy        `json:"strategy,omitempty"`
 	DisableCache           bool                  `json:"disable_cache,omitempty"`
@@ -134,6 +135,14 @@ func (o DomainResolveOptions) Validate() error {
 		if o.Policy != nil {
 			return E.New("domain_resolver.policy requires rules mode")
 		}
+		if o.BootstrapFallback != "" {
+			if o.Server == "" || o.Server == o.BootstrapFallback {
+				return E.New("domain_resolver.bootstrap_fallback requires a distinct primary server")
+			}
+			if o.Timeout < 0 {
+				return E.New("domain_resolver.timeout must not be negative with bootstrap_fallback")
+			}
+		}
 		return nil
 	case DomainResolverModeRules:
 		if o.Policy != nil && *o.Policy == "" {
@@ -141,6 +150,9 @@ func (o DomainResolveOptions) Validate() error {
 		}
 		if o.Server != "" {
 			return E.New("domain_resolver.server conflicts with rules mode")
+		}
+		if o.BootstrapFallback != "" {
+			return E.New("domain_resolver.bootstrap_fallback conflicts with rules mode")
 		}
 		if o.Timeout < 0 {
 			return E.New("domain_resolver.timeout must not be negative in rules mode")
@@ -161,6 +173,7 @@ func (o DomainResolveOptions) MarshalJSON() ([]byte, error) {
 	if o.Server == "" {
 		return []byte("{}"), nil
 	} else if o.Strategy == DomainStrategy(C.DomainStrategyAsIS) &&
+		o.BootstrapFallback == "" &&
 		o.Timeout == 0 &&
 		!o.DisableCache &&
 		!o.DisableOptimisticCache &&
@@ -212,6 +225,7 @@ func (o DomainResolveOptions) DescribeSchema(builder schema.Builder) (*schema.No
 		}
 		rulesForm.Properties.Put("mode", schema.StringConst(DomainResolverModeRules))
 		rulesForm.Properties.Put("server", schema.StringConst(""))
+		rulesForm.Properties.Remove("bootstrap_fallback")
 		rulesForm.Required = []string{"mode"}
 		return schema.AnyOf(schema.TagReferenceNode("dns_server"), objectForm, rulesForm), nil
 	})

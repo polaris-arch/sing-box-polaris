@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
@@ -35,12 +36,15 @@ func (m *ruleInterfaceMonitor) MyInterfaces() []string               { return m.
 
 type ruleNetworkManager struct {
 	adapter.NetworkManager
-	device adapter.NetworkInterface
+	device     adapter.NetworkInterface
+	interfaces []adapter.NetworkInterface
 }
 
 func (m *ruleNetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
 	return &m.device
 }
+
+func (m *ruleNetworkManager) NetworkInterfaces() []adapter.NetworkInterface { return m.interfaces }
 
 func TestSystemRuleMetadata(t *testing.T) {
 	monitor := &ruleInterfaceMonitor{device: control.Interface{Name: "en0", Index: 3}}
@@ -300,6 +304,77 @@ func systemExchangeForTest(ctx context.Context, transport *Transport, message *m
 	})
 	<-done
 	return response, err
+}
+
+func TestSystemQueryPhysicalInterface(t *testing.T) {
+	const query = "resolver.example."
+	physical := control.Interface{Name: "en0", Index: 7, Flags: net.FlagUp}
+	for _, link := range []C.InterfaceType{C.InterfaceTypeWIFI, C.InterfaceTypeCellular, C.InterfaceTypeEthernet} {
+		t.Run(link.String(), func(t *testing.T) {
+			transport := &Transport{
+				physicalScopeOnly: true,
+				interfaceMonitor:  &ruleInterfaceMonitor{device: physical},
+				networkManager: &ruleNetworkManager{interfaces: []adapter.NetworkInterface{
+					{Interface: physical, Type: link},
+				}},
+			}
+			if index, err := transport.systemQueryInterface(query); err != nil || index != uint32(physical.Index) {
+				t.Fatalf("query interface = %d, %v, want %d", index, err, physical.Index)
+			}
+		})
+	}
+	for _, testCase := range []struct {
+		name, interfaceName string
+		index               int
+		flags               net.Flags
+		owned               []string
+		link                C.InterfaceType
+	}{
+		{name: "zero index", interfaceName: "en0", flags: net.FlagUp},
+		{name: "negative index", interfaceName: "en0", index: -1, flags: net.FlagUp},
+		{name: "owned interface", interfaceName: "en0", index: 7, flags: net.FlagUp, owned: []string{"en0"}},
+		{name: "other utun", interfaceName: "utun8", index: 7, flags: net.FlagUp},
+		{name: "loopback", interfaceName: "lo0", index: 7, flags: net.FlagUp | net.FlagLoopback},
+		{name: "inactive", interfaceName: "en0", index: 7},
+		{name: "unknown type", interfaceName: "en0", index: 7, flags: net.FlagUp, link: C.InterfaceTypeOther},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			iface := control.Interface{Name: testCase.interfaceName, Index: testCase.index, Flags: testCase.flags}
+			transport := &Transport{
+				physicalScopeOnly: true,
+				interfaceMonitor:  &ruleInterfaceMonitor{device: iface, owned: testCase.owned},
+				networkManager: &ruleNetworkManager{interfaces: []adapter.NetworkInterface{
+					{Interface: iface, Type: testCase.link},
+				}},
+			}
+			if index, err := transport.systemQueryInterface(query); err == nil || index != 0 {
+				t.Fatalf("query interface = %d, %v, want rejection", index, err)
+			}
+		})
+	}
+	transport := &Transport{physicalScopeOnly: true}
+	if index, err := transport.systemQueryInterface("printer.local."); err != nil || index != 0 {
+		t.Fatalf("mDNS query interface = %d, %v, want unscoped multicast", index, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	message := new(mDNS.Msg).SetQuestion(query, mDNS.TypeA)
+	if response, err := systemExchangeForTest(ctx, transport, message); response != nil || err == nil || transport.system.stopCtx != nil {
+		t.Fatalf("query without a physical interface reached the system resolver or returned success: %v, %v", response, err)
+	}
+	transport.interfaceMonitor = &ruleInterfaceMonitor{device: physical}
+	transport.networkManager = &ruleNetworkManager{interfaces: []adapter.NetworkInterface{
+		{Interface: control.Interface{Name: "en1", Index: physical.Index, Flags: net.FlagUp}, Type: C.InterfaceTypeWIFI},
+		{Interface: control.Interface{Name: physical.Name, Index: physical.Index + 1, Flags: net.FlagUp}, Type: C.InterfaceTypeWIFI},
+	}}
+	if index, err := transport.systemQueryInterface(query); err == nil || index != 0 {
+		t.Fatalf("query accepted a mismatched path snapshot: %d, %v", index, err)
+	}
+	transport.physicalScopeOnly = false
+	transport.interfaceMonitor = nil
+	if index, err := transport.systemQueryInterface(query); err != nil || index != 0 {
+		t.Fatalf("query outside the packet tunnel = %d, %v, want legacy unscoped resolver", index, err)
+	}
 }
 
 func TestSystemExchangeLoopback(t *testing.T) {

@@ -22,6 +22,7 @@ type Options struct {
 	Options                 option.DialerOptions
 	RemoteIsDomain          bool
 	DirectResolver          bool
+	EncryptedDNSBootstrap   bool
 	ResolverOnDetour        bool
 	NewDialer               bool
 	DisableEmptyDirectCheck bool
@@ -90,6 +91,9 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		if err := resolver.Validate(); err != nil {
 			return nil, err
 		}
+		if resolver.BootstrapFallback != "" && (!options.EncryptedDNSBootstrap || !options.RemoteIsDomain) {
+			return nil, E.New("domain_resolver.bootstrap_fallback requires an encrypted DNS server hostname")
+		}
 		// DNS transports must bootstrap through an explicit server, even when
 		// their own address is an IP or their connection uses a detour.
 		if options.DirectResolver && resolver.Mode == option.DomainResolverModeRules {
@@ -123,8 +127,9 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 	}
 	if options.ResolvesAddress() {
 		var (
-			server          string
-			dnsQueryOptions adapter.DNSQueryOptions
+			server            string
+			bootstrapFallback string
+			dnsQueryOptions   adapter.DNSQueryOptions
 		)
 		if options.DirectResolver {
 			if !hasDomainResolver {
@@ -139,6 +144,7 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		}
 		if hasDomainResolver {
 			server = dialOptions.DomainResolver.Server
+			bootstrapFallback = dialOptions.DomainResolver.BootstrapFallback
 		}
 		if
 		//nolint:staticcheck
@@ -147,11 +153,12 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			dnsQueryOptions.Strategy = C.DomainStrategy(dialOptions.DomainStrategy)
 			deprecated.Report(options.Context, deprecated.OptionLegacyDomainStrategyOptions)
 		}
-		dialer = NewResolveDialer(
+		dialer = newResolveDialer(
 			options.Context,
 			dialer,
 			dialOptions.Detour == "" && !dialOptions.TCPFastOpen,
 			server,
+			bootstrapFallback,
 			dnsQueryOptions,
 			time.Duration(dialOptions.FallbackDelay),
 		)

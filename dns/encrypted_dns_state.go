@@ -18,6 +18,7 @@ const (
 	encryptedDNSUnobserved int32 = iota
 	encryptedDNSHealthy
 	encryptedDNSFailed
+	encryptedDNSTemporaryFakeIP
 )
 
 const (
@@ -33,6 +34,7 @@ type encryptedDNSState struct {
 	graph    adapter.RuntimeRevision
 	observed uint64
 	state    int32
+	proxyTag string
 }
 
 type encryptedDNSQueryKey struct{}
@@ -44,13 +46,23 @@ type encryptedDNSPolicyCandidate struct {
 	awaiting atomic.Bool
 }
 
+type encryptedDNSProxyKey struct{}
+
+type encryptedDNSProxyObservation struct {
+	query *encryptedDNSQuery
+	tag   string
+	flags atomic.Uint32
+}
+
 // A logical query collects only the coarse outcomes of its physical attempts.
 // It publishes once at the Router boundary, after any race or fallback.
 type encryptedDNSQuery struct {
-	router *Router
-	graph  adapter.RuntimeRevision
-	seq    uint64
-	flags  atomic.Uint32
+	router     *Router
+	graph      adapter.RuntimeRevision
+	seq        uint64
+	flags      atomic.Uint32
+	proxyTag   string
+	proxyState int32
 }
 
 func (r *Router) observeEncryptedDNS(ctx context.Context) (context.Context, *encryptedDNSQuery) {
@@ -85,6 +97,50 @@ func withoutEncryptedDNSQuery(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, encryptedDNSQueryKey{}, (*encryptedDNSQuery)(nil))
+}
+
+// The explicit fallback path tracks the physical resolver separately from
+// other attempts made during the same logical query.
+func observeProxyEncryptedDNS(ctx context.Context, policy string) context.Context {
+	query := encryptedDNSQueryFrom(ctx)
+	if query == nil || policy == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, encryptedDNSProxyKey{}, &encryptedDNSProxyObservation{query: query, tag: policy})
+}
+
+func encryptedDNSProxyFrom(ctx context.Context, query *encryptedDNSQuery) *encryptedDNSProxyObservation {
+	proxy, _ := ctx.Value(encryptedDNSProxyKey{}).(*encryptedDNSProxyObservation)
+	if proxy == nil || proxy.query != query {
+		return nil
+	}
+	return proxy
+}
+
+// The Router calls these at its final selection boundary. A pending state
+// becomes visible only when publish receives an answer it can return.
+func recordTemporaryFakeIP(ctx context.Context, policy string, response *mDNS.Msg) {
+	query := encryptedDNSQueryFrom(ctx)
+	proxy := encryptedDNSProxyFrom(ctx, query)
+	if proxy == nil || proxy.tag != policy || proxy.flags.Load()&(encryptedFailure|encryptedAnswer) != encryptedFailure ||
+		response == nil || response.Rcode != mDNS.RcodeSuccess {
+		return
+	}
+	for _, answer := range response.Answer {
+		switch answer.(type) {
+		case *mDNS.A, *mDNS.AAAA:
+			query.proxyTag, query.proxyState = policy, encryptedDNSTemporaryFakeIP
+			return
+		}
+	}
+}
+
+func recordProxyEncryptedDNSResult(ctx context.Context, policy string, response *mDNS.Msg) {
+	query := encryptedDNSQueryFrom(ctx)
+	proxy := encryptedDNSProxyFrom(ctx, query)
+	if proxy != nil && proxy.tag == policy && proxy.flags.Load()&encryptedAnswer != 0 && usableDNSResponse(response, nil) {
+		query.proxyTag, query.proxyState = policy, encryptedDNSHealthy
+	}
 }
 
 func beginEncryptedDNSAttempt(ctx context.Context, transport adapter.DNSTransport) (*encryptedDNSQuery, bool) {
@@ -122,7 +178,7 @@ func (q *encryptedDNSQuery) record(ctx context.Context, encrypted bool, response
 			// Evaluated candidates may complete after the policy has returned.
 			// Its final decision reads whether the candidate was still awaiting.
 			if encrypted && candidate == nil {
-				q.flags.Or(encryptedFailure)
+				q.recordEncryptedOutcome(ctx, encryptedFailure)
 			}
 			return
 		}
@@ -138,12 +194,22 @@ func (q *encryptedDNSQuery) record(ctx context.Context, encrypted bool, response
 	}
 	if usableDNSResponse(response, err) {
 		if encrypted {
-			q.flags.Or(encryptedAnswer)
+			q.recordEncryptedOutcome(ctx, encryptedAnswer)
 		} else {
 			q.flags.Or(fallbackAnswer)
 		}
 	} else if encrypted {
-		q.flags.Or(encryptedFailure)
+		q.recordEncryptedOutcome(ctx, encryptedFailure)
+	}
+}
+
+func (q *encryptedDNSQuery) recordEncryptedOutcome(ctx context.Context, outcome uint32) {
+	q.flags.Or(outcome)
+	if proxy := encryptedDNSProxyFrom(ctx, q); proxy != nil {
+		tag, _ := adapter.DNSTransportTagFromContext(ctx)
+		if tag == proxy.tag {
+			proxy.flags.Or(outcome)
+		}
 	}
 }
 
@@ -193,6 +259,8 @@ func (q *encryptedDNSQuery) publish(ctx context.Context, usable, suppressFailure
 	}
 	state := encryptedDNSUnobserved
 	switch {
+	case usable && q.proxyState == encryptedDNSTemporaryFakeIP:
+		state = encryptedDNSTemporaryFakeIP
 	case flags&encryptedAnswer != 0, usable && flags&(encryptedFailure|fallbackAnswer) != 0:
 		state = encryptedDNSHealthy
 	case !suppressFailure && flags&encryptedFailure != 0:
@@ -207,7 +275,16 @@ func (q *encryptedDNSQuery) publish(ctx context.Context, usable, suppressFailure
 	if q.graph.Revision < health.graph.Revision || q.seq <= health.observed {
 		return
 	}
+	if q.graph == health.graph && health.state == encryptedDNSTemporaryFakeIP &&
+		state != encryptedDNSTemporaryFakeIP &&
+		!(usable && q.proxyState == encryptedDNSHealthy && q.proxyTag == health.proxyTag) {
+		return
+	}
 	health.graph, health.observed, health.state = q.graph, q.seq, state
+	health.proxyTag = ""
+	if state == encryptedDNSTemporaryFakeIP {
+		health.proxyTag = q.proxyTag
+	}
 }
 
 // EncryptedDNSState returns the most recent observation belonging to graph.

@@ -34,9 +34,11 @@ type DNSClient interface {
 
 type DNSQueryOptions struct {
 	// UseRules selects dial-side DNS rules with one timeout for the entire lookup.
-	UseRules               bool
-	Policy                 string
-	Transport              DNSTransport
+	UseRules  bool
+	Policy    string
+	Transport DNSTransport
+	// BootstrapFallback applies only to lookup of encrypted DNS server addresses.
+	BootstrapFallback      DNSTransport
 	Strategy               C.DomainStrategy
 	LookupStrategy         C.DomainStrategy
 	DisableCache           bool

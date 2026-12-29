@@ -63,6 +63,7 @@ type Transport struct {
 	preferredResolver *PreferredDomainResolver
 	dialer            N.Dialer
 	preferGo          bool
+	physicalScopeOnly bool
 	interfaceMonitor  tun.DefaultInterfaceMonitor
 	networkManager    adapter.NetworkManager
 	resolved          ResolvedResolver
@@ -102,6 +103,10 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 		dialer:            transportDialer,
 		preferGo:          options.PreferGo,
 		configSource:      configSource,
+	}
+	if C.IsIos && !C.IsTvOS {
+		platform := service.FromContext[adapter.PlatformInterface](ctx)
+		t.physicalScopeOnly = platform != nil && platform.UnderNetworkExtension()
 	}
 	if manager := service.FromContext[adapter.NetworkManager](ctx); manager != nil {
 		t.networkManager = manager

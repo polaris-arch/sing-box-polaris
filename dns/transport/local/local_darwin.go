@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	dnsTransport "github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/dns/transport/lifecycle"
@@ -103,12 +105,39 @@ func publishedDNS(records map[string]darwinServiceState, physicalName string) *s
 	return config
 }
 
+func (t *Transport) systemQueryInterface(name string) (uint32, error) {
+	if mdns.IsLocalDomain(name) {
+		return 0, nil
+	}
+	iface, scope := t.systemInterface()
+	if !t.physicalScopeOnly {
+		return uint32(scope), nil
+	}
+	// The packet tunnel installs default DNS settings. An unscoped query can
+	// return to its own DNS listener. Confirm the monitor's interface against
+	// the platform path snapshot before allowing mDNSResponder to use it.
+	if scope > 0 && scope <= math.MaxInt32 && iface.Name != "" &&
+		!strings.HasPrefix(iface.Name, "utun") && iface.Flags&(net.FlagUp|net.FlagLoopback) == net.FlagUp &&
+		t.networkManager != nil {
+		for _, candidate := range t.networkManager.NetworkInterfaces() {
+			if candidate.Index != scope || candidate.Name != iface.Name {
+				continue
+			}
+			switch candidate.Type {
+			case C.InterfaceTypeWIFI, C.InterfaceTypeCellular, C.InterfaceTypeEthernet:
+				return uint32(scope), nil
+			}
+		}
+	}
+	return 0, E.New("iOS packet tunnel has no verified physical interface for system DNS")
+}
+
 func (t *Transport) systemExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	question := message.Question[0]
-	var interfaceIndex uint32
-	if !mdns.IsLocalDomain(question.Name) {
-		_, scope := t.systemInterface()
-		interfaceIndex = uint32(scope)
+	interfaceIndex, err := t.systemQueryInterface(question.Name)
+	if err != nil {
+		callback(nil, err)
+		return
 	}
 	t.system.exchangeAsync(ctx, interfaceIndex, question.Name, question.Qtype, question.Qclass, func(response *mDNS.Msg, err error) {
 		if err != nil {

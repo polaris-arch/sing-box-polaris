@@ -3,6 +3,7 @@ package rule
 import (
 	"context"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -74,6 +75,45 @@ func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
 		return metadata.DeferredIPCIDRMatchGroups != 0
 	}
 	return matched
+}
+
+// DNSFallbackUncertain reports a routing decision that still needs the
+// client's port or owner. Never substitute the resolver's own socket tuple.
+func DNSFallbackUncertain(rule adapter.HeadlessRule, target *adapter.InboundContext) bool {
+	checker, ok := rule.(interface {
+		dnsFallbackUncertain(*adapter.InboundContext) bool
+	})
+	return ok && checker.dnsFallbackUncertain(target)
+}
+
+func (r *abstractDefaultRule) dnsFallbackUncertain(target *adapter.InboundContext) bool {
+	probe := *r
+	missing := func(item RuleItem) bool {
+		return isOwnerPredicate(item) && (target.ProcessInfo == nil || r.ownerDataMissing(item, target))
+	}
+	if slices.ContainsFunc(r.items, missing) {
+		probe.items = slices.DeleteFunc(slices.Clone(r.items), missing)
+	} else if len(r.sourcePortItems) == 0 && len(r.destinationPortItems) == 0 {
+		return false
+	}
+	probe.sourcePortItems, probe.destinationPortItems = nil, nil
+	copy := *target
+	return probe.matchInner(&copy)
+}
+
+func (r *abstractLogicalRule) dnsFallbackUncertain(target *adapter.InboundContext) bool {
+	uncertain := false
+	for _, child := range r.rules {
+		if DNSFallbackUncertain(child, target) {
+			uncertain = true
+			continue
+		}
+		copy := *target
+		if child.Match(&copy) != (r.mode == C.LogicalTypeAnd) {
+			return false
+		}
+	}
+	return uncertain
 }
 
 func (r *abstractDefaultRule) matchInner(metadata *adapter.InboundContext) bool {

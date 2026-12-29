@@ -2,8 +2,10 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -228,4 +230,95 @@ func TestDNSRulesLookupMixedAnswerRemainsRejectedInInnerCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []netip.Addr{primary.address}, addresses)
 	require.EqualValues(t, 2, primary.queryCount.Load(), "evaluate and route must reuse the fresh cached response")
+}
+
+func TestEncryptedDNSBootstrapFallbackRetainsParentBudgetAndCacheSeparation(t *testing.T) {
+	primary := &policyTestTransport{tag: "bootstrap", exchange: func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	fallback := policyReply("lan", 0, mDNS.RcodeSuccess, "192.0.2.2")
+	reply := fallback.exchange
+	var fallbackDeadline time.Time
+	fallback.exchange = func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+		fallbackDeadline, _ = ctx.Deadline()
+		return reply(ctx, message)
+	}
+	router := policyRouter(t, nil, primary, fallback)
+	options := adapter.DNSQueryOptions{Transport: primary, BootstrapFallback: fallback, Strategy: C.DomainStrategyIPv4Only}
+	ctx, cancel := context.WithTimeout(t.Context(), 600*time.Millisecond)
+	defer cancel()
+	addresses, err := router.Lookup(ctx, "encrypted.example", options)
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.2")}, addresses)
+	require.NoError(t, ctx.Err())
+	parentDeadline, _ := ctx.Deadline()
+	require.False(t, fallbackDeadline.IsZero())
+	require.True(t, fallbackDeadline.Before(parentDeadline))
+	require.EqualValues(t, 1, primary.calls.Load())
+	require.EqualValues(t, 1, fallback.calls.Load())
+
+	primary.exchange = policyReply("primary", 0, mDNS.RcodeSuccess, "192.0.2.1").exchange
+	addresses, err = router.Lookup(t.Context(), "encrypted.example", options)
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.1")}, addresses)
+	require.EqualValues(t, 2, primary.calls.Load(), "the fallback answer must not enter the primary cache")
+	require.EqualValues(t, 1, fallback.calls.Load())
+}
+
+func TestEncryptedDNSBootstrapFallbackPreservesPrimaryAnswers(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		rcode       int
+		exchangeErr error
+		wantBack    bool
+	}{
+		{name: "NODATA", rcode: mDNS.RcodeSuccess},
+		{name: "NXDOMAIN", rcode: mDNS.RcodeNameError},
+		{name: "REFUSED", rcode: mDNS.RcodeRefused},
+		{name: "SERVFAIL", rcode: mDNS.RcodeServerFailure, wantBack: true},
+		{name: "DoH denied", exchangeErr: HTTPStatusError(403)},
+		{name: "DoH unavailable", exchangeErr: HTTPStatusError(503), wantBack: true},
+		{name: "DoH busy", exchangeErr: HTTPStatusError(429), wantBack: true},
+		{name: "canceled", exchangeErr: context.Canceled},
+		{name: "non-transport error", exchangeErr: errors.New("unexpected HTTP status")},
+		{name: "connection refused", exchangeErr: syscall.ECONNREFUSED, wantBack: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// AAAA always fails. A valid reply for A still prevents fallback.
+			primary := &policyTestTransport{tag: "bootstrap", exchange: func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+				if message.Question[0].Qtype == mDNS.TypeAAAA {
+					return nil, syscall.ECONNRESET
+				}
+				if test.exchangeErr != nil {
+					return nil, test.exchangeErr
+				}
+				return FixedResponseStatus(message, test.rcode), nil
+			}}
+			fallback := &policyTestTransport{tag: "lan", exchange: func(_ context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+				var ip netip.Addr
+				if message.Question[0].Qtype == mDNS.TypeA {
+					ip = netip.MustParseAddr("192.0.2.2")
+				} else {
+					ip = netip.MustParseAddr("2001:db8::2")
+				}
+				return FixedResponse(message.Id, message.Question[0], []netip.Addr{ip}, 60), nil
+			}}
+			router := policyRouter(t, nil, primary, fallback)
+			options := adapter.DNSQueryOptions{Transport: primary, BootstrapFallback: fallback}
+			addresses, err := router.Lookup(t.Context(), "encrypted.example", options)
+			if test.wantBack {
+				require.NoError(t, err)
+				require.Len(t, addresses, 2)
+				require.EqualValues(t, 2, fallback.calls.Load())
+			} else {
+				require.Error(t, err)
+				require.Empty(t, addresses)
+				require.Zero(t, fallback.calls.Load())
+				if test.rcode != mDNS.RcodeSuccess {
+					require.ErrorIs(t, err, RcodeError(test.rcode))
+				}
+			}
+		})
+	}
 }

@@ -54,6 +54,7 @@ func runtimeCapabilityFieldsForBuild(tags string, known, quic, cgo bool) []Runti
 	}
 	add("dns.rules", "predefined-neighbor-server-v1", "LOCAL_REPLACE", "single-neighbor-snapshot", "same-query-type-only", "no-upstream-or-cache")
 	add("dns.proxy_ipv4_only", "tun-proxy-ipv4-only-v1", "LOCAL_REPLACE", "tun-dns-only", "preserve-direct-and-dialer")
+	add("dns.rules", "tun-encrypted-dns-fallback-v1", "LOCAL_REPLACE", "physical-bootstrap", "route-scoped-address-fallback")
 	for _, path := range []string{"route.rules.wifi_ssid", "route.rules.wifi_bssid", "dns.rules.wifi_ssid", "dns.rules.wifi_bssid"} {
 		add(path, "graph-owned-wifi-reader-v1", "LOCAL_REPLACE", "client-impact-policy=1", "Linux-or-Windows-native-reader-or-existing-platform-getter", "fresh-private-read", "one-second-refresh; native-I/O-joined-before-close", "no-new-platform-permission")
 	}

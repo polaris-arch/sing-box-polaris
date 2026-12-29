@@ -51,7 +51,7 @@ type Transport struct {
 }
 
 func NewQUIC(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteTLSDNSServerOptions) (adapter.DNSTransport, error) {
-	transportDialer, err := dns.NewRemoteDialer(ctx, options.RemoteDNSServerOptions)
+	transportDialer, err := dialer.NewWithOptions(dns.EncryptedRemoteDialerOptions(ctx, options.RemoteDNSServerOptions))
 	if err != nil {
 		return nil, err
 	}

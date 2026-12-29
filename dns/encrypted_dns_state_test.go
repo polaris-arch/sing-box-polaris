@@ -59,6 +59,118 @@ func TestEncryptedDNSStateRequiresActualExchange(t *testing.T) {
 	require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(graph))
 }
 
+func TestEncryptedDNSStateTemporaryFakeIPRequiresSelectedAddressAnswer(t *testing.T) {
+	const remote = "dns-remote"
+	for _, test := range []struct {
+		name     string
+		resolver string
+		address  string
+		usable   bool
+		want     int32
+	}{
+		{"A", remote, "198.18.0.1", true, encryptedDNSTemporaryFakeIP},
+		{"AAAA", remote, "fd00::1", true, encryptedDNSTemporaryFakeIP},
+		{"no address", remote, "", true, encryptedDNSHealthy},
+		{"failed protection", remote, "198.18.0.1", false, encryptedDNSFailed},
+		{"unrelated failure", "bootstrap", "198.18.0.1", true, encryptedDNSHealthy},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			router := raceTestRouter(t)
+			ctx, query := router.observeForegroundEncryptedDNS(t.Context())
+			ctx = observeProxyEncryptedDNS(ctx, remote)
+			failure := errors.New("upstream failed")
+			upstream := encryptedTestTransport{&fakeDNSTransport{tag: test.resolver, exchangeErr: failure}, C.DNSTypeHTTPS}
+			var addresses []netip.Addr
+			qtype := uint16(mDNS.TypeA)
+			if test.address != "" {
+				address := netip.MustParseAddr(test.address)
+				addresses = append(addresses, address)
+				if address.Is6() {
+					qtype = mDNS.TypeAAAA
+				}
+			}
+			request := correctnessQuestion(qtype)
+			_, err := router.client.Exchange(ctx, upstream, request, adapter.DNSQueryOptions{}, nil)
+			require.ErrorIs(t, err, failure)
+			recordTemporaryFakeIP(ctx, remote, FixedResponse(request.Id, request.Question[0], addresses, 1))
+			query.publish(t.Context(), test.usable, false)
+			require.Equal(t, test.want, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+		})
+	}
+}
+
+func TestEncryptedDNSStateTemporaryFakeIPRequiresSameResolverRecovery(t *testing.T) {
+	const remote = "dns-remote"
+	router := raceTestRouter(t)
+	router.client = refreshTestClient(t.Context(), nil)
+	defer refreshTestDrain(t, router.client.(*Client))
+	graph := adapter.RuntimeRevision{}
+	failure := errors.New("upstream failed")
+	upstream := &fakeDNSTransport{tag: remote, address: netip.MustParseAddr("192.0.2.1")}
+	encrypted := encryptedTestTransport{upstream, C.DNSTypeQUIC}
+	bootstrap := encryptedTestTransport{&fakeDNSTransport{tag: "bootstrap", address: upstream.address}, C.DNSTypeTLS}
+	system := &fakeDNSTransport{tag: "system", address: upstream.address}
+	startQuery := func(tag string) (context.Context, *encryptedDNSQuery) {
+		ctx, query := router.observeForegroundEncryptedDNS(t.Context())
+		return observeProxyEncryptedDNS(ctx, tag), query
+	}
+	options := adapter.DNSQueryOptions{}
+	cached := new(mDNS.Msg).SetQuestion("cached.example.", mDNS.TypeA)
+	ctx, initial := startQuery(remote)
+	answer, err := router.client.Exchange(ctx, encrypted, cached, options, nil)
+	require.NoError(t, err)
+	recordProxyEncryptedDNSResult(ctx, remote, answer)
+	initial.publish(t.Context(), true, false)
+	require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(graph))
+
+	olderCtx, older := startQuery(remote)
+	request := correctnessQuestion(mDNS.TypeA)
+	ctx, temporary := startQuery(remote)
+	upstream.exchangeErr = failure
+	_, err = router.client.Exchange(ctx, encrypted, request, options, nil)
+	require.ErrorIs(t, err, failure)
+	recordTemporaryFakeIP(ctx, remote, FixedResponse(request.Id, request.Question[0], []netip.Addr{netip.MustParseAddr("198.18.0.1")}, 1))
+	temporary.publish(t.Context(), true, false)
+	require.Equal(t, encryptedDNSTemporaryFakeIP, router.EncryptedDNSState(graph))
+
+	ctx, cachedQuery := startQuery(remote)
+	answer, err = router.client.Exchange(ctx, encrypted, cached, options, nil)
+	require.NoError(t, err)
+	recordProxyEncryptedDNSResult(ctx, remote, answer)
+	cachedQuery.publish(t.Context(), true, false)
+	require.EqualValues(t, 2, upstream.queryCount.Load())
+	require.Equal(t, encryptedDNSTemporaryFakeIP, router.EncryptedDNSState(graph))
+
+	ctx, otherPath := startQuery(bootstrap.Tag())
+	answer, err = router.client.Exchange(ctx, bootstrap, request, options, nil)
+	require.NoError(t, err)
+	recordProxyEncryptedDNSResult(ctx, bootstrap.Tag(), answer)
+	otherPath.publish(t.Context(), true, false)
+	require.Equal(t, encryptedDNSTemporaryFakeIP, router.EncryptedDNSState(graph))
+
+	ctx, systemFallback := startQuery(remote)
+	_, err = router.client.Exchange(ctx, encrypted, request, options, nil)
+	require.ErrorIs(t, err, failure)
+	_, err = router.client.Exchange(ctx, system, request, options, nil)
+	require.NoError(t, err)
+	systemFallback.publish(t.Context(), true, false)
+	require.Equal(t, encryptedDNSTemporaryFakeIP, router.EncryptedDNSState(graph))
+
+	upstream.exchangeErr = nil
+	answer, err = router.client.Exchange(olderCtx, encrypted, new(mDNS.Msg).SetQuestion("older.example.", mDNS.TypeA), options, nil)
+	require.NoError(t, err)
+	recordProxyEncryptedDNSResult(olderCtx, remote, answer)
+	older.publish(t.Context(), true, false)
+	require.Equal(t, encryptedDNSTemporaryFakeIP, router.EncryptedDNSState(graph))
+
+	ctx, recovered := startQuery(remote)
+	answer, err = router.client.Exchange(ctx, encrypted, request, options, nil)
+	require.NoError(t, err)
+	recordProxyEncryptedDNSResult(ctx, remote, answer)
+	recovered.publish(t.Context(), true, false)
+	require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(graph))
+}
+
 func TestEncryptedDNSStateFollowsFinalRoutingOutcome(t *testing.T) {
 	for _, test := range []struct {
 		name string

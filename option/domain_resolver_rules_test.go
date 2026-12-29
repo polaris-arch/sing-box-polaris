@@ -15,6 +15,7 @@ import (
 func TestDomainResolverRulesJSON(t *testing.T) {
 	for _, raw := range []string{
 		`"bootstrap"`,
+		`{"server":"bootstrap","bootstrap_fallback":"lan"}`,
 		`{"server":"bootstrap","strategy":"prefer_ipv4","timeout":"2s"}`,
 		`{"mode":"rules"}`,
 		`{"mode":"rules","strategy":"prefer_ipv4","timeout":"2s","disable_cache":true,"disable_optimistic_cache":true,"rewrite_ttl":15,"client_subnet":"192.0.2.0/24"}`,
@@ -33,6 +34,7 @@ func TestDomainResolverRulesJSON(t *testing.T) {
 	for _, raw := range []string{
 		`{}`, `{"strategy":"prefer_ipv4"}`, `{"mode":"invalid","server":"bootstrap"}`,
 		`{"mode":"rules","server":"bootstrap"}`, `{"mode":"rules","timeout":"-1s"}`,
+		`{"bootstrap_fallback":"lan"}`, `{"server":"lan","bootstrap_fallback":"lan"}`, `{"mode":"rules","bootstrap_fallback":"lan"}`,
 	} {
 		t.Run(raw, func(t *testing.T) {
 			var value DomainResolveOptions

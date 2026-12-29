@@ -30,45 +30,40 @@ type ResolveDialer interface {
 }
 
 type resolveDialer struct {
-	runtimeSource adapter.RuntimeResourceSource
-	transport     adapter.DNSTransportManager
-	router        adapter.DNSRouter
-	dialer        N.Dialer
-	parallel      bool
-	server        string
-	initOnce      sync.Once
-	initErr       error
-	queryOptions  adapter.DNSQueryOptions
-	fallbackDelay time.Duration
+	runtimeSource     adapter.RuntimeResourceSource
+	transport         adapter.DNSTransportManager
+	router            adapter.DNSRouter
+	dialer            N.Dialer
+	parallel          bool
+	server            string
+	bootstrapFallback string
+	initOnce          sync.Once
+	initErr           error
+	queryOptions      adapter.DNSQueryOptions
+	fallbackDelay     time.Duration
 }
 
 func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, server string, queryOptions adapter.DNSQueryOptions, fallbackDelay time.Duration) ResolveDialer {
+	return newResolveDialer(ctx, dialer, parallel, server, "", queryOptions, fallbackDelay)
+}
+
+func newResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, server string, bootstrapFallback string, queryOptions adapter.DNSQueryOptions, fallbackDelay time.Duration) ResolveDialer {
 	runtimeSource, _ := adapter.RuntimeResourceSourceFromContext(ctx)
+	resolver := resolveDialer{
+		runtimeSource:     runtimeSource,
+		transport:         service.FromContext[adapter.DNSTransportManager](ctx),
+		router:            service.FromContext[adapter.DNSRouter](ctx),
+		dialer:            dialer,
+		parallel:          parallel,
+		server:            server,
+		bootstrapFallback: bootstrapFallback,
+		queryOptions:      queryOptions,
+		fallbackDelay:     fallbackDelay,
+	}
 	if parallelDialer, isParallel := dialer.(ParallelNetworkDialer); isParallel {
-		return &resolveParallelNetworkDialer{
-			resolveDialer{
-				runtimeSource: runtimeSource,
-				transport:     service.FromContext[adapter.DNSTransportManager](ctx),
-				router:        service.FromContext[adapter.DNSRouter](ctx),
-				dialer:        dialer,
-				parallel:      parallel,
-				server:        server,
-				queryOptions:  queryOptions,
-				fallbackDelay: fallbackDelay,
-			},
-			parallelDialer,
-		}
+		return &resolveParallelNetworkDialer{resolver, parallelDialer}
 	}
-	return &resolveDialer{
-		runtimeSource: runtimeSource,
-		transport:     service.FromContext[adapter.DNSTransportManager](ctx),
-		router:        service.FromContext[adapter.DNSRouter](ctx),
-		dialer:        dialer,
-		parallel:      parallel,
-		server:        server,
-		queryOptions:  queryOptions,
-		fallbackDelay: fallbackDelay,
-	}
+	return &resolver
 }
 
 type resolveParallelNetworkDialer struct {
@@ -91,6 +86,14 @@ func (d *resolveDialer) initServer() {
 		return
 	}
 	d.queryOptions.Transport = transport
+	if d.bootstrapFallback != "" {
+		fallback, loaded := d.transport.Transport(d.bootstrapFallback)
+		if !loaded {
+			d.initErr = E.New("bootstrap fallback resolver not found: ", d.bootstrapFallback)
+			return
+		}
+		d.queryOptions.BootstrapFallback = fallback
+	}
 }
 
 func (d *resolveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

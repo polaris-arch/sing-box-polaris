@@ -106,6 +106,7 @@ func NewDNSRuleAction(logger logger.ContextLogger, action option.DNSRuleAction) 
 		return nil
 	case C.RuleActionTypeRoute:
 		return &RuleActionDNSRoute{
+			FallbackServer:         action.RouteOptions.FallbackServer,
 			Server:                 action.RouteOptions.Server,
 			Speculative:            action.RouteOptions.Speculative,
 			Strategy:               C.DomainStrategy(action.RouteOptions.Strategy),
@@ -258,8 +259,9 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
 }
 
 type RuleActionDNSRoute struct {
-	Server      string
-	Speculative bool
+	FallbackServer string
+	Server         string
+	Speculative    bool
 	RuleActionDNSRouteOptions
 }
 

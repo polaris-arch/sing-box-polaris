@@ -38,8 +38,11 @@ func NewTransportAdapterWithLocalOptions(transportType string, transportTag stri
 
 func NewTransportAdapterWithRemoteOptions(transportType string, transportTag string, remoteOptions option.RemoteDNSServerOptions) TransportAdapter {
 	var dependencies []string
-	if remoteOptions.DomainResolver != nil && remoteOptions.DomainResolver.Server != "" {
-		dependencies = append(dependencies, remoteOptions.DomainResolver.Server)
+	if resolver := remoteOptions.DomainResolver; resolver != nil && resolver.Server != "" {
+		dependencies = append(dependencies, resolver.Server)
+		if resolver.BootstrapFallback != "" {
+			dependencies = append(dependencies, resolver.BootstrapFallback)
+		}
 	}
 	var references []string
 	if remoteOptions.Detour != "" {

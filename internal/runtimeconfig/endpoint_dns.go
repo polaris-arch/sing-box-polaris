@@ -56,6 +56,9 @@ func (p *EndpointDNS) DNSDependencies(server option.DNSServerOptions, name strin
 		}
 		if resolver := dialOptions.DomainResolver; resolver != nil && resolver.Server != "" {
 			dependencies = append(dependencies, "dns-transport:"+resolver.Server)
+			if resolver.BootstrapFallback != "" {
+				dependencies = append(dependencies, "dns-transport:"+resolver.BootstrapFallback)
+			}
 		}
 	}
 	// ECH config fetches query through the captured router, whatever the

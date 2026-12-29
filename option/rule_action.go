@@ -226,8 +226,9 @@ func (r *RouteOptionsActionOptions) UnmarshalJSONContext(ctx context.Context, da
 }
 
 type DNSRouteActionOptions struct {
-	Server      string `json:"server,omitempty" reference:"dns_server"`
-	Speculative bool   `json:"speculative,omitempty"`
+	FallbackServer string `json:"fallback_server,omitempty" reference:"dns_server"`
+	Server         string `json:"server,omitempty" reference:"dns_server"`
+	Speculative    bool   `json:"speculative,omitempty"`
 	AbstractDNSRouteActionOptions
 }
 
