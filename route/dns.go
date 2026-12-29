@@ -65,6 +65,9 @@ func (r *Router) dnsDestinationOutbound(target adapter.InboundContext, network s
 			switch rule.Action().(type) {
 			case *R.RuleActionRoute, *R.RuleActionBypass, *R.RuleActionReject:
 				if R.DNSFallbackUncertain(rule, &target) {
+					if target.Network == N.NetworkUDP && R.IsQUICRejection(rule) {
+						continue
+					}
 					return ""
 				}
 			}

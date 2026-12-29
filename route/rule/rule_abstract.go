@@ -86,6 +86,34 @@ func DNSFallbackUncertain(rule adapter.HeadlessRule, target *adapter.InboundCont
 	return ok && checker.dnsFallbackUncertain(target)
 }
 
+// IsQUICRejection recognizes the UDP/443 guard that leaves TCP available.
+// Actual flow matching still rejects the datagram. Explicit blocks use NoDrop.
+func IsQUICRejection(rule adapter.Rule) bool {
+	reject, ok := rule.Action().(*RuleActionReject)
+	return ok && !reject.NoDrop && reject.Method == C.RuleActionRejectMethodDefault && quicOnly(rule)
+}
+
+func quicOnly(rule adapter.HeadlessRule) bool {
+	switch r := rule.(type) {
+	case *LogicalRule:
+		return !r.invert && r.mode == C.LogicalTypeAnd && slices.ContainsFunc(r.rules, quicOnly)
+	case *DefaultRule:
+		if r.invert || r.ruleSetItem != nil || len(r.destinationPortItems) != 1 {
+			return false
+		}
+		port, ok := r.destinationPortItems[0].(*PortItem)
+		if !ok || len(port.ports) != 1 || port.ports[0] != 443 {
+			return false
+		}
+		for _, item := range r.items {
+			if network, ok := item.(*NetworkItem); ok {
+				return len(network.networks) == 1 && network.networks[0] == N.NetworkUDP
+			}
+		}
+	}
+	return false
+}
+
 func (r *abstractDefaultRule) dnsFallbackProbe(target *adapter.InboundContext) (abstractDefaultRule, bool) {
 	probe := *r
 	missing := func(item RuleItem) bool {
