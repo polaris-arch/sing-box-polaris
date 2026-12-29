@@ -517,16 +517,17 @@ func (s *dnsRuleWalkState) anonymousResponse() *mDNS.Msg {
 }
 
 type dnsEvaluatedFuture struct {
-	tag         string
-	terminal    bool
-	transport   adapter.DNSTransport
-	cancel      context.CancelFunc
-	done        chan struct{}
-	response    *mDNS.Msg
-	err         error
-	settled     bool
-	sequence    uint64
-	completedAt time.Time
+	tag          string
+	terminal     bool
+	transport    adapter.DNSTransport
+	cancel       context.CancelFunc
+	done         chan struct{}
+	response     *mDNS.Msg
+	err          error
+	settled      bool
+	sequence     uint64
+	completedAt  time.Time
+	encryptedDNS encryptedDNSPolicyCandidate
 }
 
 func (f *dnsEvaluatedFuture) resolved() bool {
@@ -586,6 +587,12 @@ func (r *Router) launchDNSEvaluate(ctx context.Context, state *dnsRuleWalkState,
 		}
 		close(future.done)
 		return future
+	}
+	if state.policy {
+		if query := encryptedDNSQueryFrom(ctx); query != nil {
+			future.encryptedDNS.query = query
+			exchangeCtx = context.WithValue(exchangeCtx, encryptedDNSPolicyCandidateKey{}, &future.encryptedDNS)
+		}
 	}
 	r.client.ExchangeAsync(exchangeCtx, transport, message, r.finalizeExchangeOptions(options), nil, func(response *mDNS.Msg, err error) {
 		if state.policy {
@@ -1058,6 +1065,7 @@ func (r *Router) finishPendingExchange(ctx context.Context, message *mDNS.Msg, s
 		}
 	}
 	if pending.future != nil {
+		defer recordEncryptedDNSPolicyTimeout(ctx, pending.future)
 		select {
 		case <-pending.future.done:
 		case <-ctx.Done():

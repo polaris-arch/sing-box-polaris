@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -129,6 +130,76 @@ func TestEncryptedDNSStateIgnoresActualCancellation(t *testing.T) {
 		require.ErrorIs(t, <-delivered, context.Canceled)
 		require.Equal(t, encryptedDNSUnobserved, router.EncryptedDNSState(adapter.RuntimeRevision{}))
 	})
+}
+
+func TestEncryptedDNSStateNamedPolicyBudget(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		evaluate  bool
+		parentEnd string
+		want      int32
+	}{
+		{"direct route policy timeout", false, "", encryptedDNSFailed},
+		{"evaluated policy timeout before transport callback", true, "", encryptedDNSFailed},
+		{"parent deadline", false, "deadline", encryptedDNSHealthy},
+		{"parent cancellation", true, "cancel", encryptedDNSHealthy},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				entered, release := make(chan struct{}), make(chan struct{})
+				defer close(release)
+				upstream := &policyTestTransport{tag: "h3", exchange: func(ctx context.Context, request *mDNS.Msg) (*mDNS.Msg, error) {
+					if request.Question[0].Name == "healthy.example." {
+						return FixedResponse(request.Id, request.Question[0], []netip.Addr{netip.MustParseAddr("192.0.2.1")}, 60), nil
+					}
+					close(entered)
+					<-ctx.Done()
+					if test.evaluate {
+						<-release
+					}
+					return nil, ctx.Err()
+				}}
+				rules := policyTestRules(t, []string{upstream.tag})
+				if !test.evaluate {
+					route := routeRule(upstream.tag, false)
+					route.DefaultOptions.ResolverPolicy = new(testPolicyID)
+					rules = append([]option.DNSRule{route}, rules[len(rules)-1])
+				}
+				router := policyRouter(t, rules, upstream)
+				router.transport.(*fakeDNSTransportManager).transports[upstream.tag] = encryptedTestTransport{upstream, C.DNSTypeHTTP3}
+				options := policyOptions(750 * time.Millisecond)
+				_, err := router.Lookup(t.Context(), "healthy.example.", options)
+				require.NoError(t, err)
+				require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+
+				parent, cancelParent := context.WithCancel(t.Context())
+				defer cancelParent()
+				if test.parentEnd == "deadline" {
+					var cancelDeadline context.CancelFunc
+					parent, cancelDeadline = context.WithTimeout(parent, 500*time.Millisecond)
+					defer cancelDeadline()
+				}
+				result := make(chan error, 1)
+				go func() {
+					_, err := router.Lookup(parent, "unanswered.example.", options)
+					result <- err
+				}()
+				<-entered
+				if test.parentEnd == "cancel" {
+					cancelParent()
+				}
+				err = <-result
+				require.Error(t, err)
+				if test.parentEnd == "" {
+					require.NoError(t, parent.Err())
+				} else {
+					require.ErrorIs(t, err, parent.Err())
+				}
+				require.Equal(t, test.want, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+				require.EqualValues(t, 2, upstream.calls.Load())
+			})
+		})
+	}
 }
 
 func TestEncryptedDNSStateStaleRefreshCanOnlyRecover(t *testing.T) {

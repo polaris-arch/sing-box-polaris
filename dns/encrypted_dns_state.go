@@ -37,6 +37,13 @@ type encryptedDNSState struct {
 
 type encryptedDNSQueryKey struct{}
 
+type encryptedDNSPolicyCandidateKey struct{}
+
+type encryptedDNSPolicyCandidate struct {
+	query    *encryptedDNSQuery
+	awaiting atomic.Bool
+}
+
 // A logical query collects only the coarse outcomes of its physical attempts.
 // It publishes once at the Router boundary, after any race or fallback.
 type encryptedDNSQuery struct {
@@ -90,7 +97,13 @@ func beginEncryptedDNSAttempt(ctx context.Context, transport adapter.DNSTranspor
 	}
 	switch transport.Type() {
 	case C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeHTTP3, C.DNSTypeQUIC:
+		if dnsPolicyDeadlineExpired(ctx) {
+			return nil, false
+		}
 		query.flags.Or(encryptedAttempt)
+		if candidate := encryptedDNSCandidateFrom(ctx, query); candidate != nil {
+			candidate.awaiting.Store(true)
+		}
 		return query, true
 	case C.DNSTypeFakeIP:
 		return nil, false
@@ -100,8 +113,27 @@ func beginEncryptedDNSAttempt(ctx context.Context, transport adapter.DNSTranspor
 }
 
 func (q *encryptedDNSQuery) record(ctx context.Context, encrypted bool, response *mDNS.Msg, err error) {
-	if q == nil || errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled ||
-		errors.Is(err, net.ErrClosed) || errors.Is(context.Cause(ctx), errDNSPolicyBudget) {
+	if q == nil {
+		return
+	}
+	if budget := dnsPolicyBudgetFrom(ctx); budget != nil {
+		candidate := encryptedDNSCandidateFrom(ctx, q)
+		if observedDNSPolicyDeadline(ctx, budget) {
+			// Evaluated candidates may complete after the policy has returned.
+			// Its final decision reads whether the candidate was still awaiting.
+			if encrypted && candidate == nil {
+				q.flags.Or(encryptedFailure)
+			}
+			return
+		}
+		if candidate != nil {
+			defer candidate.awaiting.Store(false)
+		}
+		if budget.parent.Err() != nil {
+			return
+		}
+	}
+	if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled || errors.Is(err, net.ErrClosed) {
 		return
 	}
 	if usableDNSResponse(response, err) {
@@ -112,6 +144,34 @@ func (q *encryptedDNSQuery) record(ctx context.Context, encrypted bool, response
 		}
 	} else if encrypted {
 		q.flags.Or(encryptedFailure)
+	}
+}
+
+func encryptedDNSCandidateFrom(ctx context.Context, query *encryptedDNSQuery) *encryptedDNSPolicyCandidate {
+	candidate, _ := ctx.Value(encryptedDNSPolicyCandidateKey{}).(*encryptedDNSPolicyCandidate)
+	if candidate == nil || candidate.query != query {
+		return nil
+	}
+	return candidate
+}
+
+func observedDNSPolicyDeadline(ctx context.Context, budget *dnsPolicyBudget) bool {
+	return budget.parent.Err() == nil &&
+		(ctx.Err() == nil || errors.Is(context.Cause(ctx), errDNSPolicyBudget)) &&
+		dnsPolicyDeadlineExpired(ctx)
+}
+
+func recordEncryptedDNSPolicyTimeout(ctx context.Context, futures ...*dnsEvaluatedFuture) {
+	query := encryptedDNSQueryFrom(ctx)
+	budget := dnsPolicyBudgetFrom(ctx)
+	if query == nil || budget == nil || !observedDNSPolicyDeadline(ctx, budget) {
+		return
+	}
+	for _, future := range futures {
+		if future.encryptedDNS.query == query && future.encryptedDNS.awaiting.Load() {
+			query.flags.Or(encryptedFailure)
+			return
+		}
 	}
 }
 

@@ -431,10 +431,13 @@ func (r *Router) finishDNSPolicyDeadline(ctx context.Context, rules []adapter.DN
 		state.armedRules = append(state.armedRules, armed)
 	}
 	result, _, committed := r.sweepArmedDNSRules(ctx, message, state, false)
-	if committed {
-		return result
+	if !committed {
+		result = dnsPolicyFallback(message, state)
 	}
-	return dnsPolicyFallback(message, state)
+	if result.rejectAction == nil && !usableDNSResponse(result.response, result.err) {
+		recordEncryptedDNSPolicyTimeout(ctx, state.futures...)
+	}
+	return result
 }
 
 // Called while holding rulesAccess. Scoped rules must not even be armed by an
