@@ -795,7 +795,12 @@ func (c *Client) backgroundRefreshDNS(caller context.Context, transport adapter.
 			ctx, cancel = context.WithTimeout(ctx, timeout)
 			defer cancel()
 		}
+		var refreshQuery *encryptedDNSQuery
+		if query := encryptedDNSQueryFrom(caller); query != nil {
+			ctx, refreshQuery = query.router.observeEncryptedDNS(ctx)
+		}
 		response, err := c.exchangeToTransport(ctx, transport, message)
+		refreshQuery.publish(refreshContext, false, true)
 		if err != nil {
 			if c.logger != nil {
 				c.logger.DebugContext(ctx, "optimistic refresh failed for ", FqdnToDomain(key.Name), ": ", err)
@@ -842,7 +847,9 @@ func stripDNSPadding(response *dns.Msg) {
 }
 
 func (c *Client) exchangeToTransport(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg) (*dns.Msg, error) {
+	query, encrypted := beginEncryptedDNSAttempt(ctx, transport)
 	response, err := transport.Exchange(ctx, message)
+	query.record(ctx, encrypted, response, err)
 	if err == nil {
 		stripDNSPadding(response)
 		return response, nil
@@ -854,7 +861,9 @@ func (c *Client) exchangeToTransport(ctx context.Context, transport adapter.DNST
 }
 
 func (c *Client) exchangeToTransportAsync(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, callback func(response *dns.Msg, err error)) {
+	query, encrypted := beginEncryptedDNSAttempt(ctx, transport)
 	transport.ExchangeAsync(ctx, message, func(response *dns.Msg, err error) {
+		query.record(ctx, encrypted, response, err)
 		if err == nil {
 			stripDNSPadding(response)
 			callback(response, nil)

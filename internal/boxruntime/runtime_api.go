@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/option"
 )
 
@@ -22,6 +23,33 @@ func (s *Box) AcquireRuntimeAPI() (lease adapter.RuntimeLease, changed <-chan st
 	}
 	lease, changed, err = s.runtime.store.AcquireWithChanges()
 	return lease, changed, true, err
+}
+
+// EncryptedDNSState samples only the published graph.
+func (s *Box) EncryptedDNSState() int32 {
+	lease, changed, connected, err := s.AcquireRuntimeAPI()
+	if err != nil {
+		return 0
+	}
+	if !connected {
+		if s == nil || s.dnsRouter == nil {
+			return 0
+		}
+		return s.dnsRouter.EncryptedDNSState(adapter.RuntimeRevision{})
+	}
+	defer lease.Release()
+	view := lease.View()
+	router, ok := view.DNSRouter().(*dns.Router)
+	if !ok {
+		return 0
+	}
+	state := router.EncryptedDNSState(view.Identity())
+	select {
+	case <-changed:
+		return 0
+	default:
+		return state
+	}
 }
 
 // LookupPublicDNS runs the configured dial-side DNS lookup against the admitted graph.

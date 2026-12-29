@@ -546,8 +546,10 @@ type Status struct {
 	Downlink         int64                  `protobuf:"varint,7,opt,name=downlink,proto3" json:"downlink,omitempty"`
 	UplinkTotal      int64                  `protobuf:"varint,8,opt,name=uplinkTotal,proto3" json:"uplinkTotal,omitempty"`
 	DownlinkTotal    int64                  `protobuf:"varint,9,opt,name=downlinkTotal,proto3" json:"downlinkTotal,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Passive encrypted DNS result for the current graph: 0 unknown, 1 usable, 2 failed.
+	EncryptedDnsState int32 `protobuf:"varint,10,opt,name=encryptedDnsState,proto3" json:"encryptedDnsState,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Status) Reset() {
@@ -639,6 +641,13 @@ func (x *Status) GetUplinkTotal() int64 {
 func (x *Status) GetDownlinkTotal() int64 {
 	if x != nil {
 		return x.DownlinkTotal
+	}
+	return 0
+}
+
+func (x *Status) GetEncryptedDnsState() int32 {
+	if x != nil {
+		return x.EncryptedDnsState
 	}
 	return 0
 }
@@ -8066,7 +8075,7 @@ const file_daemon_started_service_proto_rawDesc = "" +
 	"\x05level\x18\x01 \x01(\x0e2\x10.daemon.LogLevelR\x05level\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"9\n" +
 	"\x0fDefaultLogLevel\x12&\n" +
-	"\x05level\x18\x01 \x01(\x0e2\x10.daemon.LogLevelR\x05level\"\xb6\x02\n" +
+	"\x05level\x18\x01 \x01(\x0e2\x10.daemon.LogLevelR\x05level\"\xe4\x02\n" +
 	"\x06Status\x12\x16\n" +
 	"\x06memory\x18\x01 \x01(\x04R\x06memory\x12\x1e\n" +
 	"\n" +
@@ -8078,7 +8087,9 @@ const file_daemon_started_service_proto_rawDesc = "" +
 	"\x06uplink\x18\x06 \x01(\x03R\x06uplink\x12\x1a\n" +
 	"\bdownlink\x18\a \x01(\x03R\bdownlink\x12 \n" +
 	"\vuplinkTotal\x18\b \x01(\x03R\vuplinkTotal\x12$\n" +
-	"\rdownlinkTotal\x18\t \x01(\x03R\rdownlinkTotal\"-\n" +
+	"\rdownlinkTotal\x18\t \x01(\x03R\rdownlinkTotal\x12,\n" +
+	"\x11encryptedDnsState\x18\n" +
+	" \x01(\x05R\x11encryptedDnsState\"-\n" +
 	"\x06Groups\x12#\n" +
 	"\x05group\x18\x01 \x03(\v2\r.daemon.GroupR\x05group\"\xae\x01\n" +
 	"\x05Group\x12\x10\n" +

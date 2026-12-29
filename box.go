@@ -193,6 +193,11 @@ func (s *Box) AcquireRuntimeAPI() (lease adapter.RuntimeLease, changed <-chan st
 	return (*boxruntime.Box)(s).AcquireRuntimeAPI()
 }
 
+// EncryptedDNSState reports the latest passive encrypted DNS result.
+func (s *Box) EncryptedDNSState() int32 {
+	return (*boxruntime.Box)(s).EncryptedDNSState()
+}
+
 func (s *Box) LookupPublicDNS(ctx context.Context, domain string) ([]netip.Addr, error) {
 	return (*boxruntime.Box)(s).LookupPublicDNS(ctx, domain)
 }

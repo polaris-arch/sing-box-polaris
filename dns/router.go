@@ -37,6 +37,8 @@ import (
 var (
 	_ adapter.DNSRouter                 = (*Router)(nil)
 	_ adapter.DNSRuleSetUpdateValidator = (*Router)(nil)
+
+	errDNSLookupEmpty = errors.New("empty result")
 )
 
 type Router struct {
@@ -48,6 +50,7 @@ type Router struct {
 	outbound              adapter.OutboundManager
 	powerManager          *powerreport.Manager
 	client                adapter.DNSClient
+	encryptedDNS          encryptedDNSState
 	declaredRules         []option.DNSRule // Visible to dialers before rule-set registration.
 	rawRules              []option.DNSRule
 	rules                 []adapter.DNSRule
@@ -1455,13 +1458,19 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 	}
 }
 
-func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, error) {
+func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (answer *mDNS.Msg, resultErr error) {
 	ctx = context.WithValue(ctx, fakeIPRouterAdmissionKey{}, true)
 	ctx, releaseRuntime, ruleSetRouter, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	defer releaseRuntime()
+	observedCtx := ctx
+	ctx, query := r.observeForegroundEncryptedDNS(ctx)
+	var rejected bool
+	defer func() {
+		query.publish(observedCtx, usableDNSResponse(answer, resultErr), rejected || R.IsRejected(resultErr))
+	}()
 	if options.Policy != "" {
 		return r.exchangePolicy(ctx, message, options)
 	}
@@ -1479,6 +1488,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 		response, err = r.client.Exchange(ctx, transport, message, r.finalizeExchangeOptions(options), nil)
 	} else if !exchangeCtx.legacyDNSMode {
 		exchangeResult := r.exchangeWithRules(ctx, exchangeCtx.rules, message, options, true)
+		rejected = exchangeResult.rejectAction != nil
 		response, transport, err = exchangeResult.response, exchangeResult.transport, exchangeResult.err
 		if err != nil && exchangeResult.rejectAction == nil {
 			r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
@@ -1514,7 +1524,14 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 		return
 	}
 	originalCallback := callback
-	callback = func(response *mDNS.Msg, err error) { defer releaseCallback(); originalCallback(response, err) }
+	observedCtx := ctx
+	ctx, query := r.observeForegroundEncryptedDNS(ctx)
+	var rejected bool
+	callback = func(response *mDNS.Msg, err error) {
+		defer releaseCallback()
+		query.publish(observedCtx, usableDNSResponse(response, err), rejected || R.IsRejected(err))
+		originalCallback(response, err)
+	}
 
 	if options.Policy != "" {
 		go func() { callback(r.exchangePolicy(ctx, message, options)) }()
@@ -1533,6 +1550,7 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 		})
 	} else if !exchangeCtx.legacyDNSMode {
 		r.exchangeWithRulesAsync(ctx, exchangeCtx.rules, message, options, true, func(result exchangeWithRulesResult) {
+			rejected = result.rejectAction != nil
 			r.finishExchangeAsync(ctx, message, options, result.transport, result.response, result.err, callback)
 		})
 	} else {
@@ -1560,12 +1578,17 @@ func (r *Router) finishExchangeAsync(ctx context.Context, message *mDNS.Msg, opt
 	callback(response, nil)
 }
 
-func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) (addresses []netip.Addr, resultErr error) {
 	ctx, releaseRuntime, ruleSetRouter, runtimeErr := r.acquireRuntimeOperation(ctx, &options)
 	if runtimeErr != nil {
 		return nil, runtimeErr
 	}
 	defer releaseRuntime()
+	observedCtx := ctx
+	ctx, query := r.observeForegroundEncryptedDNS(ctx)
+	defer func() {
+		query.publish(observedCtx, usableDNSLookup(resultErr), R.IsRejected(resultErr))
+	}()
 	if options.Policy != "" {
 		return r.lookupPolicy(ctx, domain, options)
 	}
@@ -1593,7 +1616,7 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 	)
 	printResult := func() {
 		if err == nil && len(responseAddrs) == 0 {
-			err = E.New("empty result")
+			err = errDNSLookupEmpty
 		}
 		if err != nil {
 			if errors.Is(err, ErrResponseRejectedCached) {

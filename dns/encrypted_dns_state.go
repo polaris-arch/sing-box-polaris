@@ -1,0 +1,162 @@
+package dns
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
+
+	mDNS "github.com/miekg/dns"
+)
+
+const (
+	encryptedDNSUnobserved int32 = iota
+	encryptedDNSHealthy
+	encryptedDNSFailed
+)
+
+const (
+	encryptedAttempt uint32 = 1 << iota
+	encryptedAnswer
+	encryptedFailure
+	fallbackAnswer
+)
+
+type encryptedDNSState struct {
+	sequence atomic.Uint64
+	mu       sync.Mutex
+	graph    adapter.RuntimeRevision
+	observed uint64
+	state    int32
+}
+
+type encryptedDNSQueryKey struct{}
+
+// A logical query collects only the coarse outcomes of its physical attempts.
+// It publishes once at the Router boundary, after any race or fallback.
+type encryptedDNSQuery struct {
+	router *Router
+	graph  adapter.RuntimeRevision
+	seq    uint64
+	flags  atomic.Uint32
+}
+
+func (r *Router) observeEncryptedDNS(ctx context.Context) (context.Context, *encryptedDNSQuery) {
+	var graph adapter.RuntimeRevision
+	if lease, ok := adapter.RuntimeLeaseFromContext(ctx); ok {
+		view := lease.View()
+		if view.DNSRouter() != r {
+			return withoutEncryptedDNSQuery(ctx), nil
+		}
+		graph = view.Identity()
+	} else if r.admission != nil || adapter.IsRuntimePreparation(ctx) {
+		return withoutEncryptedDNSQuery(ctx), nil
+	}
+	query := &encryptedDNSQuery{router: r, graph: graph, seq: r.encryptedDNS.sequence.Add(1)}
+	return context.WithValue(ctx, encryptedDNSQueryKey{}, query), query
+}
+
+func (r *Router) observeForegroundEncryptedDNS(ctx context.Context) (context.Context, *encryptedDNSQuery) {
+	if ctx.Err() != nil || urltest.IsBackgroundProbe(ctx) {
+		return withoutEncryptedDNSQuery(ctx), nil
+	}
+	return r.observeEncryptedDNS(ctx)
+}
+
+func encryptedDNSQueryFrom(ctx context.Context) *encryptedDNSQuery {
+	query, _ := ctx.Value(encryptedDNSQueryKey{}).(*encryptedDNSQuery)
+	return query
+}
+
+func withoutEncryptedDNSQuery(ctx context.Context) context.Context {
+	if encryptedDNSQueryFrom(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, encryptedDNSQueryKey{}, (*encryptedDNSQuery)(nil))
+}
+
+func beginEncryptedDNSAttempt(ctx context.Context, transport adapter.DNSTransport) (*encryptedDNSQuery, bool) {
+	query := encryptedDNSQueryFrom(ctx)
+	if query == nil || ctx.Err() != nil {
+		return nil, false
+	}
+	if _, policy := transport.(*dnsPolicyTransport); policy {
+		return nil, false
+	}
+	switch transport.Type() {
+	case C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeHTTP3, C.DNSTypeQUIC:
+		query.flags.Or(encryptedAttempt)
+		return query, true
+	case C.DNSTypeFakeIP:
+		return nil, false
+	default:
+		return query, false
+	}
+}
+
+func (q *encryptedDNSQuery) record(ctx context.Context, encrypted bool, response *mDNS.Msg, err error) {
+	if q == nil || errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled ||
+		errors.Is(err, net.ErrClosed) || errors.Is(context.Cause(ctx), errDNSPolicyBudget) {
+		return
+	}
+	if usableDNSResponse(response, err) {
+		if encrypted {
+			q.flags.Or(encryptedAnswer)
+		} else {
+			q.flags.Or(fallbackAnswer)
+		}
+	} else if encrypted {
+		q.flags.Or(encryptedFailure)
+	}
+}
+
+func usableDNSResponse(response *mDNS.Msg, err error) bool {
+	return err == nil && response != nil && (response.Rcode == mDNS.RcodeSuccess || response.Rcode == mDNS.RcodeNameError)
+}
+
+func usableDNSLookup(err error) bool {
+	return err == nil || errors.Is(err, RcodeNameError) || errors.Is(err, errDNSLookupEmpty)
+}
+
+func (q *encryptedDNSQuery) publish(ctx context.Context, usable, suppressFailure bool) {
+	if q == nil || ctx.Err() != nil {
+		return
+	}
+	flags := q.flags.Load()
+	if flags&encryptedAttempt == 0 {
+		return
+	}
+	state := encryptedDNSUnobserved
+	switch {
+	case flags&encryptedAnswer != 0, usable && flags&(encryptedFailure|fallbackAnswer) != 0:
+		state = encryptedDNSHealthy
+	case !suppressFailure && flags&encryptedFailure != 0:
+		state = encryptedDNSFailed
+	default:
+		return
+	}
+	health := &q.router.encryptedDNS
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	// A reused leaf may finish a previous revision after it serves the new one.
+	if q.graph.Revision < health.graph.Revision || q.seq <= health.observed {
+		return
+	}
+	health.graph, health.observed, health.state = q.graph, q.seq, state
+}
+
+// EncryptedDNSState returns the most recent observation belonging to graph.
+func (r *Router) EncryptedDNSState(graph adapter.RuntimeRevision) int32 {
+	health := &r.encryptedDNS
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	if health.graph != graph {
+		return encryptedDNSUnobserved
+	}
+	return health.state
+}

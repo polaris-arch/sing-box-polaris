@@ -350,7 +350,7 @@ func (r *Router) lookupPolicy(parent context.Context, domain string, options ada
 		}
 		addresses := dnsPolicyAnswerAddresses(response, qtype)
 		if len(addresses) == 0 {
-			return nil, E.New("empty result")
+			return nil, errDNSLookupEmpty
 		}
 		return addresses, nil
 	}

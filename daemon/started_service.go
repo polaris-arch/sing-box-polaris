@@ -706,6 +706,10 @@ func (s *StartedService) readStatus() *Status {
 	status.Goroutines = int32(runtime.NumGoroutine())
 	s.serviceAccess.RLock()
 	nowService := s.instance
+	if nowService != nil && nowService.instance != nil && !nowService.closeStarted.Load() &&
+		s.serviceStatus != nil && s.serviceStatus.Status == ServiceStatus_STARTED {
+		status.EncryptedDnsState = nowService.instance.EncryptedDNSState()
+	}
 	s.serviceAccess.RUnlock()
 	if nowService != nil && nowService.connectionManager != nil {
 		status.ConnectionsOut = int32(nowService.connectionManager.Count())

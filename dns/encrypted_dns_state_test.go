@@ -1,0 +1,227 @@
+package dns
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"testing"
+	"testing/synctest"
+
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/internal/runtimegraph"
+	"github.com/sagernet/sing-box/option"
+
+	mDNS "github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
+)
+
+type encryptedTestTransport struct {
+	adapter.DNSTransport
+	kind string
+}
+
+func (t encryptedTestTransport) Type() string { return t.kind }
+
+func TestEncryptedDNSStateRequiresActualExchange(t *testing.T) {
+	router := raceTestRouter(t)
+	router.client = refreshTestClient(t.Context(), nil)
+	defer refreshTestDrain(t, router.client.(*Client))
+	graph := adapter.RuntimeRevision{}
+	upstream := &fakeDNSTransport{tag: "encrypted", address: netip.MustParseAddr("192.0.2.1")}
+	options := adapter.DNSQueryOptions{Transport: encryptedTestTransport{upstream, C.DNSTypeHTTP3}}
+	query := func(name string) error {
+		_, err := router.Exchange(t.Context(), new(mDNS.Msg).SetQuestion(name, mDNS.TypeA), options)
+		return err
+	}
+	require.Equal(t, encryptedDNSUnobserved, router.EncryptedDNSState(graph))
+	require.NoError(t, query("cached.example."))
+	require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(graph))
+
+	upstream.exchangeErr = errors.New("upstream failed")
+	require.ErrorIs(t, query("uncached.example."), upstream.exchangeErr)
+	require.Equal(t, encryptedDNSFailed, router.EncryptedDNSState(graph))
+	require.NoError(t, query("cached.example."))
+	require.EqualValues(t, 2, upstream.queryCount.Load())
+	require.Equal(t, encryptedDNSFailed, router.EncryptedDNSState(graph))
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := router.Exchange(cancelled, correctnessQuestion(mDNS.TypeA), options)
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 2, upstream.queryCount.Load())
+	require.Equal(t, encryptedDNSFailed, router.EncryptedDNSState(graph))
+
+	upstream.exchangeErr, upstream.rcode = nil, mDNS.RcodeNameError
+	_, err = router.Lookup(t.Context(), "negative.example.", options)
+	require.Error(t, err)
+	require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(graph))
+}
+
+func TestEncryptedDNSStateFollowsFinalRoutingOutcome(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		mode string
+		want int32
+	}{
+		{"race winner", "race", encryptedDNSHealthy},
+		{"final fallback", "fallback", encryptedDNSHealthy},
+		{"final lookup fallback with no records", "no records", encryptedDNSHealthy},
+		{"all real candidates failed", "failed", encryptedDNSFailed},
+		{"policy only", "policy", encryptedDNSUnobserved},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fail := &fakeDNSTransport{tag: "fail", immediate: true, exchangeErr: errors.New("unreachable")}
+			ok := &fakeDNSTransport{tag: "final", immediate: true, address: netip.MustParseAddr("192.0.2.1")}
+			router := raceTestRouter(t, fail, ok)
+			manager := router.transport.(*fakeDNSTransportManager)
+			manager.transports[fail.tag] = encryptedTestTransport{fail, C.DNSTypeHTTPS}
+			rules := []option.DNSRule{evaluateRule(fail.tag, "first", false)}
+			switch test.mode {
+			case "race":
+				rules = append(rules, evaluateRule(ok.tag, "second", true), respondRule("first", true, true), respondRule("second", true, true))
+			case "fallback":
+				rules = append(rules, respondRule("first", false, true), routeRule(ok.tag, false))
+			case "no records":
+				manager.transports[ok.tag] = policyReply(ok.tag, 0, mDNS.RcodeSuccess)
+				rules = append(rules, routeRule(ok.tag, false))
+			case "failed":
+				ok.rcode = mDNS.RcodeServerFailure
+				manager.transports[ok.tag] = encryptedTestTransport{ok, C.DNSTypeQUIC}
+				rules = append(rules, routeRule(ok.tag, false))
+			case "policy":
+				rules = []option.DNSRule{{
+					Type: C.RuleTypeDefault,
+					DefaultOptions: option.DefaultDNSRule{DNSRuleAction: option.DNSRuleAction{
+						Action:            C.RuleActionTypePredefined,
+						PredefinedOptions: option.DNSRouteActionPredefined{Rcode: new(option.DNSRCode(mDNS.RcodeServerFailure))},
+					}},
+				}}
+			}
+			router.rules = raceTestRules(t, rules)
+			if test.mode == "no records" {
+				_, err := router.Lookup(t.Context(), "empty.example.", adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only})
+				require.ErrorIs(t, err, errDNSLookupEmpty)
+			} else {
+				_, err := router.Exchange(t.Context(), correctnessQuestion(mDNS.TypeA), adapter.DNSQueryOptions{})
+				require.NoError(t, err)
+			}
+			require.Equal(t, test.want, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+		})
+	}
+}
+
+func TestEncryptedDNSStateIgnoresActualCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		router := raceTestRouter(t)
+		entered := make(chan struct{})
+		transport := encryptedTestTransport{&policyTestTransport{tag: "encrypted", exchange: func(ctx context.Context, _ *mDNS.Msg) (*mDNS.Msg, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}, C.DNSTypeTLS}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		delivered := make(chan error, 1)
+		router.ExchangeAsync(ctx, correctnessQuestion(mDNS.TypeA), adapter.DNSQueryOptions{Transport: transport}, func(_ *mDNS.Msg, err error) { delivered <- err })
+		<-entered
+		cancel()
+		require.ErrorIs(t, <-delivered, context.Canceled)
+		require.Equal(t, encryptedDNSUnobserved, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+	})
+}
+
+func TestEncryptedDNSStateStaleRefreshCanOnlyRecover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := &correctnessCacheStore{}
+		router := raceTestRouter(t)
+		client := refreshTestClient(t.Context(), cache)
+		router.client = client
+		defer refreshTestDrain(t, client)
+		failure := errors.New("upstream failed")
+		upstream := &fakeDNSTransport{tag: "encrypted", exchangeErr: failure}
+		transport := encryptedTestTransport{upstream, C.DNSTypeQUIC}
+		options := adapter.DNSQueryOptions{Transport: transport}
+		stale := new(mDNS.Msg).SetQuestion("stale.example.", mDNS.TypeA)
+		refreshTestStale(t, client, cache, transport, stale)
+		_, err := router.Exchange(t.Context(), stale, options)
+		require.NoError(t, err)
+		synctest.Wait()
+		require.EqualValues(t, 1, upstream.queryCount.Load())
+		require.Equal(t, encryptedDNSUnobserved, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+
+		_, err = router.Exchange(t.Context(), new(mDNS.Msg).SetQuestion("uncached.example.", mDNS.TypeA), options)
+		require.ErrorIs(t, err, failure)
+		require.Equal(t, encryptedDNSFailed, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+		upstream.exchangeErr, upstream.address = nil, netip.MustParseAddr("192.0.2.2")
+		_, err = router.Exchange(t.Context(), stale, options)
+		require.NoError(t, err)
+		synctest.Wait()
+		require.EqualValues(t, 3, upstream.queryCount.Load())
+		require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+	})
+}
+
+type encryptedStateTestView struct {
+	runtimeOwnershipView
+	router *Router
+}
+
+func (v *encryptedStateTestView) DNSRouter() adapter.DNSRouter { return v.router }
+
+func (*encryptedStateTestView) Router() adapter.Router { return nil }
+
+func TestEncryptedDNSStateRejectsOlderCompletions(t *testing.T) {
+	for _, hot := range []bool{false, true} {
+		name := "same graph"
+		if hot {
+			name = "reused router after graph publication"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				router := raceTestRouter(t)
+				store, err := runtimegraph.NewStore("passive-health")
+				require.NoError(t, err)
+				defer store.Seal()
+				router.admission = store
+				graph := adapter.RuntimeRevision{Incarnation: "passive-health", Revision: 1}
+				publish := func(revision adapter.RuntimeRevision) {
+					candidate, err := runtimegraph.NewGraph(&encryptedStateTestView{runtimeOwnershipView{identity: revision}, router}, nil)
+					require.NoError(t, err)
+					expected := revision
+					expected.Revision--
+					_, err = store.Publish(expected, candidate)
+					require.NoError(t, err)
+				}
+				publish(graph)
+				failed := errors.New("late failure")
+				broken := encryptedTestTransport{&fakeDNSTransport{tag: "same-id", exchangeErr: failed}, C.DNSTypeTLS}
+				_, err = router.Exchange(t.Context(), correctnessQuestion(mDNS.TypeA), adapter.DNSQueryOptions{Transport: broken})
+				require.ErrorIs(t, err, failed)
+				require.Equal(t, encryptedDNSFailed, router.EncryptedDNSState(graph))
+				oldEntered, oldRelease := make(chan struct{}), make(chan struct{})
+				delivered := make(chan error, 1)
+				old := encryptedTestTransport{&policyTestTransport{tag: "same-id", exchange: func(context.Context, *mDNS.Msg) (*mDNS.Msg, error) {
+					close(oldEntered)
+					<-oldRelease
+					return nil, failed
+				}}, C.DNSTypeTLS}
+				query := correctnessQuestion(mDNS.TypeA)
+				router.ExchangeAsync(t.Context(), query, adapter.DNSQueryOptions{Transport: old}, func(_ *mDNS.Msg, err error) { delivered <- err })
+				<-oldEntered
+				if hot {
+					graph.Revision++
+					publish(graph)
+					require.Equal(t, encryptedDNSUnobserved, router.EncryptedDNSState(graph))
+				}
+				newer := encryptedTestTransport{policyReply("same-id", 0, mDNS.RcodeSuccess, "192.0.2.2"), C.DNSTypeTLS}
+				_, err = router.Exchange(t.Context(), query.Copy(), adapter.DNSQueryOptions{Transport: newer})
+				require.NoError(t, err)
+				require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(graph))
+				close(oldRelease)
+				require.ErrorIs(t, <-delivered, failed)
+				require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(graph))
+			})
+		})
+	}
+}
