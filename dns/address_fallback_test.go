@@ -1,12 +1,15 @@
 package dns
 
 import (
+	"context"
 	"net/netip"
 	"syscall"
 	"testing"
+	"testing/synctest"
 
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/service"
@@ -106,6 +109,143 @@ func TestAddressFallback(t *testing.T) {
 			require.EqualValues(t, 300, answer.Answer[0].Header().Ttl)
 			require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(adapter.RuntimeRevision{}))
 			require.EqualValues(t, 2, backup.queryCount.Load())
+		})
+	}
+}
+
+func TestAddressFallbackRecoveryFromSelectedResolver(t *testing.T) {
+	const remote = "dns-remote"
+	realAddress := netip.MustParseAddr("192.0.2.1")
+	fakeAddress := netip.MustParseAddr("198.18.0.1")
+	upstream := &fakeDNSTransport{tag: remote, address: realAddress, immediate: true}
+	backup := &fakeDNSTransport{tag: "fakeip", address: fakeAddress, immediate: true}
+	router := raceTestRouter(t, upstream, backup)
+	router.client = refreshTestClient(t.Context(), nil)
+	defer refreshTestDrain(t, router.client.(*Client))
+	router.ctx = service.ContextWith[adapter.Router](router.ctx, addressRoute{kind: C.TypeVLESS})
+	manager := router.transport.(*fakeDNSTransportManager)
+	manager.transports[upstream.tag] = encryptedTestTransport{upstream, C.DNSTypeHTTPS}
+	manager.transports[backup.tag] = encryptedTestTransport{backup, C.DNSTypeFakeIP}
+
+	explicit := routeRule(remote, false)
+	explicit.DefaultOptions.Domain = []string{"cached.example", "probe.example", "recovered.example"}
+	fallback := routeRule(remote, false)
+	fallback.DefaultOptions.RouteOptions.FallbackServer = backup.tag
+	router.rules = raceTestRules(t, []option.DNSRule{explicit, fallback})
+
+	ctx := adapter.WithContext(t.Context(), &adapter.InboundContext{InboundType: C.TypeTun})
+	query := func(ctx context.Context, name string) *mDNS.Msg {
+		done := make(chan struct{})
+		var response *mDNS.Msg
+		var err error
+		router.ExchangeAsync(ctx, new(mDNS.Msg).SetQuestion(name, mDNS.TypeA), adapter.DNSQueryOptions{}, func(answer *mDNS.Msg, exchangeErr error) {
+			response, err = answer, exchangeErr
+			close(done)
+		})
+		<-done
+		require.NoError(t, err)
+		return response
+	}
+
+	state := func() int32 { return router.EncryptedDNSState(adapter.RuntimeRevision{}) }
+	require.Equal(t, realAddress, responseAddress(t, query(ctx, "cached.example.")))
+	upstream.exchangeErr = syscall.ECONNREFUSED
+	require.Equal(t, fakeAddress, responseAddress(t, query(ctx, "unavailable.example.")))
+	require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+
+	upstream.exchangeErr = nil
+	require.Equal(t, realAddress, responseAddress(t, query(ctx, "cached.example.")))
+	require.EqualValues(t, 2, upstream.queryCount.Load())
+	require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+	require.Equal(t, realAddress, responseAddress(t, query(urltest.ContextWithBackgroundProbe(ctx), "probe.example.")))
+	require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+
+	require.Equal(t, realAddress, responseAddress(t, query(ctx, "recovered.example.")))
+	require.Equal(t, encryptedDNSHealthy, state())
+	require.EqualValues(t, 1, backup.queryCount.Load())
+}
+
+func TestAddressFallbackRecoveryFromFinalSelectedAnswer(t *testing.T) {
+	for _, method := range []string{"final", "named", "anonymous", "racing"} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				remote := &fakeDNSTransport{tag: "encrypted", address: netip.MustParseAddr("192.0.2.1"), immediate: true}
+				backup := &fakeDNSTransport{tag: "fakeip", address: netip.MustParseAddr("198.18.0.1"), immediate: true}
+				other := &fakeDNSTransport{tag: "other", address: netip.MustParseAddr("192.0.2.2"), immediate: true}
+				encrypted := encryptedTestTransport{remote, C.DNSTypeHTTPS}
+				router := raceTestRouter(t, remote, backup, other)
+				cache := new(correctnessCacheStore)
+				client := refreshTestClient(t.Context(), cache)
+				router.client = client
+				defer refreshTestDrain(t, client)
+				router.ctx = service.ContextWith[adapter.Router](router.ctx, addressRoute{kind: C.TypeVLESS})
+				manager := router.transport.(*fakeDNSTransportManager)
+				manager.transports[remote.tag] = encrypted
+				manager.transports[backup.tag] = encryptedTestTransport{backup, C.DNSTypeFakeIP}
+				manager.defaultTransport = encrypted
+
+				fallback := routeRule(remote.tag, false)
+				fallback.DefaultOptions.Domain = []string{"unavailable.example"}
+				fallback.DefaultOptions.RouteOptions.FallbackServer = backup.tag
+				rules := []option.DNSRule{fallback}
+				if method != "final" {
+					tag := "evaluated"
+					if method == "anonymous" {
+						tag = ""
+					}
+					selectOther := routeRule(other.tag, false)
+					selectOther.DefaultOptions.Domain = []string{"loser.example"}
+					rules = append(rules, evaluateRule(remote.tag, tag, false), selectOther, respondRule(tag, method == "racing", true))
+				}
+				router.rules = raceTestRules(t, rules)
+
+				ctx := adapter.WithContext(t.Context(), &adapter.InboundContext{InboundType: C.TypeTun})
+				query := func(ctx context.Context, name string) netip.Addr {
+					message := new(mDNS.Msg).SetQuestion(name, mDNS.TypeA)
+					if method == "named" || method == "anonymous" {
+						answer, err := router.Exchange(ctx, message, adapter.DNSQueryOptions{})
+						require.NoError(t, err)
+						return responseAddress(t, answer)
+					}
+					done := make(chan struct{})
+					var answer *mDNS.Msg
+					var err error
+					router.ExchangeAsync(ctx, message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, exchangeErr error) {
+						answer, err = response, exchangeErr
+						close(done)
+					})
+					<-done
+					require.NoError(t, err)
+					return responseAddress(t, answer)
+				}
+				state := func() int32 { return router.EncryptedDNSState(adapter.RuntimeRevision{}) }
+
+				remote.exchangeErr = syscall.ECONNREFUSED
+				require.Equal(t, backup.address, query(ctx, "unavailable.example."))
+				require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+				remote.exchangeErr = nil
+
+				if method != "final" {
+					require.Equal(t, other.address, query(ctx, "loser.example."))
+					require.EqualValues(t, 2, remote.queryCount.Load(), "the evaluated resolver answered but its response was unused")
+					require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+				}
+				stale := new(mDNS.Msg).SetQuestion("stale.example.", mDNS.TypeA)
+				refreshTestStale(t, client, cache, encrypted, stale)
+				before := remote.queryCount.Load()
+				require.Equal(t, remote.address, query(ctx, "stale.example."))
+				synctest.Wait()
+				require.EqualValues(t, before+1, remote.queryCount.Load(), "the stale answer was refreshed in the background")
+				require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+				require.Equal(t, remote.address, query(ctx, "stale.example."))
+				require.EqualValues(t, before+1, remote.queryCount.Load(), "the refreshed answer was served from cache")
+				require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+				require.Equal(t, remote.address, query(urltest.ContextWithBackgroundProbe(ctx), "probe.example."))
+				require.Equal(t, encryptedDNSTemporaryFakeIP, state())
+				require.Equal(t, remote.address, query(ctx, "recovered.example."))
+				require.Equal(t, encryptedDNSHealthy, state())
+				require.EqualValues(t, 1, backup.queryCount.Load())
+			})
 		})
 	}
 }

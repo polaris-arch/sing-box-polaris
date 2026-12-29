@@ -44,7 +44,7 @@ func TestReviewPolicySettledSnapshotCannotSkipEarlierPublishedHit(t *testing.T) 
 	close(second.done)
 	// Valid interleaving: settle tests first.done before it closes; callbacks
 	// publish first then second; settle reaches and installs only second.
-	state := &dnsRuleWalkState{policy: true, futures: []*dnsEvaluatedFuture{first, second}, namedFutures: map[string]*dnsEvaluatedFuture{"one-reply": first, "two-reply": second}, namedResponses: map[string]*mDNS.Msg{"two-reply": second.response}, namedTransports: map[string]adapter.DNSTransport{"two-reply": two}}
+	state := &dnsRuleWalkState{policy: true, futures: []*dnsEvaluatedFuture{first, second}, namedFutures: map[string]*dnsEvaluatedFuture{"one-reply": first, "two-reply": second}, namedResponses: map[string]*mDNS.Msg{"two-reply": second.response}}
 	for _, i := range []int{1, 2, 4, 5} {
 		state.armedRules = append(state.armedRules, &dnsArmedRule{ruleIndex: i, rule: router.rules[i]})
 	}

@@ -34,24 +34,41 @@ func (r *Router) dnsDestinationOutbound(ctx context.Context, metadata *adapter.I
 }
 
 func (p *dnsPendingExchange) observeResolver(ctx context.Context) context.Context {
-	if p.fallback == "" {
+	if p.fallback != "" {
+		return observeProxyEncryptedDNS(ctx, p.transport.Tag())
+	}
+	if !p.clientQuery {
 		return ctx
 	}
-	return observeProxyEncryptedDNS(ctx, p.transport.Tag())
+	return observeClientDNSResolver(ctx, p.transport)
+}
+
+// The selected resolver may also serve queries without a FakeIP fallback rule.
+func observeClientDNSResolver(ctx context.Context, transport adapter.DNSTransport) context.Context {
+	metadata := adapter.ContextFrom(ctx)
+	if metadata.InboundType != C.TypeTun || metadata.NetworkCanary {
+		return ctx
+	}
+	switch transport.Type() {
+	case C.DNSTypeHTTPS, C.DNSTypeHTTP3, C.DNSTypeTLS, C.DNSTypeQUIC:
+		return observeProxyEncryptedDNS(ctx, transport.Tag())
+	default:
+		return ctx
+	}
 }
 
 // Consult the traffic decision of this exact runtime revision only after
 // an encrypted lookup fails. A DNS tag alone does not prove the traffic path.
 func (r *Router) addressFallback(ctx context.Context, message *mDNS.Msg, p *dnsPendingExchange, response *mDNS.Msg, err error) (adapter.DNSTransport, adapter.DNSQueryOptions) {
 	var options adapter.DNSQueryOptions
-	if p.fallback == "" || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil, options
 	}
 	if usableDNSResponse(response, err) {
 		recordProxyEncryptedDNSResult(ctx, p.transport.Tag(), response)
 		return nil, options
 	}
-	if !(isDNSTransportFailure(err) || (err == nil && response != nil && response.Rcode == mDNS.RcodeServerFailure)) {
+	if p.fallback == "" || !(isDNSTransportFailure(err) || (err == nil && response != nil && response.Rcode == mDNS.RcodeServerFailure)) {
 		return nil, options
 	}
 	switch p.transport.Type() {

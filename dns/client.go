@@ -881,15 +881,11 @@ func (c *Client) backgroundRefreshDNS(caller context.Context, transport adapter.
 		var refreshQuery *encryptedDNSQuery
 		if query := encryptedDNSQueryFrom(caller); query != nil {
 			ctx, refreshQuery = query.router.observeEncryptedDNS(ctx)
-			if proxy := encryptedDNSProxyFrom(caller, query); proxy != nil && proxy.tag == transport.Tag() {
-				ctx = observeProxyEncryptedDNS(ctx, proxy.tag)
-			}
+			// Refresh can update general health. It has no selected client answer
+			// to clear the temporary FakeIP state of a resolver.
 		}
 		response, err := c.exchangeToTransport(ctx, transport, message)
 		usable := usableDNSResponse(response, err)
-		if usable {
-			recordProxyEncryptedDNSResult(ctx, transport.Tag(), response)
-		}
 		refreshQuery.publish(refreshContext, usable, true)
 		if err != nil {
 			if c.logger != nil {

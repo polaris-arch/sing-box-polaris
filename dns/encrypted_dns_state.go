@@ -138,8 +138,14 @@ func recordTemporaryFakeIP(ctx context.Context, policy string, response *mDNS.Ms
 func recordProxyEncryptedDNSResult(ctx context.Context, policy string, response *mDNS.Msg) {
 	query := encryptedDNSQueryFrom(ctx)
 	proxy := encryptedDNSProxyFrom(ctx, query)
-	if proxy != nil && proxy.tag == policy && proxy.flags.Load()&encryptedAnswer != 0 && usableDNSResponse(response, nil) {
-		query.proxyTag, query.proxyState = policy, encryptedDNSHealthy
+	if proxy != nil && proxy.tag == policy {
+		proxy.recordSelectedResult(response)
+	}
+}
+
+func (p *encryptedDNSProxyObservation) recordSelectedResult(response *mDNS.Msg) {
+	if p != nil && p.flags.Load()&encryptedAnswer != 0 && usableDNSResponse(response, nil) {
+		p.query.proxyTag, p.query.proxyState = p.tag, encryptedDNSHealthy
 	}
 }
 

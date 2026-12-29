@@ -497,7 +497,6 @@ type dnsRuleWalkState struct {
 	anonymousFuture  *dnsEvaluatedFuture
 	namedFutures     map[string]*dnsEvaluatedFuture
 	namedResponses   map[string]*mDNS.Msg
-	namedTransports  map[string]adapter.DNSTransport
 	futures          []*dnsEvaluatedFuture
 	armedRules       []*dnsArmedRule
 	terminalFuture   *dnsEvaluatedFuture
@@ -528,6 +527,7 @@ type dnsEvaluatedFuture struct {
 	sequence     uint64
 	completedAt  time.Time
 	encryptedDNS encryptedDNSPolicyCandidate
+	proxy        *encryptedDNSProxyObservation
 }
 
 func (f *dnsEvaluatedFuture) resolved() bool {
@@ -546,6 +546,11 @@ func (f *dnsEvaluatedFuture) view() *mDNS.Msg {
 	return f.response
 }
 
+func (f *dnsEvaluatedFuture) selectedResult(response *mDNS.Msg) exchangeWithRulesResult {
+	f.proxy.recordSelectedResult(response)
+	return exchangeWithRulesResult{response: response, transport: f.transport, err: f.err}
+}
+
 type dnsArmedRule struct {
 	ruleIndex       int
 	rule            adapter.DNSRule
@@ -556,10 +561,11 @@ type dnsArmedRule struct {
 }
 
 type dnsPendingExchange struct {
-	fallback  string
-	transport adapter.DNSTransport
-	options   adapter.DNSQueryOptions
-	future    *dnsEvaluatedFuture
+	clientQuery bool
+	fallback    string
+	transport   adapter.DNSTransport
+	options     adapter.DNSQueryOptions
+	future      *dnsEvaluatedFuture
 }
 
 type dnsWalkSuspension struct {
@@ -568,7 +574,7 @@ type dnsWalkSuspension struct {
 	pending *dnsPendingExchange
 }
 
-func (r *Router) launchDNSEvaluate(ctx context.Context, state *dnsRuleWalkState, tag string, transport adapter.DNSTransport, message *mDNS.Msg, options adapter.DNSQueryOptions) *dnsEvaluatedFuture {
+func (r *Router) launchDNSEvaluate(ctx context.Context, state *dnsRuleWalkState, tag string, transport adapter.DNSTransport, message *mDNS.Msg, options adapter.DNSQueryOptions, clientQuery bool) *dnsEvaluatedFuture {
 	if state.wake == nil {
 		state.wake = make(chan struct{}, 1)
 	}
@@ -594,6 +600,10 @@ func (r *Router) launchDNSEvaluate(ctx context.Context, state *dnsRuleWalkState,
 			future.encryptedDNS.query = query
 			exchangeCtx = context.WithValue(exchangeCtx, encryptedDNSPolicyCandidateKey{}, &future.encryptedDNS)
 		}
+	}
+	if clientQuery {
+		exchangeCtx = observeClientDNSResolver(exchangeCtx, transport)
+		future.proxy = encryptedDNSProxyFrom(exchangeCtx, encryptedDNSQueryFrom(exchangeCtx))
 	}
 	r.client.ExchangeAsync(exchangeCtx, transport, message, r.finalizeExchangeOptions(options), nil, func(response *mDNS.Msg, err error) {
 		if state.policy {
@@ -631,10 +641,6 @@ func (r *Router) settleDNSFutures(ctx context.Context, message *mDNS.Msg, state 
 		maps.Copy(newResponses, state.namedResponses)
 		newResponses[future.tag] = future.view()
 		state.namedResponses = newResponses
-		newTransports := make(map[string]adapter.DNSTransport, len(state.namedTransports)+1)
-		maps.Copy(newTransports, state.namedTransports)
-		newTransports[future.tag] = future.transport
-		state.namedTransports = newTransports
 	}
 }
 
@@ -779,7 +785,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 			}
 			queryOptions := state.effectiveOptions
 			r.applyDNSRouteOptions(&queryOptions, action.RuleActionDNSRouteOptions)
-			future := r.launchDNSEvaluate(ctx, state, action.Tag, transport, message, queryOptions)
+			future := r.launchDNSEvaluate(ctx, state, action.Tag, transport, message, queryOptions, allowFakeIP)
 			if action.Tag == "" {
 				state.anonymousFuture = future
 			} else {
@@ -805,10 +811,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 						err: E.New(dnsRespondMissingResponseMessage),
 					}, nil
 				}
-				return exchangeWithRulesResult{
-					response:  namedResponse,
-					transport: state.namedTransports[responseTag],
-				}, nil
+				return state.namedFutures[responseTag].selectedResult(namedResponse), nil
 			}
 			if !hasBindings {
 				if future := state.anonymousFuture; future != nil && !future.resolved() {
@@ -821,10 +824,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 					err: E.New(dnsRespondMissingResponseMessage),
 				}, nil
 			}
-			return exchangeWithRulesResult{
-				response:  response,
-				transport: state.anonymousFuture.transport,
-			}, nil
+			return state.anonymousFuture.selectedResult(response), nil
 		case *R.RuleActionDNSRoute:
 			queryOptions := state.effectiveOptions
 			transport, status := r.resolveDNSRoute(ctx, action.Server, action.RuleActionDNSRouteOptions, allowFakeIP, &queryOptions)
@@ -837,7 +837,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 			}
 			if len(state.armedRules) > 0 {
 				if action.Speculative && state.terminalFuture == nil {
-					future := r.launchDNSEvaluate(ctx, state, "", transport, message, queryOptions)
+					future := r.launchDNSEvaluate(ctx, state, "", transport, message, queryOptions, allowFakeIP)
 					future.terminal = true
 					state.terminalFuture = future
 					state.terminalIndex = state.ruleIndex
@@ -847,7 +847,9 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 			if state.terminalFuture != nil && state.terminalIndex == state.ruleIndex {
 				return exchangeWithRulesResult{}, &dnsWalkSuspension{pending: &dnsPendingExchange{transport: state.terminalFuture.transport, future: state.terminalFuture}}
 			}
-			return exchangeWithRulesResult{}, &dnsWalkSuspension{pending: &dnsPendingExchange{transport: transport, options: queryOptions, fallback: clientFallback(action, allowFakeIP)}}
+			return exchangeWithRulesResult{}, &dnsWalkSuspension{pending: &dnsPendingExchange{
+				transport: transport, options: queryOptions, fallback: clientFallback(action, allowFakeIP), clientQuery: allowFakeIP,
+			}}
 		case *R.RuleActionReject:
 			if len(state.armedRules) > 0 {
 				return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
@@ -876,7 +878,9 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 	if len(state.armedRules) > 0 {
 		return exchangeWithRulesResult{}, &dnsWalkSuspension{drain: true}
 	}
-	return exchangeWithRulesResult{}, &dnsWalkSuspension{pending: &dnsPendingExchange{transport: r.transports(ctx).Default(), options: state.effectiveOptions}}
+	return exchangeWithRulesResult{}, &dnsWalkSuspension{pending: &dnsPendingExchange{
+		transport: r.transports(ctx).Default(), options: state.effectiveOptions, clientQuery: allowFakeIP,
+	}}
 }
 
 func (r *Router) exchangeWithRules(ctx context.Context, rules []adapter.DNSRule, message *mDNS.Msg, options adapter.DNSQueryOptions, allowFakeIP bool) exchangeWithRulesResult {
@@ -1004,28 +1008,25 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 				continue
 			}
 			var (
-				response  *mDNS.Msg
-				transport adapter.DNSTransport
+				response *mDNS.Msg
+				future   *dnsEvaluatedFuture
 			)
 			if responseTag := armed.rule.MatchResponseTag(); responseTag != "" {
 				response = state.namedResponses[responseTag]
-				transport = state.namedTransports[responseTag]
+				future = state.namedFutures[responseTag]
 			} else if armed.anonymousFuture != nil {
 				response = armed.anonymousFuture.view()
-				transport = armed.anonymousFuture.transport
+				future = armed.anonymousFuture
 			} else if state.anonymousFuture != nil {
 				response = state.anonymousResponse()
-				transport = state.anonymousFuture.transport
+				future = state.anonymousFuture
 			}
 			if response == nil {
 				return exchangeWithRulesResult{
 					err: E.New(dnsRespondMissingResponseMessage),
 				}, nil, true
 			}
-			return exchangeWithRulesResult{
-				response:  response,
-				transport: transport,
-			}, nil, true
+			return future.selectedResult(response), nil, true
 		case *R.RuleActionDNSRoute:
 			queryOptions := armed.options
 			transport, status := r.resolveDNSRoute(ctx, action.Server, action.RuleActionDNSRouteOptions, allowFakeIP, &queryOptions)
@@ -1036,7 +1037,9 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 			case dnsRouteStatusSkipped:
 				continue
 			}
-			return exchangeWithRulesResult{}, &dnsPendingExchange{transport: transport, options: queryOptions, fallback: clientFallback(action, allowFakeIP)}, true
+			return exchangeWithRulesResult{}, &dnsPendingExchange{
+				transport: transport, options: queryOptions, fallback: clientFallback(action, allowFakeIP), clientQuery: allowFakeIP,
+			}, true
 		case *R.RuleActionReject:
 			switch action.Method {
 			case C.RuleActionRejectMethodDefault:
@@ -1072,11 +1075,7 @@ func (r *Router) finishPendingExchange(ctx context.Context, message *mDNS.Msg, s
 		case <-ctx.Done():
 			return exchangeWithRulesResult{err: ctx.Err()}
 		}
-		return exchangeWithRulesResult{
-			response:  pending.future.view(),
-			transport: pending.future.transport,
-			err:       pending.future.err,
-		}
+		return pending.future.selectedResult(pending.future.view())
 	}
 	ctx = pending.observeResolver(ctx)
 	response, err := r.client.Exchange(adapter.OverrideContext(ctx), pending.transport, message, r.finalizeExchangeOptions(pending.options), nil)
