@@ -297,12 +297,28 @@ func (r *abstractDefaultRule) evaluateGroups(metadata *adapter.InboundContext) r
 	if metadata.IgnoreDestinationIPCIDRMatch && !metadata.IPCIDRMatchSource && len(r.destinationIPCIDRItems) > 0 {
 		// A mixed destination group can still match by IP after a domain miss.
 		_, fallback := metadata.RuleSetRouter.(*DNSFallbackRuleSets)
+		if fallback && !r.mayMatchIPVersion(metadata.IPVersion) {
+			groups.required |= ruleMatchDestinationAddress
+			return groups
+		}
 		if len(r.destinationAddressItems) == 0 || (fallback && !groups.satisfied.has(ruleMatchDestinationAddress)) {
 			groups.required &^= ruleMatchDestinationAddress
 			metadata.DeferredIPCIDRMatchGroups |= uint8(ruleMatchDestinationAddress)
 		}
 	}
 	return groups
+}
+
+func (r *abstractDefaultRule) mayMatchIPVersion(version uint8) bool {
+	for _, item := range r.destinationIPCIDRItems {
+		cidr, ok := item.(*IPCIDRItem)
+		if !ok || (version != 4 && version != 6) ||
+			(version == 4 && len(cidr.ipSet.Ranges4()) != 0) ||
+			(version == 6 && len(cidr.ipSet.Ranges6()) != 0) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *abstractDefaultRule) Action() adapter.RuleAction {

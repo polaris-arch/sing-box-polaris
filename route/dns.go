@@ -100,10 +100,15 @@ func (r *Router) dnsDestinationOutbound(target adapter.InboundContext, network s
 		return ""
 	}
 	chain, err := resolveOutbound(outbound, network)
+	leaf := chain[len(chain)-1]
 	if err != nil {
-		return ""
+		// The UDP check only rules out a different destination. A TCP-only
+		// leaf such as SSH can still carry the name. An unselected group cannot.
+		if _, group := leaf.(adapter.OutboundGroup); target.Network != N.NetworkUDP || group || leaf.Type() == C.TypeDirect {
+			return ""
+		}
 	}
-	kind := chain[len(chain)-1].Type()
+	kind := leaf.Type()
 	// Before disclosing a name to the physical resolver, check the same
 	// snapshot with as-yet unknown destination CIDRs allowed to match.
 	// A GeoIP proxy rule can otherwise look like a miss followed by direct.

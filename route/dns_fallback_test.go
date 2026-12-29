@@ -21,8 +21,10 @@ func fallbackRouter(t *testing.T, defaultTag string, rules string) *Router {
 	t.Helper()
 	direct, proxy := &dnsLeaf{}, &dnsLeaf{}
 	direct.tag, proxy.tag = C.TypeDirect, C.TypeVLESS
+	ssh := &dnsLeaf{}
+	ssh.tag, ssh.tcpOnly = C.TypeSSH, true
 	r := &Router{outbound: &referenceTestOutbounds{
-		defaultTag: defaultTag, values: []adapter.Outbound{direct, proxy},
+		defaultTag: defaultTag, values: []adapter.Outbound{direct, proxy, ssh},
 	}}
 	var opts []option.Rule
 	require.NoError(t, json.UnmarshalContext(t.Context(), []byte(rules), &opts))
@@ -83,6 +85,16 @@ func TestDNSFallbackWithQUICBlocked(t *testing.T) {
 	}
 }
 
+func TestDNSFallbackTCPOnlyProxy(t *testing.T) {
+	query := &adapter.InboundContext{InboundType: C.TypeTun, Domain: "site.example"}
+	r := fallbackRouter(t, C.TypeSSH, `[{"network":"udp","port":443,"action":"reject"}]`)
+	require.Equal(t, C.TypeSSH, r.DNSFallbackOutbound(query))
+	_, err := resolveOutbound(r.outbound.Default(), "udp")
+	require.Error(t, err)
+	split := fallbackRouter(t, C.TypeSSH, `[{"network":"udp","outbound":"direct"}]`)
+	require.Empty(t, split.DNSFallbackOutbound(query))
+}
+
 func TestDNSFallbackDoesNotExposePossibleIPRoutes(t *testing.T) {
 	query := &adapter.InboundContext{InboundType: C.TypeTun, Domain: "uncatalogued.example"}
 	r := fallbackRouter(t, C.TypeDirect, `[{"domain":"known.example","outbound":"direct"}]`)
@@ -104,6 +116,15 @@ func TestDNSFallbackDoesNotExposePossibleIPRoutes(t *testing.T) {
 	known := *query
 	known.Domain = "known.example"
 	require.Equal(t, C.TypeDirect, r.DNSFallbackOutbound(&known))
+	aaaa := *query
+	aaaa.IPVersion = 6
+	require.Equal(t, C.TypeDirect, r.DNSFallbackOutbound(&aaaa))
+	a := *query
+	a.IPVersion = 4
+	require.Empty(t, r.DNSFallbackOutbound(&a))
+	ipv6 := fallbackRouter(t, C.TypeDirect, `[{"ip_cidr":"2001:db8::/32","outbound":"vless"}]`)
+	require.Equal(t, C.TypeDirect, ipv6.DNSFallbackOutbound(&a))
+	require.Empty(t, ipv6.DNSFallbackOutbound(&aaaa))
 
 	for _, rules := range []string{
 		`[{"ip_cidr":"203.0.113.0/24","outbound":"vless"}]`,
