@@ -151,8 +151,8 @@ jobs:
         - arch: amd64
           runner: macos-26-intel
         - arch: arm64
-          # Keep release provenance on macos-26. Use the same ARM image as native_smoke on dev.
-          runner: ${{ github.ref == 'refs/heads/dev' && 'macos-15' || 'macos-26' }}
+          # Cross-build on Intel for dev. The archived binary still runs on ARM in native_smoke.
+          runner: ${{ github.ref == 'refs/heads/dev' && 'macos-26-intel' || 'macos-26' }}
     steps:
     - name: Checkout
       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
