@@ -126,6 +126,14 @@ func TestEncryptedDNSStateTemporaryFakeIPRequiresSameResolverRecovery(t *testing
 	olderCtx, older := startQuery(remote)
 	request := correctnessQuestion(mDNS.TypeA)
 	ctx, temporary := startQuery(remote)
+	// Resolving the upstream's own hostname succeeds via system DNS. It is
+	// part of this client query, not a newer successful client request.
+	failedBootstrap := encryptedTestTransport{&fakeDNSTransport{tag: bootstrap.Tag(), exchangeErr: HTTPStatusError(503)}, C.DNSTypeTLS}
+	addresses, err := router.Lookup(ctx, "resolver.example", adapter.DNSQueryOptions{
+		Transport: failedBootstrap, BootstrapFallback: system, Strategy: C.DomainStrategyIPv4Only,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{system.address}, addresses)
 	upstream.exchangeErr = failure
 	_, err = router.client.Exchange(ctx, encrypted, request, options, nil)
 	require.ErrorIs(t, err, failure)

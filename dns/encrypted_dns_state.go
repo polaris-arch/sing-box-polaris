@@ -81,7 +81,9 @@ func (r *Router) observeEncryptedDNS(ctx context.Context) (context.Context, *enc
 }
 
 func (r *Router) observeForegroundEncryptedDNS(ctx context.Context) (context.Context, *encryptedDNSQuery) {
-	if ctx.Err() != nil || urltest.IsBackgroundProbe(ctx) {
+	// A resolver's own bootstrap lookup must not publish ahead of the client
+	// query. The typed nil set by withoutEncryptedDNSQuery also covers deeper dials.
+	if ctx.Err() != nil || urltest.IsBackgroundProbe(ctx) || ctx.Value(encryptedDNSQueryKey{}) != nil {
 		return withoutEncryptedDNSQuery(ctx), nil
 	}
 	return r.observeEncryptedDNS(ctx)
