@@ -626,7 +626,9 @@ func isDNSTransportFailure(err error) bool {
 	if status, ok := errors.AsType[HTTPStatusError](err); ok {
 		return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || (status >= 500 && status < 600)
 	}
-	if E.IsMulti(err, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF, io.ErrClosedPipe,
+	// An empty lookup error from Exchange means the transport could not
+	// resolve its endpoint. A valid NODATA reply arrives without an error.
+	if E.IsMulti(err, errDNSLookupEmpty, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF, io.ErrClosedPipe,
 		syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.ENETDOWN,
 		syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ETIMEDOUT, syscall.EPIPE) {
 		return true

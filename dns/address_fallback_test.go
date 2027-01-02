@@ -67,15 +67,7 @@ func TestAddressFallback(t *testing.T) {
 			ctx := adapter.WithContext(t.Context(), &adapter.InboundContext{InboundType: C.TypeTun})
 			query := func(async bool) (*mDNS.Msg, error) {
 				q := new(mDNS.Msg).SetQuestion("test.example.", tc.qtype)
-				if !async {
-					return router.Exchange(ctx, q, adapter.DNSQueryOptions{})
-				}
-				done := make(chan struct{})
-				var answer *mDNS.Msg
-				var result error
-				router.ExchangeAsync(ctx, q, adapter.DNSQueryOptions{}, func(resp *mDNS.Msg, err error) { answer, result = resp, err; close(done) })
-				<-done
-				return answer, result
+				return correctnessWire(t, router, ctx, q, adapter.DNSQueryOptions{}, async)
 			}
 			for _, async := range []bool{false, true} {
 				answer, err := query(async)
@@ -109,6 +101,52 @@ func TestAddressFallback(t *testing.T) {
 			require.EqualValues(t, 300, answer.Answer[0].Header().Ttl)
 			require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(adapter.RuntimeRevision{}))
 			require.EqualValues(t, 2, backup.queryCount.Load())
+		})
+	}
+}
+
+func TestAddressFallbackDistinguishesEmptyEndpointFromEmptyAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		outbound, backup, address string
+	}{
+		{C.TypeDirect, C.DNSTypeLocal, "192.0.2.1"},
+		{C.TypeVLESS, C.DNSTypeFakeIP, "198.18.0.8"},
+	} {
+		t.Run(tc.outbound, func(t *testing.T) {
+			backup := &fakeDNSTransport{tag: "backup", address: netip.MustParseAddr(tc.address), immediate: true}
+			router := raceTestRouter(t, backup)
+			router.ctx = service.ContextWith[adapter.Router](router.ctx, addressRoute{kind: tc.outbound})
+			manager := router.transport.(*fakeDNSTransportManager)
+			manager.transports[backup.tag] = encryptedTestTransport{backup, tc.backup}
+			empty := policyReply("bootstrap", 0, mDNS.RcodeSuccess)
+			upstream := &policyTestTransport{tag: "encrypted", exchange: func(ctx context.Context, msg *mDNS.Msg) (*mDNS.Msg, error) {
+				if msg.Question[0].Name == "nodata.example." {
+					return FixedResponseStatus(msg, mDNS.RcodeSuccess), nil
+				}
+				_, err := router.Lookup(ctx, "resolver.example", adapter.DNSQueryOptions{Transport: empty, Strategy: C.DomainStrategyIPv4Only})
+				return nil, err
+			}}
+			manager.transports[upstream.tag] = encryptedTestTransport{upstream, C.DNSTypeHTTPS}
+			rule := routeRule(upstream.tag, false)
+			rule.DefaultOptions.RouteOptions.FallbackServer = backup.tag
+			router.rules = raceTestRules(t, []option.DNSRule{rule})
+			ctx := adapter.WithContext(t.Context(), &adapter.InboundContext{InboundType: C.TypeTun})
+			for i, async := range []bool{false, true} {
+				q := new(mDNS.Msg).SetQuestion("client.example.", mDNS.TypeA)
+				answer, err := correctnessWire(t, router, ctx, q, adapter.DNSQueryOptions{}, async)
+				require.NoError(t, err)
+				require.Equal(t, backup.address, responseAddress(t, answer))
+				if tc.backup == C.DNSTypeFakeIP {
+					require.Equal(t, encryptedDNSTemporaryFakeIP, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+				}
+
+				q = new(mDNS.Msg).SetQuestion("nodata.example.", mDNS.TypeA)
+				answer, err = correctnessWire(t, router, ctx, q, adapter.DNSQueryOptions{}, async)
+				require.NoError(t, err)
+				require.Empty(t, answer.Answer)
+				require.EqualValues(t, i+1, backup.queryCount.Load())
+				require.Equal(t, encryptedDNSHealthy, router.EncryptedDNSState(adapter.RuntimeRevision{}))
+			}
 		})
 	}
 }
